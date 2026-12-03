@@ -3233,6 +3233,7 @@ impl EphemeralRuntimeDriver {
             admission_sequence_recovery,
             runtime_grouping,
         )?;
+        self.recover_notice_and_acknowledgement(&work_id, recovered_state, recovered_seed)?;
         let own = recovered_state
             .authority_contributors
             .iter()
@@ -3670,6 +3671,7 @@ impl EphemeralRuntimeDriver {
         mut state: InputState,
         queue_action: AdmissionQueueAction,
         existing_action: Option<&ExistingQueuedAdmissionAction>,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     ) -> Result<(), RuntimeDriverError> {
         // 1. DSL phase transition (authoritative). Admission lane mirrors
         //    the resolved handling_mode; the DSL owns lane membership from
@@ -3792,6 +3794,21 @@ impl EphemeralRuntimeDriver {
                     )?;
                 }
             }
+        }
+
+        // 4. An urgent operator notice, sent through a host notice entry.
+        //    The machine admits it: its guards are the rule (a prompt of
+        //    host origin, queued in the Queue lane), and it gives the notice
+        //    the next notice sequence, ahead of every other queued input.
+        if operator_notice.is_some() {
+            self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::AdmitUrgentOperatorNotice {
+                    input_id: Self::dsl_key(input_id),
+                    input_origin: mm_dsl::AdmissionInputOriginKind::from(&input.header().source),
+                },
+                "AdmitUrgentOperatorNotice",
+            )?;
+            state.operator_notice = Some(crate::operator_notice::OperatorNoticeState::default());
         }
 
         self.register_accepted_idempotency(input_id, state.idempotency_key.as_ref())?;
@@ -4874,12 +4891,159 @@ impl EphemeralRuntimeDriver {
             });
             state.updated_at = now;
         }
+        self.stamp_operator_notice_told(input_id, now);
 
         self.emit_event(RuntimeEvent::InputLifecycle(InputLifecycleEvent::Applied {
             input_id: input_id.clone(),
             run_id: run_id.clone(),
         }));
         Ok(())
+    }
+
+    /// Stamp the clock reading of an urgent operator notice the machine
+    /// just made `Told`: a run applied it (`MarkApplied`) or its member
+    /// acknowledged it inside its turn (`AcknowledgeInput`). The first
+    /// reading stays: told means a turn showed the notice at least once.
+    fn stamp_operator_notice_told(&mut self, input_id: &InputId, now: chrono::DateTime<Utc>) {
+        let key = Self::dsl_key(input_id);
+        let told = self.with_dsl_state(|state| {
+            state.input_operator_notice.get(&key).copied()
+                == Some(mm_dsl::OperatorNoticePhase::Told)
+        });
+        if !told {
+            return;
+        }
+        if let Some(state) = self.ledger.get_mut(input_id) {
+            let notice = state.operator_notice.get_or_insert_with(Default::default);
+            if notice.told_at.is_none() {
+                notice.told_at = Some(now);
+            }
+        }
+    }
+
+    /// Re-enter the notice standing and the acknowledgement a recovered row
+    /// carries, after `RecoverInputLifecycle` restored the input.
+    fn recover_notice_and_acknowledgement(
+        &mut self,
+        input_id: &InputId,
+        recovered_state: &InputState,
+        recovered_seed: &InputStateSeed,
+    ) -> Result<(), RuntimeDriverError> {
+        let key = Self::dsl_key(input_id);
+        if let Some(notice) = recovered_state.operator_notice {
+            self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::RecoverOperatorNotice {
+                    input_id: key.clone(),
+                    phase: if notice.told_at.is_some() {
+                        mm_dsl::OperatorNoticePhase::Told
+                    } else {
+                        mm_dsl::OperatorNoticePhase::Pending
+                    },
+                    admission_sequence: recovered_seed.admission_sequence,
+                },
+                "RecoverOperatorNotice",
+            )?;
+        }
+        if recovered_state.acknowledged_at.is_some() {
+            self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::RecoverInputAcknowledgement { input_id: key },
+                "RecoverInputAcknowledgement",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Apply the machine's `AcknowledgeInput` for `input_id` and realize its
+    /// answer: for the acknowledging arm the row's clock reading; nothing
+    /// for the other arms. `None` when the machine does not hold the input
+    /// (never admitted here, or archived after its durable terminal): the
+    /// caller reads the durable row.
+    pub(crate) fn acknowledge_input(
+        &mut self,
+        input_id: &InputId,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        use crate::input_acknowledgement::InputAcknowledgement;
+        let key = Self::dsl_key(input_id);
+        // A row that carries the time is the durable witness of the fact:
+        // re-enter it when this machine holds the input without it (a
+        // terminal row a recovery kept live), so the machine answers the
+        // first acknowledgement.
+        let stored_time = self
+            .ledger
+            .get(input_id)
+            .and_then(|state| state.acknowledged_at);
+        if stored_time.is_some()
+            && self.with_dsl_state(|state| {
+                state.input_phases.contains_key(&key) && !state.input_acknowledged.contains(&key)
+            })
+        {
+            self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::RecoverInputAcknowledgement {
+                    input_id: key.clone(),
+                },
+                "RecoverInputAcknowledgement(stored row)",
+            )?;
+        }
+        let effects = self.dsl_apply_effects(
+            mm_dsl::MeerkatMachineInput::AcknowledgeInput {
+                input_id: key.clone(),
+            },
+            "AcknowledgeInput",
+        )?;
+        let disposition = effects
+            .iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::InputAcknowledgeResolved {
+                    input_id,
+                    disposition,
+                } if *input_id == key => Some(*disposition),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                RuntimeDriverError::Internal(format!(
+                    "AcknowledgeInput committed without InputAcknowledgeResolved for input {input_id}"
+                ))
+            })?;
+        Ok(match disposition {
+            mm_dsl::InputAcknowledgeDisposition::Acknowledged => {
+                let state = self.ledger.get_mut(input_id).ok_or_else(|| {
+                    RuntimeDriverError::Internal(format!(
+                        "acknowledged input {input_id} has no row in the live ledger"
+                    ))
+                })?;
+                state.acknowledged_at = Some(now);
+                state.updated_at = now;
+                // An acknowledgement made inside the input's turn can come
+                // before the run's boundary is applied: the member answers
+                // what its turn showed it, and the machine made a notice
+                // `Told` in the same transition. The row takes the reading.
+                self.stamp_operator_notice_told(input_id, now);
+                Some(InputAcknowledgement::Acknowledged {
+                    input_id: input_id.clone(),
+                    acknowledged_at: now,
+                })
+            }
+            mm_dsl::InputAcknowledgeDisposition::AlreadyAcknowledged => {
+                let acknowledged_at = stored_time.ok_or_else(|| {
+                    RuntimeDriverError::Internal(format!(
+                        "acknowledged input {input_id} holds no acknowledgement time in the live ledger"
+                    ))
+                })?;
+                Some(InputAcknowledgement::AlreadyAcknowledged {
+                    input_id: input_id.clone(),
+                    acknowledged_at,
+                })
+            }
+            mm_dsl::InputAcknowledgeDisposition::NotTold => Some(InputAcknowledgement::NotTold {
+                input_id: input_id.clone(),
+            }),
+            mm_dsl::InputAcknowledgeDisposition::Closed => Some(InputAcknowledgement::Closed {
+                input_id: input_id.clone(),
+            }),
+            mm_dsl::InputAcknowledgeDisposition::Untracked => None,
+        })
     }
 
     /// Realize an input that the generated turn machine already handled to a
@@ -6986,9 +7150,10 @@ impl EphemeralRuntimeDriver {
                 ))
             })?;
             crate::input_authority::verify_retained_replay(&existing.state, &input)?;
-            crate::input_state::PromptReplayIdentity::verify_replay(
+            crate::input_state::PromptReplayIdentity::verify_admission_replay(
                 &existing.state,
                 &input,
+                resolved.operator_notice(),
                 resolved.replay_policy(),
             )?;
             tracing::debug!(
@@ -7022,8 +7187,10 @@ impl EphemeralRuntimeDriver {
         // The delivery marks of a peer message are a row fact too: the
         // drain took them from the claim it accepted the message under.
         state.message_marks = resolved.peer_message_marks().clone();
-        state.prompt_replay_identity =
-            crate::input_state::PromptReplayIdentity::from_input(&input)?;
+        state.prompt_replay_identity = crate::input_state::PromptReplayIdentity::from_admission(
+            &input,
+            resolved.operator_notice(),
+        )?;
         state.external_event_replay_identity =
             crate::input_state::ExternalEventReplayIdentity::from_input(&input)?;
         // What the admission handed the runtime beside the input, kept on
@@ -7158,9 +7325,19 @@ impl EphemeralRuntimeDriver {
                 existing_action,
             } => {
                 if persist_and_queue {
+                    // An urgent operator notice is stored, and shown, as the
+                    // prompt with its notice line first: one stored input,
+                    // and every projection of it shows the line.
+                    let operator_notice = resolved.operator_notice();
+                    let notice_input = operator_notice
+                        .map(|_| crate::operator_notice::stored_notice_input(&input));
+                    let (queued_input, primitive_projection) = match notice_input.as_ref() {
+                        Some(stored) => (stored, crate::input::runtime_input_projection(stored)),
+                        None => (&input, primitive_projection),
+                    };
                     self.apply_persist_and_queue(
                         &input_id,
-                        &input,
+                        queued_input,
                         &content_shape,
                         handling_mode,
                         runtime_semantics,
@@ -7170,6 +7347,7 @@ impl EphemeralRuntimeDriver {
                         state,
                         queue_action,
                         existing_action.as_ref(),
+                        operator_notice,
                     )?;
                 }
             }
@@ -7274,9 +7452,10 @@ impl EphemeralRuntimeDriver {
                 ))
             })?;
             crate::input_authority::verify_retained_replay(&existing.state, input)?;
-            crate::input_state::PromptReplayIdentity::verify_replay(
+            crate::input_state::PromptReplayIdentity::verify_admission_replay(
                 &existing.state,
                 input,
+                resolved.operator_notice(),
                 resolved.replay_policy(),
             )?;
             return Ok(AcceptOutcome::Deduplicated {
@@ -8417,6 +8596,7 @@ impl EphemeralRuntimeDriver {
                 });
                 state.updated_at = now;
             }
+            self.stamp_operator_notice_told(input_id, now);
             self.events
                 .push(self.make_envelope(RuntimeEvent::InputLifecycle(
                     InputLifecycleEvent::Applied {
@@ -8429,13 +8609,21 @@ impl EphemeralRuntimeDriver {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-impl crate::traits::RuntimeDriver for EphemeralRuntimeDriver {
-    async fn accept_input(&mut self, input: Input) -> Result<AcceptOutcome, RuntimeDriverError> {
+impl EphemeralRuntimeDriver {
+    /// The direct driver admission: `input` as an ordinary input, or, with
+    /// `operator_notice`, as an urgent operator notice.
+    fn accept_input_as(
+        &mut self,
+        input: Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+    ) -> Result<AcceptOutcome, RuntimeDriverError> {
         let custody = self.try_credential_custody(&input)?;
         self.authenticate_work_with_credential(&input, &custody)?;
         let resolved = self.resolve_admission(&input)?;
+        let resolved = match operator_notice {
+            Some(mark) => resolved.with_operator_notice(&input, mark)?,
+            None => resolved,
+        };
         let flags = resolved.coarse_flags();
         self.ensure_contract_session_authority()?;
         let checkpoint = self.rollback_snapshot();
@@ -8453,6 +8641,14 @@ impl crate::traits::RuntimeDriver for EphemeralRuntimeDriver {
             return Err(err);
         }
         Ok(outcome)
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl crate::traits::RuntimeDriver for EphemeralRuntimeDriver {
+    async fn accept_input(&mut self, input: Input) -> Result<AcceptOutcome, RuntimeDriverError> {
+        self.accept_input_as(input, None)
     }
 
     async fn on_runtime_event(
@@ -8497,6 +8693,10 @@ impl crate::traits::RuntimeDriver for EphemeralRuntimeDriver {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "operator_notice_tests.rs"]
+mod operator_notice_tests;
 
 #[cfg(test)]
 mod tests {

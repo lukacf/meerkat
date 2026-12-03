@@ -2645,6 +2645,10 @@ struct InternalBridgeWork<'a> {
     /// The sender label of the explicit human lane's message, which the
     /// member's model reads right before it. Absent on every other lane.
     sender_label: Option<&'a meerkat_mob::SenderLabel>,
+    /// The operator's urgent notice mark of the explicit human lane's
+    /// message, carried to the member's admission. Absent on every other
+    /// lane.
+    operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 /// Which lane a submission runs in.
@@ -2800,6 +2804,10 @@ async fn submit_internal_bridge_work(
     }
     if let Some(label) = work.sender_label {
         spec = spec.with_sender_label(label.clone());
+    }
+    // So does the operator's urgent notice mark.
+    if let Some(mark) = work.operator_notice {
+        spec = spec.with_operator_notice(mark);
     }
     // So does its request-only context: the member's runtime input carries
     // it into every model request of the turn and never stores it.
@@ -6375,6 +6383,25 @@ pub trait SessionBridge: Send + Sync {
         Err(BridgeError::HostHumanInput(
             HostHumanInputError::Unsupported(
                 "this session bridge has no local host-human input seam".to_string(),
+            ),
+        ))
+    }
+
+    /// [`Self::deliver_host_human_input`] for the operator's urgent notice
+    /// ([`meerkat_runtime::OperatorNoticeMark`]): the member's admission
+    /// takes `delivery` as a notice carrying `mark`. A bridge must opt in:
+    /// the default refuses, so a bridge that cannot carry the mark to the
+    /// member's admission never delivers the content as ordinary work.
+    async fn deliver_host_human_operator_notice(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _expected_session: &meerkat_core::SessionId,
+        _delivery: BridgeDelivery,
+        _mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        Err(BridgeError::HostHumanInput(
+            HostHumanInputError::Unsupported(
+                "this session bridge carries no urgent notice to a member".to_string(),
             ),
         ))
     }
@@ -11359,6 +11386,7 @@ impl SessionBridge for MobSessionBridge {
                 BridgeSubmitMode::AdmissionOnly,
                 None,
                 ReceiptOutput::Terminal,
+                None,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11494,6 +11522,28 @@ impl SessionBridge for MobSessionBridge {
                 BridgeSubmitMode::AdmissionOnly,
                 Some(expected_session),
                 ReceiptOutput::Terminal,
+                None,
+            )
+            .await
+            .map_err(BridgeError::from)?;
+        receipt.wait().await.map_err(BridgeError::from)
+    }
+
+    async fn deliver_host_human_operator_notice(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        let receipt = self
+            .deliver_admitted_inner(
+                runtime_id,
+                delivery,
+                BridgeSubmitMode::AdmissionOnly,
+                Some(expected_session),
+                ReceiptOutput::Terminal,
+                Some(mark),
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11524,6 +11574,7 @@ impl SessionBridge for MobSessionBridge {
             BridgeSubmitMode::CompletionBearing,
             None,
             ReceiptOutput::Terminal,
+            None,
         )
         .await
     }
@@ -11660,6 +11711,7 @@ impl SessionBridge for MobSessionBridge {
             BridgeSubmitMode::CompletionBearing,
             None,
             ReceiptOutput::TurnOutput,
+            None,
         )
         .await
     }
@@ -12009,7 +12061,20 @@ impl MobSessionBridge {
         mode: BridgeSubmitMode,
         host_human_session: Option<&meerkat_core::SessionId>,
         output: ReceiptOutput,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<BridgeTurnReceipt, BridgeAdmissionError> {
+        // The operator's urgent notice rides the local host-human lane
+        // alone, and never steers.
+        if operator_notice.is_some() && host_human_session.is_none() {
+            return Err(BridgeAdmissionError::InvalidInput(
+                "an urgent notice is carried only on the local host-human lane".to_string(),
+            ));
+        }
+        if operator_notice.is_some() && delivery.handling_mode == HandlingMode::Steer {
+            return Err(BridgeAdmissionError::InvalidInput(
+                crate::operator_notice::STEER_REFUSAL.to_string(),
+            ));
+        }
         // Validated before anything is submitted, so an invalid projection can
         // never cost an admitted turn.
         let output_spec = match output {
@@ -12104,6 +12169,7 @@ impl MobSessionBridge {
                 requester,
                 request_only_context,
                 sender_label,
+                operator_notice,
             },
             handling_mode,
             &deadline,
@@ -12587,6 +12653,18 @@ impl SessionBridge for super::PublicSessionBridge {
     ) -> Result<meerkat_core::SessionId, BridgeError> {
         self.bridge
             .deliver_host_human_input(runtime_id, expected_session, delivery)
+            .await
+    }
+
+    async fn deliver_host_human_operator_notice(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.bridge
+            .deliver_host_human_operator_notice(runtime_id, expected_session, delivery, mark)
             .await
     }
 

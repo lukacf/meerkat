@@ -76,6 +76,7 @@ fn accept_command(session_id: &SessionId, input: Input) -> MeerkatMachineCommand
         member_residency: MemberResidencyExpectation::Unfenced,
         expected_attachment: None,
         peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+        operator_notice: None,
     }
 }
 

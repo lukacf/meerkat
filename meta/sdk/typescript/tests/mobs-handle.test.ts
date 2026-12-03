@@ -136,7 +136,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
 const IDENTITY_FIRST_WIRE_METHODS: ReadonlySet<string> = new Set(
   `
   meta/compact_member meta/completion_cursor meta/delete_identity meta/dispatch
-  meta/inspect_identity meta/instruction_status
+  meta/input_facts meta/inspect_identity meta/instruction_status
   meta/member_activate_instruction meta/member_instruction_activations
   meta/prune_member_system_rows meta/reconcile_identity meta/recover_delivery
   meta/registered_spec meta/reset meta/respawn meta/retire
@@ -155,6 +155,7 @@ const IDENTITY_FIRST_WIRE_METHODS: ReadonlySet<string> = new Set(
 const FORWARDED = [
   "agent",
   "sendStatus",
+  "inputFacts",
   "dispatch",
   "recoverDelivery",
   "turnResult",
@@ -652,7 +653,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .sort(),
     );
     assert.equal(WIRE_METHODS.size, 161);
-    assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 30);
+    assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
 });

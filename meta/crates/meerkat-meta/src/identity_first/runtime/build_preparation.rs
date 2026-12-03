@@ -287,10 +287,25 @@ impl IdentityRuntime {
     /// owed its seat, which Core's entry of its name and its delivery doors
     /// say, and the next start or the next change of the mob's identities
     /// seats it.
+    ///
+    /// A candidate launch whose mob reads stopped does not ask
+    /// ([`Self::candidate_over_stopped_mob`]): a stopped mob seats nothing,
+    /// so its answer would say nothing of the seats owed, and the pass a
+    /// start runs also carries out the endings the mob holds owed, which a
+    /// candidate must not start. The seats owed stay owed, unweighed: the
+    /// authoritative launch lifts the mob, and its start seats them.
     pub(crate) async fn seat_created_identities_owed_their_seat(&self) {
         let Some(bridge) = self.bridge.as_ref() else {
             return;
         };
+        if self.candidate_over_stopped_mob().await {
+            tracing::info!(
+                "candidate launch: the stored mob reads stopped, so Core is not asked to seat \
+                 the identities owed their seat; the authoritative launch lifts the mob, and \
+                 its start seats them"
+            );
+            return;
+        }
         match bridge.seat_created_identities_owed_their_seat().await {
             Ok(still_owed) if still_owed.is_empty() => {}
             Ok(still_owed) => tracing::warn!(

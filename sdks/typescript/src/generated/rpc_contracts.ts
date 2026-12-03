@@ -185,6 +185,7 @@ import type {
   MobMemberInboxParams,
   MobMemberInboxResult,
   MobMemberJobParams,
+  MobMemberJobResult,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -205,6 +206,8 @@ import type {
   MobProfileUpdateParams,
   MobReconcileParams,
   MobReconcileResult,
+  MobReleaseMemberParams,
+  MobReleaseMemberResult,
   MobResolveIdentityConvergenceBlockParams,
   MobResolveIdentityConvergenceBlockResult,
   MobRespawnParams,
@@ -1138,11 +1141,15 @@ export interface RpcMethodContracts {
   };
   "mob/member_job": {
     params: MobMemberJobParams;
-    result: (JobsGetResult) & Record<string, unknown>;
+    result: (MobMemberJobResult) & Record<string, unknown>;
   };
   "workgraph/waits": {
     params: WorkWaitStatusRequest;
     result: (WorkWaitStatusPage) & Record<string, unknown>;
+  };
+  "mob/release_member": {
+    params: MobReleaseMemberParams;
+    result: (MobReleaseMemberResult) & Record<string, unknown>;
   };
 }
 

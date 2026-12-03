@@ -946,6 +946,42 @@ macro_rules! mob_catalog_machine_dsl {
             // phase: every arm that ends a member's Live phase or changes
             // the incarnation its identity is seated as drops it.
             member_release_closing: Map<AgentIdentity, AgentRuntimeId>,
+            // The host cleared the owner-archive cleanup of this mob: it
+            // stands although the archive of its owner session would destroy
+            // it. Set only by `ClearOwnerArchiveCleanup`, a host act, and by
+            // its replay. `owner_bridge_destroy_on_archive` stays as bound:
+            // it also says the mob was created by a member, which hosts read
+            // for what such a mob's members may be given. Declared after
+            // every field 0.9.19 published and after the field above, as
+            // every new field is.
+            owner_archive_cleanup_cleared: bool,
+            // The members whose operation owner ended and whose host has not
+            // released them since (the mark). Set when the registration of
+            // the session a member reports its dispatched work to ends
+            // (before that end is applied, where the mob's own verb ends it;
+            // where the end is seen only when the member is next bound, at
+            // that point), and by its replay; removed by the host's explicit
+            // release of that member, or when the end it was recorded for
+            // was not applied. While it holds, nothing wakes the member and
+            // no path binds it under its own session. The mark follows the
+            // member, not its seat: a rotation, a respawn and a new seat
+            // keep it (no seat ends a mark), every arm that ends an identity
+            // removes it (the arms that move identity_life_ends), and the
+            // destroy and the reset clear it. So it ends only by an act of
+            // the member's host, by the end that turned out not applied, or
+            // with the identity's life. Declared after the field above.
+            member_operation_owner_ended: Set<AgentIdentity>,
+            // The members their host released from their operation owner.
+            // A member that holds it is never marked above, whenever its
+            // former owner ends, and is bound under its own session from
+            // its next wake on. The release follows the member's seat
+            // record: a rotation and a respawn keep it, the seat of an
+            // identity entry's member removes it (that seat writes a new
+            // seat record, a new relation to an operation owner, so the end
+            // of the new owner marks the member), every arm that ends an
+            // identity removes it, and the destroy and the reset clear it.
+            // Declared after the field above.
+            member_released_from_owner: Set<AgentIdentity>,
         }
 
         init(Running) {
@@ -1288,6 +1324,9 @@ macro_rules! mob_catalog_machine_dsl {
             member_dispatch_admission_lineage = EmptyMap,
             member_instruction_lineage = EmptyMap,
             member_release_closing = EmptyMap,
+            owner_archive_cleanup_cleared = false,
+            member_operation_owner_ended = EmptySet,
+            member_released_from_owner = EmptySet,
         }
 
         terminal [Destroyed]
@@ -2499,6 +2538,32 @@ macro_rules! mob_catalog_machine_dsl {
             // registration stands): the mark of that incarnation ends and
             // the member stays as it is. Total and stale-tolerant.
             EndMemberReleaseClose { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId },
+            // The host keeps a mob past the archive of its owner session: the
+            // owner-archive cleanup the binding owes is cleared. A mob that
+            // owes none, one already cleared and an implicit delegation mob
+            // take the input without a change. Declared after every input
+            // 0.9.19 published and after the input above, for the reason
+            // given above.
+            ClearOwnerArchiveCleanup,
+            // The registration of the session a member reports its dispatched
+            // work to is about to end, or was seen ended: the member is
+            // marked. A member its host released from its owner, one already
+            // marked and a name no member is seated under take the input
+            // without a change. Declared after the input above.
+            MarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            // The end a mark was recorded for was not applied (the verb that
+            // would have ended the owner answered an error): the mark is
+            // removed. Declared after the input above.
+            UnmarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            // The host's release of a member, as far as its operation owner
+            // goes. `conditioned`: the release named the session it expects.
+            // `closed_live_registration`: the release closed the member's
+            // live registration. `reports_to_owner`: the member's dispatched
+            // work reports to a session other than its own. The ordinary
+            // release records whenever there is something to record; the
+            // conditioned release only when it closed the registration.
+            // Declared after the input above.
+            ReleaseMemberOperationOwner { agent_identity: AgentIdentity, conditioned: bool, closed_live_registration: bool, reports_to_owner: bool },
         }
 
         surface_only [
@@ -2726,6 +2791,24 @@ macro_rules! mob_catalog_machine_dsl {
             // replay and the high-water seal: the reset part of every
             // identity's life marker.
             RecoverIdentityLifeResets { resets: u64 },
+            // The replay of the host's keep of a mob past the archive of its
+            // owner session (the journal's record of
+            // `OwnerArchiveCleanupCleared`). Declared after every signal
+            // 0.9.19 published, as every new signal is.
+            RecoverOwnerArchiveCleanupCleared,
+            // The replay of a recorded end of a member's operation owner, of
+            // a recorded release of a member from its operation owner, and of
+            // a recorded end that was not applied (the journal's records of
+            // the three effects below), in journal order. Declared after the
+            // signal above.
+            RecoverMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            RecoverMemberReleasedFromOperationOwner { agent_identity: AgentIdentity },
+            RecoverMemberOperationOwnerEndNotApplied { agent_identity: AgentIdentity },
+            // The replay of a seat row that wrote a new seat record for an
+            // identity entry's member (every seat of such a member but a
+            // rotation's successor): neither fact of the seat before it
+            // holds. Declared after the signal above.
+            RecoverMemberSeatBegan { agent_identity: AgentIdentity },
         }
 
         effect MobMachineEffect {
@@ -3252,6 +3335,47 @@ macro_rules! mob_catalog_machine_dsl {
             // `WakeMember` with cause PeerDelivery, whose own verdict stands.
             // Declared last, as every effect since 0.9.17.
             PeerWakeAdmissionResolved { agent_identity: AgentIdentity, signer_peer_id: PeerId, linked: bool },
+            // The owner-archive cleanup was cleared by
+            // `ClearOwnerArchiveCleanup`. The shell journals it; replay feeds
+            // it back through `RecoverOwnerArchiveCleanupCleared`. Declared
+            // after every effect 0.9.19 published and after the effect
+            // above, for the reason given above.
+            OwnerArchiveCleanupCleared,
+            // A member was marked as one whose operation owner ended, the
+            // mark was removed because that end was not applied, and a member
+            // was released from its operation owner. The shell journals each
+            // before it answers; replay feeds them back through the three
+            // signals above. Declared after the effect above.
+            MemberOperationOwnerEndedMarked { agent_identity: AgentIdentity },
+            MemberOperationOwnerEndedUnmarked { agent_identity: AgentIdentity },
+            MemberReleasedFromOperationOwner { agent_identity: AgentIdentity },
+            // The recovery of a member's session binding authorized no
+            // operation owner for it, because the member is marked: the twin
+            // of `SessionProvisionOperationOwnerAuthorized`. Declared after
+            // the effects above.
+            SessionProvisionOperationOwnerEnded { agent_identity: AgentIdentity, session_id: SessionId },
+            // The live materialization of a member marked as one whose
+            // operation owner ended was observed missing. No revival is
+            // opened and no revival verdict is taken, so this is not a
+            // `MemberLiveMaterializationClassified`: that effect's verdict
+            // keeps its two values. Declared after the effect above.
+            MemberLiveMaterializationOperationOwnerEnded { agent_identity: AgentIdentity, observation: Enum<MemberLiveMaterializationObservationKind>, reason: String },
+            // The wake of a member is refused because the member is marked
+            // as one whose operation owner ended and its host has not
+            // released it. No wake verdict is taken, so this is not a
+            // `MemberWakeClassified`: that effect's refusal kind keeps the
+            // values it was released with. Declared after the effect above.
+            MemberWakeRefusedOperationOwnerEnded { agent_identity: AgentIdentity, cause: Enum<MemberWakeCause> },
+            // The explicit resume's member authorization for a member marked
+            // as one whose operation owner ended
+            // (AuthorizeExplicitResumeMemberOperationOwnerEndedRunning, and
+            // its Stopped twin the resume's candidate selection probes): the
+            // resume neither prepares, joins nor rebuilds it, and no wake
+            // attempt is opened over it. This is not an
+            // `ExplicitResumeMemberHeld`: the member owes no host
+            // preparation, and that effect's cause keeps the values it was
+            // released with. Declared after the effect above.
+            ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
         }
 
         // One total, pure classifier over desired authority, lease ownership,
@@ -4697,8 +4821,49 @@ macro_rules! mob_catalog_machine_dsl {
             }}}}}}}}}}}}}
         }
 
+        // Whether a member may be woken: the one question every arm that
+        // wakes a member asks. `released_refusal` is the answer of
+        // member_wake_refusal for the same member and the same input. A
+        // member with a refusal is not woken. A member with none is woken
+        // unless it is marked as one whose operation owner ended
+        // (`owner_ended`, member_operation_owner_ended) and holds no release
+        // from that owner (`released_from_owner`,
+        // member_released_from_owner): its host has not released it, and
+        // nothing wakes it until it does. A marked member that is Live and
+        // was not observed missing is already live: a wake changes nothing
+        // about it, so it is not refused here. The mark is answered after
+        // every refusal the gate above answers, so a refusal that passes (a
+        // waking sender, a pending host preparation) is told first, and the
+        // mark when nothing else refuses. The gate's last refusal, a
+        // session-bound member with no residency phase, is never met by a
+        // marked member (local_session_bound_member_is_live_or_wakeable).
+        // The body is one conditional
+        // expression, so that the arms that ask it with `== true` and the
+        // arm that asks it with `== false` read as exclusive to the arm
+        // exclusivity check.
+        helper member_may_be_woken(
+            released_refusal: Option<Enum<MemberWakeRefusalKind>>,
+            phase: Option<Enum<MemberMaterializationPhase>>,
+            observed_missing: bool,
+            owner_ended: bool,
+            released_from_owner: bool
+        ) -> bool {
+            if released_refusal != None {
+                false
+            } else {
+            if phase == Some(MemberMaterializationPhase::Live) && observed_missing == false {
+                true
+            } else {
+            if owner_ended == true && released_from_owner == false {
+                false
+            } else {
+                true
+            }}}
+        }
+
         // The boot verdict for one Dormant local member. A candidate
-        // composition, a pending host preparation and a
+        // composition, a pending host preparation, a mark that the member's
+        // operation owner ended (`owner_ended`) and a
         // lifecycle cleanup that owns the mob (no new work origin) keep every
         // member Dormant, obligated ones included; otherwise a member
         // wakes for the Eager policy, a recovery obligation (Unobserved counts:
@@ -4718,12 +4883,16 @@ macro_rules! mob_catalog_machine_dsl {
             orchestrator_notified: bool,
             has_durable_endpoint: bool,
             host_required: bool,
-            session_unborn: bool
+            session_unborn: bool,
+            owner_ended: bool
         ) -> Enum<BootMaterializationKind> {
             if composition_authoritative == false {
                 BootMaterializationKind::StayDormant
             } else {
             if host_pending == true {
+                BootMaterializationKind::StayDormant
+            } else {
+            if owner_ended == true {
                 BootMaterializationKind::StayDormant
             } else {
             if origin_open == false {
@@ -4754,7 +4923,7 @@ macro_rules! mob_catalog_machine_dsl {
                 BootMaterializationKind::VerifyThenDormant
             } else {
                 BootMaterializationKind::StayDormant
-            }}}}}}}}}}}
+            }}}}}}}}}}}}
         }
 
         // The machine verdict for one peer notice, in both directions.
@@ -4971,6 +5140,14 @@ macro_rules! mob_catalog_machine_dsl {
         disposition AutonomousShutdownMemberActionResolved => local seam SurfaceResultAlignment,
         disposition SpawnPolicyResolutionRecorded => local seam NoOwnerRealization,
         disposition OwnerBridgeSessionBound => local seam SurfaceResultAlignment,
+        disposition OwnerArchiveCleanupCleared => local seam SurfaceResultAlignment,
+        disposition MemberOperationOwnerEndedMarked => local seam SurfaceResultAlignment,
+        disposition MemberOperationOwnerEndedUnmarked => local seam SurfaceResultAlignment,
+        disposition MemberReleasedFromOperationOwner => local seam SurfaceResultAlignment,
+        disposition SessionProvisionOperationOwnerEnded => local seam NoOwnerRealization,
+        disposition MemberLiveMaterializationOperationOwnerEnded => local seam SurfaceResultAlignment,
+        disposition MemberWakeRefusedOperationOwnerEnded => local seam SurfaceResultAlignment,
+        disposition ExplicitResumeMemberOperationOwnerEnded => local seam SurfaceResultAlignment,
         disposition RespawnTopologyRestoreResolved => local seam SurfaceResultAlignment,
         disposition MemberLiveMaterializationClassified => local seam SurfaceResultAlignment,
         disposition ExplicitResumeMemberOutcomeClassified => local seam SurfaceResultAlignment,
@@ -5406,6 +5583,14 @@ macro_rules! mob_catalog_machine_dsl {
         invariant implicit_delegation_requires_cleanup {
             self.implicit_delegation_mob == false
             || self.owner_bridge_destroy_on_archive == true
+        }
+
+        // Only a cleanup that is owed can be cleared, and an implicit
+        // delegation mob's never is: it ends with its delegation.
+        invariant owner_archive_cleanup_cleared_requires_owed_cleanup {
+            self.owner_archive_cleanup_cleared == false
+            || (self.owner_bridge_destroy_on_archive == true
+                && self.implicit_delegation_mob == false)
         }
 
         // RevokeHost deliberately KEEPS placement entries for the revival
@@ -9219,6 +9404,21 @@ macro_rules! mob_catalog_machine_dsl {
                 // A ladder opened with created custody keeps its member the
                 // Created entry it already is.
                 self.spawn_exec_created_custody.remove(agent_identity);
+                // A seat never ends the mark of an ended operation owner:
+                // the mark follows the member until its host releases it,
+                // the end it was recorded for turns out not applied, or the
+                // identity's life ends. The seat of an identity entry's
+                // member writes a new seat record (an entry's member is
+                // never respawned, and a rotation seats through its own
+                // arms), which is a new relation to an operation owner: the
+                // release of the seat before it ends here, so the end of
+                // the new owner marks the member. A member no entry holds
+                // keeps its release: this seat is then either the first of
+                // a life, whose predecessor's end removed it, or a
+                // respawn's successor, which keeps its seat record.
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
                 // A new incarnation starts without an execution-health
                 // history: the previous incarnation's raw snapshot, progress
                 // clock, last event and health class do not carry over.
@@ -9369,6 +9569,21 @@ macro_rules! mob_catalog_machine_dsl {
                 // A ladder opened with created custody keeps its member the
                 // Created entry it already is.
                 self.spawn_exec_created_custody.remove(agent_identity);
+                // A seat never ends the mark of an ended operation owner:
+                // the mark follows the member until its host releases it,
+                // the end it was recorded for turns out not applied, or the
+                // identity's life ends. The seat of an identity entry's
+                // member writes a new seat record (an entry's member is
+                // never respawned, and a rotation seats through its own
+                // arms), which is a new relation to an operation owner: the
+                // release of the seat before it ends here, so the end of
+                // the new owner marks the member. A member no entry holds
+                // keeps its release: this seat is then either the first of
+                // a life, whose predecessor's end removed it, or a
+                // respawn's successor, which keeps its seat record.
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
                 // A new incarnation starts without an execution-health
                 // history: the previous incarnation's raw snapshot, progress
                 // clock, last event and health class do not carry over.
@@ -9577,6 +9792,21 @@ macro_rules! mob_catalog_machine_dsl {
                 // A ladder opened with created custody keeps its member the
                 // Created entry it already is.
                 self.spawn_exec_created_custody.remove(agent_identity);
+                // A seat never ends the mark of an ended operation owner:
+                // the mark follows the member until its host releases it,
+                // the end it was recorded for turns out not applied, or the
+                // identity's life ends. The seat of an identity entry's
+                // member writes a new seat record (an entry's member is
+                // never respawned, and a rotation seats through its own
+                // arms), which is a new relation to an operation owner: the
+                // release of the seat before it ends here, so the end of
+                // the new owner marks the member. A member no entry holds
+                // keeps its release: this seat is then either the first of
+                // a life, whose predecessor's end removed it, or a
+                // respawn's successor, which keeps its seat record.
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
                 // Phase ladder: MaterializePending -> MembershipCommitted.
                 self.spawn_exec_phase.insert(agent_identity, SpawnExecPhase::MembershipCommitted);
                 // A new incarnation starts without an execution-health
@@ -11146,6 +11376,9 @@ macro_rules! mob_catalog_machine_dsl {
             guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
             guard "no_prior_session_binding" { self.member_session_bindings.contains_key(agent_identity) == false }
             guard "replacing_absent" { replacing == None }
+            // A member marked as one whose operation owner ended is seated by
+            // the twin arm, which authorizes no operation owner.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             // After the seal a seated Dormant member always has a durable
             // endpoint, so a first binding then needs one.
             guard "endpoint_present_after_seal" {
@@ -11183,6 +11416,10 @@ macro_rules! mob_catalog_machine_dsl {
             guard "replacing_present" { replacing != None }
             guard "replacing_matches_current" { self.member_session_bindings.get_cloned(agent_identity) == Some(replacing.get("value")) }
             guard "replacement_changes_binding" { bridge_session_id != replacing.get("value") }
+            // A marked member is moved by the twin arm, which authorizes no
+            // operation owner. Neither fact names a session, so the move
+            // carries nothing.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update {
                 self.member_session_bindings.insert(agent_identity, bridge_session_id);
                 self.topology_epoch += 1;
@@ -11212,6 +11449,9 @@ macro_rules! mob_catalog_machine_dsl {
             guard "prior_session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "binding_already_current" { self.member_session_bindings.get_cloned(agent_identity) == Some(bridge_session_id) }
             guard "replacing_absent_or_current" { replacing == None || replacing == Some(bridge_session_id) }
+            // A marked member's binding is recovered by the twin arm, which
+            // authorizes no operation owner.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update {}
             to Running
             emit SessionProvisionOperationOwnerAuthorized { agent_identity: agent_identity, session_id: bridge_session_id }
@@ -11854,6 +12094,9 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 // The identity's fork lineage ends with it.
                 self.member_instruction_lineage.remove(agent_identity);
+                // So do the end of its operation owner and its release from it.
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.remove(agent_identity);
             }
             to Running
             emit WiringGraphChanged { epoch: self.topology_epoch }
@@ -11903,6 +12146,9 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 // The identity's fork lineage ends with it.
                 self.member_instruction_lineage.remove(agent_identity);
+                // So do the end of its operation owner and its release from it.
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.remove(agent_identity);
             }
             to Running
             // The abandoned incarnation is the identity's last and nothing
@@ -17583,6 +17829,9 @@ macro_rules! mob_catalog_machine_dsl {
                 || self.member_peer_endpoints.contains_key(agent_identity) == true
             }
             guard "durable_snapshot_present" { observation == MemberLiveMaterializationObservationKind::DurableSnapshotPresent }
+            // A member marked as one whose operation owner ended is not
+            // revived: its twin arm answers, and opens no attempt.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update {
                 self.member_wake_attempt_sequence += 1;
                 self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Waking);
@@ -17934,6 +18183,8 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_definition_wiring_exempt = EmptySet;
                 self.member_dispatch_admission_lineage = EmptyMap;
                 self.member_instruction_lineage = EmptyMap;
+                self.member_operation_owner_ended = EmptySet;
+                self.member_released_from_owner = EmptySet;
                 self.identity_runtime_generations = EmptyMap;
                 self.identity_generation_highwater = EmptyMap;
                 self.identity_runtime_fence_tokens = EmptyMap;
@@ -18439,6 +18690,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // incarnation of a member before it.
                 self.member_dispatch_admission_lineage = EmptyMap;
                 self.member_instruction_lineage = EmptyMap;
+                self.member_operation_owner_ended = EmptySet;
+                self.member_released_from_owner = EmptySet;
                 if self.operator_instruction_generation > 0 {
                     self.operator_instruction_generation += 1;
                 }
@@ -18569,43 +18822,53 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == false
                 || self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == true
                 || self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)) != Some(MemberMaterializationPhase::Dormant)
-                || member_wake_refusal(
-                    self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
-                    exists(rid in self.member_state_markers.keys(),
-                        self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
-                        && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
-                    self.destroy_admitted == false,
-                    self.composition_authority == CompositionAuthorityKind::Authoritative,
-                    self.placed_completion_lifecycle_quiescing == false,
-                    self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
-                    PeerInputClass::Content,
+                || member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)),
                     false,
-                    false,
-                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))) != None
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_a(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_a(edge)) == true) == false
             }
             guard "second_end_owes_no_placed_peer_wake" {
                 self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == false
                 || self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == true
                 || self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)) != Some(MemberMaterializationPhase::Dormant)
-                || member_wake_refusal(
-                    self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
-                    exists(rid in self.member_state_markers.keys(),
-                        self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
-                        && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
-                    self.destroy_admitted == false,
-                    self.composition_authority == CompositionAuthorityKind::Authoritative,
-                    self.placed_completion_lifecycle_quiescing == false,
-                    self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
-                    PeerInputClass::Content,
+                || member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)),
                     false,
-                    false,
-                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))) != None
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_b(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_b(edge)) == true) == false
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -18640,43 +18903,53 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == false
                 || self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == true
                 || self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)) != Some(MemberMaterializationPhase::Dormant)
-                || member_wake_refusal(
-                    self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
-                    self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
-                    exists(rid in self.member_state_markers.keys(),
-                        self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
-                        && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
-                    self.destroy_admitted == false,
-                    self.composition_authority == CompositionAuthorityKind::Authoritative,
-                    self.placed_completion_lifecycle_quiescing == false,
-                    self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
-                    PeerInputClass::Content,
+                || member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)),
                     false,
-                    false,
-                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))) != None
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_a(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_a(edge)) == true) == false
             }
             guard "second_end_owes_no_placed_peer_wake" {
                 self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == false
                 || self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == true
                 || self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)) != Some(MemberMaterializationPhase::Dormant)
-                || member_wake_refusal(
-                    self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
-                    self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
-                    exists(rid in self.member_state_markers.keys(),
-                        self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
-                        && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
-                    self.destroy_admitted == false,
-                    self.composition_authority == CompositionAuthorityKind::Authoritative,
-                    self.placed_completion_lifecycle_quiescing == false,
-                    self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
-                    PeerInputClass::Content,
+                || member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)),
                     false,
-                    false,
-                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))) != None
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_b(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_b(edge)) == true) == false
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -25531,6 +25804,8 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_definition_wiring_exempt = EmptySet;
                 self.member_dispatch_admission_lineage = EmptyMap;
                 self.member_instruction_lineage = EmptyMap;
+                self.member_operation_owner_ended = EmptySet;
+                self.member_released_from_owner = EmptySet;
                 self.identity_runtime_generations = EmptyMap;
                 self.identity_generation_highwater = EmptyMap;
                 self.identity_runtime_fence_tokens = EmptyMap;
@@ -26176,6 +26451,9 @@ macro_rules! mob_catalog_machine_dsl {
             // rebuild realizes the attempt (no MaterializeMember effect).
             guard "member_dormant" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Dormant) }
             guard "composition_authoritative" { self.composition_authority == CompositionAuthorityKind::Authoritative }
+            // A member marked as one whose operation owner ended is not
+            // rebuilt: its twin arm answers, and opens no attempt.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update {
                 self.explicit_resume_member_work.insert(agent_identity, binding);
                 self.member_wake_attempt_sequence += 1;
@@ -28833,6 +29111,29 @@ macro_rules! mob_catalog_machine_dsl {
                     observed_missing,
                     self.member_materialization.get_cloned(agent_identity)) == None
             }
+            guard "member_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(agent_identity),
+                        self.member_session_bindings.contains_key(agent_identity),
+                        self.member_placement.contains_key(agent_identity),
+                        self.member_restore_failures.contains_key(agent_identity),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(agent_identity) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(agent_identity),
+                        input_class,
+                        sender_waking,
+                        observed_missing,
+                        self.member_materialization.get_cloned(agent_identity)),
+                    self.member_materialization.get_cloned(agent_identity),
+                    observed_missing,
+                    self.member_operation_owner_ended.contains(agent_identity) == true,
+                    self.member_released_from_owner.contains(agent_identity) == true) == true
+            }
             guard "member_dormant" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Dormant) }
             update {
                 self.member_wake_attempt_sequence += 1;
@@ -28888,6 +29189,29 @@ macro_rules! mob_catalog_machine_dsl {
                     observed_missing,
                     self.member_materialization.get_cloned(agent_identity)) == None
             }
+            guard "member_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(agent_identity),
+                        self.member_session_bindings.contains_key(agent_identity),
+                        self.member_placement.contains_key(agent_identity),
+                        self.member_restore_failures.contains_key(agent_identity),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(agent_identity) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(agent_identity),
+                        input_class,
+                        sender_waking,
+                        observed_missing,
+                        self.member_materialization.get_cloned(agent_identity)),
+                    self.member_materialization.get_cloned(agent_identity),
+                    observed_missing,
+                    self.member_operation_owner_ended.contains(agent_identity) == true,
+                    self.member_released_from_owner.contains(agent_identity) == true) == true
+            }
             guard "member_waking" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Waking) }
             update {}
             to Running
@@ -28921,6 +29245,29 @@ macro_rules! mob_catalog_machine_dsl {
                     sender_waking,
                     observed_missing,
                     self.member_materialization.get_cloned(agent_identity)) == None
+            }
+            guard "member_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(agent_identity),
+                        self.member_session_bindings.contains_key(agent_identity),
+                        self.member_placement.contains_key(agent_identity),
+                        self.member_restore_failures.contains_key(agent_identity),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(agent_identity) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(agent_identity),
+                        input_class,
+                        sender_waking,
+                        observed_missing,
+                        self.member_materialization.get_cloned(agent_identity)),
+                    self.member_materialization.get_cloned(agent_identity),
+                    observed_missing,
+                    self.member_operation_owner_ended.contains(agent_identity) == true,
+                    self.member_released_from_owner.contains(agent_identity) == true) == true
             }
             guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
             update {}
@@ -29029,7 +29376,8 @@ macro_rules! mob_catalog_machine_dsl {
                     orchestrator_notified,
                     self.member_peer_endpoints.contains_key(agent_identity),
                     host_required,
-                    self.member_seat_session_unborn.contains(agent_identity)) == BootMaterializationKind::Wake
+                    self.member_seat_session_unborn.contains(agent_identity),
+                    self.member_operation_owner_ended.contains(agent_identity) == true) == BootMaterializationKind::Wake
             }
             update {
                 self.member_wake_attempt_sequence += 1;
@@ -29086,7 +29434,8 @@ macro_rules! mob_catalog_machine_dsl {
                     orchestrator_notified,
                     self.member_peer_endpoints.contains_key(agent_identity),
                     host_required,
-                    self.member_seat_session_unborn.contains(agent_identity)) == BootMaterializationKind::VerifyThenDormant
+                    self.member_seat_session_unborn.contains(agent_identity),
+                    self.member_operation_owner_ended.contains(agent_identity) == true) == BootMaterializationKind::VerifyThenDormant
             }
             update {}
             to Running
@@ -29117,7 +29466,8 @@ macro_rules! mob_catalog_machine_dsl {
                     orchestrator_notified,
                     self.member_peer_endpoints.contains_key(agent_identity),
                     host_required,
-                    self.member_seat_session_unborn.contains(agent_identity)) == BootMaterializationKind::StayDormant
+                    self.member_seat_session_unborn.contains(agent_identity),
+                    self.member_operation_owner_ended.contains(agent_identity) == true) == BootMaterializationKind::StayDormant
             }
             update {
                 // A member left Dormant with no durable endpoint (a candidate
@@ -29380,6 +29730,21 @@ macro_rules! mob_catalog_machine_dsl {
                 // A ladder opened with created custody keeps its member the
                 // Created entry it already is.
                 self.spawn_exec_created_custody.remove(agent_identity);
+                // A seat never ends the mark of an ended operation owner:
+                // the mark follows the member until its host releases it,
+                // the end it was recorded for turns out not applied, or the
+                // identity's life ends. The seat of an identity entry's
+                // member writes a new seat record (an entry's member is
+                // never respawned, and a rotation seats through its own
+                // arms), which is a new relation to an operation owner: the
+                // release of the seat before it ends here, so the end of
+                // the new owner marks the member. A member no entry holds
+                // keeps its release: this seat is then either the first of
+                // a life, whose predecessor's end removed it, or a
+                // respawn's successor, which keeps its seat record.
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
                 self.member_run_open.remove(agent_identity);
                 self.member_in_flight_work.remove(agent_identity);
                 self.member_progress_tokens.remove(agent_identity);
@@ -30075,7 +30440,13 @@ macro_rules! mob_catalog_machine_dsl {
         // member again. A build preparation the host asked to retry ends here
         // too when a host preparation is owed already (which a wake attempt
         // never opens beside: every cause refuses the member's wakes);
-        // otherwise its own arm records it.
+        // otherwise its own arm records it. An edge to a placed member
+        // recorded while the member was Waking stands when its wake ends: the
+        // placed member cannot wake it through an inproc route, so the
+        // Dormant member is left owed a wake (PlacedPeerWired, or
+        // EndpointPending with no durable endpoint) as a member wired while
+        // Dormant is, and the owner is told (OwedMemberWakesRecorded); an
+        // owed member keeps its cause.
         transition ResolveMemberRevivalRetryableRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30095,9 +30466,22 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
+            emit OwedMemberWakesRecorded
         }
 
         // The host's build preparer asked to retry the member's build
@@ -30107,6 +30491,9 @@ macro_rules! mob_catalog_machine_dsl {
         // cause it refuses the member's wakes, whatever their cause, so no wake
         // asks the preparer again until the retry ends it
         // (ResolveMemberBuildPreparation). This step arms Core's retry timer.
+        // A member an edge joins to a placed member is left owed its wake as
+        // in ResolveMemberRevivalRetryableRunning; the preparation's retry
+        // wakes it for that owed work once it ends the cause.
         transition ResolveMemberRevivalRetryableBuildPreparationRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30125,15 +30512,30 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_host_preparation_causes.insert(agent_identity, HostPreparationCause::BuildPreparationRetry);
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
             emit MemberBuildPreparationRetryArmed { agent_identity: agent_identity }
+            emit OwedMemberWakesRecorded
         }
 
         // A shell path that ends a wake without a resolution: NotCurrent,
         // ReloadRefused and Unsettled return the member to Dormant; a
         // readiness or topology failure after the provision records Broken.
+        // A member returned to Dormant that an edge joins to a placed member
+        // is left owed its wake as in ResolveMemberRevivalRetryableRunning.
         transition AbandonMemberWakeDormantRunning {
             on signal AbandonMemberWake { agent_identity, attempt, kind, reason }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30153,9 +30555,22 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
+            emit OwedMemberWakesRecorded
         }
 
         transition AbandonMemberWakeBrokenRunning {
@@ -30398,6 +30813,9 @@ macro_rules! mob_catalog_machine_dsl {
                 self.boot_plan_sealed == false
                 || self.member_peer_endpoints.contains_key(agent_identity) == true
             }
+            // A member marked as one whose operation owner ended is not
+            // rebuilt: its twin arm answers, and opens no attempt.
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update {
                 self.explicit_resume_member_work.insert(agent_identity, binding);
                 self.member_wake_attempt_sequence += 1;
@@ -30417,6 +30835,10 @@ macro_rules! mob_catalog_machine_dsl {
         // durable Resume, and its member plan opens the wakes it joins only
         // after it. A join comes before the topology stage, which needs every
         // joined member settled, and never while a readiness is in flight.
+        // A member marked as one whose operation owner ended while its wake
+        // was in flight is not joined: its twin arm answers, and records no
+        // resume work, so the resume neither observes nor rebuilds it. The
+        // open attempt is not this arm's and is left as it is.
         transition AuthorizeExplicitResumeMemberJoinRunning {
             on input AuthorizeExplicitResumeMember { attempt, agent_identity, binding }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30435,6 +30857,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "current_fence" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(binding.fence_token) }
             guard "current_session" { self.member_session_bindings.get_cloned(agent_identity) == Some(binding.session_id) }
             guard "member_waking" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Waking) }
+            guard "operation_owner_not_ended" { self.member_operation_owner_ended.contains(agent_identity) == false }
             update { self.explicit_resume_member_work.insert(agent_identity, binding); }
             to Running
         }
@@ -30462,8 +30885,9 @@ macro_rules! mob_catalog_machine_dsl {
         // member's session, asks the host's customizer, retires an actor
         // whose binding changed) before the durable Resume, and answers a
         // member whose host preparation is owed held there, before anything
-        // acts on it. A pure verdict, as the Running arm is; no other arm
-        // authorizes a member in Stopped.
+        // acts on it. A pure verdict, as the Running arm is; the one other
+        // arm that answers a member in Stopped answers a member whose
+        // operation owner ended, and no arm reserves a member there.
         transition AuthorizeExplicitResumeMemberHeldStopped {
             on input AuthorizeExplicitResumeMember { attempt, agent_identity, binding }
             guard { self.lifecycle_phase == Phase::Stopped }
@@ -31568,7 +31992,7 @@ macro_rules! mob_catalog_machine_dsl {
         // member wakes the Dormant end (one arm per end and wiring input), so
         // the member is not left Dormant behind an inproc wake route that the
         // placed peer, in another process, cannot use. The member's own wake
-        // gate (member_wake_refusal, as for a delivery) admits the wake. A
+        // gate (member_may_be_woken, as for a delivery) admits the wake. A
         // refused one is the plain arm's: a candidate composition or a
         // pending host preparation leaves the member to its boot plan, and a
         // retiring member or an admitted destroy ends it. The edge is wired
@@ -31604,6 +32028,29 @@ macro_rules! mob_catalog_machine_dsl {
                     false,
                     false,
                     self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))) == None
+            }
+            guard "first_end_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)),
+                    false,
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_a(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_a(edge)) == true) == true
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -31672,6 +32119,29 @@ macro_rules! mob_catalog_machine_dsl {
                     false,
                     false,
                     self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))) == None
+            }
+            guard "second_end_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)),
+                    false,
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_b(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_b(edge)) == true) == true
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -31745,6 +32215,29 @@ macro_rules! mob_catalog_machine_dsl {
                     false,
                     false,
                     self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))) == None
+            }
+            guard "first_end_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_a(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_a(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_a(edge)),
+                    false,
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_a(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_a(edge)) == true) == true
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -31826,6 +32319,29 @@ macro_rules! mob_catalog_machine_dsl {
                     false,
                     false,
                     self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))) == None
+            }
+            guard "second_end_may_be_woken" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_session_bindings.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)),
+                        self.member_restore_failures.contains_key(mob_machine_wiring_edge_b(edge)),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(mob_machine_wiring_edge_b(edge)),
+                        PeerInputClass::Content,
+                        false,
+                        false,
+                        self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge))),
+                    self.member_materialization.get_cloned(mob_machine_wiring_edge_b(edge)),
+                    false,
+                    self.member_operation_owner_ended.contains(mob_machine_wiring_edge_b(edge)) == true,
+                    self.member_released_from_owner.contains(mob_machine_wiring_edge_b(edge)) == true) == true
             }
             update {
                 self.wiring_edges.insert(edge);
@@ -33760,6 +34276,9 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 // The identity's fork lineage ends with it.
                 self.member_instruction_lineage.remove(agent_identity);
+                // So do the end of its operation owner and its release from it.
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.remove(agent_identity);
             }
             to Running
             emit IdentityEntryUnlisted { agent_identity: agent_identity, verdict: UnlistEntryVerdict::Removed }
@@ -34739,6 +35258,9 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 // The identity's fork lineage ends with it.
                 self.member_instruction_lineage.remove(agent_identity);
+                // So do the end of its operation owner and its release from it.
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.remove(agent_identity);
             }
             to Running
             emit IdentityEntryChangeResolved { agent_identity: agent_identity, verdict: IdentityEntryChangeVerdict::Removed }
@@ -38994,6 +39516,9 @@ macro_rules! mob_catalog_machine_dsl {
                 }
                 // The identity's fork lineage ends with it.
                 self.member_instruction_lineage.remove(agent_identity);
+                // So do the end of its operation owner and its release from it.
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.remove(agent_identity);
             }
             to Running
         }
@@ -39072,7 +39597,9 @@ macro_rules! mob_catalog_machine_dsl {
         // owed a wake (PlacedPeerWired) that the owner's retry timer
         // realizes, as every arm that leaves a Dormant local member joined
         // to a placed one records it; with no durable endpoint it owes
-        // EndpointPending.
+        // EndpointPending. No attempt is open for a member this report
+        // leaves owed, so the report tells the owner
+        // (OwedMemberWakesRecorded), which arms that timer.
         transition ResolveMemberReleaseClosed {
             per_phase [Running, Stopped, Completed]
             on input ResolveMemberReleaseClosed { agent_identity, agent_runtime_id }
@@ -39099,6 +39626,7 @@ macro_rules! mob_catalog_machine_dsl {
             }
             to Running
             emit MemberMaterializationReleased { agent_runtime_id: Some(agent_runtime_id), cause: MemberMaterializationLossCause::RegistrationReleased, outcome: MemberMaterializationReleaseOutcome::Released }
+            emit OwedMemberWakesRecorded
         }
 
         // The same report for an incarnation that holds no mark (its Live
@@ -39124,6 +39652,690 @@ macro_rules! mob_catalog_machine_dsl {
                 }
             }
             to Running
+        }
+
+        // The host keeps a mob past the archive of its owner session. Only
+        // the host's explicit act sends this input: nothing clears the
+        // cleanup at a retire, at a restore or at an upgrade. The binding
+        // itself is untouched, so the mob stays indexed to its owner session
+        // and stays a mob a member created.
+        transition ClearOwnerArchiveCleanupRunning {
+            on input ClearOwnerArchiveCleanup
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "lifecycle_origin_open" { self.placed_completion_lifecycle_quiescing == false }
+            guard "owner_archive_cleanup_owed" {
+                self.owner_bridge_destroy_on_archive == true
+                && self.owner_archive_cleanup_cleared == false
+            }
+            guard "not_implicit_delegation_mob" { self.implicit_delegation_mob == false }
+            update {
+                self.owner_archive_cleanup_cleared = true;
+            }
+            to Running
+            emit OwnerArchiveCleanupCleared
+        }
+
+        // Nothing to clear: the mob owes no owner-archive cleanup, the
+        // cleanup is cleared already, or the mob is an implicit delegation
+        // mob. The input is taken and changes nothing.
+        transition ClearOwnerArchiveCleanupNothingToClear {
+            on input ClearOwnerArchiveCleanup
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "nothing_to_clear" {
+                self.owner_bridge_destroy_on_archive == false
+                || self.owner_archive_cleanup_cleared == true
+                || self.implicit_delegation_mob == true
+            }
+            update {}
+            to Running
+        }
+
+        // Replay of the keep's record. Replay only: it is taken while the
+        // member plan is not sealed.
+        transition RecoverOwnerArchiveCleanupClearedRunning {
+            on signal RecoverOwnerArchiveCleanupCleared
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            guard "owner_archive_cleanup_bound" { self.owner_bridge_destroy_on_archive == true }
+            guard "not_implicit_delegation_mob" { self.implicit_delegation_mob == false }
+            update {
+                self.owner_archive_cleanup_cleared = true;
+            }
+            to Running
+        }
+
+        // A running mob that owes the cleanup while a placed-completion
+        // lifecycle quiesce is open takes the input and clears nothing: the
+        // cleanup stays owed. With the two input arms above the input is
+        // taken in every state of a running mob. Declared after the three
+        // arms of the keep above (its two input arms and its replay arm).
+        transition ClearOwnerArchiveCleanupLifecycleQuiescing {
+            on input ClearOwnerArchiveCleanup
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "lifecycle_origin_closed" { self.placed_completion_lifecycle_quiescing == true }
+            guard "owner_archive_cleanup_owed" {
+                self.owner_bridge_destroy_on_archive == true
+                && self.owner_archive_cleanup_cleared == false
+            }
+            guard "not_implicit_delegation_mob" { self.implicit_delegation_mob == false }
+            update {}
+            to Running
+        }
+
+        // The end of a member's operation owner. The registration of the
+        // session a member reports its dispatched work to ends (its member
+        // is retired or released, or the session is unregistered), or a
+        // load could not confirm that session as live. The shell sends the
+        // input before it ends the owner where it ends it itself, and
+        // journals the effect before it goes on. A member its host
+        // released from its owner is never marked, and a name no member is
+        // seated under is not marked either (the fact would outlive the
+        // name's next member). Each arm below is declared after the arm
+        // before it.
+        transition MarkMemberOperationOwnerEndedRunning {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "member_seated" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {
+                self.member_operation_owner_ended.insert(agent_identity);
+            }
+            to Running
+            emit MemberOperationOwnerEndedMarked { agent_identity: agent_identity }
+        }
+
+        // No member under the name, released from its owner, or marked
+        // already: the input is taken and changes nothing.
+        transition MarkMemberOperationOwnerEndedNoChange {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "not_seated_or_released_or_marked" {
+                self.identity_to_runtime.contains_key(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == true
+            }
+            update {}
+            to Running
+        }
+
+        // The end a mark was recorded for was not applied: the mark goes.
+        // This is not a release: nothing is recorded as released.
+        transition UnmarkMemberOperationOwnerEndedRunning {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+            }
+            to Running
+            emit MemberOperationOwnerEndedUnmarked { agent_identity: agent_identity }
+        }
+
+        transition UnmarkMemberOperationOwnerEndedNoChange {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {}
+            to Running
+        }
+
+        // The host's explicit release of a member, as far as its operation
+        // owner goes: the mark is removed and the release is recorded for
+        // the member. There is something to record when the member is
+        // marked, or when it reports to an owner and holds no recorded
+        // release. The conditioned release records only when it closed the
+        // member's live registration.
+        transition ReleaseMemberOperationOwnerRecorded {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "release_applies" { conditioned == false || closed_live_registration == true }
+            guard "something_to_record" {
+                self.member_operation_owner_ended.contains(agent_identity) == true
+                || (reports_to_owner == true
+                    && self.member_released_from_owner.contains(agent_identity) == false)
+            }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.insert(agent_identity);
+            }
+            to Running
+            emit MemberReleasedFromOperationOwner { agent_identity: agent_identity }
+        }
+
+        // Nothing to record: no member on a session under the name, a
+        // conditioned release that closed nothing, or a member that is not
+        // marked and either reports to no owner or holds the release
+        // already. The input is taken and changes nothing.
+        transition ReleaseMemberOperationOwnerNothingRecorded {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "nothing_to_record" {
+                self.member_session_bindings.contains_key(agent_identity) == false
+                || (conditioned == true && closed_live_registration == false)
+                || (self.member_operation_owner_ended.contains(agent_identity) == false
+                    && (reports_to_owner == false
+                        || self.member_released_from_owner.contains(agent_identity) == true))
+            }
+            update {}
+            to Running
+        }
+
+        // Replay, in journal order, of the three records. A recorded end
+        // marks unless the release is on record; a recorded release removes
+        // the mark and is kept; a recorded end that was not applied removes
+        // the mark. The record of an identity's end, replayed in the same
+        // order, removes both facts as the live arm did, so the replay
+        // names no session. Replay only: each of the three is taken while
+        // the member plan is not sealed.
+        transition RecoverMemberOperationOwnerEndedRunning {
+            on signal RecoverMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                if self.member_released_from_owner.contains(agent_identity) == false {
+                    self.member_operation_owner_ended.insert(agent_identity);
+                }
+            }
+            to Running
+        }
+
+        transition RecoverMemberReleasedFromOperationOwnerRunning {
+            on signal RecoverMemberReleasedFromOperationOwner { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.insert(agent_identity);
+            }
+            to Running
+        }
+
+        transition RecoverMemberOperationOwnerEndNotAppliedRunning {
+            on signal RecoverMemberOperationOwnerEndNotApplied { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+            }
+            to Running
+        }
+
+        // The twins of the three arms that recover a member's session
+        // binding, for a member marked as one whose operation owner ended:
+        // the same change of the binding, and no operation owner is
+        // authorized for it, so no path binds it under its own session.
+        // These three are not replay only and carry no "replay_not_sealed"
+        // guard: their signal is also sent on a running mob after the seal
+        // (a restore, a revival and the explicit resume ask it for a
+        // member's binding), as it is for the three arms they are the twins
+        // of, which carry no such guard either.
+        transition RecoverMemberSessionBindingFreshOwnerEndedRunning {
+            on signal RecoverMemberSessionBinding { agent_identity, agent_runtime_id, bridge_session_id, replacing }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "identity_runtime_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
+            guard "no_prior_session_binding" { self.member_session_bindings.contains_key(agent_identity) == false }
+            guard "replacing_absent" { replacing == None }
+            guard "endpoint_present_after_seal" {
+                self.boot_plan_sealed == false
+                || self.member_peer_endpoints.contains_key(agent_identity) == true
+            }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {
+                self.member_session_bindings.insert(agent_identity, bridge_session_id);
+                self.topology_epoch += 1;
+                if self.member_materialization.contains_key(agent_identity) == false
+                    && self.member_placement.contains_key(agent_identity) == false
+                    && self.member_restore_failures.contains_key(agent_identity) == false
+                    && self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring)
+                {
+                    self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                    self.member_release_closing.remove(agent_identity);
+                }
+            }
+            to Running
+            emit MemberSessionBindingChanged { epoch: self.topology_epoch, agent_identity: agent_identity, old_session_id: None, new_session_id: Some(bridge_session_id) }
+            emit SessionProvisionOperationOwnerEnded { agent_identity: agent_identity, session_id: bridge_session_id }
+            emit PublishWakeRoute { agent_identity: agent_identity }
+        }
+
+        transition RecoverMemberSessionBindingReplacingOwnerEndedRunning {
+            on signal RecoverMemberSessionBinding { agent_identity, agent_runtime_id, bridge_session_id, replacing }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "identity_runtime_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
+            guard "prior_session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "replacing_present" { replacing != None }
+            guard "replacing_matches_current" { self.member_session_bindings.get_cloned(agent_identity) == Some(replacing.get("value")) }
+            guard "replacement_changes_binding" { bridge_session_id != replacing.get("value") }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {
+                self.member_session_bindings.insert(agent_identity, bridge_session_id);
+                self.topology_epoch += 1;
+                self.member_instruction_recorded.remove(agent_identity);
+                self.member_instruction_blocked.remove(agent_identity);
+                if self.operator_instruction_generation > 0 {
+                    self.member_instruction_owed.insert(agent_identity, self.operator_instruction_generation);
+                } else {
+                    self.member_instruction_owed.remove(agent_identity);
+                }
+            }
+            to Running
+            emit MemberSessionBindingChanged { epoch: self.topology_epoch, agent_identity: agent_identity, old_session_id: Some(replacing.get("value")), new_session_id: Some(bridge_session_id) }
+            emit SessionProvisionOperationOwnerEnded { agent_identity: agent_identity, session_id: bridge_session_id }
+            emit PublishWakeRoute { agent_identity: agent_identity }
+        }
+
+        transition RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning {
+            on signal RecoverMemberSessionBinding { agent_identity, agent_runtime_id, bridge_session_id, replacing }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "identity_runtime_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
+            guard "prior_session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "binding_already_current" { self.member_session_bindings.get_cloned(agent_identity) == Some(bridge_session_id) }
+            guard "replacing_absent_or_current" { replacing == None || replacing == Some(bridge_session_id) }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {}
+            to Running
+            emit SessionProvisionOperationOwnerEnded { agent_identity: agent_identity, session_id: bridge_session_id }
+        }
+
+        // Replay of a seat row that is not a rotation's successor: the seat
+        // wrote a new seat record. As the live seat arms do in their own
+        // step, it keeps a mark and ends the release of the seat before it
+        // for a member MobMachine holds an identity entry for; it reads the
+        // same record of entries the live arms read, so it does not depend
+        // on what the row stores about its entry. The fold sends it for
+        // every such row, at the row's place in the journal. Replay only:
+        // it is taken while the member plan is not sealed. Declared after
+        // the arm above.
+        transition RecoverMemberSeatBeganRunning {
+            on signal RecoverMemberSeatBegan { agent_identity }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
+            }
+            to Running
+        }
+
+        // The materialization of a member MobMachine holds Live was observed
+        // missing, its durable snapshot is there, and the member is marked
+        // as one whose operation owner ended: no revival is opened. The
+        // member stays Live, no attempt is minted and nothing is counted as
+        // drift; the arm's own effect says why, and no revival verdict is
+        // taken. Its host's release removes the mark,
+        // and the next observation is then taken by the drift arm. The twin
+        // of ClassifyMemberLiveMaterializationRevivable, declared after the
+        // arm above.
+        transition ClassifyMemberLiveMaterializationOperationOwnerEndedRunning {
+            on signal ClassifyMemberLiveMaterialization { agent_identity, observation, reason }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "lifecycle_origin_open" { self.placed_completion_lifecycle_quiescing == false }
+            guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "no_explicit_resume_work" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "composition_authoritative" { self.composition_authority == CompositionAuthorityKind::Authoritative }
+            guard "endpoint_present_after_seal" {
+                self.boot_plan_sealed == false
+                || self.member_peer_endpoints.contains_key(agent_identity) == true
+            }
+            guard "durable_snapshot_present" { observation == MemberLiveMaterializationObservationKind::DurableSnapshotPresent }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {}
+            to Running
+            emit MemberLiveMaterializationOperationOwnerEnded {
+                agent_identity: agent_identity,
+                observation: observation,
+                reason: reason
+            }
+        }
+
+        // The wake of a member that no refusal of the gate refuses and that
+        // may not be woken: it is marked as one whose operation owner ended,
+        // holds no release, and is not a Live member nobody observed
+        // missing. The wake is refused by the arm's own effect: no wake
+        // verdict is taken, so no refusal kind stands for the mark, no
+        // attempt is minted and the member's phase stays as it is. A refusal
+        // of the gate is answered by WakeMemberRefusedRunning before the
+        // mark. The twin of the three arms that admit a wake, declared after
+        // the arm above.
+        transition WakeMemberOperationOwnerEndedRunning {
+            on input WakeMember { agent_identity, cause, observed_missing, input_class, sender_waking }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "no_released_refusal" {
+                member_wake_refusal(
+                    self.identity_to_runtime.contains_key(agent_identity),
+                    self.member_session_bindings.contains_key(agent_identity),
+                    self.member_placement.contains_key(agent_identity),
+                    self.member_restore_failures.contains_key(agent_identity),
+                    exists(rid in self.member_state_markers.keys(),
+                        self.identity_to_runtime.get_cloned(agent_identity) == Some(rid)
+                        && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                    self.destroy_admitted == false,
+                    self.composition_authority == CompositionAuthorityKind::Authoritative,
+                    self.placed_completion_lifecycle_quiescing == false,
+                    self.member_host_preparation_causes.contains_key(agent_identity),
+                    input_class,
+                    sender_waking,
+                    observed_missing,
+                    self.member_materialization.get_cloned(agent_identity)) == None
+            }
+            guard "marked_and_not_released" {
+                member_may_be_woken(
+                    member_wake_refusal(
+                        self.identity_to_runtime.contains_key(agent_identity),
+                        self.member_session_bindings.contains_key(agent_identity),
+                        self.member_placement.contains_key(agent_identity),
+                        self.member_restore_failures.contains_key(agent_identity),
+                        exists(rid in self.member_state_markers.keys(),
+                            self.identity_to_runtime.get_cloned(agent_identity) == Some(rid)
+                            && self.member_state_markers.get_cloned(rid) == Some(MobMemberState::Retiring)),
+                        self.destroy_admitted == false,
+                        self.composition_authority == CompositionAuthorityKind::Authoritative,
+                        self.placed_completion_lifecycle_quiescing == false,
+                        self.member_host_preparation_causes.contains_key(agent_identity),
+                        input_class,
+                        sender_waking,
+                        observed_missing,
+                        self.member_materialization.get_cloned(agent_identity)),
+                    self.member_materialization.get_cloned(agent_identity),
+                    observed_missing,
+                    self.member_operation_owner_ended.contains(agent_identity) == true,
+                    self.member_released_from_owner.contains(agent_identity) == true) == false
+            }
+            update {}
+            to Running
+            emit MemberWakeRefusedOperationOwnerEnded { agent_identity: agent_identity, cause: cause }
+        }
+
+        // The three operation owner inputs in a mob that is Stopped:
+        // MobMachine takes them wherever it takes the verbs that cause the
+        // facts (a retire in a stopped mob; the release of a member in a
+        // stopped and in a completed one). Each arm is the arm of the same
+        // name in a running mob, with the mob staying Stopped; declared
+        // after the arm above, in the order of the Running arms.
+        transition MarkMemberOperationOwnerEndedStopped {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "member_seated" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {
+                self.member_operation_owner_ended.insert(agent_identity);
+            }
+            to Stopped
+            emit MemberOperationOwnerEndedMarked { agent_identity: agent_identity }
+        }
+
+        transition MarkMemberOperationOwnerEndedNoChangeStopped {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "not_seated_or_released_or_marked" {
+                self.identity_to_runtime.contains_key(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == true
+            }
+            update {}
+            to Stopped
+        }
+
+        transition UnmarkMemberOperationOwnerEndedStopped {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+            }
+            to Stopped
+            emit MemberOperationOwnerEndedUnmarked { agent_identity: agent_identity }
+        }
+
+        transition UnmarkMemberOperationOwnerEndedNoChangeStopped {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {}
+            to Stopped
+        }
+
+        transition ReleaseMemberOperationOwnerRecordedStopped {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "release_applies" { conditioned == false || closed_live_registration == true }
+            guard "something_to_record" {
+                self.member_operation_owner_ended.contains(agent_identity) == true
+                || (reports_to_owner == true
+                    && self.member_released_from_owner.contains(agent_identity) == false)
+            }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.insert(agent_identity);
+            }
+            to Stopped
+            emit MemberReleasedFromOperationOwner { agent_identity: agent_identity }
+        }
+
+        transition ReleaseMemberOperationOwnerNothingRecordedStopped {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "nothing_to_record" {
+                self.member_session_bindings.contains_key(agent_identity) == false
+                || (conditioned == true && closed_live_registration == false)
+                || (self.member_operation_owner_ended.contains(agent_identity) == false
+                    && (reports_to_owner == false
+                        || self.member_released_from_owner.contains(agent_identity) == true))
+            }
+            update {}
+            to Stopped
+        }
+
+
+        // The three operation owner inputs in a mob that is Completed:
+        // MobMachine takes them wherever it takes the verbs that cause the
+        // facts (a retire in a stopped mob; the release of a member in a
+        // stopped and in a completed one). Each arm is the arm of the same
+        // name in a running mob, with the mob staying Completed; declared
+        // after the arm above, in the order of the Running arms.
+        transition MarkMemberOperationOwnerEndedCompleted {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "member_seated" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {
+                self.member_operation_owner_ended.insert(agent_identity);
+            }
+            to Completed
+            emit MemberOperationOwnerEndedMarked { agent_identity: agent_identity }
+        }
+
+        transition MarkMemberOperationOwnerEndedNoChangeCompleted {
+            on input MarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "not_seated_or_released_or_marked" {
+                self.identity_to_runtime.contains_key(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == true
+            }
+            update {}
+            to Completed
+        }
+
+        transition UnmarkMemberOperationOwnerEndedCompleted {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+            }
+            to Completed
+            emit MemberOperationOwnerEndedUnmarked { agent_identity: agent_identity }
+        }
+
+        transition UnmarkMemberOperationOwnerEndedNoChangeCompleted {
+            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            update {}
+            to Completed
+        }
+
+        transition ReleaseMemberOperationOwnerRecordedCompleted {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
+            guard "release_applies" { conditioned == false || closed_live_registration == true }
+            guard "something_to_record" {
+                self.member_operation_owner_ended.contains(agent_identity) == true
+                || (reports_to_owner == true
+                    && self.member_released_from_owner.contains(agent_identity) == false)
+            }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.insert(agent_identity);
+            }
+            to Completed
+            emit MemberReleasedFromOperationOwner { agent_identity: agent_identity }
+        }
+
+        transition ReleaseMemberOperationOwnerNothingRecordedCompleted {
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "nothing_to_record" {
+                self.member_session_bindings.contains_key(agent_identity) == false
+                || (conditioned == true && closed_live_registration == false)
+                || (self.member_operation_owner_ended.contains(agent_identity) == false
+                    && (reports_to_owner == false
+                        || self.member_released_from_owner.contains(agent_identity) == true))
+            }
+            update {}
+            to Completed
+        }
+
+        // Replay of the three records in a mob that is Completed: a fold
+        // that applies a completion at its row replays the records journaled
+        // after that row here. Each arm is the arm of the same name in a
+        // running mob. A stopped mob needs none (the fold moves to Stopped
+        // only after its last row). The replay of a seat row in a completed
+        // mob is declared below, after the explicit resume's two arms.
+        // Replay only, as in a running mob: each is taken while the member
+        // plan is not sealed. Declared after the arm above.
+        transition RecoverMemberOperationOwnerEndedCompleted {
+            on signal RecoverMemberOperationOwnerEnded { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                if self.member_released_from_owner.contains(agent_identity) == false {
+                    self.member_operation_owner_ended.insert(agent_identity);
+                }
+            }
+            to Completed
+        }
+
+        transition RecoverMemberReleasedFromOperationOwnerCompleted {
+            on signal RecoverMemberReleasedFromOperationOwner { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+                self.member_released_from_owner.insert(agent_identity);
+            }
+            to Completed
+        }
+
+        transition RecoverMemberOperationOwnerEndNotAppliedCompleted {
+            on signal RecoverMemberOperationOwnerEndNotApplied { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                self.member_operation_owner_ended.remove(agent_identity);
+            }
+            to Completed
+        }
+
+        // The explicit resume's member authorization for a member marked as
+        // one whose operation owner ended: the twin of the three arms that
+        // record resume work (two reserve a Dormant or a Live member by
+        // opening its wake attempt, one joins the open attempt of a Waking
+        // member). The input is taken and nothing is reserved or joined: no
+        // resume work, no wake attempt opened, and the member's phase stays
+        // as it is; the arm's own effect says why. A mark is set only for a
+        // member that holds no release and a release removes the mark, so a
+        // marked member is one its host has not released: its host's
+        // release removes the mark, and the next resume rebuilds it. A
+        // member whose host preparation is owed is answered held first
+        // (this arm requires the preparation settled). A member marked
+        // while it is Waking keeps its open attempt untouched: the mark
+        // refuses what is opened after it, and an attempt in flight ends by
+        // itself. A marked member with no residency phase is not this
+        // arm's. Declared after the arm above.
+        transition AuthorizeExplicitResumeMemberOperationOwnerEndedRunning {
+            on input AuthorizeExplicitResumeMember { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "member_dormant_live_or_waking" {
+                self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Dormant)
+                || self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live)
+                || self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Waking)
+            }
+            update {}
+            to Running
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // The arm above while the mob is still Stopped: the explicit resume
+        // selects its candidates and prepares them before the durable
+        // Resume, and answers a marked member there, before anything acts
+        // on it. A pure verdict, as the Running arm is, with the Running
+        // arm's guards (no member is Waking in a mob that is not Running,
+        // so only a Dormant or a Live member meets it). Declared after the
+        // arm above.
+        transition AuthorizeExplicitResumeMemberOperationOwnerEndedStopped {
+            on input AuthorizeExplicitResumeMember { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "member_dormant_live_or_waking" {
+                self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Dormant)
+                || self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live)
+                || self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Waking)
+            }
+            update {}
+            to Stopped
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // Replay of a seat row in a mob that is Completed: a fold that
+        // applies a completion at its row meets the rows journaled after
+        // that row here, the seat row of a committed placed member among
+        // them (the fold sends this signal for it and replays no seat). The
+        // arm of the same name in a running mob, with the mob staying
+        // Completed, and replay only as that arm is. Declared after the arm
+        // above.
+        transition RecoverMemberSeatBeganCompleted {
+            on signal RecoverMemberSeatBegan { agent_identity }
+            guard { self.lifecycle_phase == Phase::Completed }
+            guard "replay_not_sealed" { self.boot_plan_sealed == false }
+            update {
+                if self.identity_entry_origins.contains_key(agent_identity) == true {
+                    self.member_released_from_owner.remove(agent_identity);
+                }
+            }
+            to Completed
         }
     }
         }

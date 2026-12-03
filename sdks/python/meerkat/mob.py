@@ -12,7 +12,6 @@ else:
 from .generated.types import (
     BridgeLiveControlOutcome,
     BridgeLiveControlVerb,
-    JobsGetResult,
     LiveCloseResult,
     LiveOpenResult,
     LiveStatusResult,
@@ -20,9 +19,12 @@ from .generated.types import (
     MobForkMemberResult,
     MobHostStatus,
     MobMemberHistoryResult,
+    MobMemberJobResult,
     MobStopMemberRunResult,
     MobCompactMemberResult,
     MobMemberInboxResult,
+    MobReleaseMemberResult,
+    MobRetireMemberResult,
     MobAdoptMemberIdentityDeclarationParams,
     MobRevokeHostResult,
     MobRouteInstallsResult,
@@ -493,6 +495,32 @@ class Mob:
     async def retire(self, agent_identity: str) -> None:
         await self._client.retire_mob_member(self.id, agent_identity)
 
+    async def retire_with_result(self, agent_identity: str) -> MobRetireMemberResult:
+        """Retire a member and return the answer. :meth:`retire` makes the
+        same call and returns nothing. ``reporting_members`` of the answer
+        names the members that reported their work to it: each is refused
+        until the host releases it (:meth:`release_member`)."""
+        return await self._client.retire_mob_member_with_result(
+            self.id, agent_identity
+        )
+
+    async def release_member(
+        self, agent_identity: str, expected_session_id: str | None = None
+    ) -> MobReleaseMemberResult:
+        """Release an idle member's live session in the host process.
+
+        The member stays seated on its session and its next delivery wakes
+        it. A member with work in flight is refused and nothing is
+        interrupted. With ``expected_session_id`` the member is released
+        only while it is on that session; otherwise nobody is released
+        (``release`` is ``"stale"``). ``reporting_members`` of the answer
+        names the members that reported their work to it: each is refused
+        until the host releases it too, after this member.
+        """
+        return await self._client.release_mob_member(
+            self.id, agent_identity, expected_session_id
+        )
+
     async def respawn(
         self,
         agent_identity: str,
@@ -596,12 +624,17 @@ class Mob:
             self.id, agent_identity, from_index=from_index, limit=limit
         )
 
-    async def member_job(self, member_ref: MobMemberRef, job_id: str) -> JobsGetResult:
+    async def member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> MobMemberJobResult:
         """Read one durable job of a member by member.
 
         ``member_ref`` is the opaque handle returned by spawn and member-list
         responses; the server resolves the mob from it. The call reads a
         member's background shell job, also after the member is retired.
+        The answer holds ``job`` and ``cancel_cause`` (why the job's cancel
+        was requested, where the request named a cause; a word this SDK does
+        not know is kept as it came).
         Every miss raises the same error ``jobs_get`` raises for an unknown
         job id.
         """

@@ -25,7 +25,7 @@ use crate::durable_decisions::RuntimeDecisions;
 use crate::runtime::GatingDecision;
 
 /// The host's own eligibility: the stdio gating decide trusts its host.
-struct HostEligible;
+pub(super) struct HostEligible;
 
 impl ConsentEligibility for HostEligible {
     fn check_current(&self) -> Result<(), ConsentIneligible> {
@@ -33,7 +33,7 @@ impl ConsentEligibility for HostEligible {
     }
 }
 
-fn answered(response_id: Value, result: Value) -> JsonRpcResponse {
+pub(super) fn answered(response_id: Value, result: Value) -> JsonRpcResponse {
     JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION.to_string(),
         id: response_id,
@@ -42,7 +42,11 @@ fn answered(response_id: Value, result: Value) -> JsonRpcResponse {
     }
 }
 
-fn refused(response_id: Value, code: i64, message: impl Into<String>) -> JsonRpcResponse {
+pub(super) fn refused(
+    response_id: Value,
+    code: i64,
+    message: impl Into<String>,
+) -> JsonRpcResponse {
     JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION.to_string(),
         id: response_id,
@@ -55,7 +59,7 @@ fn refused(response_id: Value, code: i64, message: impl Into<String>) -> JsonRpc
     }
 }
 
-fn invalid(response_id: Value, message: impl std::fmt::Display) -> JsonRpcResponse {
+pub(super) fn invalid(response_id: Value, message: impl std::fmt::Display) -> JsonRpcResponse {
     refused(response_id, -32602, format!("Invalid params: {message}"))
 }
 
@@ -209,7 +213,7 @@ pub(crate) fn gating_decide_question_set(
 
 /// The decision's own refusal of a decide, in the typed form the decision
 /// methods give it (`data.kind = "decision_refused"` with the refusal).
-fn refused_by_decision(
+pub(super) fn refused_by_decision(
     response_id: Value,
     decision_id: &DecisionId,
     refusal: DecisionRefusal,

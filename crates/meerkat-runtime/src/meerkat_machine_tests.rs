@@ -64301,6 +64301,48 @@ async fn binding_preparation_for_a_session_another_owner_hosts_refuses_typed() {
     ));
 }
 
+/// A preparation the runtime refuses because a teardown of the session's
+/// runtime is still in progress (an unregister or a stop that outlived its
+/// caller's wait, or a registration a settlement still holds) keeps that
+/// typed fact in its bindings error: a caller classes the refusal by the
+/// variant and never by the error's text. The text stays the preparation
+/// failure's, and the refusal is not claimed as no-effect.
+#[test]
+fn a_preparation_refused_for_a_teardown_in_progress_keeps_its_typed_cause() {
+    let session_id = SessionId::new();
+    let runtime_id = runtime_id_for_session(&session_id);
+    for teardown in [
+        RuntimeDriverError::UnregisterInProgress {
+            runtime_id: runtime_id.clone(),
+        },
+        RuntimeDriverError::RuntimeStopInProgress {
+            runtime_id: runtime_id.clone(),
+        },
+    ] {
+        let error = crate::meerkat_machine::RuntimeBindingsError::from_preparation_error(
+            session_id.clone(),
+            &teardown,
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::meerkat_machine::RuntimeBindingsError::TeardownInProgress(refused, cause)
+                    if refused == &session_id && cause.is_runtime_teardown_in_progress()
+            ),
+            "the teardown in progress is a typed cause, not a text-only failure: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("failed to prepare runtime bindings for session {session_id}: {teardown}"),
+            "the refusal's text is the preparation failure's"
+        );
+        assert!(
+            !error.rejected_before_effect(),
+            "a teardown in progress is not claimed as no-effect"
+        );
+    }
+}
+
 /// #1813 (ADR's R6 objection): hosting claims are owner-scoped. Two
 /// MeerkatMachines may share one store for distinct runtimes, and each is a
 /// distinct runtime owner. A session one hosts is refused to the other

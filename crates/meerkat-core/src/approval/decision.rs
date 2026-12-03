@@ -70,7 +70,9 @@ pub const APPROVAL_BRANCH_LABEL: &str = "decision.approval_branch";
 /// grant, a release, a gate or a change of an agent (its creation, update,
 /// archive, unarchive, removal or adoption): an agent never approves a
 /// change of an agent. Nor can it answer the questions an agent asks a
-/// person (`ask_user.questions`): a model never answers for one.
+/// person (`ask_user.questions`): a model never answers for one. Nor can it
+/// acknowledge an alert an agent raises to a person (`alert_user.alert`): a
+/// model's allow is never a person's acknowledgement.
 ///
 /// The list must grow with each kind decided by people only, whichever crate
 /// owns the kind: a kind missing from it keeps a review stage.
@@ -86,6 +88,7 @@ pub const DECIDED_BY_PEOPLE_ONLY: &[&str] = &[
     "identity.remove",
     "identity.adopt",
     "ask_user.questions",
+    "alert_user.alert",
 ];
 
 /// Whether decisions of `kind` are decided by people only

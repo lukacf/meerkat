@@ -932,9 +932,13 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "MobListMembersMatchingParams",
                 "MobListMembersMatchingResult",
             ),
+            // The result names the released type, as the last release's
+            // catalog did, so the generated SDK contracts of this method
+            // stay what they were. The answer carries one more member,
+            // which `MobRetireMemberResult` types.
             RpcMethodDescriptor::typed(
                 "mob/retire",
-                "Retire a mob member",
+                "Retire a mob member. The typed result is the released `MobRetireResult` (`retired`); the answer also carries `reporting_members`, the members that reported their work to it, which `MobRetireMemberResult` types and the SDKs' `with_result` retire methods answer",
                 "MobMemberParams",
                 "MobRetireResult",
             ),
@@ -1388,9 +1392,9 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
     if options.mob_enabled {
         methods.push(RpcMethodDescriptor::typed(
             "mob/member_job",
-            "Read one durable job of a mob member by member (the result of jobs/get)",
+            "Read one durable job of a mob member by member (the job as jobs/get answers it, and why its cancel was requested)",
             "MobMemberJobParams",
-            "JobsGetResult",
+            "MobMemberJobResult",
         ));
     }
 
@@ -1403,6 +1407,19 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "Read how WorkGraph waits and their wakes stand",
             "WorkWaitStatusRequest",
             "WorkWaitStatusPage",
+        ));
+    }
+
+    // The host's release of a mob member is a mob method. It stands after
+    // every method of the last release and after the methods added since
+    // (`workgraph/waits` is the one before it), so no released method
+    // moves.
+    if options.mob_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "mob/release_member",
+            "Release an idle mob member's live session in this process; its next delivery wakes it on the same session. With `expected_session_id` the member is released only while it is on that session, and otherwise the call releases nobody and does nothing else (`release: stale`). The answer's `release` says what the call did to the member (`released`, `nothing_to_release`, `stale`); `reporting_members` names the members that reported their work to it; `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it",
+            "MobReleaseMemberParams",
+            "MobReleaseMemberResult",
         ));
     }
 
@@ -2330,6 +2347,11 @@ mod tests {
                 Some("MobRetireResult"),
             ),
             (
+                "mob/release_member",
+                Some("MobReleaseMemberParams"),
+                Some("MobReleaseMemberResult"),
+            ),
+            (
                 "mob/respawn",
                 Some("MobRespawnParams"),
                 Some("MobRespawnResult"),
@@ -2575,7 +2597,7 @@ mod tests {
             (
                 "mob/member_job",
                 Some("MobMemberJobParams"),
-                Some("JobsGetResult"),
+                Some("MobMemberJobResult"),
             ),
         ] {
             let descriptor = methods
@@ -2633,6 +2655,55 @@ mod tests {
         assert!(
             !without_mob.iter().any(|name| name == "mob/member_inbox"),
             "the member inbox read needs the mob surface"
+        );
+    }
+
+    /// The host's release of a mob member: one mob method with its typed
+    /// request and result, after every method of the released catalog (the
+    /// last of them is `comms/peers`) and after the methods added before it
+    /// (`workgraph/waits` is the one before it), and absent without the mob
+    /// surface. Another method may follow it.
+    #[test]
+    fn release_member_method_follows_the_released_methods_and_the_methods_added_before_it() {
+        let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let descriptors: Vec<_> = methods
+            .iter()
+            .filter(|method| method.name == "mob/release_member")
+            .collect();
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "missing or duplicated descriptor for mob/release_member"
+        );
+        assert_eq!(descriptors[0].params_type, Some("MobReleaseMemberParams"));
+        assert_eq!(descriptors[0].result_type, Some("MobReleaseMemberResult"));
+        let position = |name: &str| {
+            methods
+                .iter()
+                .position(|method| method.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog"))
+        };
+        assert!(
+            position("mob/release_member") > position("comms/peers"),
+            "the release stands after the released methods"
+        );
+        for earlier in APPENDED_SINCE_RELEASE
+            .iter()
+            .copied()
+            .chain(["workgraph/waits"])
+        {
+            assert!(
+                position("mob/release_member") > position(earlier),
+                "the release stands after {earlier}, which the catalog held before it"
+            );
+        }
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without_mob.iter().any(|name| name == "mob/release_member"),
+            "the release needs the mob surface"
         );
     }
 

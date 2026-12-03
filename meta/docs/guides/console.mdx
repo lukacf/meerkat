@@ -700,6 +700,52 @@ shows only part of it. The card reads **Read only** and says to reply to the
 agent in its chat instead. A gateway older than question sets (no
 `meta/gating/questions`) shows no cards and no error.
 
+### Alerts
+
+An agent can raise an alert to a person with the `alert_user` tool (see
+[Alerts](/concepts/gating#alerts)). The console shows each open alert as one
+card, in the two places a question set is shown: at the top of the
+**Pending** tab of **Approvals**, above the question sets, and in the raising
+agent's chat, above that chat's question sets. Both read the same alert. The
+Pending tab's count, the badge of **Approvals** and **Needs you** count the
+open alerts with the approvals and the question sets ("1 pending approval, 2
+alerts, 1 question set"); with an alert waiting, **Needs you** opens the
+Pending list. As for question sets, only the alerts of a list that was read
+are counted.
+
+The card is titled "Alert from" the agent, names who raised it, its status
+and its deadline, and shows the alert's words as plain text with their line
+breaks. It has one button, **Acknowledge**, and says what pressing it does:
+the agent "is told that it was acknowledged and when, not by whom", and
+that with no acknowledgement by the deadline the agent is told the alert
+timed out. Pressing the button is what tells the agent that a person read
+the alert. Opening the page, the tab or the chat tells it nothing. An alert
+cannot be dismissed or rejected. The agent's identity, the request id and
+the presented digest are under **Technical details**.
+
+| The card says | When |
+|---------------|------|
+| **Needs acknowledgement** | The alert is open and you can acknowledge it |
+| **Sending** | Your acknowledgement is on its way; the button is disabled |
+| **Acknowledged** ("You acknowledged this alert at" the time) | The gateway confirmed your acknowledgement, with its own time |
+| **Not accepted**, with one sentence that says why and what to do | The acknowledgement was not taken and the alert is still listed: the alert changed after you opened it; you are not one of the people who can acknowledge it; only a signed-in person can acknowledge; you no longer have permission; this browser is now signed in as someone else, or your sign-in ended; the request was stopped before the gateway took it up. The gateway's own sentence, where it gave one, is under **Details** |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. If the alert is still listed after the next refresh, acknowledge it again |
+| **May be out of date** | The list of alerts is not current; the button is disabled until the Console has read it again |
+| **Sign in to acknowledge** | The caller is not a signed-in person: the alert is shown and nothing can be sent |
+| **No permission** | The gateway said you may no longer decide. Ask an administrator for the permission to decide |
+| **Read only** | Your access to this Console is read-only, or the alert's text is longer than the Console shows (the card then says so: an acknowledgement says a person read the whole alert) |
+
+An alert the gateway no longer lists leaves the screen with everything of
+it; where its card was, one line stays for about a minute ("This alert is no
+longer listed here."), and says so when the gateway refused your
+acknowledgement because the alert had just been acknowledged, withdrawn or
+timed out. An alert you acknowledged here keeps its card as **Acknowledged**,
+on the Pending tab and in the agent's chat, until the page is reloaded (the
+20 most recent). The console reads the open alerts every 15 seconds while
+the page is visible and again after each acknowledgement. A person who may
+not view the raising agent is shown no alert of it and no count. A gateway
+older than alerts (no `meta/gating/alerts`) shows no cards and no error.
+
 ### Dock — Chat panels
 
 The center area is a multi-panel tabbed workspace. Each panel contains a `ConversationPane` with a `ConsoleComposer`.

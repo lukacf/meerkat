@@ -393,6 +393,15 @@ fn owed_created_seats(state: &mob_dsl::MobMachineState) -> Vec<(AgentIdentity, O
 }
 
 impl super::MobHandle {
+    /// Whether this composition is the mob's authoritative one, by the
+    /// published machine state. A composition that is not (a host's
+    /// candidate launch over the shared mob store) may not act on that
+    /// store.
+    fn composition_is_authoritative(&self) -> bool {
+        self.machine_state_watch_rx.borrow().composition_authority
+            == mob_dsl::CompositionAuthorityKind::Authoritative
+    }
+
     /// Carry out at a start what the store-owned rows keep owed (see the
     /// module docs): the row of each published construction a crash kept
     /// pending, the entries owed their seat
@@ -400,11 +409,19 @@ impl super::MobHandle {
     /// each role migration whose restamp a crash prevented, in its own
     /// declared apply. Never fails its caller: what it cannot carry out
     /// stays owed, and the failure is logged.
+    ///
+    /// A composition that is not authoritative carries out none of it: no
+    /// row is settled, no owned edge is realized and no role migration is
+    /// declared again. What the rows keep owed stays owed for the
+    /// authoritative launch.
     pub(super) async fn carry_out_store_owned_rows_at_start(
         &self,
         role_migrations_owed: std::collections::BTreeSet<AgentIdentity>,
         pending_constructions: std::collections::BTreeSet<AgentIdentity>,
     ) {
+        if !self.composition_is_authoritative() {
+            return;
+        }
         self.settle_published_construction_rows(pending_constructions)
             .await;
         self.reseat_owed_created_entries().await;
@@ -454,8 +471,13 @@ impl super::MobHandle {
     /// Answers the identities still owed their seat afterwards, in identity
     /// order: empty when every one was seated. It never fails its caller;
     /// an identity it could not seat stays owed its seat, and the failure
-    /// is logged.
+    /// is logged. The answer is empty also when the composition is not
+    /// authoritative: nothing was carried out, no owned edge was realized,
+    /// and what is owed stays owed.
     pub async fn seat_owed_store_owned_identities(&self) -> Vec<AgentIdentity> {
+        if !self.composition_is_authoritative() {
+            return Vec::new();
+        }
         self.reseat_owed_created_entries().await;
         self.realize_owned_identity_edges().await;
         let mut owed: Vec<AgentIdentity> =

@@ -1,5 +1,5 @@
 use crate::machines::{occurrence_lifecycle as occ_dsl, schedule_lifecycle as sched_dsl};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use meerkat_core::ops::ToolAccessPolicy;
 use meerkat_core::skills::{SkillKey, SkillRef};
 use meerkat_core::types::RenderMetadata;
@@ -158,6 +158,28 @@ fn schedule_misfire_policy_to_wire(policy: sched_dsl::MisfirePolicy) -> &'static
     match policy {
         sched_dsl::MisfirePolicy::Skip => "skip",
         sched_dsl::MisfirePolicy::CatchUpWithin => "catch_up_within",
+    }
+}
+
+fn schedule_end_reason_to_wire(reason: sched_dsl::ScheduleEndReason) -> &'static str {
+    match reason {
+        sched_dsl::ScheduleEndReason::Spent => "spent",
+        sched_dsl::ScheduleEndReason::Expired => "expired",
+    }
+}
+
+fn schedule_end_reason_from_wire(reason: &str) -> Result<sched_dsl::ScheduleEndReason, String> {
+    match reason {
+        "spent" => Ok(sched_dsl::ScheduleEndReason::Spent),
+        "expired" => Ok(sched_dsl::ScheduleEndReason::Expired),
+        other => Err(format!("invalid ScheduleEndReason `{other}`")),
+    }
+}
+
+fn schedule_end_reason_from_machine(reason: sched_dsl::ScheduleEndReason) -> ScheduleEndReason {
+    match reason {
+        sched_dsl::ScheduleEndReason::Spent => ScheduleEndReason::Spent,
+        sched_dsl::ScheduleEndReason::Expired => ScheduleEndReason::Expired,
     }
 }
 
@@ -920,6 +942,10 @@ pub(crate) fn validate_occurrence_machine_projection(
     if u64::from(occurrence.attempt_count) != machine.attempt_count
         || occurrence.superseded_by_revision.map(|revision| revision.0)
             != machine.superseded_by_revision
+        || machine
+            .superseded_by_occurrence
+            .as_ref()
+            .is_some_and(|occurrence_id| OccurrenceId::parse(&occurrence_id.0).is_err())
     {
         return Err(format!(
             "occurrence {} attempt/supersession projection does not match machine_state",
@@ -1019,6 +1045,136 @@ pub enum SchedulePhase {
     Deleted,
 }
 
+/// Why a schedule has ended ([`Schedule::ended`]).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScheduleEndReason {
+    /// The schedule's trigger can yield no further due time and every
+    /// occurrence of its current revision is terminal: a one-off that
+    /// fired, or an interval past its end.
+    Spent,
+    /// The expiry the schedule's author set has passed
+    /// ([`Schedule::expires_at_utc`]). No due time after it was planned; an
+    /// occurrence due at or before it still fires as its misfire policy
+    /// allows.
+    Expired,
+}
+
+/// What a write does to a schedule's expiry ([`ScheduleDefinitionOptions`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduleExpiryChange {
+    /// The schedule keeps the expiry it has, or none.
+    #[default]
+    Keep,
+    /// The schedule expires at this time from now on.
+    Set(DateTime<Utc>),
+    /// The schedule no longer expires.
+    Clear,
+}
+
+/// The members of a schedule's definition that the released create and
+/// update requests do not hold. One value is given beside the request
+/// ([`crate::ScheduleService::create_with_options`],
+/// [`crate::ScheduleService::update_with_options`]); the default changes
+/// nothing, so a write with the default is the write of the request alone.
+/// The schedule authority admits every member with the definition and
+/// holds it; each is read back through an accessor of [`Schedule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScheduleDefinitionOptions {
+    /// The schedule's expiry ([`Schedule::expires_at_utc`]). On a create,
+    /// keeping and clearing both leave the schedule without one.
+    pub expiry: ScheduleExpiryChange,
+    /// Which overdue occurrences fire ([`Schedule::overdue`]). `None`
+    /// names nothing: a create then fires each, and an update keeps the
+    /// choice the schedule has while its policy can carry it (an update to
+    /// a policy that does not catch up, with nothing named here, gives the
+    /// newest only up). The newest only named beside a policy that does
+    /// not catch up is refused.
+    pub overdue: Option<OverdueCatchUp>,
+    /// What the schedule's wakes read for the turn they wake
+    /// ([`Schedule::read_at_wake`]). `None` names nothing: a create then
+    /// holds no reference and an update keeps the list the schedule has. A
+    /// list, also an empty one, replaces it. The list is read from the
+    /// schedule as it is when a wake is delivered, so a change of it is no
+    /// redefinition: the revision stays and pending occurrences stand.
+    pub read_at_wake: Option<Vec<crate::wake_read::ScheduleWakeReference>>,
+    /// The condition the schedule's host checks before each of its
+    /// occurrences fires ([`Schedule::condition`]). The default keeps what
+    /// the schedule has; a create then has none. The condition is read
+    /// from the schedule as it is when an occurrence is delivered, so a
+    /// change of it is no redefinition.
+    pub condition: crate::condition::ScheduleConditionChange,
+    /// The schedule that takes this one's place once it has expired
+    /// ([`Schedule::successor`]). The default keeps what the schedule
+    /// names; a create then names none. Naming a successor starts,
+    /// resumes and changes nothing on that schedule, and it is no
+    /// redefinition of this one.
+    pub successor: crate::succession::ScheduleSuccessorChange,
+}
+
+impl ScheduleDefinitionOptions {
+    /// Keep, set or clear the schedule's expiry with the write.
+    #[must_use]
+    pub fn with_expiry(mut self, expiry: ScheduleExpiryChange) -> Self {
+        self.expiry = expiry;
+        self
+    }
+
+    /// Name which overdue occurrences the schedule fires.
+    #[must_use]
+    pub fn with_overdue(mut self, overdue: OverdueCatchUp) -> Self {
+        self.overdue = Some(overdue);
+        self
+    }
+
+    /// Name what the schedule's wakes read for the turn they wake; an
+    /// empty list leaves the schedule with no reference.
+    #[must_use]
+    pub fn with_read_at_wake(
+        mut self,
+        read_at_wake: Vec<crate::wake_read::ScheduleWakeReference>,
+    ) -> Self {
+        self.read_at_wake = Some(read_at_wake);
+        self
+    }
+
+    /// Keep, set or clear the condition the schedule's host checks before
+    /// each occurrence fires.
+    #[must_use]
+    pub fn with_condition(mut self, condition: crate::condition::ScheduleConditionChange) -> Self {
+        self.condition = condition;
+        self
+    }
+
+    /// Keep, set or clear the successor the schedule names.
+    #[must_use]
+    pub fn with_successor(mut self, successor: crate::succession::ScheduleSuccessorChange) -> Self {
+        self.successor = successor;
+        self
+    }
+}
+
+/// The end of a schedule: why it ended and when that was recorded
+/// ([`Schedule::ended`]). A schedule ends without leaving its phase, so an
+/// ended schedule is still `Active` or `Paused`; this is the fact beside the
+/// phase that nothing more is coming under the definition it has.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ScheduleEnded {
+    pub reason: ScheduleEndReason,
+    pub at_utc: DateTime<Utc>,
+    /// The schedule that takes this one's place, where the ended
+    /// schedule's definition names one ([`Schedule::successor`]). Absent
+    /// when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<ScheduleId>,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1107,6 +1263,45 @@ pub enum MisfirePolicy {
     /// Catch up overdue pending occurrences only while they remain within the
     /// configured lateness window.
     CatchUpWithin { window_seconds: u64 },
+}
+
+/// Which overdue occurrences of a schedule fire when several are due at once
+/// inside the catch-up window, as after an outage. It is a member of the
+/// schedule's definition beside its misfire policy ([`Schedule::overdue`]),
+/// written through [`ScheduleDefinitionOptions`]; the newest only is a choice
+/// of a schedule whose policy is [`MisfirePolicy::CatchUpWithin`].
+///
+/// Non-exhaustive: a later release may add a choice. A write refuses a value
+/// it does not know; an answer of the wire keeps one as it came
+/// (`meerkat_contracts::wire::OverdueAnswer`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OverdueCatchUp {
+    /// Each overdue occurrence fires.
+    #[default]
+    Each,
+    /// Only the newest due occurrence fires. Each older one that is still
+    /// pending and was never claimed ends superseded and names the occurrence
+    /// that replaced it.
+    LatestOnly,
+}
+
+impl OverdueCatchUp {
+    /// Whether only the newest of several overdue occurrences fires.
+    #[must_use]
+    pub fn is_latest_only(self) -> bool {
+        matches!(self, Self::LatestOnly)
+    }
+
+    pub(crate) fn of_latest_only(latest_only: bool) -> Self {
+        if latest_only {
+            Self::LatestOnly
+        } else {
+            Self::Each
+        }
+    }
 }
 
 impl MisfirePolicy {
@@ -2422,6 +2617,22 @@ pub struct Schedule {
     /// bound keeps the set it was deleted with.
     pub superseded_ack_ids: BTreeSet<OccurrenceId>,
     pub config: ScheduleConfig,
+    /// What a wake of this schedule reads for the turn it wakes
+    /// ([`Self::read_at_wake`]). Part of the definition, beside the
+    /// released members and written only through the schedule authority's
+    /// own entries.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) read_at_wake: Vec<crate::wake_read::ScheduleWakeReference>,
+    /// The condition the host checks before an occurrence of this schedule
+    /// fires ([`Self::condition`]). Part of the definition, beside the
+    /// released members.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) condition: Option<crate::condition::ScheduleConditionName>,
+    /// The schedule that takes this one's place once it has expired
+    /// ([`Self::successor`]). Part of the definition, beside the released
+    /// members.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) successor: Option<ScheduleId>,
 }
 
 #[derive(Serialize)]
@@ -2440,6 +2651,12 @@ struct ScheduleSerdeWire {
     planning_cursor_utc: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     superseded_ack_ids: BTreeSet<OccurrenceId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    read_at_wake: Vec<crate::wake_read::ScheduleWakeReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    condition: Option<crate::condition::ScheduleConditionName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    successor: Option<ScheduleId>,
     #[serde(flatten)]
     config: ScheduleConfig,
 }
@@ -2464,6 +2681,12 @@ struct ScheduleWire {
     planning_cursor_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     superseded_ack_ids: BTreeSet<OccurrenceId>,
+    #[serde(default)]
+    read_at_wake: Vec<crate::wake_read::ScheduleWakeReference>,
+    #[serde(default)]
+    condition: Option<crate::condition::ScheduleConditionName>,
+    #[serde(default)]
+    successor: Option<ScheduleId>,
     #[serde(flatten)]
     config: ScheduleConfig,
 }
@@ -2492,6 +2715,29 @@ struct ScheduleMachineStateWire {
     /// target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     paused_for_target: bool,
+    /// Why the schedule has ended and when, written only for an ended
+    /// schedule, so a schedule that has not ended reads and writes as
+    /// before; a state stored before these members has neither and loads
+    /// as not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at_utc_ms: Option<u64>,
+    /// The expiry the schedule's author set, written only for a schedule
+    /// that has one; a state stored before this member has none and loads
+    /// as a schedule that does not expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at_utc_ms: Option<u64>,
+    /// Whether only the newest of several overdue occurrences fires,
+    /// written only for a schedule that chose it; a state stored before
+    /// this member has none and loads as a schedule that fires each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overdue_latest_only: bool,
+    /// Whether the schedule's host was told that the schedule expired,
+    /// written only once it was; a state stored before this member loads
+    /// as not told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    expiry_told: bool,
 }
 
 impl From<&sched_dsl::ScheduleLifecycleMachineState> for ScheduleMachineStateWire {
@@ -2521,6 +2767,13 @@ impl From<&sched_dsl::ScheduleLifecycleMachineState> for ScheduleMachineStateWir
                 .map(|id| id.0.clone())
                 .collect(),
             paused_for_target: state.paused_for_target,
+            ended_reason: state
+                .ended_reason
+                .map(|reason| schedule_end_reason_to_wire(reason).to_string()),
+            ended_at_utc_ms: state.ended_at_utc_ms,
+            expires_at_utc_ms: state.expires_at_utc_ms,
+            overdue_latest_only: state.overdue_latest_only,
+            expiry_told: state.expiry_told,
         }
     }
 }
@@ -2578,6 +2831,15 @@ impl TryFrom<ScheduleMachineStateWire> for sched_dsl::ScheduleLifecycleMachineSt
                 .map(sched_dsl::OccurrenceId)
                 .collect(),
             paused_for_target: wire.paused_for_target,
+            ended_reason: wire
+                .ended_reason
+                .as_deref()
+                .map(schedule_end_reason_from_wire)
+                .transpose()?,
+            ended_at_utc_ms: wire.ended_at_utc_ms,
+            expires_at_utc_ms: wire.expires_at_utc_ms,
+            overdue_latest_only: wire.overdue_latest_only,
+            expiry_told: wire.expiry_told,
         })
     }
 }
@@ -2597,6 +2859,9 @@ impl From<&Schedule> for ScheduleSerdeWire {
             next_occurrence_ordinal: schedule.next_occurrence_ordinal,
             planning_cursor_utc: schedule.planning_cursor_utc,
             superseded_ack_ids: schedule.superseded_ack_ids.clone(),
+            read_at_wake: schedule.read_at_wake.clone(),
+            condition: schedule.condition.clone(),
+            successor: schedule.successor.clone(),
             config: schedule.config.clone(),
         }
     }
@@ -2651,6 +2916,9 @@ impl<'de> Deserialize<'de> for Schedule {
             planning_cursor_utc,
             superseded_ack_ids: wire.superseded_ack_ids,
             config: wire.config,
+            read_at_wake: wire.read_at_wake,
+            condition: wire.condition,
+            successor: wire.successor,
         };
         validate_schedule_machine_projection(&schedule).map_err(D::Error::custom)?;
         Ok(schedule)
@@ -2658,6 +2926,40 @@ impl<'de> Deserialize<'de> for Schedule {
 }
 
 impl Schedule {
+    /// What a wake of this schedule reads for the turn it wakes: the
+    /// references the schedule holds with its definition, in the order they
+    /// were given ([`ScheduleDefinitionOptions::read_at_wake`]). A host that
+    /// delivers a wake answers each of them from the schedule as it is
+    /// then, not as it was when the occurrence was planned.
+    #[must_use]
+    pub fn read_at_wake(&self) -> &[crate::wake_read::ScheduleWakeReference] {
+        &self.read_at_wake
+    }
+
+    /// The condition the schedule's host checks before each occurrence of
+    /// this schedule fires, by the name the host registered it under
+    /// ([`crate::condition::ScheduleConditionHost`]); none for a schedule
+    /// that fires unconditionally. An occurrence whose condition is not met
+    /// when it is delivered ends skipped
+    /// ([`Occurrence::condition_not_met`]) and never fires.
+    #[must_use]
+    pub fn condition(&self) -> Option<&crate::condition::ScheduleConditionName> {
+        self.condition.as_ref()
+    }
+
+    /// The schedule this one names as its successor: what takes its place
+    /// once it has expired. The name is part of this schedule's own
+    /// definition, so whoever may update the schedule may name it, and it
+    /// names a schedule the same store holds. It starts, resumes and
+    /// changes nothing on that schedule. An expired schedule that names a
+    /// successor answers it in [`Self::ended`], and its host is told
+    /// nothing; one that names none owes its host one telling
+    /// ([`crate::ScheduleExpiryHost`]).
+    #[must_use]
+    pub fn successor(&self) -> Option<&ScheduleId> {
+        self.successor.as_ref()
+    }
+
     /// Whether this schedule is paused for its target: its target stopped
     /// taking deliveries and the schedule was Active then
     /// ([`crate::ScheduleService::pause_for_target`]). Only such a pause
@@ -2666,6 +2968,59 @@ impl Schedule {
     #[must_use]
     pub fn paused_for_target(&self) -> bool {
         self.machine_state.paused_for_target
+    }
+
+    /// The end of this schedule, when it has ended: why, and when that was
+    /// recorded. `None` for a schedule that has not ended and for a Deleted
+    /// one. An ended schedule keeps its phase (`Active` or `Paused`) and
+    /// plans no further occurrence; an update that redefines it clears the
+    /// end.
+    ///
+    /// [`ScheduleEndReason::Spent`]: the trigger can yield no further due
+    /// time and every occurrence of the current revision is terminal. The
+    /// planner records it on the refill that finds both, so a schedule
+    /// reads as spent shortly after its last occurrence ends, not in the
+    /// same instant.
+    #[must_use]
+    pub fn ended(&self) -> Option<ScheduleEnded> {
+        let reason = self.machine_state.ended_reason?;
+        let at_utc_ms = i64::try_from(self.machine_state.ended_at_utc_ms?).ok()?;
+        let at_utc = Utc.timestamp_millis_opt(at_utc_ms).single()?;
+        Some(ScheduleEnded {
+            reason: schedule_end_reason_from_machine(reason),
+            at_utc,
+            successor: self.successor.clone(),
+        })
+    }
+
+    /// The expiry the schedule's author set, if any. It bounds the due
+    /// times the schedule fires for, whatever its trigger: no due time
+    /// after it is planned, and once it has passed the schedule ends as
+    /// [`ScheduleEndReason::Expired`] ([`Self::ended`]) on the refill that
+    /// finds it. Read from the schedule's machine state.
+    #[must_use]
+    pub fn expires_at_utc(&self) -> Option<DateTime<Utc>> {
+        let at_utc_ms = i64::try_from(self.machine_state.expires_at_utc_ms?).ok()?;
+        Utc.timestamp_millis_opt(at_utc_ms).single()
+    }
+
+    /// Which overdue occurrences of the schedule fire when several are due
+    /// at once inside its catch-up window, as after an outage: each one,
+    /// or the newest only. Read from the schedule's machine state; the
+    /// misfire policy itself says nothing of it.
+    #[must_use]
+    pub fn overdue(&self) -> OverdueCatchUp {
+        OverdueCatchUp::of_latest_only(self.machine_state.overdue_latest_only)
+    }
+
+    /// Whether the schedule's host was told that the schedule expired
+    /// ([`Self::record_expiry_told`]). A schedule that expires naming no
+    /// successor owes its host one telling; this is the schedule
+    /// authority's record that it was made. Read from the schedule's
+    /// machine state.
+    #[must_use]
+    pub fn expiry_told(&self) -> bool {
+        self.machine_state.expiry_told
     }
 
     pub fn new(
@@ -2854,6 +3209,17 @@ struct OccurrenceMachineStateWire {
     late_completion_resolution: Option<String>,
     late_completion_detail: Option<String>,
     stale_completion_arrivals: u64,
+    /// The members below are written only when set, so the machine
+    /// state of an occurrence that does not use them is stored exactly as
+    /// before; a state stored before them loads with none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overdue_latest_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    superseded_by_occurrence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missed_due_times: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    condition_not_met: bool,
 }
 
 impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateWire {
@@ -2932,6 +3298,13 @@ impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateW
                 .map(str::to_string),
             late_completion_detail: state.late_completion_detail.clone(),
             stale_completion_arrivals: state.stale_completion_arrivals,
+            overdue_latest_only: state.overdue_latest_only,
+            superseded_by_occurrence: state
+                .superseded_by_occurrence
+                .as_ref()
+                .map(|occurrence_id| occurrence_id.0.clone()),
+            missed_due_times: state.missed_due_times,
+            condition_not_met: state.condition_not_met,
         }
     }
 }
@@ -3017,6 +3390,10 @@ impl TryFrom<OccurrenceMachineStateWire> for occ_dsl::OccurrenceLifecycleMachine
                 .transpose()?,
             late_completion_detail: wire.late_completion_detail,
             stale_completion_arrivals: wire.stale_completion_arrivals,
+            overdue_latest_only: wire.overdue_latest_only,
+            superseded_by_occurrence: wire.superseded_by_occurrence.map(occ_dsl::OccurrenceId),
+            missed_due_times: wire.missed_due_times,
+            condition_not_met: wire.condition_not_met,
         })
     }
 }

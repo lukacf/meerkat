@@ -1793,7 +1793,7 @@ class CreateProfileParams:
 
 @dataclass
 class CreateScheduleRequest:
-    """Request payload for CreateScheduleRequest."""
+    """Request payload for schedule/create: a schedule's definition."""
     target: dict[str, Any]
     trigger: dict[str, Any]
     description: Optional[str] = None
@@ -1804,6 +1804,11 @@ class CreateScheduleRequest:
     overlap_policy: Optional[Literal['allow_concurrent', 'skip_if_running']] = None
     planning_horizon_days: Optional[int] = None
     planning_horizon_occurrences: Optional[int] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only']] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass
@@ -2255,14 +2260,7 @@ class RuntimeHostInfo:
 
 @dataclass
 class Schedule:
-    """Canonical public projection returned by every `schedule/*` RPC method.
-
-The durable schedule domain object has a custom persistence serializer
-which includes generated machine authority state. That persistence shape
-must not double as the public contract. This projection deliberately keeps
-the existing flattened schedule configuration while excluding the private
-machine state, and it is the single source for both production responses
-and generated SDK schemas."""
+    """Canonical public projection returned by every `schedule/*` RPC method. `ended`, `expires_at_utc`, `overdue`, `read_at_wake`, `condition` and `successor` are left out when they do not apply."""
     created_at_utc: str
     misfire_policy: dict[str, Any]
     missing_target_policy: Literal['skip', 'mark_misfired']
@@ -2283,6 +2281,12 @@ and generated SDK schemas."""
     name: Optional[str] = None
     planning_cursor_utc: Optional[str] = None
     superseded_ack_ids: Optional[list[str]] = None
+    ended: Optional[dict[str, Any]] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only'] | str] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass
@@ -3812,9 +3816,81 @@ roster entry JSON."""
 
 
 @dataclass
+class MobReportingMember:
+    """A member whose dispatched work reported to the session of a member that
+was retired or released: one that member seated with its member tools.
+Its dispatches are refused from then on, until the host releases it
+(`mob/release_member`) and its next delivery wakes it."""
+    agent_identity: str
+    mob_id: str
+
+
+@dataclass
 class MobRetireResult:
     """Response payload for `mob/retire`."""
     retired: bool
+
+
+@dataclass
+class MobRetireMemberResult:
+    """The whole answer of `mob/retire`: `retired`, as the released
+`MobRetireResult` carries it, plus `reporting_members`.
+
+The typed contract of the method (the RPC method catalog and the
+generated SDK contracts) names `MobRetireResult`, as the last release
+did; that type reads this answer and ignores the list. This type is what
+the call answers on the wire, and what the SDKs' `with_result` retire
+methods return."""
+    retired: bool
+    reporting_members: Optional[list[MobReportingMember]] = None
+
+
+@dataclass
+class MobReleaseMemberParams:
+    """Request payload for `mob/release_member`: the member to release, and
+optionally the session the caller expects that member to be on.
+
+Without `expected_session_id` the call is the ordinary release of the
+member that holds the seat when the call is handled. With it the call
+releases that member only while the seat's occupant is on exactly that
+session; when it is not (another member holds the identity now, or the
+seat is empty) the call releases nobody and does nothing else
+(`release: "stale"` in the answer). A match is no evidence of an earlier
+release: a matching call is a release in its own right, of the member
+that holds the seat now. A caller that sends the `session_id` of an
+earlier answer here cannot act on a member seated since."""
+    agent_identity: str
+    mob_id: str
+    expected_session_id: Optional[str] = None
+
+
+@dataclass
+class MobKeepNotRecorded:
+    """What a release of a member did not record, and why: the call went on to
+the keep, the member's mob was created by a member whose session is
+archived, and this call did not record that the host keeps the mob.
+
+It says what this call did not record. It says nothing of what a later
+start of the host does with the mob."""
+    reason: MobKeepNotRecordedReason
+
+
+@dataclass
+class MobReleaseMemberResult:
+    """Response payload for `mob/release_member`: the member the release was
+asked for, and what the call did. Two facts, answered apart: what the
+call did to the member (`release`), and whether the call recorded that
+the host keeps the member's mob (`mob_kept`, `keep_not_recorded`). A
+refusal of the release is an error, with nothing released and nothing
+recorded. A released member stays seated on its session and its next
+delivery wakes it."""
+    agent_identity: str
+    mob_id: str
+    release: MobReleaseOutcome
+    keep_not_recorded: Optional[MobKeepNotRecorded] = None
+    mob_kept: Optional[bool] = None
+    reporting_members: Optional[list[MobReportingMember]] = None
+    session_id: Optional[str] = None
 
 
 @dataclass
@@ -4608,7 +4684,8 @@ read by member.
 
 `member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
 its identity) and `job_id` the job's id, as a retirement names it or a
-job read returned it. The answer is the result of `jobs/get`. A job is
+job read returned it. The answer is [`MobMemberJobResult`]: the job as
+`jobs/get` answers it, and why its cancel was requested. A job is
 answered only when the mob's own records hold its origin session as a
 session of that member; every other case (an unknown job, a job of
 another member or another mob, a member or a mob that does not exist, a
@@ -4616,6 +4693,19 @@ caller the mob does not let read the member's history) is answered
 exactly as `jobs/get` answers an unknown job id."""
     job_id: str
     member_ref: WireMemberRef
+
+
+@dataclass
+class MobMemberJobResult:
+    """Response payload for `mob/member_job`: the job as `jobs/get` answers it,
+and why its cancel was requested where the request named a cause.
+
+`cancel_cause` is absent for a job with no cancel request and for a
+request that named no cause (a caller's own cancel, or a request recorded
+before the cause existed); the answer is then the result of `jobs/get`,
+member for member."""
+    job: JobSummary
+    cancel_cause: Optional[WireJobCancelCause] = None
 
 
 @dataclass
@@ -5965,6 +6055,9 @@ how it stands, and how each of its two possible wakes stands
     wait_id: str
     waiter_wake: WorkWaitWakeState
     ended_at: Optional[str] = None
+    ended_by: Optional[WorkWaitEndedBy] = None
+    evidence_count_at_open: Optional[int] = None
+    on: Optional[WorkWaitOn] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkWaitStatusRow":
@@ -5976,7 +6069,10 @@ how it stands, and how each of its two possible wakes stands
             created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.created_at'),
             deadline_at=_expect_wire_str(_require_wire_field(data, 'deadline_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.deadline_at'),
             ended_at=(_expect_wire_str(data['ended_at'], 'WorkWaitStatusRow.ended_at') if data.get('ended_at') is not None else None),
+            ended_by=(parse_work_wait_ended_by(data['ended_by']) if data.get('ended_by') is not None else None),
+            evidence_count_at_open=(_expect_wire_int(data['evidence_count_at_open'], 'WorkWaitStatusRow.evidence_count_at_open') if data.get('evidence_count_at_open') is not None else None),
             item_id=_expect_wire_str(_require_wire_field(data, 'item_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.item_id'),
+            on=(parse_work_wait_on(data['on']) if data.get('on') is not None else None),
             owner_wake=parse_work_wait_wake_state(_require_wire_field(data, 'owner_wake', 'WorkWaitStatusRow')),
             state=parse_work_wait_state(_require_wire_field(data, 'state', 'WorkWaitStatusRow')),
             until=parse_work_wait_condition(_require_wire_field(data, 'until', 'WorkWaitStatusRow')),
@@ -6872,6 +6968,11 @@ class UpdateScheduleParams:
     planning_horizon_occurrences: Optional[int] = None
     target: Optional[dict[str, Any]] = None
     trigger: Optional[dict[str, Any]] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only']] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass
@@ -8584,6 +8685,14 @@ MobSpawnManyResultStatus = Literal['spawned', 'failed']
 # Typed payload for one `mob/spawn_many` row.
 MobSpawnManyResultPayload = MobSpawnManySpawnedResult | MobSpawnManyFailedResult
 
+# What a release of a member did to the member ([`MobReleaseMemberResult`]).
+# A closed set.
+MobReleaseOutcome = Literal['released', 'nothing_to_release', 'stale']
+
+# Why a release did not record that the host keeps the member's mob
+# ([`MobKeepNotRecorded`]). A closed set.
+MobKeepNotRecordedReason = Literal['record_failed', 'record_outcome_unknown', 'lifecycle_quiesce_open', 'mob_not_running']
+
 # Mob RPC helper wire type for MobCollectionPolicyInput.
 class MobCollectionPolicyInputAll(TypedDict, total=False):
     type: Required[Literal['all']]
@@ -8797,6 +8906,10 @@ WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['i
 # one. The vocabulary may grow: a reader keeps a cause it does not
 # know.
 WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
+
+# Why a job's cancel was requested, where the request named a cause.
+# The vocabulary may grow: a reader keeps a word it does not know.
+WireJobCancelCause = Literal['origin_session_archived'] | str
 
 # Whether a `mob/member_inbox` answer may leave something out because
 # of who asked. It is said from the caller alone, never from whether
@@ -9719,12 +9832,23 @@ WorkStatus = Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled',
 # What a wait is waiting for.
 # A status word: the values listed are the ones this version knows, and a
 # reader keeps any other word as it is.
-WorkWaitCondition = Literal['closed'] | str
+WorkWaitCondition = Literal['closed', 'evidence'] | str
+
+# What ended a wait, as the status read says it: the cause of the wake the
+# ending owes the waiter.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitEndedBy = Literal['condition_met', 'item_closed_first', 'deadline_passed'] | str
+
+# What a wait's condition is judged over.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitOn = Literal['item', 'checklist'] | str
 
 # How a wait stands, as one word.
 # A status word: the values listed are the ones this version knows, and a
 # reader keeps any other word as it is.
-WorkWaitState = Literal['waiting', 'satisfied', 'timed_out'] | str
+WorkWaitState = Literal['waiting', 'satisfied', 'timed_out', 'item_closed'] | str
 
 # How one of a wait's two possible wakes stands.
 # A status word: the values listed are the ones this version knows, and a
@@ -12126,6 +12250,18 @@ def parse_attention_marked_by_view(value: Any) -> "AttentionMarkedByView":
         return parsed_host_operator
     # A `writer` this SDK does not know: kept as it came.
     return dict(data)
+
+
+def parse_work_wait_ended_by(value: Any) -> "WorkWaitEndedBy":
+    """Wire parser for WorkWaitEndedBy, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitEndedBy')
+
+
+def parse_work_wait_on(value: Any) -> "WorkWaitOn":
+    """Wire parser for WorkWaitOn, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitOn')
 
 
 def parse_work_wait_wake_state(value: Any) -> "WorkWaitWakeState":

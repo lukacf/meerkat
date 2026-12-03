@@ -769,7 +769,7 @@
       "result_type": "MobListMembersMatchingResult"
     },
     {
-      "description": "Retire a mob member",
+      "description": "Retire a mob member. The typed result is the released `MobRetireResult` (`retired`); the answer also carries `reporting_members`, the members that reported their work to it, which `MobRetireMemberResult` types and the SDKs' `with_result` retire methods answer",
       "name": "mob/retire",
       "params_type": "MobMemberParams",
       "result_type": "MobRetireResult"
@@ -1188,16 +1188,22 @@
       "result_type": "MobStandingResult"
     },
     {
-      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
+      "description": "Read one durable job of a mob member by member (the job as jobs/get answers it, and why its cancel was requested)",
       "name": "mob/member_job",
       "params_type": "MobMemberJobParams",
-      "result_type": "JobsGetResult"
+      "result_type": "MobMemberJobResult"
     },
     {
       "description": "Read how WorkGraph waits and their wakes stand",
       "name": "workgraph/waits",
       "params_type": "WorkWaitStatusRequest",
       "result_type": "WorkWaitStatusPage"
+    },
+    {
+      "description": "Release an idle mob member's live session in this process; its next delivery wakes it on the same session. With `expected_session_id` the member is released only while it is on that session, and otherwise the call releases nobody and does nothing else (`release: stale`). The answer's `release` says what the call did to the member (`released`, `nothing_to_release`, `stale`); `reporting_members` names the members that reported their work to it; `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it",
+      "name": "mob/release_member",
+      "params_type": "MobReleaseMemberParams",
+      "result_type": "MobReleaseMemberResult"
     }
   ],
   "notifications": [

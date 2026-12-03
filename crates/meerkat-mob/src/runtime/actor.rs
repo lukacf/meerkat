@@ -4753,7 +4753,7 @@ fn unsupported_turn_metadata_fields(
         fields.push("system_prompts");
     }
     if !allow_transient_turn_context && metadata.transient_turn_context.is_some() {
-        fields.push("transient_turn_context");
+        fields.push(super::handle::TRANSIENT_TURN_CONTEXT_FIELD);
     }
     // Request-only context is never serialized: a remote or peer-only lane
     // would drop it on the wire, and the autonomous inbox carries no turn
@@ -4939,7 +4939,8 @@ fn validate_member_turn_carriers(
     Err(MobError::UnsupportedForMode {
         mode: entry.runtime_mode,
         reason: format!(
-            "turn metadata fields are not representable on this member delivery path: {}",
+            "{}{}",
+            super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
             unsupported.join(", ")
         ),
     })
@@ -5579,6 +5580,38 @@ pub(super) fn advance_rotating_cursor(
 pub(super) fn lifecycle_origin_fenced(state: &mob_dsl::MobMachineState) -> bool {
     state.placed_completion_lifecycle_quiescing
         || state.placed_completion_lifecycle_intent.is_some()
+}
+
+/// What the host's keep answers when MobMachine took it WITHOUT clearing
+/// the owner-archive cleanup, decided from two facts read from the machine:
+/// whether the mob owes the cleanup, and whether its lifecycle quiesce is
+/// open. The keep's handler reads both in one read of the machine's state
+/// and calls this.
+pub(super) fn keep_taken_without_clearing(
+    owed: bool,
+    lifecycle_quiesce_open: bool,
+) -> Result<super::handle::OwnerArchiveCleanupClear, MobError> {
+    use super::handle::OwnerArchiveCleanupClear;
+    use meerkat_contracts::MobKeepNotRecordedReason;
+    // Nothing was owed: there was nothing to clear.
+    if !owed {
+        return Ok(OwnerArchiveCleanupClear::NothingToClear);
+    }
+    // The cleanup is owed and the lifecycle quiesce is open, during which a
+    // running mob takes no keep.
+    if lifecycle_quiesce_open {
+        return Ok(OwnerArchiveCleanupClear::NotRecorded(
+            MobKeepNotRecordedReason::LifecycleQuiesceOpen,
+        ));
+    }
+    // Owed, no quiesce and not cleared: no arm of the machine produces this
+    // case. It is answered as a plain error, with no fail-stop. Nothing was
+    // written, yet the caller's host reads this error as outcome unknown:
+    // the answer is then weaker than the fact.
+    Err(MobError::Internal(
+        "the machine took the keep without clearing it for a reason this actor does not know"
+            .to_string(),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6251,6 +6284,14 @@ const EXACT_EVENT_RECONCILE_READ_ATTEMPTS: usize = 2;
 /// Reconcile an append error that may have happened after the write. The
 /// cursor floor distinguishes this operation from an identical structural
 /// event in an earlier wire/unwire cycle.
+///
+/// The scan reads pages of events up to the journal's latest cursor as it
+/// was when the scan began. That cursor can be a host's record's, which no
+/// page of events answers: a page with no event at or below it is then the
+/// journal's end, and the answer is "not found". Only on that branch the
+/// whole journal is read once, to tell a record at the ceiling with no event
+/// before it from a journal that no longer answers what it held, which stays
+/// an error.
 pub(super) async fn reconcile_exact_mob_event_after_cursor(
     events: &(dyn MobEventStore + 'static),
     mob_id: &MobId,
@@ -6342,6 +6383,17 @@ pub(super) async fn reconcile_exact_mob_event_after_cursor(
                 }
             }
         };
+        // No event of the page lies at or below the ceiling: the page is
+        // empty, or its first event landed after the ceiling was frozen. The
+        // ceiling is the cursor of a journal row, and a host's record is a
+        // row that is no event. When the row at the ceiling is a record and
+        // no event lies before it, the scan has read every event up to its
+        // ceiling: the append did not land.
+        if page.first().is_none_or(|event| event.cursor > scan_ceiling)
+            && only_host_records_up_to(events, after_cursor, scan_ceiling).await?
+        {
+            return Ok(None);
+        }
         if page.is_empty() {
             return Err(MobError::Internal(format!(
                 "exact event reconciliation made no progress below cursor ceiling {scan_ceiling} (stuck after {after_cursor})"
@@ -6370,6 +6422,30 @@ pub(super) async fn reconcile_exact_mob_event_after_cursor(
         }
     }
     Ok(None)
+}
+
+/// Whether a host's record stands at `ceiling` and no event lies after
+/// `after_cursor` up to `ceiling`: one read of the whole journal, made by
+/// [`reconcile_exact_mob_event_after_cursor`] only when a page of events
+/// held none in that range. It asks those two things and no more. It does
+/// not ask that every cursor of the range names a row: a journal's cursors
+/// are not dense, because a prune removes events by their timestamp and
+/// keeps records, so a range can hold cursors no row has.
+async fn only_host_records_up_to(
+    events: &(dyn MobEventStore + 'static),
+    after_cursor: u64,
+    ceiling: u64,
+) -> Result<bool, MobError> {
+    let journal = events.replay_journal().await?;
+    let record_at_ceiling = journal
+        .records
+        .iter()
+        .any(|record| record.cursor == ceiling);
+    let event_in_range = journal
+        .events
+        .iter()
+        .any(|event| event.cursor > after_cursor && event.cursor <= ceiling);
+    Ok(record_at_ceiling && !event_in_range)
 }
 
 /// Host revoke may synchronously quiesce and archive every materialized
@@ -8601,6 +8677,12 @@ struct SpawnAdmitted {
     member_peer_endpoint: Option<TrustedPeerDescriptor>,
     transport_public_key: Option<String>,
     direct_member_fence: Option<super::bridge_protocol::BridgeDirectMemberFence>,
+    /// The kickoff a local autonomous spawn owes, as its admission recorded
+    /// it: marked pending in MobMachine in the step that committed the
+    /// membership, and journaled in the member row's own append. The
+    /// activation projects it to the roster and emits its notice; it marks
+    /// nothing again.
+    owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
 }
 
 /// Cross-phase state for the split `finalize_spawn_activate`.
@@ -8659,6 +8741,9 @@ struct SpawnActivateState {
     member_peer_endpoint: Option<TrustedPeerDescriptor>,
     transport_public_key: Option<String>,
     direct_member_fence: Option<super::bridge_protocol::BridgeDirectMemberFence>,
+    /// The owed kickoff the spawn's admission recorded
+    /// ([`SpawnAdmitted::owed_kickoff`]), taken by the membership facts step.
+    owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
     identity: crate::ids::AgentIdentity,
     dsl_identity: mob_dsl::AgentIdentity,
     /// Filled by the wiring phase; read by the kickoff-phase rollbacks.
@@ -8744,6 +8829,7 @@ impl SpawnActivateState {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence,
+            owed_kickoff,
         } = admitted;
         let identity = crate::ids::AgentIdentity::from(agent_identity.as_str());
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&identity);
@@ -8782,6 +8868,7 @@ impl SpawnActivateState {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence,
+            owed_kickoff,
             identity,
             dsl_identity,
             planned_wiring_targets: Vec::new(),
@@ -16537,6 +16624,11 @@ impl MobActor {
             },
             "classify_placed_member_live_materialization",
         )?;
+        // The member is marked as one whose operation owner ended:
+        // MobMachine opened no revival, and nothing is materialized.
+        if Self::live_materialization_operation_owner_ended(transition.effects(), &dsl_identity) {
+            return Err(MobError::MemberOperationOwnerEnded);
+        }
         let (effect_observation, verdict, attempt) = transition
             .effects()
             .iter()
@@ -17479,6 +17571,8 @@ impl MobActor {
             session_service: self.session_service.clone(),
             #[cfg(feature = "runtime-adapter")]
             runtime_adapter: self.runtime_adapter.clone(),
+            #[cfg(feature = "runtime-adapter")]
+            session_ops_adapter: Arc::clone(&self.session_ops_adapter),
             restore_diagnostics: self.restore_diagnostics.clone(),
             supervisor_bridge: self.supervisor_bridge.clone(),
             machine_state_watch_rx: self.machine_state_watch_tx.subscribe(),
@@ -23895,7 +23989,9 @@ impl MobActor {
         // while the mob is still Stopped, so the preparation never acts on a
         // held Live member: no session read, no customizer call, no actor
         // retired for a changed binding. It keeps its live actor, session and
-        // runtime as they are. One fork serves the loop.
+        // runtime as they are. It answers a Live member marked as one whose
+        // operation owner ended there too, and the preparation leaves that
+        // member alone in the same way. One fork serves the loop.
         let mut held_probe = self.dsl_authority.fork();
         for (entry, member_ref, session_id, dormant) in listed {
             // A Dormant member is a candidate only while its session still
@@ -23907,7 +24003,10 @@ impl MobActor {
             // Dormant member's retained materialization is retired as any
             // member's is: an earlier handle left it.
             let preparation = if !dormant {
-                if Self::explicit_resume_answers_held(&mut held_probe, &entry, &session_id) {
+                if let Some(answer) =
+                    Self::explicit_resume_reserves_nothing_for(&mut held_probe, &entry, &session_id)
+                {
+                    self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
                     continue;
                 }
                 ExplicitResumePreparation::Live
@@ -23921,29 +24020,30 @@ impl MobActor {
         Ok(candidates)
     }
 
-    /// Whether MobMachine's member authorization of the explicit resume
-    /// answers `entry` held (`ExplicitResumeMemberHeld`: its host preparation
-    /// is owed), on `session_id`: while the mob is still Stopped at the
+    /// What MobMachine's member authorization of the explicit resume answers
+    /// for `entry`, on `session_id`, when it reserves nothing for it
+    /// (`ExplicitResumeMemberHeld`: its host preparation is owed;
+    /// `ExplicitResumeMemberOperationOwnerEnded`: it is marked as one whose
+    /// operation owner ended): while the mob is still Stopped at the
     /// candidate selection, and once it runs at the rebuild. A pure probe on
     /// `probe`, a fork of the authority that is never committed. One fork
-    /// serves a whole loop: the Held arms change nothing, and no member's
-    /// authorization touches another member's Held guards. The member's own
-    /// authorization runs on its rebuild.
-    fn explicit_resume_answers_held(
+    /// serves a whole loop: the arms that answer so change nothing, and no
+    /// member's authorization touches another member's guards of those
+    /// arms. The member's own authorization runs on its rebuild.
+    fn explicit_resume_reserves_nothing_for(
         probe: &mut mob_dsl::MobMachineAuthority,
         entry: &RosterEntry,
         session_id: &SessionId,
-    ) -> bool {
+    ) -> Option<member_wake::ExplicitResumeMemberNotReserved> {
         let state = probe.state();
-        let Some(attempt) = state.explicit_resume_attempt.clone() else {
-            return false;
-        };
+        let attempt = state.explicit_resume_attempt.clone()?;
         let definition_epoch = state.definition_epoch;
+        let agent_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
         mob_dsl::MobMachineMutator::apply(
             probe,
             mob_dsl::MobMachineInput::AuthorizeExplicitResumeMember {
                 attempt,
-                agent_identity: mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+                agent_identity: agent_identity.clone(),
                 binding: mob_dsl::ResumeMemberBinding {
                     agent_runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
                     fence_token: mob_dsl::FenceToken::from_domain(entry.fence_token),
@@ -23952,13 +24052,9 @@ impl MobActor {
                 },
             },
         )
-        .is_ok_and(|transition| {
-            transition.effects().iter().any(|effect| {
-                matches!(
-                    effect,
-                    mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                )
-            })
+        .ok()
+        .and_then(|transition| {
+            Self::explicit_resume_member_not_reserved(transition.effects(), &agent_identity)
         })
     }
 
@@ -24038,8 +24134,16 @@ impl MobActor {
             // host preparation is owed: `ExplicitResumeMemberHeld`) is left as
             // the preparation left it: not repointed, recustomized or rebuilt.
             // The candidate selection already left a held Live member out;
-            // this answers a member held since.
-            if Self::explicit_resume_answers_held(&mut held_probe, &entry, &bridge_session_id) {
+            // this answers a member held since. A member the authorization
+            // answers as one whose operation owner ended
+            // (`ExplicitResumeMemberOperationOwnerEnded`) is left in the same
+            // way, until its host releases it.
+            if let Some(answer) = Self::explicit_resume_reserves_nothing_for(
+                &mut held_probe,
+                &entry,
+                &bridge_session_id,
+            ) {
+                self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
                 continue;
             }
             if let Some(superseded_session_id) = superseded_session_id.as_ref() {
@@ -24219,18 +24323,20 @@ impl MobActor {
                     failed.push((entry.agent_identity.clone(), error));
                     continue;
                 }
-                // A member whose host preparation is owed is not rebuilt.
-                Ok(effects)
-                    if effects.iter().any(|effect| {
-                        matches!(
-                            effect,
-                            mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                        )
-                    }) =>
-                {
-                    continue;
+                // A member whose host preparation is owed, or whose
+                // operation owner ended, is not rebuilt: nothing was
+                // reserved for it, and the resume goes on.
+                Ok(effects) => {
+                    if let Some(answer) =
+                        Self::explicit_resume_member_not_reserved(&effects, &dsl_identity)
+                    {
+                        self.note_explicit_resume_member_not_reserved(
+                            &entry.agent_identity,
+                            answer,
+                        );
+                        continue;
+                    }
                 }
-                Ok(_) => {}
             }
             // The reservation left the member Waking under one wake attempt
             // (its own, or the in-flight wake it joined): a peer or host wake
@@ -31164,6 +31270,11 @@ impl MobActor {
                 } => {
                     let _ = reply_tx.send(self.resolve_member_build_preparation(&agent_identity));
                 }
+                MobCommand::ClearOwnerArchiveCleanup { reply_tx } => {
+                    self.inline_step_watchdog
+                        .set_step("clear_owner_archive_cleanup");
+                    let _ = reply_tx.send(self.handle_clear_owner_archive_cleanup().await);
+                }
                 MobCommand::RepairOwedEdge { edge } => {
                     self.inline_step_watchdog.set_step("repair_owed_edge");
                     boxed_arm_future(|| self.repair_owed_edge(edge)).await;
@@ -33198,7 +33309,7 @@ impl MobActor {
                     agent_identity,
                     reply_tx,
                 } => {
-                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry_armed(&agent_identity)));
+                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry(&agent_identity)));
                 }
                 #[cfg(test)]
                 MobCommand::EmitKickoffNoticeForTest {
@@ -33262,6 +33373,7 @@ impl MobActor {
                         flow_authority_schema_version: dsl.flow_authority_schema_version,
                         owner_bridge_session_id: dsl.owner_bridge_session_id.clone(),
                         owner_bridge_destroy_on_archive: dsl.owner_bridge_destroy_on_archive,
+                        owner_archive_cleanup_cleared: dsl.owner_archive_cleanup_cleared,
                         implicit_delegation_mob: dsl.implicit_delegation_mob,
                         supervisor_authority_peer_id: dsl.supervisor_authority_peer_id.clone(),
                         supervisor_authority_signing_key: dsl.supervisor_authority_signing_key,
@@ -43143,6 +43255,60 @@ impl MobActor {
         Ok(())
     }
 
+    /// Close the journal incarnation of a local spawn whose membership step
+    /// failed after its member row was appended: its retired row and, when
+    /// that append recorded a kickoff as owed (`owed_kickoff`), the row that
+    /// cancels it, before the retired row and in the same append, as a
+    /// retirement records the cancellation of a kickoff still in flight. A
+    /// start that replays these rows holds no member for the identity and
+    /// owes it no kickoff. A process that ends between the failed step and
+    /// this append leaves the spawn as one cut before its activation: the
+    /// next start holds the member and runs its kickoff.
+    async fn append_failed_spawn_terminal(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        role: &ProfileName,
+        owed_kickoff: Option<&crate::roster::MobMemberKickoffSnapshot>,
+    ) -> Result<(), MobError> {
+        let retired_row = NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberRetired {
+                agent_identity: identity.clone(),
+                generation,
+                role: role.clone(),
+                session_archived: false,
+                facts: crate::event::MemberRetiredFacts::default(),
+            },
+        };
+        let Some(owed) = owed_kickoff else {
+            self.events
+                .append(retired_row)
+                .await
+                .map_err(MobError::from)?;
+            return Ok(());
+        };
+        let cancelled_kickoff_row = NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberKickoffUpdated {
+                member: identity.clone(),
+                kickoff: crate::roster::MobMemberKickoffSnapshot {
+                    objective_id: owed.objective_id,
+                    phase: crate::roster::MobMemberKickoffPhase::Cancelled,
+                    error: None,
+                    updated_at: SystemTime::now(),
+                },
+            },
+        };
+        self.events
+            .append_batch(vec![cancelled_kickoff_row, retired_row])
+            .await
+            .map_err(MobError::from)?;
+        Ok(())
+    }
+
     /// Reset the `spawn_exec` phase opened by `BeginSpawnExec` after a
     /// pre-`CommitSpawnMembership` failure, so the identity stays respawnable.
     /// Returns the original spawn error, folding any `AbortSpawnExec` failure
@@ -43181,22 +43347,69 @@ impl MobActor {
         &self,
         original_permit: Option<&crate::identity::IdentityActuationPermit>,
         mut spawned: crate::event::MemberSpawnedEvent,
+        owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
     ) -> Result<(), MobError> {
         use crate::store::IdentityMemberEventCommitOutcome;
 
+        // The kickoff the spawn owes is journaled right after the member's
+        // row, in the same append: both rows or neither.
+        let kickoff_row = owed_kickoff.map(|kickoff| NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberKickoffUpdated {
+                member: spawned.agent_identity.clone(),
+                kickoff,
+            },
+        });
         let Some(original_permit) = original_permit else {
-            let committed = self
-                .events
-                .append(NewMobEvent {
-                    mob_id: self.definition.id.clone(),
-                    timestamp: None,
-                    kind: MobEventKind::MemberSpawned(spawned),
-                })
-                .await
-                .map_err(MobError::from)?;
+            let member_row = NewMobEvent {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MemberSpawned(spawned),
+            };
+            let committed = match kickoff_row {
+                Some(kickoff_row) => {
+                    let stored = self
+                        .events
+                        .append_batch(vec![member_row, kickoff_row])
+                        .await
+                        .map_err(MobError::from)?;
+                    #[cfg(test)]
+                    spawn_activation::record_spawn_admission_append_for_test(
+                        &self.definition.id,
+                        vec!["MemberSpawned", "MemberKickoffUpdated"],
+                    );
+                    stored.into_iter().next().ok_or_else(|| {
+                        MobError::Internal("the spawn's append answered no member row".to_string())
+                    })?
+                }
+                None => {
+                    let stored = self
+                        .events
+                        .append(member_row)
+                        .await
+                        .map_err(MobError::from)?;
+                    #[cfg(test)]
+                    spawn_activation::record_spawn_admission_append_for_test(
+                        &self.definition.id,
+                        vec!["MemberSpawned"],
+                    );
+                    stored
+                }
+            };
             self.roster.write().await.record_spawn_row(&committed);
             return Ok(());
         };
+        // A spawn under an identity's authority is an identity
+        // reconciliation spawn, whose initial prompt is suppressed: it owes
+        // no kickoff, and the identity store's member commit takes the
+        // member row alone. A kickoff beside a permit is a broken contract.
+        if kickoff_row.is_some() {
+            return Err(MobError::Internal(format!(
+                "the spawn of '{}' under an identity's authority owes a kickoff",
+                spawned.agent_identity
+            )));
+        }
         let Some(store) = self.identity_member.as_ref() else {
             return Err(
                 crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable.into(),
@@ -43224,6 +43437,11 @@ impl MobActor {
             .await?
         {
             IdentityMemberEventCommitOutcome::Applied { event } => {
+                #[cfg(test)]
+                spawn_activation::record_spawn_admission_append_for_test(
+                    &self.definition.id,
+                    vec!["MemberSpawned"],
+                );
                 self.roster.write().await.record_spawn_row(&event);
                 #[cfg(any(test, feature = "test-support"))]
                 super::trigger_identity_recovery_fail_stop(
@@ -44029,6 +44247,9 @@ impl MobActor {
                 ),
                 member_peer_endpoint: Some(member_peer_endpoint),
                 direct_member_fence: ctx.direct_member_fence.clone(),
+                // A placed member's kickoff is its carrier's: the activation
+                // marks it from the carrier's durable intent.
+                owed_kickoff: None,
             });
         }
 
@@ -44067,6 +44288,20 @@ impl MobActor {
         // in MobMachine from the commit on, so a member admitted in the next
         // actor turn is judged against it: two members of one key cannot
         // both pass while the first one's activation is still running.
+        // The kickoff a local autonomous spawn owes is recorded with its
+        // membership: MobMachine marks it pending in the step that commits
+        // the membership (which clears every kickoff fact of an incarnation
+        // it replaces), and its row is appended with the member's row below.
+        // No start then finds the member in the journal without the kickoff
+        // its spawn owes: a process that ends before the spawn's activation
+        // leaves it pending, and the next start's boot verdict wakes the
+        // member for it.
+        let owed_kickoff_mark = (runtime_mode == crate::MobRuntimeMode::AutonomousHost
+            && !ctx.suppress_autonomous_initial_prompt)
+            .then(|| mob_dsl::MobMachineInput::KickoffMarkPending {
+                member_id: dsl_identity.clone(),
+                objective_id: ctx.objective_id.unwrap_or_default().to_string(),
+            });
         let mut prepared_membership_and_endpoint = None;
         if let Some(descriptor) = member_peer_endpoint.as_ref() {
             let peer_endpoint = mob_dsl::MemberPeerEndpoint::from(descriptor);
@@ -44082,10 +44317,9 @@ impl MobActor {
                 fence_token: mob_dsl::FenceToken::from_domain(fence_token),
                 peer_endpoint,
             };
-            match self.prepare_dsl_inputs(
-                &[commit_membership, register],
-                "finalize_spawn_admit_endpoint_admission",
-            ) {
+            let mut admission = vec![commit_membership.clone(), register];
+            admission.extend(owed_kickoff_mark.clone());
+            match self.prepare_dsl_inputs(&admission, "finalize_spawn_admit_endpoint_admission") {
                 Ok(prepared) => prepared_membership_and_endpoint = Some(prepared),
                 Err(error) => {
                     let error = match key_holder {
@@ -44124,6 +44358,89 @@ impl MobActor {
                 }
             }
         }
+
+        // A member with no endpoint that owes a kickoff: its membership and
+        // its kickoff mark, in one prepared step.
+        let mut prepared_membership_and_kickoff = None;
+        if prepared_membership_and_endpoint.is_none()
+            && let Some(mark) = owed_kickoff_mark.clone()
+        {
+            match self.prepare_dsl_inputs(
+                &[commit_membership, mark],
+                "finalize_spawn_admit_kickoff_owed",
+            ) {
+                Ok(prepared) => prepared_membership_and_kickoff = Some(prepared),
+                Err(error) => {
+                    let error = self.fold_spawn_exec_abort(
+                        &dsl_identity,
+                        agent_identity,
+                        error,
+                        "finalize_spawn_admit_kickoff_owed",
+                    );
+                    if let Err(rollback_error) = provision.rollback().await {
+                        return Err(MobError::Internal(format!(
+                            "spawn kickoff record failed for '{agent_identity}': {error}; archive compensation failed: {rollback_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        // The owed kickoff's row realizes the persistence effect of the mark
+        // the prepared step holds: it names the objective MobMachine holds
+        // for the member after that step.
+        let owed_kickoff = {
+            let prepared = prepared_membership_and_endpoint
+                .as_ref()
+                .or(prepared_membership_and_kickoff.as_ref());
+            let recorded = match (owed_kickoff_mark.as_ref(), prepared) {
+                (None, _) => Ok(None),
+                (Some(_), Some(prepared))
+                    if prepared.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            mob_dsl::MobMachineEffect::PersistKickoffUpdate {
+                                member_id,
+                                phase: mob_dsl::KickoffPhase::Pending,
+                            } if member_id == &dsl_identity
+                        )
+                    }) =>
+                {
+                    required_machine_kickoff_objective_id(
+                        prepared.authority.state(),
+                        agent_identity,
+                    )
+                    .map(|objective_id| {
+                        Some(crate::roster::MobMemberKickoffSnapshot {
+                            objective_id: Some(objective_id),
+                            phase: crate::roster::MobMemberKickoffPhase::Pending,
+                            error: None,
+                            updated_at: SystemTime::now(),
+                        })
+                    })
+                }
+                (Some(_), _) => Err(MobError::Internal(format!(
+                    "the spawn of '{agent_identity}' owes a kickoff its membership step did not record"
+                ))),
+            };
+            match recorded {
+                Ok(owed_kickoff) => owed_kickoff,
+                Err(error) => {
+                    let error = self.fold_spawn_exec_abort(
+                        &dsl_identity,
+                        agent_identity,
+                        error,
+                        "finalize_spawn_admit_kickoff_owed",
+                    );
+                    if let Err(rollback_error) = provision.rollback().await {
+                        return Err(MobError::Internal(format!(
+                            "spawn kickoff record failed for '{agent_identity}': {error}; archive compensation failed: {rollback_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        };
 
         tracing::debug!(
             agent_identity = %agent_identity,
@@ -44281,10 +44598,17 @@ impl MobActor {
             super::identity_entry::respawn_rotation(self.dsl_authority.state(), &identity)
         });
         spawned_event = spawned_event.with_placed_spawn_id(None);
+        // Durable: the prompt of the kickoff the spawn owes, as a rotation's
+        // row carries it, so a start that finds the kickoff owed runs it
+        // with the prompt this spawn's own activation would admit.
+        if owed_kickoff.is_some() {
+            spawned_event = spawned_event.with_kickoff_prompt(Some(ctx.prompt.clone()));
+        }
         if let Err(append_error) = boxed_arm_future(|| {
             self.append_member_spawned_with_identity_fence(
                 ctx.identity_member_permit.as_ref(),
                 spawned_event,
+                owed_kickoff.clone(),
             )
         })
         .await
@@ -44325,16 +44649,27 @@ impl MobActor {
         // above: its membership and its endpoint, in one step. Its key's
         // wake route is published by its activation, as before (see
         // `hold_back_member_key_route`).
-        let committed = match prepared_membership_and_endpoint {
-            Some(prepared) => {
-                self.hold_back_member_key_route(&agent_runtime_id);
-                let committed = self.commit_prepared_dsl_input(prepared);
-                if committed.is_err() {
-                    self.release_member_key_route(&identity, &agent_runtime_id);
+        #[cfg(test)]
+        let membership_step_fault =
+            spawn_activation::spawn_membership_step_fault_for_test(&self.definition.id, &identity);
+        #[cfg(not(test))]
+        let membership_step_fault = Ok::<(), MobError>(());
+        let committed = match membership_step_fault {
+            Err(fault) => Err(fault),
+            Ok(()) => match prepared_membership_and_endpoint {
+                Some(prepared) => {
+                    self.hold_back_member_key_route(&agent_runtime_id);
+                    let committed = self.commit_prepared_dsl_input(prepared);
+                    if committed.is_err() {
+                        self.release_member_key_route(&identity, &agent_runtime_id);
+                    }
+                    committed
                 }
-                committed
-            }
-            None => self.commit_prepared_dsl_transition(prepared_spawn),
+                None => match prepared_membership_and_kickoff {
+                    Some(prepared) => self.commit_prepared_dsl_input(prepared),
+                    None => self.commit_prepared_dsl_transition(prepared_spawn),
+                },
+            },
         };
         if let Err(commit_error) = committed {
             let commit_error = self.fold_spawn_exec_abort(
@@ -44346,25 +44681,21 @@ impl MobActor {
             // MemberSpawned is already durable at this point. Close that
             // journal incarnation before releasing its provision so replay
             // cannot resurrect a member whose session was returned to its
-            // pre-spawn lifecycle.
+            // pre-spawn lifecycle. The kickoff the member row's append
+            // recorded as owed is cancelled in that closing append.
             let mut terminal_retry_delay = std::time::Duration::from_millis(25);
             loop {
-                match self
-                    .events
-                    .append(NewMobEvent {
-                        mob_id: self.definition.id.clone(),
-                        timestamp: None,
-                        kind: MobEventKind::MemberRetired {
-                            agent_identity: identity.clone(),
-                            generation,
-                            role: profile_name.clone(),
-                            session_archived: false,
-                            facts: crate::event::MemberRetiredFacts::default(),
-                        },
-                    })
-                    .await
+                match boxed_arm_future(|| {
+                    self.append_failed_spawn_terminal(
+                        &identity,
+                        generation,
+                        profile_name,
+                        owed_kickoff.as_ref(),
+                    )
+                })
+                .await
                 {
-                    Ok(_) => break,
+                    Ok(()) => break,
                     Err(retire_error) => {
                         // The durable MemberSpawned record already exists, so
                         // releasing this provision would make replay
@@ -44479,6 +44810,7 @@ impl MobActor {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence: ctx.direct_member_fence.clone(),
+            owed_kickoff,
         })
     }
 
@@ -57608,6 +57940,131 @@ impl MobActor {
         self.ensure_flow_tracker_alignment("handle_complete completion")
             .await?;
         Ok(())
+    }
+
+    /// The host keeps this mob past the archive of its owner session.
+    /// MobMachine decides whether there is a cleanup to clear; when it
+    /// clears one, the recovery event is appended before the machine
+    /// commits, as for every journaled lifecycle fact. Answers what this
+    /// call did: it cleared the cleanup, there was nothing to clear, or the
+    /// mob owes the cleanup and the call did not record that it is cleared.
+    /// Why MobMachine took the keep without clearing it is read from the
+    /// machine's own state, not concluded by elimination: the cleanup is
+    /// not owed, or it is owed and the machine's lifecycle quiesce is open.
+    /// A keep taken without clearing for neither reason (no arm of the
+    /// machine does that) is answered as an error, with no fail-stop.
+    ///
+    /// A failed append of the record is read back from the journal. Found:
+    /// the record is durable and the machine commits. Not found: nothing
+    /// was written, nothing is committed and the actor goes on, so a repeat
+    /// can record it. The read-back is trusted as of that moment: a store
+    /// whose failed append can still land after it answered an error would
+    /// leave a record the machine does not hold until the next start or the
+    /// next release (it errs toward keeping; a second record replays as
+    /// one). The stock SQLite store runs the append to its end before it
+    /// answers. The journal cannot be read back: the outcome is
+    /// unknown and the actor fail-stops for cold recovery, as for every
+    /// other uncertain durable mutation; the caller is answered that the
+    /// outcome is unknown before the actor stops.
+    async fn handle_clear_owner_archive_cleanup(
+        &mut self,
+    ) -> Result<super::handle::OwnerArchiveCleanupClear, MobError> {
+        use super::handle::OwnerArchiveCleanupClear;
+        use meerkat_contracts::MobKeepNotRecordedReason;
+        // One read of the machine's state: whether the mob owes the cleanup,
+        // and whether its lifecycle quiesce is open (the fact the machine's
+        // own arm for a keep during a quiesce guards on).
+        let (owed, lifecycle_quiesce_open) = {
+            let dsl = self.dsl_authority.state();
+            (
+                dsl.owner_bridge_destroy_on_archive
+                    && !dsl.owner_archive_cleanup_cleared
+                    && !dsl.implicit_delegation_mob,
+                dsl.placed_completion_lifecycle_quiescing,
+            )
+        };
+        // MobMachine takes the keep in a running mob only, as it takes the
+        // owner binding: the cleanup the mob owes stays owed, or there was
+        // nothing to clear.
+        if self.state() != MobState::Running {
+            return Ok(if owed {
+                OwnerArchiveCleanupClear::NotRecorded(MobKeepNotRecordedReason::MobNotRunning)
+            } else {
+                OwnerArchiveCleanupClear::NothingToClear
+            });
+        }
+        let prepared = self.prepare_dsl_input_transition(
+            mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup,
+            "clear_owner_archive_cleanup",
+        )?;
+        let cleared = prepared.transition.effects().iter().any(|effect| {
+            matches!(
+                effect,
+                mob_dsl::MobMachineEffect::OwnerArchiveCleanupCleared
+            )
+        });
+        if !cleared {
+            // The machine took the input without clearing. Why is decided
+            // in one place, from the two facts read above.
+            return keep_taken_without_clearing(owed, lifecycle_quiesce_open);
+        }
+        // The keep is a host's record in the mob's journal, not an event: it
+        // takes the journal's next cursor and is not sent to subscribers.
+        if let Err(error) = self
+            .events
+            .append_record(crate::event::NewMobJournalRecord {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+        {
+            // For this record a failed append does not fail-stop when a
+            // read-back answers: it is set once and replays as one, so a
+            // journal that answers is trusted.
+            match self.events.replay_journal().await {
+                Ok(journal)
+                    if journal.records.iter().any(|record| {
+                        record.mob_id == self.definition.id
+                            && matches!(
+                                record.kind,
+                                crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared
+                            )
+                    }) =>
+                {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        error = %error,
+                        "the append of the owner-archive cleanup clearing answered an error and the journal holds the record; committing it"
+                    );
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        error = %error,
+                        "the append of the owner-archive cleanup clearing failed and the journal does not hold the record; nothing is recorded"
+                    );
+                    return Ok(OwnerArchiveCleanupClear::NotRecorded(
+                        MobKeepNotRecordedReason::RecordFailed,
+                    ));
+                }
+                Err(read_back) => {
+                    self.durable_uncertainty_fail_stop
+                        .record_unreplied(MobError::Internal(format!(
+                            "the append of the owner-archive cleanup clearing was ambiguous and the journal could not be read back; actor is fail-stopping for cold recovery: {error}; read-back: {read_back}"
+                        )));
+                    return Ok(OwnerArchiveCleanupClear::NotRecorded(
+                        MobKeepNotRecordedReason::RecordOutcomeUnknown,
+                    ));
+                }
+            }
+        }
+        if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "MobOwnerArchiveCleanupCleared is durable but the machine commit failed; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        Ok(OwnerArchiveCleanupClear::Cleared)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

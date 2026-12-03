@@ -155,7 +155,21 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobReconcileResult",
     "MobListMembersMatchingParams",
     "MobListMembersMatchingResult",
+    # The row of `reporting_members`, listed before the two results that
+    # carry it. `MobRetireResult` is the released result of `mob/retire`,
+    # kept as it was released, and the one the method's contract names.
+    # `MobRetireMemberResult` types the whole answer of the call (with
+    # `reporting_members`); no contract entry names it, so this list is
+    # what emits it into the generated types.
+    "MobReportingMember",
     "MobRetireResult",
+    "MobRetireMemberResult",
+    # The release's request and the member that says why a keep was not
+    # recorded, listed before the result that carries it. The answer's two
+    # closed words are aliases (MOB_RPC_CONTRACT_ALIAS_TYPES).
+    "MobReleaseMemberParams",
+    "MobKeepNotRecorded",
+    "MobReleaseMemberResult",
     "MobRespawnParams",
     "MobRespawnResult",
     "MobWireParams",
@@ -249,6 +263,7 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
     "MobMemberJobParams",
+    "MobMemberJobResult",
     "WireMemberHistoryPageBody",
     "MobHostsResult",
     "MobHostStatus",
@@ -403,6 +418,39 @@ SYSTEM_NOTICE_NESTED_ALIAS_TYPES = [
     "McpAttachmentRestoreWireOutcome",
     "ToolConfigChangeStatus",
 ]
+
+# Members a released generated Python dataclass gained after its release.
+# A dataclass's fields are positional, and the generator emits the optional
+# ones in the schema's name order: a member inserted there would move every
+# later field of a caller that builds the type by position. The members
+# named here are emitted after the released ones, in this order, so the
+# released contract stays assignable. Each must be optional; append, never
+# insert. The run fails on a name that is no generated dataclass, on a
+# member its schema does not hold, and on a member that is required.
+PYTHON_DATACLASS_LATER_FIELDS: dict[str, list[str]] = {
+    "CreateScheduleRequest": [
+        "expires_at_utc",
+        "overdue",
+        "read_at_wake",
+        "condition",
+        "successor",
+    ],
+    "Schedule": [
+        "ended",
+        "expires_at_utc",
+        "overdue",
+        "read_at_wake",
+        "condition",
+        "successor",
+    ],
+    "UpdateScheduleParams": [
+        "expires_at_utc",
+        "overdue",
+        "read_at_wake",
+        "condition",
+        "successor",
+    ],
+}
 
 PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "ActivateInstructionParams",
@@ -736,6 +784,8 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkOwnerKind",
     "WorkStatus",
     "WorkWaitCondition",
+    "WorkWaitEndedBy",
+    "WorkWaitOn",
     "WorkWaitState",
     "WorkWaitWakeState",
 ]
@@ -743,10 +793,12 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
 # Status words of a read whose vocabularies may grow (their Rust enums are
 # non-exhaustive): the SDK parsers keep a word they do not know, so one new
 # word never fails a whole list call, and the generated type holds the known
-# words beside any other string. Only these three; every other WorkGraph
-# alias stays closed.
+# words beside any other string. Only these five, the words of a wait row;
+# every other WorkGraph alias stays closed.
 WORKGRAPH_TOLERANT_STATUS_WORD_TYPES = [
     "WorkWaitCondition",
+    "WorkWaitEndedBy",
+    "WorkWaitOn",
     "WorkWaitState",
     "WorkWaitWakeState",
 ]
@@ -777,6 +829,9 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "MobSpawnManyFailureCause",
     "MobSpawnManyResultStatus",
     "MobSpawnManyResultPayload",
+    # The closed words of the `mob/release_member` answer.
+    "MobReleaseOutcome",
+    "MobKeepNotRecordedReason",
     "MobCollectionPolicyInput",
     "MobConditionExprInput",
     "MobDependencyModeInput",
@@ -815,6 +870,9 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobStanding",
     "WireMobStandingReason",
     "WireMobUnknownCause",
+    # Why a job's cancel was requested (`mob/member_job`): a vocabulary that
+    # may grow.
+    "WireJobCancelCause",
     # The member inbox read (`mob/member_inbox`): three vocabularies that may
     # grow, who sent a row, how a hand-off left the queue, and the four
     # parts, each a union on `state` (observed, not observed with its cause,
@@ -1025,6 +1083,12 @@ MOB_RPC_PROMOTED_SCHEMA_DEFS = frozenset(
         # A `mob/list` row's failure: keep it typed instead of widening it to
         # an opaque object map.
         "WireMobLifecycleFailure",
+        # A row of `reporting_members` in the `mob/retire` and
+        # `mob/release_member` answers: keep the rows typed.
+        "MobReportingMember",
+        # The member of the `mob/release_member` answer that says why a
+        # keep was not recorded: keep it typed.
+        "MobKeepNotRecorded",
         # The four counts of a `mob/standing` answer: keep `counts` typed.
         "WireMobStandingCounts",
         # The mark of a composed `mob/standing` answer: keep `composed`
@@ -4044,6 +4108,8 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
 
         required_lines: list[str] = []
         optional_lines: list[str] = []
+        later_fields = PYTHON_DATACLASS_LATER_FIELDS.get(name, [])
+        later_lines: dict[str, str] = {}
         for field_name, field_schema in properties.items():
             python_field_name = _python_identifier(field_name)
             field_type, is_optional_type = _python_type_from_schema(
@@ -4060,12 +4126,23 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
                 annotation = f"Optional[{field_type}]"
             hidden = field_name in PYTHON_REPR_HIDDEN_FIELDS
             if is_required:
+                if field_name in later_fields:
+                    raise KeyError(
+                        f"{name}.{field_name} is listed as a later field and is required"
+                    )
                 default = " = field(repr=False)" if hidden else ""
                 required_lines.append(f"    {python_field_name}: {annotation}{default}\n")
             else:
                 default = " = field(default=None, repr=False)" if hidden else " = None"
-                optional_lines.append(f"    {python_field_name}: {annotation}{default}\n")
-        for line in required_lines + optional_lines:
+                line = f"    {python_field_name}: {annotation}{default}\n"
+                if field_name in later_fields:
+                    later_lines[field_name] = line
+                else:
+                    optional_lines.append(line)
+        missing_later = [field for field in later_fields if field not in later_lines]
+        if missing_later:
+            raise KeyError(f"{name} lists later fields its schema does not hold: {missing_later}")
+        for line in required_lines + optional_lines + [later_lines[field] for field in later_fields]:
             types_content += line
         if parser_closure.get(name) == "struct" and _lookup_named_schema(wire_schema, name) is schema:
             types_content += "\n" + _python_from_wire_method(
@@ -4943,6 +5020,11 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
         raise RuntimeError(
             "workgraph parser closure includes struct types emitted without a "
             f"`from_wire` parser: {missing_struct_parsers}"
+        )
+    not_generated = sorted(set(PYTHON_DATACLASS_LATER_FIELDS) - emitted_python_dataclasses)
+    if not_generated:
+        raise KeyError(
+            f"PYTHON_DATACLASS_LATER_FIELDS names no generated dataclass: {not_generated}"
         )
     _write_generated(output_dir / "types.py", types_content)
 

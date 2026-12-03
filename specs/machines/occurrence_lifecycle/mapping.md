@@ -16,6 +16,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
 - `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery
+- `occurrence_latest_wins_supersession` — on a schedule that fires only the newest of several overdue occurrences, a never-claimed pending occurrence ends superseded by a later occurrence of the same schedule and revision that is due too, and names it; it records its own revision as the one it ended under, and only an occurrence planned with the choice ends this way
+- `occurrence_latest_only_plan_facts` — a planned occurrence takes the newest-only choice only beside a misfire policy that catches up, and a count of the due times it stands for only under that choice, never a count of zero; on its first claim, before the dispatch starts, the count is raised to what its wake replaces and never falls, and a count with no claim is refused
+- `occurrence_condition_verdict` — a claimed occurrence whose dispatch has not started takes its host's verdict on the schedule's condition: met leaves it claimed, not met ends it skipped with no failure class and never fires it
 
 ### Transitions
 - `ClassifyTransitionFailurePlanRejectedPending`
@@ -669,6 +672,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReleaseClaimBeforeDispatchAfterSupersession`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `SupersedeByLaterDueFromPending`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_wins_supersession`
+- `PlanStandsForFromPending`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_only_plan_facts`
+- `RecordReplacedDueTimesFromClaimed`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_only_plan_facts`
+- `ConditionMetFromClaimed`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_condition_verdict`
+- `ConditionNotMetSkipsFromClaimed`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_condition_verdict`
 
 ### Effects
 - `Claimed`
@@ -754,6 +772,27 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `superseded_records_revision`
   - anchors: (unclaimed)
   - scenarios: `occurrence_terminal_classification`
+- `superseded_by_occurrence_only_when_superseded`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_wins_supersession`
+- `superseded_by_occurrence_ends_under_its_own_revision`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_wins_supersession`
+- `superseded_by_occurrence_only_under_latest_only`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_wins_supersession`
+- `latest_only_only_under_catch_up_within`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_only_plan_facts`
+- `missed_due_times_only_under_latest_only`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_only_plan_facts`
+- `condition_not_met_only_when_skipped`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_condition_verdict`
+- `missed_due_times_is_never_zero`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_latest_only_plan_facts`
 - `delivery_failed_records_failure_class`
   - anchors: (unclaimed)
   - scenarios: `occurrence_terminal_classification`

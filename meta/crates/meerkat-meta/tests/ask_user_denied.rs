@@ -37,7 +37,7 @@ const NO_SUCH_TOOL: &str = "no_such_tool_lima";
 const NO_SUCH_TOOL_CALL_ID: &str = "call-no-such-tool";
 /// The tools every member of these mobs has: the handover tool of a member
 /// that can be compacted, and the comms tools.
-const OWN_TOOLS: [&str; 7] = [
+const OWN_TOOLS: [&str; 8] = [
     "acknowledge_arrival",
     meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
     "peers",
@@ -45,7 +45,21 @@ const OWN_TOOLS: [&str; 7] = [
     "send_message",
     "send_request",
     "send_response",
+    "send_status",
 ];
+/// Meta's other stock tool. Meta mounts it where it mounts `ask_user`, and a
+/// deny of `ask_user` does not name it: a member whose `ask_user` is denied
+/// is still offered it. A build that has its own `ask_user` gets neither of
+/// Meta's stock tools.
+const ALERT_USER: &str = "alert_user";
+
+/// A member's own tools and the alert tool: what a member of these mobs is
+/// offered beside `ask_user` when Meta mounts its stock tools.
+fn own_tools_and_alert() -> Vec<&'static str> {
+    let mut tools = OWN_TOOLS.to_vec();
+    tools.push(ALERT_USER);
+    tools
+}
 /// The stdio MCP server of the rows that configure one, and its one tool.
 const LISTING: &str = "listing";
 const LOOKUP: &str = "lookup";
@@ -442,7 +456,7 @@ async fn a_member_whose_profile_denies_ask_user_is_not_offered_it() {
         spawn_denies: false,
     })
     .await;
-    assert_denied(&observed, &OWN_TOOLS, "profile deny");
+    assert_denied(&observed, &own_tools_and_alert(), "profile deny");
 }
 
 /// The same for a member whose profile also configures an MCP server that
@@ -459,7 +473,7 @@ async fn a_member_with_an_mcp_server_whose_profile_denies_ask_user_is_not_offere
         spawn_denies: false,
     })
     .await;
-    let mut offered = OWN_TOOLS.to_vec();
+    let mut offered = own_tools_and_alert();
     offered.extend([LOOKUP, "tool_catalog_load", "tool_catalog_search"]);
     assert_denied(&observed, &offered, "profile deny with an MCP server");
 }
@@ -476,7 +490,7 @@ async fn a_member_whose_spawn_denies_ask_user_is_not_offered_it() {
         spawn_denies: true,
     })
     .await;
-    assert_denied(&observed, &OWN_TOOLS, "spawn deny");
+    assert_denied(&observed, &own_tools_and_alert(), "spawn deny");
 }
 
 /// A member without a deny is offered `ask_user`, and the tool takes its
@@ -493,7 +507,7 @@ async fn a_member_without_a_deny_is_offered_ask_user() {
         spawn_denies: false,
     })
     .await;
-    let mut offered = OWN_TOOLS.to_vec();
+    let mut offered = own_tools_and_alert();
     offered.push("ask_user");
     assert_eq!(observed.offered, names(&offered));
     let (is_error, text) = &observed.ask_user;
@@ -528,6 +542,8 @@ async fn a_hosts_own_ask_user_that_the_profile_denies_is_hidden_and_refused() {
         spawn_denies: false,
     })
     .await;
+    // Meta mounts neither stock tool on a build that has its own `ask_user`,
+    // so the member is offered no `alert_user` either.
     assert_denied(&observed, &OWN_TOOLS, "the host's own ask_user, denied");
     assert!(
         observed.own_tool_calls.is_empty(),
@@ -549,6 +565,7 @@ async fn a_hosts_own_ask_user_that_no_profile_denies_is_offered_and_takes_its_ca
         spawn_denies: false,
     })
     .await;
+    // The host's own tool and no stock tool of Meta's: no `alert_user`.
     let mut offered = OWN_TOOLS.to_vec();
     offered.push("ask_user");
     assert_eq!(observed.offered, names(&offered));

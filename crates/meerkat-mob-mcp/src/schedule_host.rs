@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use meerkat::surface::{
-    ScheduleAdmissionOutcome, SurfaceScheduleMobHost,
+    ScheduleAdmissionOutcome, ScheduledWake, SurfaceScheduleMobHost,
     async_completion_dispatch_with_admission_outcome,
     immediate_completed_dispatch_with_admission_outcome, immediate_delivery_failure,
     parse_mob_member_schedule_identity,
@@ -13,9 +13,10 @@ use meerkat::{
     ExistingDelivery, ExistingDeliveryAnswer, ForkContextSpec, HelperOptionsSpec,
     IdentityTargetBinding, MobTargetBinding, Occurrence, ScheduleDeliveryIdentity,
     ScheduleDomainError, ScheduleSpawnTooling, ScheduledMobAction, ScheduledMobBackendKind,
-    ScheduledMobRuntimeMode, ScheduledSessionAction, TargetProbeOutcome,
+    ScheduledMobRuntimeMode, ScheduledSessionAction, TargetBinding, TargetProbeOutcome,
 };
-use meerkat_core::types::{ContentInput, HandlingMode, RenderMetadata};
+use meerkat_core::lifecycle::run_primitive::TurnRequestContext;
+use meerkat_core::types::{ContentInput, HandlingMode, RenderMetadata, SessionId};
 use meerkat_mob::{
     AgentIdentity, FlowId, ForkContext, HelperOptions, MobBackendKind, MobError,
     MobExternalDeliveryBeginOutcome, MobExternalDeliveryCompleteOutcome,
@@ -568,6 +569,32 @@ pub(crate) trait ScheduleMobRuntime: Send + Sync {
         delivery_identity: MobExternalDeliveryIdentity,
     ) -> Result<(), MobError>;
 
+    /// The member's current session, where the mob names one.
+    async fn member_session(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<Option<SessionId>, MobError>;
+
+    /// Whether a live session actor serves `session_id` in this process:
+    /// the session service's mechanical witness, read without the
+    /// session's body. A read that fails answers `true`, so nothing is
+    /// woken on a fact that could not be read.
+    async fn member_session_is_live(&self, session_id: &SessionId) -> bool;
+
+    /// [`Self::member_send`] for a scheduled wake that carries the
+    /// request-only context its host composed for the member's turn. The
+    /// mob decides whether the member's lane carries it.
+    async fn member_send_wake(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: MobExternalDeliveryIdentity,
+        context: TurnRequestContext,
+    ) -> Result<(), MobError>;
+
     async fn run_flow(
         &self,
         mob_id: &MobId,
@@ -733,6 +760,42 @@ impl ScheduleMobRuntime for MobMcpState {
         .map(|_| ())
     }
 
+    async fn member_session(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<Option<SessionId>, MobError> {
+        self.mob_resolve_bridge_session_id(mob_id, identity).await
+    }
+
+    async fn member_session_is_live(&self, session_id: &SessionId) -> bool {
+        let sessions = self.session_service();
+        meerkat_mob::MobSessionService::live_session_actor_registered(sessions.as_ref(), session_id)
+            .await
+            .unwrap_or(true)
+    }
+
+    async fn member_send_wake(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: MobExternalDeliveryIdentity,
+        context: TurnRequestContext,
+    ) -> Result<(), MobError> {
+        self.mob_member_send_scheduled_wake(
+            mob_id,
+            identity,
+            content,
+            render_metadata,
+            delivery_identity,
+            context,
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn run_flow(
         &self,
         mob_id: &MobId,
@@ -876,110 +939,100 @@ impl MobMcpScheduleHost {
     }
 }
 
-#[async_trait]
-impl SurfaceScheduleMobHost for MobMcpScheduleHost {
-    async fn probe_mob_target(
+impl MobMcpScheduleHost {
+    /// The member's current session, where the mob names one now. A read
+    /// that fails names none.
+    async fn member_session_now(
         &self,
-        binding: &MobTargetBinding,
-    ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
-        let mob_id = MobId::from(mob_binding_mob_id(binding));
-
-        match binding {
-            MobTargetBinding::Member { member_id, .. } => {
-                let identity = AgentIdentity::from(member_id.as_str());
-                match self.runtime.member_exists(&mob_id, &identity).await {
-                    Ok(true) => Ok(TargetProbeOutcome::Ready),
-                    Ok(false) => Ok(TargetProbeOutcome::Missing {
-                        detail: Some(format!("mob member not found: {member_id}")),
-                    }),
-                    Err(error) => mob_probe_error_outcome(error),
-                }
-            }
-            MobTargetBinding::Flow { flow_id, .. } => {
-                let flow_id = FlowId::from(flow_id.as_str());
-                match self.runtime.flow_exists(&mob_id, &flow_id).await {
-                    Ok(true) => Ok(TargetProbeOutcome::Ready),
-                    Ok(false) => Ok(TargetProbeOutcome::Missing {
-                        detail: Some(format!("mob flow not found: {flow_id}")),
-                    }),
-                    Err(error) => mob_probe_error_outcome(error),
-                }
-            }
-            MobTargetBinding::SpawnHelper { member_id, .. } => {
-                let identity = AgentIdentity::from(member_id.as_str());
-                match self.runtime.member_exists(&mob_id, &identity).await {
-                    Ok(true) => Ok(TargetProbeOutcome::Busy {
-                        detail: Some(format!("mob member already exists: {member_id}")),
-                    }),
-                    Ok(false) => Ok(TargetProbeOutcome::Ready),
-                    Err(error) => mob_probe_error_outcome(error),
-                }
-            }
-            MobTargetBinding::ForkHelper {
-                source_member_id,
-                member_id,
-                ..
-            } => {
-                let source = AgentIdentity::from(source_member_id.as_str());
-                match self.runtime.member_exists(&mob_id, &source).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Ok(TargetProbeOutcome::Missing {
-                            detail: Some(format!(
-                                "mob source member not found: {source_member_id}"
-                            )),
-                        });
-                    }
-                    Err(error) => return mob_probe_error_outcome(error),
-                }
-
-                let target = AgentIdentity::from(member_id.as_str());
-                match self.runtime.member_exists(&mob_id, &target).await {
-                    Ok(true) => Ok(TargetProbeOutcome::Busy {
-                        detail: Some(format!("mob member already exists: {member_id}")),
-                    }),
-                    Ok(false) => Ok(TargetProbeOutcome::Ready),
-                    Err(error) => mob_probe_error_outcome(error),
-                }
+        mob_id: &MobId,
+        member: &AgentIdentity,
+    ) -> Option<SessionId> {
+        match self.runtime.member_session(mob_id, member).await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(
+                    %mob_id,
+                    %member,
+                    %error,
+                    "the session of a scheduled wake's member could not be named; nothing is read for the wake"
+                );
+                None
             }
         }
     }
 
-    /// An unproven late redelivery answers from the durable external-delivery
-    /// record of its stable identity: an existing record goes down the
-    /// ordinary paths, which answer from it without a second effect; no
-    /// record means the mob never admitted the delivery, and nothing is
-    /// delivered or recorded. An admitted one replays as before.
-    async fn deliver_existing_mob_target(
+    /// The request-only context of a member's scheduled wake, composed by
+    /// the adapter as the member's current session
+    /// ([`ScheduledWake::turn_context`]). `None` when the delivery has no
+    /// wake to carry (the released delivery). A member whose session
+    /// cannot be named now gets the wake's own line, and nothing is read
+    /// for it.
+    ///
+    /// A work item is read as a live session only, and a dormant member
+    /// (seated, its session kept, no live session actor: the ordinary
+    /// state after a restart or under lazy loading) has none until its
+    /// delivery wakes it, which is after this context is composed. So
+    /// when the wake reads a work item on this host and no live actor
+    /// serves the member's bound session, the session's owner is asked to
+    /// wake the member first, through the session-owner wake registry
+    /// ([`meerkat_core::session_owner_wake`]), as a session-keyed delivery
+    /// asks it; the session is then named again and the context is asked
+    /// as that session. Only the entry that names the session is asked: a
+    /// member placed on another host has none here, so nothing is woken
+    /// for it in this process and its items answer as unavailable. A
+    /// refused wake is logged and fails nothing: the items answer as
+    /// unavailable and the delivery is made as before. A wake that reads
+    /// no work item asks for nothing.
+    async fn member_wake_context(
         &self,
-        occurrence: &Occurrence,
-        schedule_identity: &ScheduleDeliveryIdentity,
-        binding: &MobTargetBinding,
-        existing: ExistingDelivery,
-    ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
-        if existing != ExistingDelivery::Admitted
-            && !self
-                .late_redelivery_is_recorded(
-                    &MobId::from(mob_binding_mob_id(binding)),
-                    &schedule_identity.idempotency_key,
-                )
-                .await?
+        mob_id: &MobId,
+        member: &AgentIdentity,
+        wake: Option<&ScheduledWake<'_>>,
+    ) -> Result<Option<TurnRequestContext>, ScheduleDomainError> {
+        let Some(wake) = wake else {
+            return Ok(None);
+        };
+        let mut session = self.member_session_now(mob_id, member).await;
+        if let Some(bound) = session.as_ref()
+            && wake.reads_a_work_item().await
+            && !self.runtime.member_session_is_live(bound).await
         {
-            return Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+            match meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
+                .wake_published(bound)
+                .await
+            {
+                // No entry of an owner in this process names the session.
+                None => {}
+                Some(Ok(_)) => session = self.member_session_now(mob_id, member).await,
+                Some(Err(error)) => tracing::info!(
+                    %mob_id,
+                    %member,
+                    %error,
+                    "a dormant member was not woken before its scheduled wake's work items were read; they answer as unavailable"
+                ),
+            }
         }
-        self.deliver_mob_target(occurrence, schedule_identity, binding)
-            .await
-            .map(ExistingDeliveryAnswer::Dispatch)
+        wake.turn_context(session.as_ref()).await.map(Some)
     }
 
-    async fn deliver_mob_target(
+    async fn deliver_mob_target_with_wake(
         &self,
         occurrence: &Occurrence,
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &MobTargetBinding,
+        wake: Option<&ScheduledWake<'_>>,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         let mob_id = MobId::from(mob_binding_mob_id(binding));
         validate_mob_delivery_binding(binding)?;
+        // Composed before the delivery is begun: a wake that cannot be
+        // composed fails here, with nothing recorded.
+        let wake_context = match binding {
+            MobTargetBinding::Member { member_id, .. } => {
+                self.member_wake_context(&mob_id, &AgentIdentity::from(member_id.as_str()), wake)
+                    .await?
+            }
+            _ => None,
+        };
         let target_kind = match binding {
             MobTargetBinding::Member { .. } => MobExternalDeliveryTargetKind::MemberSend,
             MobTargetBinding::Flow { .. } => MobExternalDeliveryTargetKind::Flow,
@@ -1089,16 +1142,32 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                         repair_state,
                         Box::pin(async move {
                             wait_external_delivery_repair_deadline(repair_state).await?;
-                            match effect_runtime
-                                .member_send(
-                                    &mob_id,
-                                    member_id,
-                                    content,
-                                    render_metadata,
-                                    delivery_identity,
-                                )
-                                .await
-                            {
+                            let sent = match wake_context {
+                                Some(context) => {
+                                    effect_runtime
+                                        .member_send_wake(
+                                            &mob_id,
+                                            member_id,
+                                            content,
+                                            render_metadata,
+                                            delivery_identity,
+                                            context,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    effect_runtime
+                                        .member_send(
+                                            &mob_id,
+                                            member_id,
+                                            content,
+                                            render_metadata,
+                                            delivery_identity,
+                                        )
+                                        .await
+                                }
+                            };
+                            match sent {
                                 Ok(()) => Ok(DeliveryTerminal::completed(None)),
                                 Err(error) => {
                                     defer_external_delivery_after_target_error(
@@ -1236,50 +1305,6 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         }
     }
 
-    async fn probe_identity_target(
-        &self,
-        binding: &IdentityTargetBinding,
-    ) -> Result<Option<TargetProbeOutcome>, ScheduleDomainError> {
-        let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
-            return Ok(None);
-        };
-        let mob_id = MobId::from(identity.mob_id.as_str());
-        let member = AgentIdentity::from(identity.member.as_str());
-        // The probe reads the standing the delivery reads. A member that can
-        // take a prompt is ready. So is one that exists and takes none now
-        // (its mob is stopped, it is retiring, unseated, between the
-        // retirement and the spawn of a respawn, or held under a name this
-        // build cannot read): its delivery is deferred
-        // on that same standing with nothing begun, and the occurrence stays
-        // claimable. The probe has no other answer that keeps it: a missing
-        // target is ended by the missing-target policy, a busy one by the
-        // overlap policy.
-        match self.runtime.member_standing(&mob_id, &member).await {
-            Ok(MemberDeliveryStanding::Begin | MemberDeliveryStanding::NotNow { .. }) => {
-                Ok(Some(TargetProbeOutcome::Ready))
-            }
-            // Missing on a positive fact: the member's life ended, or the
-            // identity is archived (an operator's record that it takes no
-            // prompt until it is unarchived; the probe of an occurrence due
-            // after its unarchive is answered ready, and its delivery is
-            // deferred while the identity has no member seated). And missing
-            // as before for a name the mob holds nothing for.
-            Ok(
-                MemberDeliveryStanding::IdentityEnded { detail }
-                | MemberDeliveryStanding::Archived { detail }
-                | MemberDeliveryStanding::NoRecord { detail },
-            ) => Ok(Some(TargetProbeOutcome::Missing {
-                detail: Some(detail),
-            })),
-            // A mob this host does not hold probes as before: the answer of
-            // the failed lookup.
-            Ok(MemberDeliveryStanding::NotThisHosts) => {
-                mob_probe_error_outcome(MobError::MobNotFound(mob_id)).map(Some)
-            }
-            Err(error) => mob_probe_error_outcome(error).map(Some),
-        }
-    }
-
     /// Deliver a prompt to a member's identity as external work under the
     /// mob's durable external-delivery record of the delivery's key.
     ///
@@ -1297,11 +1322,17 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
     /// begun. That this host does not hold the mob is no fact about the
     /// member: it cannot tell a mob no host holds from one another process
     /// holds, so the delivery is neither ended nor handed to another host.
-    async fn deliver_identity_target(
+    ///
+    /// With `wake`, the prompt carries the request-only context the adapter
+    /// composes for the wake, read as the member's current session. It is
+    /// composed only for a delivery that goes on, after the member's
+    /// standing is read and before the delivery is begun.
+    async fn deliver_identity_target_with_wake(
         &self,
         occurrence: &Occurrence,
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &IdentityTargetBinding,
+        wake: Option<&ScheduledWake<'_>>,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
             return Ok(None);
@@ -1389,6 +1420,9 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                 }
             }
         }
+        // Composed before the delivery is begun: a wake that cannot be
+        // composed fails here, with nothing recorded.
+        let wake_context = self.member_wake_context(&mob_id, &member, wake).await?;
         let (delivery_identity, delivery_intent) = mob_delivery_intent(
             mob_id.clone(),
             schedule_identity,
@@ -1463,10 +1497,32 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                 repair_state,
                 Box::pin(async move {
                     wait_external_delivery_repair_deadline(repair_state).await?;
-                    match effect_runtime
-                        .member_send(&mob_id, member, prompt, render_metadata, delivery_identity)
-                        .await
-                    {
+                    let sent = match wake_context {
+                        Some(context) => {
+                            effect_runtime
+                                .member_send_wake(
+                                    &mob_id,
+                                    member,
+                                    prompt,
+                                    render_metadata,
+                                    delivery_identity,
+                                    context,
+                                )
+                                .await
+                        }
+                        None => {
+                            effect_runtime
+                                .member_send(
+                                    &mob_id,
+                                    member,
+                                    prompt,
+                                    render_metadata,
+                                    delivery_identity,
+                                )
+                                .await
+                        }
+                    };
+                    match sent {
                         Ok(()) => Ok(DeliveryTerminal::completed(None)),
                         Err(error) => {
                             defer_external_delivery_after_target_error(
@@ -1481,6 +1537,195 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                 }),
             ),
         )))
+    }
+}
+
+#[async_trait]
+impl SurfaceScheduleMobHost for MobMcpScheduleHost {
+    async fn deliver_mob_target(
+        &self,
+        occurrence: &Occurrence,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        binding: &MobTargetBinding,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        self.deliver_mob_target_with_wake(occurrence, schedule_identity, binding, None)
+            .await
+    }
+
+    async fn deliver_identity_target(
+        &self,
+        occurrence: &Occurrence,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+        self.deliver_identity_target_with_wake(occurrence, schedule_identity, binding, None)
+            .await
+    }
+
+    /// A member's scheduled wake carries the request-only context the
+    /// adapter composes for it, read as the member's current session: for
+    /// a member named by a mob target and for one named by its stable
+    /// identity. Every other mob-owned delivery is the released one.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &Occurrence,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        wake: &ScheduledWake<'_>,
+    ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
+        match &occurrence.target_snapshot {
+            TargetBinding::Mob(binding) => self
+                .deliver_mob_target_with_wake(occurrence, schedule_identity, binding, Some(wake))
+                .await
+                .map(Some),
+            TargetBinding::Identity(binding) => {
+                self.deliver_identity_target_with_wake(
+                    occurrence,
+                    schedule_identity,
+                    binding,
+                    Some(wake),
+                )
+                .await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn probe_mob_target(
+        &self,
+        binding: &MobTargetBinding,
+    ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+        let mob_id = MobId::from(mob_binding_mob_id(binding));
+
+        match binding {
+            MobTargetBinding::Member { member_id, .. } => {
+                let identity = AgentIdentity::from(member_id.as_str());
+                match self.runtime.member_exists(&mob_id, &identity).await {
+                    Ok(true) => Ok(TargetProbeOutcome::Ready),
+                    Ok(false) => Ok(TargetProbeOutcome::Missing {
+                        detail: Some(format!("mob member not found: {member_id}")),
+                    }),
+                    Err(error) => mob_probe_error_outcome(error),
+                }
+            }
+            MobTargetBinding::Flow { flow_id, .. } => {
+                let flow_id = FlowId::from(flow_id.as_str());
+                match self.runtime.flow_exists(&mob_id, &flow_id).await {
+                    Ok(true) => Ok(TargetProbeOutcome::Ready),
+                    Ok(false) => Ok(TargetProbeOutcome::Missing {
+                        detail: Some(format!("mob flow not found: {flow_id}")),
+                    }),
+                    Err(error) => mob_probe_error_outcome(error),
+                }
+            }
+            MobTargetBinding::SpawnHelper { member_id, .. } => {
+                let identity = AgentIdentity::from(member_id.as_str());
+                match self.runtime.member_exists(&mob_id, &identity).await {
+                    Ok(true) => Ok(TargetProbeOutcome::Busy {
+                        detail: Some(format!("mob member already exists: {member_id}")),
+                    }),
+                    Ok(false) => Ok(TargetProbeOutcome::Ready),
+                    Err(error) => mob_probe_error_outcome(error),
+                }
+            }
+            MobTargetBinding::ForkHelper {
+                source_member_id,
+                member_id,
+                ..
+            } => {
+                let source = AgentIdentity::from(source_member_id.as_str());
+                match self.runtime.member_exists(&mob_id, &source).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(TargetProbeOutcome::Missing {
+                            detail: Some(format!(
+                                "mob source member not found: {source_member_id}"
+                            )),
+                        });
+                    }
+                    Err(error) => return mob_probe_error_outcome(error),
+                }
+
+                let target = AgentIdentity::from(member_id.as_str());
+                match self.runtime.member_exists(&mob_id, &target).await {
+                    Ok(true) => Ok(TargetProbeOutcome::Busy {
+                        detail: Some(format!("mob member already exists: {member_id}")),
+                    }),
+                    Ok(false) => Ok(TargetProbeOutcome::Ready),
+                    Err(error) => mob_probe_error_outcome(error),
+                }
+            }
+        }
+    }
+
+    /// An unproven late redelivery answers from the durable external-delivery
+    /// record of its stable identity: an existing record goes down the
+    /// ordinary paths, which answer from it without a second effect; no
+    /// record means the mob never admitted the delivery, and nothing is
+    /// delivered or recorded. An admitted one replays as before.
+    async fn deliver_existing_mob_target(
+        &self,
+        occurrence: &Occurrence,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        binding: &MobTargetBinding,
+        existing: ExistingDelivery,
+    ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
+        if existing != ExistingDelivery::Admitted
+            && !self
+                .late_redelivery_is_recorded(
+                    &MobId::from(mob_binding_mob_id(binding)),
+                    &schedule_identity.idempotency_key,
+                )
+                .await?
+        {
+            return Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+        }
+        self.deliver_mob_target(occurrence, schedule_identity, binding)
+            .await
+            .map(ExistingDeliveryAnswer::Dispatch)
+    }
+
+    async fn probe_identity_target(
+        &self,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<TargetProbeOutcome>, ScheduleDomainError> {
+        let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
+            return Ok(None);
+        };
+        let mob_id = MobId::from(identity.mob_id.as_str());
+        let member = AgentIdentity::from(identity.member.as_str());
+        // The probe reads the standing the delivery reads. A member that can
+        // take a prompt is ready. So is one that exists and takes none now
+        // (its mob is stopped, it is retiring, unseated, between the
+        // retirement and the spawn of a respawn, or held under a name this
+        // build cannot read): its delivery is deferred
+        // on that same standing with nothing begun, and the occurrence stays
+        // claimable. The probe has no other answer that keeps it: a missing
+        // target is ended by the missing-target policy, a busy one by the
+        // overlap policy.
+        match self.runtime.member_standing(&mob_id, &member).await {
+            Ok(MemberDeliveryStanding::Begin | MemberDeliveryStanding::NotNow { .. }) => {
+                Ok(Some(TargetProbeOutcome::Ready))
+            }
+            // Missing on a positive fact: the member's life ended, or the
+            // identity is archived (an operator's record that it takes no
+            // prompt until it is unarchived; the probe of an occurrence due
+            // after its unarchive is answered ready, and its delivery is
+            // deferred while the identity has no member seated). And missing
+            // as before for a name the mob holds nothing for.
+            Ok(
+                MemberDeliveryStanding::IdentityEnded { detail }
+                | MemberDeliveryStanding::Archived { detail }
+                | MemberDeliveryStanding::NoRecord { detail },
+            ) => Ok(Some(TargetProbeOutcome::Missing {
+                detail: Some(detail),
+            })),
+            // A mob this host does not hold probes as before: the answer of
+            // the failed lookup.
+            Ok(MemberDeliveryStanding::NotThisHosts) => {
+                mob_probe_error_outcome(MobError::MobNotFound(mob_id)).map(Some)
+            }
+            Err(error) => mob_probe_error_outcome(error).map(Some),
+        }
     }
 
     /// The same for a mob member's stable identity: an unproven late
@@ -2033,6 +2278,12 @@ mod tests {
         external_deliveries: InMemoryMobEventStore,
         member_delivery_keys: Mutex<BTreeSet<String>>,
         sent_members: Mutex<Vec<(String, String, String, String)>>,
+        /// The context of each wake a member was sent.
+        sent_wake_contexts: Mutex<Vec<String>>,
+        /// The current session of each member that has one.
+        member_sessions: Mutex<BTreeMap<String, SessionId>>,
+        /// Whether a live session actor serves the members' sessions.
+        member_sessions_live: Mutex<bool>,
         flow_runs: Mutex<BTreeMap<String, RunId>>,
         run_flows: Mutex<Vec<(String, String, serde_json::Value)>>,
         spawn_helpers: Mutex<Vec<(String, String, HelperOptions)>>,
@@ -2055,6 +2306,9 @@ mod tests {
                 external_deliveries: InMemoryMobEventStore::default(),
                 member_delivery_keys: Mutex::new(BTreeSet::new()),
                 sent_members: Mutex::new(Vec::new()),
+                sent_wake_contexts: Mutex::new(Vec::new()),
+                member_sessions: Mutex::new(BTreeMap::new()),
+                member_sessions_live: Mutex::new(true),
                 flow_runs: Mutex::new(BTreeMap::new()),
                 run_flows: Mutex::new(Vec::new()),
                 spawn_helpers: Mutex::new(Vec::new()),
@@ -2227,6 +2481,49 @@ mod tests {
             Ok(())
         }
 
+        async fn member_session(
+            &self,
+            _mob_id: &MobId,
+            identity: &AgentIdentity,
+        ) -> Result<Option<SessionId>, MobError> {
+            Ok(self
+                .member_sessions
+                .lock()
+                .expect("member sessions lock")
+                .get(identity.as_str())
+                .cloned())
+        }
+
+        async fn member_session_is_live(&self, _session_id: &SessionId) -> bool {
+            *self
+                .member_sessions_live
+                .lock()
+                .expect("member sessions live lock")
+        }
+
+        async fn member_send_wake(
+            &self,
+            mob_id: &MobId,
+            identity: AgentIdentity,
+            content: ContentInput,
+            render_metadata: Option<RenderMetadata>,
+            delivery_identity: MobExternalDeliveryIdentity,
+            context: TurnRequestContext,
+        ) -> Result<(), MobError> {
+            self.sent_wake_contexts
+                .lock()
+                .expect("wake contexts lock")
+                .push(context.as_str().to_string());
+            self.member_send(
+                mob_id,
+                identity,
+                content,
+                render_metadata,
+                delivery_identity,
+            )
+            .await
+        }
+
         async fn run_flow(
             &self,
             mob_id: &MobId,
@@ -2305,6 +2602,870 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    /// A session host for the wake rows: the mob host delivers every
+    /// occurrence of these rows, so nothing reaches it.
+    struct NoSessionDeliveries;
+
+    #[async_trait]
+    impl meerkat::surface::SurfaceScheduleSessionHost for NoSessionDeliveries {
+        async fn probe_session_target(
+            &self,
+            _binding: &meerkat::SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            _occurrence: &Occurrence,
+            _create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, ScheduleDomainError> {
+            Err(ScheduleDomainError::Internal(
+                "the wake rows materialize no session".to_string(),
+            ))
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &Occurrence,
+            _identity: &ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Err(ScheduleDomainError::Internal(
+                "the wake rows deliver to no session".to_string(),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &Occurrence,
+            _identity: &ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Err(ScheduleDomainError::Internal(
+                "the wake rows deliver to no session".to_string(),
+            ))
+        }
+    }
+
+    /// The wake reader of these rows: it answers one text for every work
+    /// item and records as which session it was asked.
+    struct RecordingWakeReader {
+        asked_as: Arc<Mutex<Vec<meerkat_core::types::SessionId>>>,
+    }
+
+    #[async_trait]
+    impl meerkat_schedule::ScheduleWakeReader for RecordingWakeReader {
+        async fn read_work_item(
+            &self,
+            target: &meerkat_core::types::SessionId,
+            _id: &str,
+        ) -> meerkat_schedule::ScheduleWakeRead {
+            self.asked_as
+                .lock()
+                .expect("asked lock")
+                .push(target.clone());
+            meerkat_schedule::ScheduleWakeRead::Current {
+                text: "status: as the member reads it".to_string(),
+            }
+        }
+    }
+
+    /// The mob target that names the member of the wake rows.
+    fn member_targets_mob_form() -> TargetBinding {
+        TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+            mob_id: "ops".to_string(),
+            member_id: "deploy-monitor".to_string(),
+            action: ScheduledMobAction::Send {
+                content: ContentInput::Text("Check deploy state.".to_string()),
+                render_metadata: None,
+            },
+        }))
+    }
+
+    /// A member's scheduled wake carries the request-only context the
+    /// adapter composed, for a member named by a mob target and for one
+    /// named by its stable identity: the member send holds the wake's own
+    /// line and the schedule's work item, read as the member's current
+    /// session, and the authored content is sent as written, once.
+    #[tokio::test]
+    async fn a_members_scheduled_wake_carries_the_context_the_adapter_composed() {
+        let member_targets = [
+            member_targets_mob_form(),
+            TargetBinding::identity(deploy_monitor_identity_prompt()),
+        ];
+        for target in member_targets {
+            let runtime = Arc::new(RecordingMobRuntime::default());
+            runtime.with_member("deploy-monitor");
+            let member_session = meerkat_core::types::SessionId::new();
+            runtime
+                .member_sessions
+                .lock()
+                .expect("member sessions lock")
+                .insert("deploy-monitor".to_string(), member_session.clone());
+            let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            let asked_as = Arc::new(Mutex::new(Vec::new()));
+            let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+                service.clone(),
+                Arc::new(NoSessionDeliveries),
+                Arc::new(MobMcpScheduleHost::from_runtime(runtime.clone())),
+            )
+            .with_wake_reader(Arc::new(RecordingWakeReader {
+                asked_as: Arc::clone(&asked_as),
+            }));
+            let schedule = service
+                .create_with_options(
+                    CreateScheduleRequest {
+                        name: Some("member-wake".to_string()),
+                        description: None,
+                        trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 60,
+                            end_at_utc: None,
+                        }),
+                        target: member_targets_mob_form(),
+                        misfire_policy: MisfirePolicy::Skip,
+                        overlap_policy: OverlapPolicy::AllowConcurrent,
+                        missing_target_policy: MissingTargetPolicy::Skip,
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    },
+                    &meerkat_schedule::ScheduleDefinitionOptions::default().with_read_at_wake(
+                        vec![meerkat_schedule::ScheduleWakeReference::work_item("item-1")],
+                    ),
+                )
+                .await
+                .expect("schedule create");
+            let mut occurrence = service
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("list occurrences")
+                .into_iter()
+                .next()
+                .expect("the create planned an occurrence");
+            // The schedule's wake is delivered to the member as this row
+            // names it.
+            occurrence.target_snapshot = target.clone();
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+
+            let dispatch = meerkat::ScheduleTargetDelivery::deliver_occurrence(
+                &adapter,
+                &occurrence,
+                &identity,
+            )
+            .await
+            .expect("delivery dispatch");
+            dispatch.completion.await.expect("delivery completion");
+
+            let sent = runtime.sent_members.lock().expect("sent lock").clone();
+            assert_eq!(sent.len(), 1, "the member is sent the wake once: {sent:?}");
+            assert_eq!(
+                sent[0].2, "Check deploy state.",
+                "the authored content as written"
+            );
+            let contexts = runtime
+                .sent_wake_contexts
+                .lock()
+                .expect("wake contexts lock")
+                .clone();
+            assert_eq!(
+                contexts.len(),
+                1,
+                "the member send carries the wake's context for {target:?}"
+            );
+            let context = &contexts[0];
+            let wake_line = context.lines().next().expect("the wake's own line");
+            assert!(
+                wake_line.contains(&occurrence.occurrence_id.to_string()),
+                "the first line is the wake's own facts: {context}"
+            );
+            assert!(
+                context.contains("\"outcome\":\"current\"")
+                    && context.contains("status: as the member reads it"),
+                "the work item is read for the wake: {context}"
+            );
+            assert_eq!(
+                asked_as.lock().expect("asked lock").clone(),
+                vec![member_session],
+                "the item is read once, as the member's current session"
+            );
+        }
+    }
+
+    /// A session owner of the wake rows: it keeps the sessions it was asked
+    /// to wake and answers each as the row says.
+    struct KeepingSessionOwner {
+        asked: Mutex<Vec<SessionId>>,
+        refuses: bool,
+    }
+
+    impl meerkat_core::session_owner_wake::SessionOwnerWaker for KeepingSessionOwner {
+        fn wake_session_owner(
+            &self,
+            session_id: &SessionId,
+        ) -> meerkat_core::session_owner_wake::SessionOwnerWakeFuture {
+            self.asked
+                .lock()
+                .expect("asked lock")
+                .push(session_id.clone());
+            let answer = if self.refuses {
+                Err(meerkat_core::service::SessionError::Busy {
+                    id: session_id.clone(),
+                })
+            } else {
+                Ok(meerkat_core::session_owner_wake::SessionOwnerWakeOutcome::Ready)
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// What one member wake of the owner rows did.
+    struct OwnerRowWake {
+        /// The sessions the published owner was asked to wake.
+        owner_asked: Vec<SessionId>,
+        /// The context of each wake the member was sent.
+        contexts: Vec<String>,
+        /// The authored content of each send.
+        sent: Vec<String>,
+    }
+
+    /// Deliver one occurrence of a schedule that refers to `references` to
+    /// the wake rows' member, through a mob host over a recording runtime
+    /// whose member has a session that is `live` or not. With
+    /// `owner_refuses` an owner is published for that session in the
+    /// session-owner wake registry for the delivery, and it refuses or
+    /// answers ready as said; with `None` no owner's entry names the session.
+    async fn member_wake_with_an_owner(
+        live: bool,
+        references: Vec<meerkat_schedule::ScheduleWakeReference>,
+        owner_refuses: Option<bool>,
+    ) -> OwnerRowWake {
+        use meerkat_core::session_owner_wake::{SessionOwnerWakeRegistry, SessionOwnerWaker};
+
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let member_session = SessionId::new();
+        runtime
+            .member_sessions
+            .lock()
+            .expect("member sessions lock")
+            .insert("deploy-monitor".to_string(), member_session.clone());
+        *runtime
+            .member_sessions_live
+            .lock()
+            .expect("member sessions live lock") = live;
+        let owner = Arc::new(KeepingSessionOwner {
+            asked: Mutex::new(Vec::new()),
+            refuses: owner_refuses.unwrap_or(false),
+        });
+        let as_owner: Arc<dyn SessionOwnerWaker> = owner.clone();
+        let entry = Arc::downgrade(&as_owner);
+        if owner_refuses.is_some() {
+            SessionOwnerWakeRegistry::global().publish(member_session.clone(), entry.clone());
+        }
+
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service.clone(),
+            Arc::new(NoSessionDeliveries),
+            Arc::new(MobMcpScheduleHost::from_runtime(runtime.clone())),
+        )
+        .with_wake_reader(Arc::new(RecordingWakeReader {
+            asked_as: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let schedule = service
+            .create_with_options(
+                CreateScheduleRequest {
+                    name: Some("member-wake-owner".to_string()),
+                    description: None,
+                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: member_targets_mob_form(),
+                    misfire_policy: MisfirePolicy::Skip,
+                    overlap_policy: OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: MissingTargetPolicy::Skip,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat_schedule::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(references),
+            )
+            .await
+            .expect("schedule create");
+        let occurrence = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence");
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch =
+            meerkat::ScheduleTargetDelivery::deliver_occurrence(&adapter, &occurrence, &identity)
+                .await
+                .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+        SessionOwnerWakeRegistry::global().retract(&member_session, &entry);
+
+        let owner_asked = owner.asked.lock().expect("asked lock").clone();
+        assert!(
+            owner_asked.iter().all(|asked| *asked == member_session),
+            "an owner is asked only for the member's own session"
+        );
+        OwnerRowWake {
+            owner_asked,
+            contexts: runtime
+                .sent_wake_contexts
+                .lock()
+                .expect("wake contexts lock")
+                .clone(),
+            sent: runtime
+                .sent_members
+                .lock()
+                .expect("sent lock")
+                .iter()
+                .map(|sent| sent.2.clone())
+                .collect(),
+        }
+    }
+
+    /// Before it asks a member's scheduled wake for its context, the mob
+    /// host asks the owner of the member's session for a wake only where
+    /// the wake reads a work item and no live actor serves that session:
+    /// once. A live member's owner is not asked, a wake that names only a
+    /// file or nothing asks nobody, and a session no owner's entry names (a
+    /// member placed on another host has none here) asks nobody. The member
+    /// is sent the wake once in every case.
+    #[tokio::test]
+    async fn a_members_session_owner_is_asked_for_a_wake_only_before_a_read_as_a_session_that_is_not_live()
+     {
+        let work_item = || meerkat_schedule::ScheduleWakeReference::work_item("item-1");
+        let file = || meerkat_schedule::ScheduleWakeReference::file("notes/today.md");
+        for (live, references, owner_published, asks) in [
+            (false, vec![work_item()], true, 1),
+            (true, vec![work_item()], true, 0),
+            (false, vec![file()], true, 0),
+            (false, Vec::new(), true, 0),
+            (false, vec![work_item()], false, 0),
+        ] {
+            let wake = member_wake_with_an_owner(
+                live,
+                references.clone(),
+                owner_published.then_some(false),
+            )
+            .await;
+            assert_eq!(
+                wake.owner_asked.len(),
+                asks,
+                "live: {live}; references: {references:?}; an owner published: {owner_published}"
+            );
+            assert_eq!(
+                wake.sent,
+                vec!["Check deploy state.".to_string()],
+                "the member is sent the wake once"
+            );
+            assert_eq!(wake.contexts.len(), 1, "with the wake's context");
+        }
+    }
+
+    /// A wake the session's owner refuses fails nothing of the member's
+    /// scheduled wake: the owner is asked once, and the member is sent the
+    /// authored content once, with the context the adapter composed.
+    #[tokio::test]
+    async fn a_refused_owner_wake_fails_nothing_of_a_members_scheduled_wake() {
+        let wake = member_wake_with_an_owner(
+            false,
+            vec![meerkat_schedule::ScheduleWakeReference::work_item("item-1")],
+            Some(true),
+        )
+        .await;
+        assert_eq!(wake.owner_asked.len(), 1, "the owner is asked once");
+        assert_eq!(wake.sent, vec!["Check deploy state.".to_string()]);
+        assert_eq!(wake.contexts.len(), 1, "{:?}", wake.contexts);
+        assert!(
+            wake.contexts[0]
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("Scheduled wake: ")),
+            "the wake's own line is carried: {}",
+            wake.contexts[0]
+        );
+    }
+
+    /// A delivery with no wake is the released delivery: the mob host's
+    /// released methods send the authored content and no context, and
+    /// nothing is read.
+    #[tokio::test]
+    async fn the_released_member_deliveries_carry_no_wake_context() {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let host = MobMcpScheduleHost::from_runtime(runtime.clone());
+        let binding = MobTargetBinding::Member {
+            mob_id: "ops".to_string(),
+            member_id: "deploy-monitor".to_string(),
+            action: ScheduledMobAction::Send {
+                content: ContentInput::Text("Check deploy state.".to_string()),
+                render_metadata: None,
+            },
+        };
+        let occurrence =
+            sample_occurrence_for_target(TargetBinding::Mob(Box::new(binding.clone())));
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+
+        let dispatch = host
+            .deliver_mob_target(&occurrence, &identity, &binding)
+            .await
+            .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+
+        assert_eq!(runtime.sent_members.lock().expect("sent lock").len(), 1);
+        assert!(
+            runtime
+                .sent_wake_contexts
+                .lock()
+                .expect("wake contexts lock")
+                .is_empty(),
+            "the released delivery carries no context"
+        );
+    }
+
+    /// An LLM client that keeps the text of every request it is sent, says
+    /// so, and answers each as the test client does.
+    struct RequestKeepingClient {
+        inner: meerkat_client::TestClient,
+        requests: Arc<Mutex<Vec<String>>>,
+        kept: tokio::sync::watch::Sender<usize>,
+    }
+
+    #[async_trait]
+    impl meerkat_client::LlmClient for RequestKeepingClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(format!("{request:?}"));
+            self.kept.send_modify(|kept| *kept += 1);
+            self.inner.stream(request)
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            self.inner.provider()
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            self.inner.health_check().await
+        }
+    }
+
+    /// The authored content of the member wake rows on a real mob host.
+    const REAL_HOST_WAKE_PROMPT: &str = "Look at the item this wake reads.";
+
+    /// The title of the work item those rows' schedule refers to.
+    const REAL_HOST_ITEM_TITLE: &str = "the item a member's wake reads";
+
+    /// The member of those rows.
+    const REAL_HOST_MEMBER: &str = "reviewer";
+
+    /// Hang guard of those rows. Each wait it bounds is woken by the event
+    /// it waits for; the bound only turns a hang into a failure.
+    const REAL_HOST_WAIT: Duration = Duration::from_mins(1);
+
+    /// A mob host as a stock host composes it: the production session
+    /// service, one WorkGraph service behind the members' tools and behind
+    /// the stock wake reader, which reads as a session of that same session
+    /// service, and the shared schedule adapter over the mob host of the
+    /// state.
+    struct RealMobHostWakeRow {
+        _workspace: tempfile::TempDir,
+        state: Arc<MobMcpState>,
+        mob: String,
+        mob_id: MobId,
+        handle: meerkat_mob::MobHandle,
+        schedules: ScheduleService,
+        adapter: meerkat::surface::SharedScheduleTargetAdapter,
+        item_id: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        kept: tokio::sync::watch::Receiver<usize>,
+    }
+
+    impl RealMobHostWakeRow {
+        async fn new(label: &str) -> Self {
+            let workspace = tempfile::tempdir().expect("workspace");
+            for name in ["user", "runtime", "project", "context"] {
+                std::fs::create_dir(workspace.path().join(name)).expect("factory root");
+            }
+            let workgraph = meerkat::WorkGraphService::with_scope(
+                Arc::new(meerkat::MemoryWorkGraphStore::new()),
+                "realm-a",
+                meerkat::WorkNamespace::new("default").expect("namespace"),
+            );
+            let created = meerkat::handle_unscoped_workgraph_tools_call(
+                &workgraph,
+                "workgraph_create",
+                &serde_json::json!({ "title": REAL_HOST_ITEM_TITLE }),
+            )
+            .await
+            .expect("the item is created");
+            let item_id = created["item"]["id"]
+                .as_str()
+                .expect("the item's id")
+                .to_string();
+
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let (kept_tx, kept) = tokio::sync::watch::channel(0_usize);
+            let factory = meerkat::AgentFactory::new(workspace.path().join("factory"))
+                .user_config_root(workspace.path().join("user"))
+                .runtime_root(workspace.path().join("runtime"))
+                .project_root(workspace.path().join("project"))
+                .context_root(workspace.path().join("context"))
+                .builtins(false)
+                .comms(true)
+                .workgraph(true);
+            let mut builder =
+                meerkat::FactoryAgentBuilder::new(factory, meerkat::Config::default());
+            builder.default_llm_client = Some(Arc::new(RequestKeepingClient {
+                inner: meerkat_client::TestClient::for_provider(meerkat_core::Provider::OpenAI),
+                requests: Arc::clone(&requests),
+                kept: kept_tx,
+            }));
+            let store = Arc::new(meerkat_store::MemoryStore::new());
+            builder.default_session_store =
+                Some(Arc::new(meerkat_store::StoreAdapter::new(store.clone())));
+            // As the stock hosts do: the sessions' WorkGraph tools read the
+            // host's one WorkGraph service, under the grant the host issues.
+            meerkat::surface::set_default_workgraph_tools(
+                &builder,
+                Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+                    workgraph.clone(),
+                ))),
+            );
+            meerkat::surface::set_default_workgraph_namespace_grant(
+                &builder,
+                Some(workgraph.namespace_grant().clone()),
+            );
+            let service = Arc::new(meerkat_session::PersistentSessionService::new(
+                builder,
+                8,
+                store,
+                Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+                Arc::new(meerkat_store::MemoryBlobStore::new()),
+            ));
+            let mob_sessions: Arc<dyn meerkat_mob::MobSessionService> = service.clone();
+            let state = Arc::new(
+                MobMcpState::new(mob_sessions, meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("construct the mob state")
+                    .with_workgraph_service(Some(workgraph.clone())),
+            );
+            // A mob id of this row's own: a mob's supervisor registers
+            // under its mob's id for the whole process.
+            let mob = format!("{label}-{}", uuid::Uuid::new_v4());
+            let definition: meerkat_mob::MobDefinition =
+                serde_json::from_value(serde_json::json!({
+                    "id": mob,
+                    "profiles": {
+                        "reviewer": {
+                            "model": "gpt-5.5",
+                            "external_addressable": true,
+                            "tools": { "comms": true, "workgraph": true }
+                        }
+                    }
+                }))
+                .expect("the mob definition decodes");
+            let mob_id = state
+                .mob_create_definition(definition)
+                .await
+                .expect("the mob is created");
+            let handle = state.handle_for(&mob_id).await.expect("mob handle");
+
+            let schedules = ScheduleService::new(
+                Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>
+            );
+            let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+                schedules.clone(),
+                Arc::new(NoSessionDeliveries),
+                Arc::new(MobMcpScheduleHost::new(Arc::clone(&state))),
+            )
+            .with_wake_reader(meerkat::surface::workgraph_schedule_wake_reader(
+                workgraph, service,
+            ));
+            Self {
+                _workspace: workspace,
+                state,
+                mob,
+                mob_id,
+                handle,
+                schedules,
+                adapter,
+                item_id,
+                requests,
+                kept,
+            }
+        }
+
+        fn member() -> AgentIdentity {
+            AgentIdentity::from(REAL_HOST_MEMBER)
+        }
+
+        /// Seat the row's member live, as a turn-driven member.
+        async fn seat_the_member(&self) {
+            self.state
+                .mob_spawn(
+                    &self.mob_id,
+                    meerkat_mob::ProfileName::from("reviewer"),
+                    Self::member(),
+                    Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                    None,
+                    None,
+                )
+                .await
+                .expect("the member is seated");
+        }
+
+        /// Release the member's materialization and wait until its mob holds
+        /// it unmaterialized: the member keeps its session and has no live
+        /// session actor. A release refused for now (the member's runtime
+        /// binding has not landed yet) is asked again at the next machine
+        /// state change.
+        async fn make_the_member_dormant(&self) {
+            let member = Self::member();
+            let mut changes = self.handle.machine_state_changes();
+            tokio::time::timeout(REAL_HOST_WAIT, async {
+                loop {
+                    let released = self.handle.release_member(&member).await;
+                    if matches!(released, Err(MobError::LifecycleOperationPending { .. })) {
+                        changes
+                            .changed()
+                            .await
+                            .expect("the mob keeps publishing its machine state");
+                        continue;
+                    }
+                    released.expect("the member is released");
+                    break;
+                }
+                while !self.handle.member_unmaterialized(&member) {
+                    changes
+                        .changed()
+                        .await
+                        .expect("the mob keeps publishing its machine state");
+                }
+            })
+            .await
+            .expect("the release settles");
+        }
+
+        /// One planned occurrence of a new schedule that sends the row's
+        /// prompt to the member and reads the row's item at its wake.
+        async fn planned_occurrence(&self) -> (Occurrence, MobTargetBinding) {
+            let binding = MobTargetBinding::Member {
+                mob_id: self.mob.clone(),
+                member_id: REAL_HOST_MEMBER.to_string(),
+                action: ScheduledMobAction::Send {
+                    content: ContentInput::Text(REAL_HOST_WAKE_PROMPT.to_string()),
+                    render_metadata: None,
+                },
+            };
+            let schedule = self
+                .schedules
+                .create_with_options(
+                    CreateScheduleRequest {
+                        name: Some(format!("member-wake-{}", uuid::Uuid::new_v4())),
+                        description: None,
+                        trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 60,
+                            end_at_utc: None,
+                        }),
+                        target: TargetBinding::Mob(Box::new(binding.clone())),
+                        misfire_policy: MisfirePolicy::Skip,
+                        overlap_policy: OverlapPolicy::AllowConcurrent,
+                        missing_target_policy: MissingTargetPolicy::Skip,
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    },
+                    &meerkat_schedule::ScheduleDefinitionOptions::default().with_read_at_wake(
+                        vec![meerkat_schedule::ScheduleWakeReference::work_item(
+                            self.item_id.as_str(),
+                        )],
+                    ),
+                )
+                .await
+                .expect("schedule create");
+            let occurrence = self
+                .schedules
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("list occurrences")
+                .into_iter()
+                .next()
+                .expect("the create planned an occurrence");
+            (occurrence, binding)
+        }
+
+        /// Fire one occurrence through the shared adapter, which hands the
+        /// mob host the wake.
+        async fn fire(&self) -> Result<DeliveryTerminal, ScheduleDomainError> {
+            let (occurrence, _) = self.planned_occurrence().await;
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+            let dispatch = meerkat::ScheduleTargetDelivery::deliver_occurrence(
+                &self.adapter,
+                &occurrence,
+                &identity,
+            )
+            .await?;
+            dispatch.completion.await
+        }
+
+        /// Fire one occurrence by the mob host's released delivery, which is
+        /// handed no wake and so reads nothing.
+        async fn fire_released(&self) -> Result<DeliveryTerminal, ScheduleDomainError> {
+            let (occurrence, binding) = self.planned_occurrence().await;
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+            let dispatch = MobMcpScheduleHost::new(Arc::clone(&self.state))
+                .deliver_mob_target(&occurrence, &identity, &binding)
+                .await?;
+            dispatch.completion.await
+        }
+
+        /// The model request of the turn the fire started in the member,
+        /// without the escapes its debug text adds, once the member's turn
+        /// has made it.
+        async fn the_wake_turns_request(&self) -> String {
+            let mut kept = self.kept.clone();
+            tokio::time::timeout(REAL_HOST_WAIT, async {
+                loop {
+                    let request = self
+                        .requests
+                        .lock()
+                        .expect("requests lock")
+                        .iter()
+                        .find(|request| request.contains(REAL_HOST_WAKE_PROMPT))
+                        .cloned();
+                    if let Some(request) = request {
+                        return request.replace('\\', "");
+                    }
+                    kept.changed()
+                        .await
+                        .expect("the client lives as long as the row");
+                }
+            })
+            .await
+            .expect("the fire starts the member's turn")
+        }
+    }
+
+    /// What a fire answered, without the texts that name its occurrence.
+    fn fire_answer_class(answer: &Result<DeliveryTerminal, ScheduleDomainError>) -> String {
+        match answer {
+            Ok(terminal) => format!(
+                "terminal: phase {:?}, failure {:?}, completion {:?}",
+                terminal.phase,
+                terminal.delivery_failure_reason,
+                terminal.runtime_completion_outcome
+            ),
+            Err(error) => format!("refused: {:?}", std::mem::discriminant(error)),
+        }
+    }
+
+    /// The turn a member's scheduled wake started holds the wake's own line
+    /// and the work item the schedule refers to, as the member reads it.
+    fn assert_the_wake_read_the_item(request: &str) {
+        assert!(
+            request.contains("Scheduled wake:"),
+            "the member's turn holds the wake's own line: {request}"
+        );
+        assert!(
+            request.contains("\"outcome\":\"current\"") && request.contains(REAL_HOST_ITEM_TITLE),
+            "the work item is read for the wake, as the member: {request}"
+        );
+    }
+
+    /// A dormant member (seated, its session kept, no live session actor:
+    /// the ordinary state after a restart or under lazy loading) is handed
+    /// the work item its scheduled wake refers to. The stock reader reads an
+    /// item as a live session only, so the mob host has the member woken
+    /// before the wake's context is composed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dormant_members_scheduled_wake_reads_its_work_item() {
+        let row = RealMobHostWakeRow::new("wake-dormant").await;
+        row.seat_the_member().await;
+        row.make_the_member_dormant().await;
+
+        let terminal = row.fire().await.expect("the fire is delivered");
+        assert!(
+            terminal.delivery_failure_reason.is_none(),
+            "the dormant member takes the wake: {terminal:?}"
+        );
+        assert_the_wake_read_the_item(&row.the_wake_turns_request().await);
+    }
+
+    /// A seated, live member is handed the work item its scheduled wake
+    /// refers to: the stock reader reads it as the member's session, on the
+    /// one session service the mob host's members live in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_seated_live_members_scheduled_wake_reads_its_work_item() {
+        let row = RealMobHostWakeRow::new("wake-live").await;
+        row.seat_the_member().await;
+
+        let terminal = row.fire().await.expect("the fire is delivered");
+        assert!(
+            terminal.delivery_failure_reason.is_none(),
+            "the live member takes the wake: {terminal:?}"
+        );
+        assert_the_wake_read_the_item(&row.the_wake_turns_request().await);
+    }
+
+    /// A wake the member's mob refuses before the read fails nothing of the
+    /// fire: a dormant member of a stopped mob is not woken, and the fire
+    /// that asked for the wake's context answers exactly as the released
+    /// delivery does, which asks for none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wake_refused_before_the_read_changes_nothing_in_how_the_fire_answers() {
+        let row = RealMobHostWakeRow::new("wake-refused").await;
+        row.seat_the_member().await;
+        row.make_the_member_dormant().await;
+        row.state
+            .mob_stop(&row.mob_id)
+            .await
+            .expect("the mob is stopped");
+
+        let with_the_wake = row.fire().await;
+        let released = row.fire_released().await;
+
+        assert_eq!(
+            fire_answer_class(&with_the_wake),
+            fire_answer_class(&released),
+            "a refused wake costs the fire nothing: with the wake {with_the_wake:?}, released \
+             {released:?}"
+        );
     }
 
     fn flow_params(value: &str) -> meerkat_schedule::FlowParams {

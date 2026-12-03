@@ -298,7 +298,7 @@ pub use job_composition::{
     ScheduledJobTemplate,
 };
 mod job_surface;
-pub use job_surface::{project_job_description, project_job_receipt};
+pub use job_surface::{project_job_cancel_cause, project_job_description, project_job_receipt};
 #[cfg(feature = "schedule")]
 mod predicate_schedule;
 #[cfg(feature = "schedule")]
@@ -376,6 +376,19 @@ pub use meerkat_schedule::{
     TriggerSpec, UpdateScheduleRequest, dispatch_schedule_list_where, handle_schedule_tools_call,
     schedule_session_creation_not_allowed, schedule_target_not_a_peer, schedule_tools_list,
 };
+// What a schedule's definition holds beside the released request, and the
+// hosts a surface attaches for it: the items `ScheduleService`'s
+// `create_with_options` and `update_with_options` and
+// `SharedScheduleTargetAdapter`'s builders take.
+pub use meerkat_schedule::{
+    OverdueCatchUp, SCHEDULE_CONDITION_NAME_MAX_BYTES, SCHEDULE_READ_AT_WAKE_MAX_REFERENCES,
+    SCHEDULE_WAKE_FILE_PATH_MAX_BYTES, SCHEDULE_WAKE_READ_TEXT_MAX_BYTES,
+    SCHEDULE_WAKE_WORK_ITEM_ID_MAX_BYTES, ScheduleConditionChange, ScheduleConditionHost,
+    ScheduleConditionName, ScheduleConditionVerdict, ScheduleDefinitionOptions, ScheduleEndReason,
+    ScheduleEnded, ScheduleExpiryChange, ScheduleExpiryHost, ScheduleExpiryNotTold,
+    ScheduleSuccessorChange, ScheduleWakeAnswer, ScheduleWakeRead, ScheduleWakeReader,
+    ScheduleWakeReference, UnknownScheduleWakeReference,
+};
 /// A schedule's end and the facts of a scheduled wake, and the refusal of a
 /// caller's schedule on a host runnable the host keeps for itself.
 pub use meerkat_schedule::{ReservedHostRunnable, ScheduleWake};
@@ -436,15 +449,16 @@ pub use meerkat_workgraph::{
     CurrentSessionWorkGraphToolDispatcher, ObserveWaitDeadlineRequest, OpenWorkWaitRequest,
     RecordWaitWakeDeliveredRequest, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphHostedToolContract,
     WorkWait, WorkWaitCondition, WorkWaitConditionOutcome, WorkWaitDeadlineObservation,
-    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitHost, WorkWaitId, WorkWaitMachine,
-    WorkWaitMachineState, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor,
-    WorkWaitReceipt, WorkWaitState, WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest,
-    WorkWaitStatusRow, WorkWaitSweep, WorkWaitSweepFailure, WorkWaitSweepFailureCause,
-    WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot,
-    WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome,
-    WorkWaitWakePage, WorkWaitWakeReason, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
-    WorkWaitWakeState, WorkWaitWakeTargetKind, offered_unscoped_workgraph_tools_list,
-    offered_workgraph_tools_list, workgraph_hosted_tool_names,
+    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitEndedBy, WorkWaitEvidenceOutcome,
+    WorkWaitHost, WorkWaitId, WorkWaitMachine, WorkWaitMachineState, WorkWaitOn, WorkWaitOpenError,
+    WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor, WorkWaitReceipt, WorkWaitState,
+    WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest, WorkWaitStatusRow, WorkWaitSweep,
+    WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer, WorkWaitTimerArmed,
+    WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitUnreadable, WorkWaitWake,
+    WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakePage, WorkWaitWakeReason,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeState, WorkWaitWakeTargetKind,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    workgraph_hosted_tool_names,
 };
 pub use meerkat_workgraph::{
     WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
@@ -669,13 +683,13 @@ pub use meerkat_jobs::SqliteDetachedJobStore;
 pub use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
     CheckpointRef, DetachedJobError, DetachedJobService, DetachedJobStore, ExecutionIntentId,
-    FenceToken, InteractionLineageId, JobDeliveryKind, JobDescription, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot, JobId,
-    JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress, JobProgressKind,
-    JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec, JobSubmissionKey,
-    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind, JobTerminalResult,
-    MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef, RunnerIdentity,
-    RunnerSpecificationRef, ToolIdentity, WorkerId,
+    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDescription,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress,
+    JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
+    JobTerminalResult, MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef,
+    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 pub use meerkat_runtime::{InMemoryRuntimeStore, Input, PromptInput, RuntimeStore};
 #[cfg(feature = "session-compaction")]

@@ -313,7 +313,23 @@ degraded continuity. Zero is rejected by the server.
   `mob.revoke_scopes(...)`, `mob.grants()`
 - remote member control: `mob.hard_cancel(...)`,
   `mob.stop_member_run(agent_identity, run_id, reason=...)`,
-  `mob.compact_member(agent_identity)`, member history, member live
+  `mob.compact_member(agent_identity)`,
+  `mob.release_member(agent_identity, expected_session_id=None)` (release an
+  idle member's live session in the host process; [its next delivery wakes
+  it](/guides/mobs#releasing-a-member) on the same session; with
+  `expected_session_id` the member is released only while it is on that
+  session, and otherwise `release` is `"stale"` and nothing is done; like
+  `mob.retire_with_result(agent_identity)` it answers a result whose
+  `reporting_members` names the members that reported their work to it
+  (`mob.retire(agent_identity)` makes the same retire and returns nothing);
+  its `release` says what
+  the call did to the member (`"released"`, `"nothing_to_release"`,
+  `"stale"`), its `mob_kept` is true when the release recorded that the
+  member's mob stands although the session of the member that created it is
+  archived, and its `keep_not_recorded` says why when the call went on to
+  the keep and did not record it; the words are passed on as the host sent
+  them), member history,
+  member live
   open/status/control/close, and member/mob event subscriptions
 
 Multi-host placement and host/grant mutations are trusted operator APIs on the

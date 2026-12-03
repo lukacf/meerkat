@@ -57,6 +57,7 @@ use crate::unified_runtime::default_mob_methods_tests::{
 /// The production files of the RPC handlers, by module path.
 const HANDLER_FILES: &[(&str, &str)] = &[
     ("rpc.rs", include_str!("../rpc.rs")),
+    ("rpc/alert_methods.rs", include_str!("alert_methods.rs")),
     ("rpc/console_ingress.rs", include_str!("console_ingress.rs")),
     ("rpc/gating_methods.rs", include_str!("gating_methods.rs")),
     (
@@ -854,6 +855,8 @@ fn no_handler_holds_an_optional_mob_or_makes_one() {
 /// `meta/gating/questions` reads the host's open question sets: the
 /// durable decisions they are held in are the host's, and the slot the
 /// members' `ask_user` tool reads is the process's (a host fact).
+/// `meta/gating/alerts` reads the host's open alerts from the same durable
+/// decisions, through the same slot.
 ///
 /// Four of them are gating methods. The gating state is the host's, one
 /// for all its mobs: they read and decide the host's gating state whatever
@@ -866,6 +869,7 @@ pub(super) const HOST_SCOPED_STDIO_METHODS: &[&str] = &[
     "meta/call_tool",
     "meta/console/revoke_sessions",
     "meta/cross_mob/directory",
+    "meta/gating/alerts",
     "meta/gating/audit",
     "meta/gating/decide",
     "meta/gating/pending",

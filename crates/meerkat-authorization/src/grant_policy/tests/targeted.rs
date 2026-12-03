@@ -1119,6 +1119,12 @@ fn peer_and_memory_operations_select_their_own_exact_targets() {
             scope: session_memory(7),
         }))
     );
+    // A read of the session's own send selects nothing: no grant names it,
+    // so wherever a lineage is selected for it the operation is unavailable.
+    assert_eq!(
+        operation_grant_target(&call_with_target(ToolOperationTarget::PeerSendRead)),
+        Err(meerkat_core::OperationAuthorizationError::Unavailable)
+    );
 }
 
 /// An acknowledgement of the session's own arrival selects no lineage here:

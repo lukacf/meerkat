@@ -55,7 +55,8 @@ static SPAWN_WIRING_HOLDS_FOR_TEST: std::sync::Mutex<
 > = std::sync::Mutex::new(Vec::new());
 
 /// A spawn activation held before its wiring step
-/// ([`hold_spawn_wiring_for_test`]).
+/// ([`hold_spawn_wiring_for_test`]) or at its first stage
+/// ([`hold_spawn_activation_start_for_test`]).
 #[cfg(test)]
 pub(in crate::runtime) struct SpawnWiringHoldForTest {
     /// `true` once an activation of the member reached the hold.
@@ -92,6 +93,198 @@ async fn wait_for_spawn_wiring_release_for_test(identity: &AgentIdentity) {
         entered.send_replace(true);
         let _ = released.wait_for(|released| *released).await;
     }
+}
+
+/// Test seam: members whose spawn activation waits at its first stage, off
+/// the actor, until the test releases it, so a row can end the process
+/// between a spawn's membership append and its activation.
+#[cfg(test)]
+static SPAWN_ACTIVATION_START_HOLDS_FOR_TEST: std::sync::Mutex<
+    Vec<(
+        AgentIdentity,
+        Arc<crate::tokio::sync::watch::Sender<bool>>,
+        crate::tokio::sync::watch::Receiver<bool>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Hold every spawn activation of `identity` at its first stage (the
+/// publication of its trusted peer, which runs off the actor) until the
+/// returned hold's `release` sends `true`. The actor is free while the stage
+/// waits.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_spawn_activation_start_for_test(
+    identity: &AgentIdentity,
+) -> SpawnWiringHoldForTest {
+    let (entered_tx, entered) = crate::tokio::sync::watch::channel(false);
+    let (release, released) = crate::tokio::sync::watch::channel(false);
+    SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((identity.clone(), Arc::new(entered_tx), released));
+    SpawnWiringHoldForTest { entered, release }
+}
+
+#[cfg(test)]
+async fn wait_for_spawn_activation_start_release_for_test(identity: &AgentIdentity) {
+    let held = SPAWN_ACTIVATION_START_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(armed, _, _)| armed == identity)
+        .map(|(_, entered, released)| (Arc::clone(entered), released.clone()));
+    if let Some((entered, mut released)) = held {
+        entered.send_replace(true);
+        let _ = released.wait_for(|released| *released).await;
+    }
+}
+
+/// Test record: the row kinds of each append a local spawn's admission made
+/// for a mob, in order.
+#[cfg(test)]
+static SPAWN_ADMISSION_APPENDS_FOR_TEST: std::sync::Mutex<BTreeMap<MobId, Vec<Vec<&'static str>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Record the row kinds of one append of a local spawn's admission.
+#[cfg(test)]
+pub(super) fn record_spawn_admission_append_for_test(mob_id: &MobId, kinds: Vec<&'static str>) {
+    if let Ok(mut appends) = SPAWN_ADMISSION_APPENDS_FOR_TEST.lock() {
+        appends.entry(mob_id.clone()).or_default().push(kinds);
+    }
+}
+
+/// Test read: the row kinds of every append the local spawn admissions of
+/// `mob_id` made, in order.
+#[cfg(test)]
+pub(in crate::runtime) fn spawn_admission_appends_for_test(
+    mob_id: &MobId,
+) -> Vec<Vec<&'static str>> {
+    SPAWN_ADMISSION_APPENDS_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|appends| appends.get(mob_id).cloned())
+        .unwrap_or_default()
+}
+
+/// Test seam: local spawns whose membership step fails after the member's
+/// row is durable, one per armed mob and identity.
+#[cfg(test)]
+static SPAWN_MEMBERSHIP_STEP_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Fail the membership step of the next local spawn of `identity` in
+/// `mob_id` once its member row is appended, as a step MobMachine refuses
+/// at its commit fails.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_spawn_membership_step_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) {
+    SPAWN_MEMBERSHIP_STEP_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone()));
+}
+
+/// The fault armed for this spawn's membership step, taken: it fails one
+/// spawn.
+#[cfg(test)]
+pub(super) fn spawn_membership_step_fault_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<(), MobError> {
+    let mut armed = SPAWN_MEMBERSHIP_STEP_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = armed
+        .iter()
+        .position(|(armed_mob, armed_identity)| armed_mob == mob_id && armed_identity == identity)
+    else {
+        return Ok(());
+    };
+    armed.remove(index);
+    Err(MobError::Internal(format!(
+        "fault-injected membership step failure for '{identity}'"
+    )))
+}
+
+/// Test seam: spawn activations whose first stage fails, one per armed mob
+/// and identity.
+#[cfg(test)]
+static SPAWN_ACTIVATION_START_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Fail the first stage (the publication of its trusted peer) of the next
+/// spawn activation of `identity` in `mob_id`.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_spawn_activation_start_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) {
+    SPAWN_ACTIVATION_START_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone()));
+}
+
+/// The fault armed for this activation's first stage, taken: it fails one
+/// activation.
+#[cfg(test)]
+fn spawn_activation_start_fault_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<(), MobError> {
+    let mut armed = SPAWN_ACTIVATION_START_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = armed
+        .iter()
+        .position(|(armed_mob, armed_identity)| armed_mob == mob_id && armed_identity == identity)
+    else {
+        return Ok(());
+    };
+    armed.remove(index);
+    Err(MobError::Internal(format!(
+        "fault-injected activation start failure for '{identity}'"
+    )))
+}
+
+/// Test seam: spawn activations whose membership facts step is refused
+/// after the roster insert, one per armed mob and identity.
+#[cfg(test)]
+static SPAWN_FACTS_STEP_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Refuse the membership facts step of the next spawn activation of
+/// `identity` in `mob_id` after its roster insert, as its second machine
+/// input refused there would.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_spawn_facts_step_for_test(mob_id: &MobId, identity: &AgentIdentity) {
+    SPAWN_FACTS_STEP_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone()));
+}
+
+/// The fault armed for this activation's membership facts step, taken: it
+/// refuses one activation.
+#[cfg(test)]
+fn spawn_facts_step_fault_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<(), MobError> {
+    let mut armed = SPAWN_FACTS_STEP_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = armed
+        .iter()
+        .position(|(armed_mob, armed_identity)| armed_mob == mob_id && armed_identity == identity)
+    else {
+        return Ok(());
+    };
+    armed.remove(index);
+    Err(MobError::Internal(format!(
+        "fault-injected membership facts step refusal for '{identity}'"
+    )))
 }
 
 /// Monotonic per-actor identifier for one spawn activation.
@@ -273,6 +466,10 @@ impl SpawnActivationWorkerContext {
                 operation_id,
                 endpoint,
             } => {
+                #[cfg(test)]
+                wait_for_spawn_activation_start_release_for_test(agent_identity).await;
+                #[cfg(test)]
+                spawn_activation_start_fault_for_test(&self.mob_id, agent_identity)?;
                 self.provisioner
                     .publish_trusted_peer_spec_for_operation(&member_ref, &operation_id, endpoint)
                     .await
@@ -1741,6 +1938,9 @@ impl MobActor {
                     return;
                 }
                 SpawnActivationStep::Done(outcome) => {
+                    if outcome.is_err() {
+                        Box::pin(self.cancel_unpublished_spawn_kickoff(&mut pending.state)).await;
+                    }
                     Box::pin(self.settle_spawn_activation(pending, *outcome)).await;
                     return;
                 }
@@ -1896,6 +2096,7 @@ impl MobActor {
                 Box::pin(self.drive_spawn_activation(ticket)).await;
             }
             Err(error) => {
+                Box::pin(self.cancel_unpublished_spawn_kickoff(&mut pending.state)).await;
                 Box::pin(self.settle_spawn_activation(pending, Err(error))).await;
             }
         }
@@ -2031,6 +2232,55 @@ impl MobActor {
                     "{context} for '{agent_identity}': {surfaced_error}; rollback failed: {rollback_error}"
                 ))
             }
+        }
+    }
+
+    /// Cancel the kickoff a local spawn's admission recorded as owed when
+    /// the spawn's activation fails before its membership facts step
+    /// published it (the activation still holds the record). The failure is
+    /// answered to the spawn, so nothing is owed to it: MobMachine records
+    /// the cancellation and its row is journaled, as a retirement's is, so
+    /// the mob does not read an unresolved kickoff and a later start owes
+    /// the identity none. An activation that failed after that step holds
+    /// no record here and unwinds as before.
+    ///
+    /// The cancellation names the identity, so it is made only for this
+    /// activation's own incarnation: while MobMachine binds the identity to
+    /// this activation's runtime id. An older activation whose member was
+    /// replaced leaves its successor's kickoff alone. A kickoff another
+    /// owner already ended (a retirement of the member) is answered by
+    /// MobMachine as a late arrival: nothing is recorded.
+    async fn cancel_unpublished_spawn_kickoff(&mut self, state: &mut SpawnActivateState) {
+        if state.owed_kickoff.take().is_none() {
+            return;
+        }
+        let agent_identity = state.agent_identity.clone();
+        let bound_runtime_id = self
+            .machine_projection_for_identity(&agent_identity)
+            .runtime_id;
+        if bound_runtime_id
+            != Some(mob_dsl::AgentRuntimeId::from_domain(
+                &state.agent_runtime_id,
+            ))
+        {
+            return;
+        }
+        if let Err(error) = self
+            .commit_kickoff_input_effects(
+                &agent_identity,
+                mob_dsl::MobMachineInput::KickoffCancelRequested {
+                    member_id: state.dsl_identity.clone(),
+                },
+                "spawn_activation_failed_before_membership_facts",
+            )
+            .await
+        {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %agent_identity,
+                %error,
+                "a failed spawn's recorded kickoff was not cancelled"
+            );
         }
     }
 
@@ -2493,6 +2743,8 @@ impl MobActor {
             retained.retain_dispatch_admission(&state.identity, state.dispatch_admission.present);
         }
 
+        #[cfg(test)]
+        spawn_facts_step_fault_for_test(&self.definition.id, &agent_identity)?;
         // Row #314: record the machine-owned external-member rebind capability
         // from the spawn's member_ref bootstrap proof so the external-member
         // projection reads it from machine state instead of re-deriving from
@@ -2508,24 +2760,45 @@ impl MobActor {
         if runtime_mode == crate::MobRuntimeMode::AutonomousHost
             && !suppress_autonomous_initial_prompt
         {
-            if state.is_replacing {
-                self.clear_kickoff_state(&agent_identity).await;
+            if let Some(kickoff) = state.owed_kickoff.take() {
+                // A local spawn's admission marked this kickoff pending in
+                // MobMachine with the membership commit and journaled it in
+                // the member row's own append. What is left are the effects
+                // of that durable step: the roster's projection and the
+                // notice. Nothing is marked or journaled again.
+                self.roster
+                    .write()
+                    .await
+                    .set_kickoff(&agent_identity, Some(kickoff));
+                let intent = Self::kickoff_notice_intent(mob_dsl::KickoffIntent::Pending);
+                if let Err(error) = self.notify_kickoff_event(&agent_identity, intent).await {
+                    tracing::warn!(
+                        agent_identity = %agent_identity,
+                        error = %error,
+                        intent,
+                        "failed to emit kickoff lifecycle notice"
+                    );
+                }
+            } else {
+                if state.is_replacing {
+                    self.clear_kickoff_state(&agent_identity).await;
+                }
+                let kickoff_objective_id = placed_kickoff_intent
+                    .as_ref()
+                    .map(|intent| intent.objective_id)
+                    .or(state.objective_id)
+                    .unwrap_or_default();
+                let _ = self
+                    .apply_kickoff_input(
+                        &agent_identity,
+                        mob_dsl::MobMachineInput::KickoffMarkPending {
+                            member_id: mob_dsl::AgentIdentity::from_domain(&agent_identity),
+                            objective_id: kickoff_objective_id.to_string(),
+                        },
+                        "finalize_spawn_kickoff_mark_pending",
+                    )
+                    .await?;
             }
-            let kickoff_objective_id = placed_kickoff_intent
-                .as_ref()
-                .map(|intent| intent.objective_id)
-                .or(state.objective_id)
-                .unwrap_or_default();
-            let _ = self
-                .apply_kickoff_input(
-                    &agent_identity,
-                    mob_dsl::MobMachineInput::KickoffMarkPending {
-                        member_id: mob_dsl::AgentIdentity::from_domain(&agent_identity),
-                        objective_id: kickoff_objective_id.to_string(),
-                    },
-                    "finalize_spawn_kickoff_mark_pending",
-                )
-                .await?;
         }
         tracing::debug!(
             agent_identity = %agent_identity,

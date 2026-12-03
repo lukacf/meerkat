@@ -263,8 +263,8 @@ pub enum MobStoredOwnerReadError {
 }
 
 /// What [`MobStorage::read_stored_owner_bridge_binding`] found in a mob
-/// store file that holds a mob: the mob, and the owner bridge session bound
-/// to it.
+/// store file that holds a mob: the mob, the owner bridge session bound to
+/// it, and whether its host kept it past that session's archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StoredMobOwner {
@@ -276,6 +276,28 @@ pub struct StoredMobOwner {
     /// is archived, and whether it is the session's implicit delegation
     /// mob. `None` for a mob no session owns.
     pub owner: Option<crate::runtime::OwnerBridgeSessionLifecycleAuthority>,
+    /// Whether the mob's journal records that its host kept it past its
+    /// owner session's archive: the binding in `owner` is as the mob was
+    /// created with, and the mob no longer ends with that archive. False
+    /// for a mob no session owns.
+    pub owner_archive_cleanup_cleared: bool,
+}
+
+impl StoredMobOwner {
+    /// Whether the mob still ends with its owner session's archive, as the
+    /// restore of the mob decides it
+    /// ([`crate::runtime::OwnerBridgeSessionLifecycle::destroys_at_owner_archive`]):
+    /// its binding says it is destroyed then, and its host has not kept it.
+    /// False for a mob no session owns.
+    pub fn destroys_at_owner_archive(&self) -> bool {
+        self.owner.clone().is_some_and(|authority| {
+            crate::runtime::OwnerBridgeSessionLifecycle::new(
+                authority,
+                self.owner_archive_cleanup_cleared,
+            )
+            .destroys_at_owner_archive()
+        })
+    }
 }
 
 /// What [`MobStorage::read_creation_provenance`] found in a mob store file:
@@ -659,15 +681,33 @@ impl MobStorage {
     pub async fn owner_bridge_binding(
         &self,
     ) -> Result<Option<crate::runtime::OwnerBridgeSessionLifecycleAuthority>, MobError> {
-        let events = self.events.replay_all().await?;
-        let Some(snapshot) = Self::current_definition_snapshot_for_log(&events)? else {
+        Ok(self
+            .owner_bridge_lifecycle()
+            .await?
+            .map(|lifecycle| lifecycle.authority))
+    }
+
+    /// [`Self::owner_bridge_binding`] together with whether the mob's
+    /// history clears the owner-archive cleanup the binding owes, from the
+    /// same read of the history.
+    pub async fn owner_bridge_lifecycle(
+        &self,
+    ) -> Result<Option<crate::runtime::OwnerBridgeSessionLifecycle>, MobError> {
+        let journal = self.events.replay_journal().await?;
+        let Some(snapshot) = Self::current_definition_snapshot_for_log(&journal.events)? else {
             return Ok(None);
         };
-        let mob_events = events
+        let mob_events = journal
+            .events
             .into_iter()
             .filter(|event| event.mob_id == snapshot.definition.id)
             .collect::<Vec<_>>();
-        crate::runtime::owner_bridge_binding_from_history(&mob_events)
+        let mob_records = journal
+            .records
+            .into_iter()
+            .filter(|record| record.mob_id == snapshot.definition.id)
+            .collect::<Vec<_>>();
+        crate::runtime::owner_bridge_lifecycle_from_history(&mob_events, &mob_records)
     }
 
     /// Read the owner bridge-session binding of the persistent mob store at
@@ -683,6 +723,14 @@ impl MobStorage {
     /// holds and its binding ([`StoredMobOwner`]); a mob no session owns
     /// answers a binding of `None`. The binding is written at the mob's
     /// create and never changes.
+    ///
+    /// With the binding it answers whether the journal records the host's
+    /// keep of the mob past its owner session's archive
+    /// ([`StoredMobOwner::owner_archive_cleanup_cleared`]), from the
+    /// journal's host records in the same read transaction, as
+    /// [`Self::owner_bridge_lifecycle`] reads it from an opened storage.
+    /// [`StoredMobOwner::destroys_at_owner_archive`] says of the two
+    /// together whether the mob still ends with that archive.
     ///
     /// It opens the file read-only and never creates, migrates or otherwise
     /// writes the store file, as [`Self::read_definition_snapshot`] does: no
@@ -704,7 +752,7 @@ impl MobStorage {
     pub async fn read_stored_owner_bridge_binding(
         path: impl AsRef<Path>,
     ) -> Result<Option<StoredMobOwner>, MobStoredOwnerReadError> {
-        let events = crate::store::read_definition_journal_at(path.as_ref().to_path_buf())
+        let journal = crate::store::read_stored_journal_at(path.as_ref().to_path_buf())
             .await
             .map_err(|error| match error {
                 MobDefinitionSnapshotReadError::StoreMissing { path } => {
@@ -715,17 +763,38 @@ impl MobStorage {
                 }
                 MobDefinitionSnapshotReadError::Read(error) => MobStoredOwnerReadError::Read(error),
             })?;
-        let Some(snapshot) = Self::current_definition_snapshot_for_log(&events)? else {
+        let Some(snapshot) = Self::current_definition_snapshot_for_log(&journal.events)? else {
             return Ok(None);
         };
         let mob_id = snapshot.definition.id;
-        let mob_events = events
+        let mob_events = journal
+            .events
             .into_iter()
             .filter(|event| event.mob_id == mob_id)
             .collect::<Vec<_>>();
-        let owner = crate::runtime::owner_bridge_binding_from_history(&mob_events)
-            .map_err(|error| MobStoredOwnerReadError::History(Box::new(error)))?;
-        Ok(Some(StoredMobOwner { mob_id, owner }))
+        let mob_records = journal
+            .records
+            .into_iter()
+            .filter(|record| record.mob_id == mob_id)
+            .collect::<Vec<_>>();
+        // The binding and the host's keep, by the function the open store's
+        // read uses ([`Self::owner_bridge_lifecycle`]), over the events and
+        // the host records of the one read transaction.
+        let lifecycle =
+            crate::runtime::owner_bridge_lifecycle_from_history(&mob_events, &mob_records)
+                .map_err(|error| MobStoredOwnerReadError::History(Box::new(error)))?;
+        let (owner, owner_archive_cleanup_cleared) = match lifecycle {
+            Some(lifecycle) => (
+                Some(lifecycle.authority),
+                lifecycle.owner_archive_cleanup_cleared,
+            ),
+            None => (None, false),
+        };
+        Ok(Some(StoredMobOwner {
+            mob_id,
+            owner,
+            owner_archive_cleanup_cleared,
+        }))
     }
 
     /// Whether this persistent mob's history leaves a destroy to recover: a
@@ -1302,17 +1371,25 @@ impl MobStorage {
         })
     }
 
-    /// Replay structural events together with their authoritative definition.
+    /// Replay structural events together with their authoritative definition,
+    /// and the journal's host records from the same read.
     ///
     /// Runtime resume and the public pre-actuation read share this exact
     /// selection path so neither can reinterpret the event log independently.
     pub(crate) async fn replay_with_created_definition(
         &self,
-    ) -> Result<(Vec<MobEvent>, Option<MobDefinition>), crate::store::MobStoreError> {
-        let events = self.events.replay_all().await?;
-        let definition =
-            Self::current_definition_authority_for_log(&events)?.map(|(definition, _)| definition);
-        Ok((events, definition))
+    ) -> Result<
+        (
+            Vec<MobEvent>,
+            Vec<crate::event::MobJournalRecord>,
+            Option<MobDefinition>,
+        ),
+        crate::store::MobStoreError,
+    > {
+        let journal = self.events.replay_journal().await?;
+        let definition = Self::current_definition_authority_for_log(&journal.events)?
+            .map(|(definition, _)| definition);
+        Ok((journal.events, journal.records, definition))
     }
 
     /// Inspect definition/spec coherence without mutating either store.
@@ -2558,6 +2635,140 @@ mod tests {
         );
     }
 
+    /// The stored owner read says the keep. A store whose journal holds no
+    /// record of a keep reads its mob as ending with its owner session's
+    /// archive, as its binding says. Once the journal records the host's
+    /// keep of the mob, the same read answers the binding's three fields
+    /// with the values they had before the keep, says that the mob was
+    /// kept, and reads the mob as not ending with that archive, as the open
+    /// store's read answers it, which is the read a restore decides by. The
+    /// read leaves the file as it was. A mob no session owns ends with no
+    /// session's archive.
+    #[tokio::test]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn the_stored_owner_read_says_whether_the_mob_still_ends_with_its_owners_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("mob.db");
+        let storage = MobStorage::persistent(&database).unwrap();
+        let definition = valid_definition("owner-kept-by-path");
+        storage
+            .events
+            .append_creation(
+                NewMobEvent {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCreated {
+                        definition: Box::new(definition.clone()),
+                    },
+                },
+                meerkat_core::service::MobIncarnationId::mint(),
+                &crate::MobProvenance::Host,
+            )
+            .await
+            .unwrap();
+        // What the read by the store's path says: the binding, whether the
+        // mob was kept, and whether it still ends with its owner's archive.
+        let stored = || async {
+            let read = MobStorage::read_stored_owner_bridge_binding(&database)
+                .await
+                .unwrap()
+                .expect("the store holds a mob");
+            let ends_with_archive = read.destroys_at_owner_archive();
+            (
+                read.owner,
+                read.owner_archive_cleanup_cleared,
+                ends_with_archive,
+            )
+        };
+        // The same three facts as the open store reads them.
+        let opened = || async {
+            let lifecycle = storage.owner_bridge_lifecycle().await.unwrap();
+            lifecycle.map(|lifecycle| {
+                let ends_with_archive = lifecycle.destroys_at_owner_archive();
+                (
+                    lifecycle.authority,
+                    lifecycle.owner_archive_cleanup_cleared,
+                    ends_with_archive,
+                )
+            })
+        };
+        assert_eq!(
+            stored().await,
+            (None, false, false),
+            "a mob no session owns ends with no session's archive"
+        );
+
+        let owner = crate::runtime::OwnerBridgeSessionLifecycleAuthority {
+            bridge_session_id: meerkat_core::SessionId::new(),
+            destroy_on_owner_archive: true,
+            implicit_delegation_mob: false,
+        };
+        storage
+            .events
+            .append(NewMobEvent {
+                mob_id: definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MobOwnerBridgeSessionBound {
+                    bridge_session_id: owner.bridge_session_id.clone(),
+                    destroy_on_owner_archive: owner.destroy_on_owner_archive,
+                    implicit_delegation_mob: owner.implicit_delegation_mob,
+                },
+            })
+            .await
+            .unwrap();
+        let before_the_keep = stored().await;
+        println!("STORED OWNER READ | without a recorded keep: {before_the_keep:?}");
+        assert_eq!(
+            before_the_keep,
+            (Some(owner.clone()), false, true),
+            "without a recorded keep the mob ends with its owner's archive"
+        );
+        assert_eq!(
+            opened().await,
+            Some((owner.clone(), false, true)),
+            "the open store reads the same"
+        );
+
+        storage
+            .events
+            .append_record(crate::event::NewMobJournalRecord {
+                mob_id: definition.id.clone(),
+                timestamp: None,
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+            .unwrap();
+        let facts = |path: &Path| {
+            (
+                std::fs::read(path).unwrap(),
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        };
+        let before = facts(&database);
+        let after_the_keep = stored().await;
+        let opened_after_the_keep = opened().await;
+        println!(
+            "STORED OWNER READ | with a recorded keep: {after_the_keep:?} | the open store \
+             reads: {opened_after_the_keep:?}"
+        );
+        assert_eq!(facts(&database), before, "the read left the file as it was");
+        assert_eq!(
+            after_the_keep.0,
+            Some(owner.clone()),
+            "the binding's three fields are as they were before the keep"
+        );
+        assert_eq!(
+            opened_after_the_keep,
+            Some((owner.clone(), true, false)),
+            "the open store reads the kept mob as not ending with its owner's archive"
+        );
+        assert_eq!(
+            after_the_keep,
+            (Some(owner), true, false),
+            "the read by the store's path says the keep, as the open store does"
+        );
+    }
+
     /// A read of the owner binding that cannot answer is an error, never a
     /// mob without an owner: a file that is no mob store is refused typed
     /// and left as it was, and a journal that holds two owner bindings that
@@ -2735,6 +2946,102 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A definition epoch append over a journal whose last row is a host's
+    /// record. The mob's event head is its last event, in the witness and in
+    /// the store's own scan of the journal, so the record after it is no
+    /// head conflict, the scan does not fail on the record's row, and the
+    /// new epoch's event takes the cursor after the record. In both stores.
+    #[tokio::test]
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn a_definition_epoch_append_reads_past_a_host_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = [
+            ("in-memory store", MobStorage::in_memory()),
+            (
+                "SQLite store",
+                MobStorage::persistent(directory.path().join("mob.db")).unwrap(),
+            ),
+        ];
+        for (store, storage) in stores {
+            let definition = valid_definition("definition-after-a-record");
+            let created = storage
+                .events
+                .append(NewMobEvent {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCreated {
+                        definition: Box::new(definition.clone()),
+                    },
+                })
+                .await
+                .unwrap();
+            storage
+                .specs
+                .put_spec(&definition.id, &definition, None)
+                .await
+                .unwrap();
+            let record = storage
+                .events
+                .append_record(crate::event::NewMobJournalRecord {
+                    mob_id: definition.id.clone(),
+                    timestamp: None,
+                    kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+                })
+                .await
+                .unwrap();
+            assert!(record.cursor > created.cursor, "the record is the last row");
+
+            let events = storage.events.replay_all().await.unwrap();
+            let mut authority =
+                crate::runtime::recover_definition_epoch_authority(&events, &definition).unwrap();
+            let transition = crate::machines::mob_machine::MobMachineMutator::apply(
+                &mut authority,
+                crate::machines::mob_machine::MobMachineInput::AdvanceDefinitionEpoch {
+                    expected_epoch: 1,
+                    next_epoch: 2,
+                },
+            )
+            .unwrap();
+            // The head the witness names is the mob's last EVENT.
+            let witness = MobDefinitionEpochPersistenceAuthority::from_transition(
+                definition.id.clone(),
+                created.cursor,
+                &transition,
+            )
+            .unwrap();
+            let mut updated = definition.clone();
+            updated.image_generation_provider = Some(meerkat_core::Provider::OpenAI);
+            let outcome = storage
+                .events
+                .append_definition_epoch(
+                    NewMobEvent {
+                        mob_id: definition.id.clone(),
+                        timestamp: None,
+                        kind: MobEventKind::MobDefinitionUpdated {
+                            epoch: 2,
+                            definition: Box::new(updated),
+                        },
+                    },
+                    &witness,
+                )
+                .await
+                .expect("a host's record after the mob's last event is no head conflict");
+            let MobDefinitionEpochAppendOutcome::Appended(appended) = outcome else {
+                panic!("the epoch's event is appended: {outcome:?}");
+            };
+            assert_eq!(
+                appended.cursor,
+                record.cursor + 1,
+                "the epoch's event takes the cursor after the record"
+            );
+            println!(
+                "{store}: MobCreated at cursor {}, a host record at cursor {}; the definition \
+                 epoch append with the event head {} is APPENDED at cursor {}",
+                created.cursor, record.cursor, created.cursor, appended.cursor
+            );
+        }
     }
 
     #[tokio::test]

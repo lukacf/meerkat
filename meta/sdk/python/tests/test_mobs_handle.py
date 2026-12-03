@@ -86,7 +86,7 @@ WIRE_METHODS = frozenset(
     meta/delivery/history meta/delivery/send
     meta/ensure_member meta/events/subscribe meta/find_members meta/flow_status
     meta/force_cancel_member meta/fork_helper
-    meta/gating/audit meta/gating/decide meta/gating/evaluate
+    meta/gating/alerts meta/gating/audit meta/gating/decide meta/gating/evaluate
     meta/gating/pending meta/gating/questions meta/gating/withdraw
     meta/get_member
     meta/identity/resolved_tools meta/identity/routing_status meta/identity/warm
@@ -654,7 +654,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 161
+    assert len(WIRE_METHODS) == 162
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 

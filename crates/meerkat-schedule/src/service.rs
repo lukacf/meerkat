@@ -59,6 +59,20 @@ pub struct ScheduleService {
     /// service, so the agent-facing tools of every session ask the one the
     /// host attached. `None` on a host that judges none.
     write_judge: Arc<std::sync::Mutex<Option<Arc<dyn crate::ScheduleWriteJudge>>>>,
+    /// The hosts' conditions ([`crate::ScheduleConditionHost`]), in attach
+    /// order, shared across all clones of this service. Held weakly, as
+    /// the identity-target probes are: the attaching host owns its
+    /// conditions.
+    condition_hosts: Arc<std::sync::Mutex<Vec<Weak<dyn crate::ScheduleConditionHost>>>>,
+    /// The hosts that are told of an expiry
+    /// ([`crate::ScheduleExpiryHost`]), in attach order, shared across all
+    /// clones of this service and held weakly, as the conditions are.
+    expiry_hosts: Arc<std::sync::Mutex<Vec<Weak<dyn crate::ScheduleExpiryHost>>>>,
+    /// The default hosts for the telling of an expiry
+    /// ([`Self::attach_default_expiry_host`]), in attach order, shared and
+    /// held weakly as `expiry_hosts` are. One of them is asked only while
+    /// no host's own expiry host is attached and alive.
+    default_expiry_hosts: Arc<std::sync::Mutex<Vec<Weak<dyn crate::ScheduleExpiryHost>>>>,
     /// Whether the host allows its agents' schedules to create sessions
     /// ([`Self::allow_agent_session_creation`]). Shared by every clone.
     agent_session_creation: Arc<std::sync::atomic::AtomicBool>,
@@ -135,6 +149,30 @@ fn effect_agrees_with(schedule: &Schedule, effect: &ScheduleLifecycleEffect) -> 
     }
 }
 
+/// What planning reads for a schedule that catches up for the latest only:
+/// the newest due time of its trigger that has passed, and whether the
+/// planner has yet to plan it. Empty for every other schedule.
+#[derive(Debug, Default, Clone, Copy)]
+struct LatestOnlyPlanning {
+    /// Whether the schedule catches up for the latest only.
+    active: bool,
+    /// The newest due time that has passed, planned or not.
+    newest_passed_utc: Option<chrono::DateTime<Utc>>,
+    /// That due time when no occurrence holds it yet.
+    unplanned_newest_utc: Option<chrono::DateTime<Utc>>,
+    /// How many due times lie between the planner's recorded cursor and
+    /// `unplanned_newest_utc`: the ones the resume skips, which no
+    /// occurrence will ever hold. None when there is none, and when the
+    /// schedule revision has no recorded cursor yet (its first plan skips
+    /// nothing: the revision did not exist before).
+    skipped_before_newest: Option<u64>,
+}
+
+/// What a write is told when the schedule authority refuses the newest only
+/// beside a misfire policy that does not catch up.
+const LATEST_ONLY_NEEDS_A_CATCH_UP_POLICY: &str =
+    "overdue latest_only applies only beside the catch_up_within misfire policy";
+
 /// Judge the effects of the first transition of a composed write against
 /// the schedule that transition left, which `mutator` still holds, and
 /// answer how many they are
@@ -177,6 +215,212 @@ fn newest_planned_due_utc(
     match (newest_pending_utc, schedule.planning_cursor_utc) {
         (Some(pending), Some(recorded)) => Some(pending.max(recorded)),
         (pending, recorded) => pending.or(recorded),
+    }
+}
+
+/// Whether a write names the newest only beside a misfire policy that does
+/// not catch up. The schedule authority refuses that definition; this is
+/// read only to word its refusal.
+fn names_latest_only_without_catch_up(
+    options: &crate::ScheduleDefinitionOptions,
+    misfire_policy: &crate::types::MisfirePolicy,
+) -> bool {
+    options
+        .overdue
+        .is_some_and(crate::OverdueCatchUp::is_latest_only)
+        && !matches!(
+            misfire_policy,
+            crate::types::MisfirePolicy::CatchUpWithin { .. }
+        )
+}
+
+/// The schedule authority's refusal of a create or an update, as the
+/// service answers it: an invalid schedule, with the reason in words where
+/// the refused definition named the newest only beside a policy that
+/// cannot carry it.
+fn refused_definition(
+    error: &crate::lifecycle::ScheduleLifecycleError,
+    latest_only_cannot_apply: bool,
+) -> ScheduleDomainError {
+    let refused_by_the_authority = matches!(
+        error,
+        crate::lifecycle::ScheduleLifecycleError::TransitionRejected { .. }
+    );
+    if refused_by_the_authority && latest_only_cannot_apply {
+        return ScheduleDomainError::InvalidSchedule(format!(
+            "{LATEST_ONLY_NEEDS_A_CATCH_UP_POLICY}: {error}"
+        ));
+    }
+    ScheduleDomainError::InvalidSchedule(error.to_string())
+}
+
+/// How long a telling of an expiry its host did not take waits for the
+/// next visit that asks again.
+const EXPIRY_TELLING_RETRY: chrono::Duration = chrono::Duration::seconds(30);
+
+/// What a refill visit did about the telling of a schedule's expiry.
+enum ExpiryTelling {
+    /// The schedule owes none, no live host is attached to tell, or the
+    /// host that was asked stated that there is nobody to tell or that it
+    /// cannot tell.
+    NotOwed,
+    /// The host took the telling and the schedule authority recorded it.
+    Told,
+    /// The host did not take it: asked again at a later visit.
+    StillOwed,
+}
+
+/// A write that names references a schedule cannot hold (more than its
+/// bound, an empty or over-long id or path, a kind this build does not
+/// write) is refused as an invalid schedule, before anything is asked of
+/// the schedule authority or written.
+fn refuse_unwritable_references(
+    options: &crate::ScheduleDefinitionOptions,
+) -> Result<(), ScheduleDomainError> {
+    match options
+        .read_at_wake
+        .as_deref()
+        .and_then(crate::ScheduleWakeReference::refused_on_a_write)
+    {
+        Some(reason) => Err(ScheduleDomainError::InvalidSchedule(reason)),
+        None => Ok(()),
+    }
+}
+
+impl LatestOnlyPlanning {
+    /// How many due times one walk step asks the trigger for.
+    const WALK_STEP: usize = 1024;
+
+    fn read(
+        schedule: &Schedule,
+        existing: &[Occurrence],
+        cursor: chrono::DateTime<Utc>,
+        store_now_utc: chrono::DateTime<Utc>,
+    ) -> Result<Self, ScheduleDomainError> {
+        if !schedule.overdue().is_latest_only() {
+            return Ok(Self::default());
+        }
+        let planned_newest_utc = existing
+            .iter()
+            .filter(|occurrence| {
+                occurrence.schedule_revision == schedule.revision
+                    && occurrence.due_at_utc <= store_now_utc
+            })
+            .map(|occurrence| occurrence.due_at_utc)
+            .max();
+        // `cursor` is the newest due time that was planned (the later of
+        // the newest pending occurrence and the recorded planning cursor).
+        // A due time older than the catch-up window can only misfire, so
+        // the walk for one that has not been planned starts inside it.
+        let window_start_utc = schedule
+            .misfire_policy
+            .catch_up_window()
+            .and_then(|window| store_now_utc.checked_sub_signed(window));
+        let walk_start_utc = window_start_utc.map_or(cursor, |start| start.max(cursor));
+        let (passed_in_window, unplanned_newest_utc) =
+            Self::walk(&schedule.trigger, walk_start_utc, store_now_utc)?;
+        // The count the newest stands for: every due time after the
+        // recorded cursor and before the newest, those older than the
+        // window included, since the resume skips them too. Counted only
+        // when a resume happens, so once per outage.
+        let has_recorded_cursor = schedule.planning_cursor_utc.is_some()
+            || existing
+                .iter()
+                .any(|occurrence| occurrence.schedule_revision == schedule.revision);
+        let skipped_before_newest = if unplanned_newest_utc.is_some() && has_recorded_cursor {
+            let before_window = if walk_start_utc > cursor {
+                Self::walk(&schedule.trigger, cursor, walk_start_utc)?.0
+            } else {
+                0
+            };
+            Some(
+                before_window
+                    .saturating_add(passed_in_window)
+                    .saturating_sub(1),
+            )
+            .filter(|skipped| *skipped > 0)
+        } else {
+            None
+        };
+        Ok(Self {
+            active: true,
+            newest_passed_utc: unplanned_newest_utc.or(planned_newest_utc),
+            unplanned_newest_utc,
+            skipped_before_newest,
+        })
+    }
+
+    /// The trigger's due times after `after_utc` up to and including
+    /// `until_utc`: how many there are, and the last of them.
+    fn walk(
+        trigger: &crate::types::TriggerSpec,
+        after_utc: chrono::DateTime<Utc>,
+        until_utc: chrono::DateTime<Utc>,
+    ) -> Result<(u64, Option<chrono::DateTime<Utc>>), ScheduleDomainError> {
+        let mut walked_utc = after_utc;
+        let mut count = 0u64;
+        let mut last_utc = None;
+        loop {
+            let step =
+                occurrences_for_horizon(trigger, Some(walked_utc), until_utc, Self::WALK_STEP)?;
+            let Some(last) = step.last().copied() else {
+                break;
+            };
+            count = count.saturating_add(u64::try_from(step.len()).unwrap_or(u64::MAX));
+            last_utc = Some(last);
+            walked_utc = last;
+            if step.len() < Self::WALK_STEP {
+                break;
+            }
+        }
+        Ok((count, last_utc))
+    }
+
+    /// The count the occurrence planned for `due_at_utc` stands for: the
+    /// skipped due times, on the newest passed due time the resume plans
+    /// and on no other occurrence.
+    fn stands_for(&self, due_at_utc: chrono::DateTime<Utc>) -> Option<u64> {
+        if self.unplanned_newest_utc == Some(due_at_utc) {
+            self.skipped_before_newest
+        } else {
+            None
+        }
+    }
+
+    /// Where planning resumes: just before the newest passed due time that
+    /// is not planned yet, so that it is the first one planned and the due
+    /// times between the cursor and it are never planned.
+    fn resume_cursor(&self, cursor: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+        match self.unplanned_newest_utc {
+            Some(newest) => (newest - Duration::milliseconds(1)).max(cursor),
+            None => cursor,
+        }
+    }
+
+    /// When a full horizon is planned again: at the first due time after
+    /// the newest planned one. A full horizon otherwise waits for one of
+    /// its occurrences to leave. If nothing ticks for longer than the
+    /// horizon, that due time passes unplanned and every planned occurrence
+    /// is stale; the store then offers the schedule for planning at the
+    /// next tick, before the claim scan runs, so the scan finds the newest
+    /// passed due time planned and never fires a stale one in its place.
+    /// None for a schedule that fires each overdue occurrence.
+    fn refill_when_full(
+        &self,
+        schedule: &Schedule,
+        newest_planned_utc: chrono::DateTime<Utc>,
+    ) -> Result<Option<chrono::DateTime<Utc>>, ScheduleDomainError> {
+        if !self.active {
+            return Ok(None);
+        }
+        next_due_after(&schedule.trigger, Some(newest_planned_utc))
+    }
+
+    /// Whether an occurrence due at `due_at_utc` already has a later due
+    /// time that has passed.
+    fn is_stale(&self, due_at_utc: chrono::DateTime<Utc>) -> bool {
+        self.newest_passed_utc
+            .is_some_and(|newest| due_at_utc < newest)
     }
 }
 
@@ -384,6 +628,9 @@ impl ScheduleService {
             mutation_generation,
             identity_target_probes: Arc::new(std::sync::Mutex::new(Vec::new())),
             write_judge: Arc::new(std::sync::Mutex::new(None)),
+            condition_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            default_expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
             agent_session_creation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reserved_host_runnables: Arc::new(std::sync::Mutex::new(kept(WORKGRAPH_WAIT_RUNNABLE))),
             host_owned_runnables: Arc::new(std::sync::Mutex::new(kept(
@@ -586,6 +833,221 @@ impl ScheduleService {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Attach a host's conditions ([`crate::ScheduleConditionHost`]): the
+    /// names a schedule of this service may name as its condition, and the
+    /// check the driver asks for before an occurrence of such a schedule
+    /// fires.
+    ///
+    /// The service holds the host weakly: the caller owns it and it answers
+    /// for as long as the caller keeps it. The earliest attached host that
+    /// is still alive answers. Without a live host no condition can be
+    /// named or checked: a write that names one is refused, and an
+    /// occurrence of a schedule that names one is not fired.
+    pub fn attach_condition_host(&self, host: &Arc<dyn crate::ScheduleConditionHost>) {
+        let mut hosts = self
+            .condition_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hosts.retain(|attached| attached.strong_count() > 0);
+        hosts.push(Arc::downgrade(host));
+    }
+
+    /// The host that answers for conditions now: the earliest attached one
+    /// that is still alive, or none.
+    pub fn condition_host(&self) -> Option<Arc<dyn crate::ScheduleConditionHost>> {
+        self.condition_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find_map(Weak::upgrade)
+    }
+
+    /// Attach the host that is told when a schedule of this service
+    /// expires naming no successor ([`crate::ScheduleExpiryHost`]).
+    ///
+    /// The service holds the host weakly: the caller owns it. The earliest
+    /// attached host that is still alive is told. Without a live host of
+    /// this kind the default host is asked
+    /// ([`Self::attach_default_expiry_host`]); with neither, nobody is
+    /// told: a schedule that expires then keeps no visit for a telling,
+    /// and [`Schedule::expiry_told`] stays false.
+    pub fn attach_expiry_host(&self, host: &Arc<dyn crate::ScheduleExpiryHost>) {
+        let mut hosts = self
+            .expiry_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hosts.retain(|attached| attached.strong_count() > 0);
+        hosts.push(Arc::downgrade(host));
+    }
+
+    /// The host that is told of an expiry now: the earliest attached one
+    /// that is still alive, or none.
+    pub fn expiry_host(&self) -> Option<Arc<dyn crate::ScheduleExpiryHost>> {
+        self.expiry_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find_map(Weak::upgrade)
+    }
+
+    /// Attach the default host for the telling of an expiry: the one that
+    /// is asked while no host attached an expiry host of its own
+    /// ([`Self::attach_expiry_host`]). A composition attaches it for a host
+    /// that configured nothing; a host's own expiry host, attached before
+    /// or after, is asked in its place for as long as it is alive.
+    ///
+    /// Held weakly, as an expiry host is: the caller owns it. The earliest
+    /// attached default that is still alive is the one asked.
+    pub fn attach_default_expiry_host(&self, host: &Arc<dyn crate::ScheduleExpiryHost>) {
+        let mut hosts = self
+            .default_expiry_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hosts.retain(|attached| attached.strong_count() > 0);
+        hosts.push(Arc::downgrade(host));
+    }
+
+    /// The host asked for the telling of an expiry now: a host's own
+    /// expiry host ([`Self::expiry_host`]) where one is attached and
+    /// alive, the default otherwise, or none.
+    fn telling_host(&self) -> Option<Arc<dyn crate::ScheduleExpiryHost>> {
+        self.expiry_host().or_else(|| {
+            self.default_expiry_hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(Weak::upgrade)
+        })
+    }
+
+    /// A write names only a stored schedule as its successor: a schedule
+    /// this service's store holds, that is not deleted and is not the
+    /// schedule being written (`own`). Anything else is refused as an
+    /// invalid schedule before the schedule authority is asked. The name
+    /// is read; nothing of the named schedule is changed.
+    async fn refuse_unknown_successor(
+        &self,
+        options: &crate::ScheduleDefinitionOptions,
+        own: Option<&ScheduleId>,
+    ) -> Result<(), ScheduleDomainError> {
+        let crate::ScheduleSuccessorChange::Set(successor) = &options.successor else {
+            return Ok(());
+        };
+        if own == Some(successor) {
+            return Err(ScheduleDomainError::InvalidSchedule(format!(
+                "successor {successor} is the schedule itself"
+            )));
+        }
+        let stored = self.store.get_schedule(successor).await?;
+        if stored.is_some_and(|schedule| schedule.phase != SchedulePhase::Deleted) {
+            return Ok(());
+        }
+        Err(ScheduleDomainError::InvalidSchedule(format!(
+            "successor {successor} names no schedule of this store"
+        )))
+    }
+
+    /// Whether `schedule` owes its host the telling of its expiry: it
+    /// ended as expired, names no successor and the telling is not
+    /// recorded.
+    fn owes_expiry_telling(schedule: &Schedule) -> bool {
+        schedule
+            .ended()
+            .is_some_and(|end| end.reason == crate::ScheduleEndReason::Expired)
+            && schedule.successor().is_none()
+            && !schedule.expiry_told()
+    }
+
+    /// Tell the host of `schedule`'s expiry where that is owed, and record
+    /// the telling with the schedule authority once the host took it. The
+    /// record is committed with no next refill, so nothing visits the
+    /// schedule again. A schedule that owes none, one for which no live
+    /// host is attached, and one whose host states that there is nobody to
+    /// tell or that it cannot tell are left as they are.
+    async fn tell_owed_expiry(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+    ) -> Result<ExpiryTelling, ScheduleDomainError> {
+        if !Self::owes_expiry_telling(schedule) {
+            return Ok(ExpiryTelling::NotOwed);
+        }
+        let Some(host) = self.telling_host() else {
+            return Ok(ExpiryTelling::NotOwed);
+        };
+        if let Err(not_told) = host.schedule_expired(schedule).await {
+            if not_told.is_nobody_to_tell() {
+                // The expiry stays recorded with nobody told: no later
+                // visit is kept for a telling nobody can take.
+                tracing::debug!(
+                    schedule_id = %schedule.schedule_id,
+                    reason = %not_told,
+                    "a schedule's expiry has nobody to tell; it stays recorded and untold"
+                );
+                return Ok(ExpiryTelling::NotOwed);
+            }
+            if not_told.is_host_cannot_tell() {
+                // The host states that it does not deliver this telling.
+                // That is a statement, not a failed delivery: it is said
+                // here once, and no later visit is kept to hear it again.
+                tracing::warn!(
+                    schedule_id = %schedule.schedule_id,
+                    reason = %not_told,
+                    "the host cannot tell a schedule's expiry; it stays recorded and untold, \
+                     and the telling is not asked for again"
+                );
+                return Ok(ExpiryTelling::NotOwed);
+            }
+            tracing::warn!(
+                schedule_id = %schedule.schedule_id,
+                reason = %not_told,
+                "the host did not take the telling of a schedule's expiry; it stays owed"
+            );
+            return Ok(ExpiryTelling::StillOwed);
+        }
+        // Never before the end's own time, whatever the store's clock read.
+        let told_at_utc = schedule
+            .ended()
+            .map_or(store_now_utc, |end| end.at_utc.max(store_now_utc));
+        let mutator = Schedule::record_expiry_told(schedule.clone(), told_at_utc)
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        let expected = ExpectedScheduleTransition::from_mutator(&mutator);
+        let committed = self
+            .store
+            .commit_schedule_refill(mutator.into_authorized_write(), Vec::new(), None)
+            .await?;
+        let _schedule = Self::observe_schedule_commit(committed, expected)?;
+        Ok(ExpiryTelling::Told)
+    }
+
+    /// A write names only a condition a live host registered. A name that
+    /// is not well formed, a name the host did not register and a name
+    /// where no host answers for conditions are refused as an invalid
+    /// schedule, before anything is asked of the schedule authority or
+    /// written. The name selects among the host's own conditions and
+    /// grants nothing by itself.
+    fn refuse_unregistered_condition(
+        &self,
+        options: &crate::ScheduleDefinitionOptions,
+    ) -> Result<(), ScheduleDomainError> {
+        let crate::ScheduleConditionChange::Set(name) = &options.condition else {
+            return Ok(());
+        };
+        if let Some(reason) = name.refused_on_a_write() {
+            return Err(ScheduleDomainError::InvalidSchedule(reason));
+        }
+        match self.condition_host() {
+            Some(host) if host.is_registered(name) => Ok(()),
+            Some(_) => Err(ScheduleDomainError::InvalidSchedule(format!(
+                "condition '{name}' is not registered by this host"
+            ))),
+            None => Err(ScheduleDomainError::InvalidSchedule(format!(
+                "condition '{name}' cannot be named: no host of this surface registers \
+                 conditions"
+            ))),
+        }
+    }
+
     /// Attach a surface's create-time identity-target deliverability probe.
     ///
     /// The service holds the probe weakly: the caller owns it, and it judges
@@ -698,14 +1160,35 @@ impl ScheduleService {
         &self,
         request: CreateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
+        self.create_with_options(request, &crate::ScheduleDefinitionOptions::default())
+            .await
+    }
+
+    /// Create a schedule from the released create request and the members
+    /// of its definition that request does not hold
+    /// ([`crate::ScheduleDefinitionOptions`]): an expiry
+    /// ([`Schedule::expires_at_utc`]: no due time after it is planned, and
+    /// once it has passed the schedule ends as expired) and which overdue
+    /// occurrences fire ([`Schedule::overdue`]). [`Self::create`] is this
+    /// entry with the default options and writes the same schedule.
+    pub async fn create_with_options(
+        &self,
+        request: CreateScheduleRequest,
+        options: &crate::ScheduleDefinitionOptions,
+    ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        refuse_unwritable_references(options)?;
+        self.refuse_unregistered_condition(options)?;
+        self.refuse_unknown_successor(options, None).await?;
         self.refuse_undeliverable_identity_target(&request.target)
             .await?;
         let _planning_guard = self.planning_lock.lock().await;
-        let mut mutator = Schedule::apply(None, ScheduleLifecycleInput::Create(request))
-            .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
+        let latest_only_cannot_apply =
+            names_latest_only_without_catch_up(options, &request.misfire_policy);
+        let mut mutator = Schedule::create_with_options(request, options)
+            .map_err(|error| refused_definition(&error, latest_only_cannot_apply))?;
         mutator.record_commissioning_agent(self.commissioning_agent.clone());
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self
@@ -785,7 +1268,30 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, false).await
+        self.update_through(
+            schedule_id,
+            request,
+            &crate::ScheduleDefinitionOptions::default(),
+            false,
+        )
+        .await
+    }
+
+    /// Update a schedule from the released update request and, in the same
+    /// write, the members of its definition that request does not hold
+    /// ([`crate::ScheduleDefinitionOptions`]). A change of the expiry or of
+    /// the overdue choice is a redefinition: the revision is bumped,
+    /// pending occurrences are superseded and the schedule is planned
+    /// again under the new definition. [`Self::update`] is this entry with
+    /// the default options and writes the same schedule.
+    pub async fn update_with_options(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+        options: &crate::ScheduleDefinitionOptions,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_through(schedule_id, request, options, false)
+            .await
     }
 
     /// [`Self::update`] as a caller's door asks it: a schedule the host
@@ -803,18 +1309,47 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, true).await
+        self.update_through(
+            schedule_id,
+            request,
+            &crate::ScheduleDefinitionOptions::default(),
+            true,
+        )
+        .await
+    }
+
+    /// [`Self::update_with_options`] as a caller's door asks it: the host's
+    /// own schedule is refused as [`Self::update_at_callers_door`] refuses
+    /// it.
+    ///
+    /// # Errors
+    /// Those of [`Self::update_with_options`];
+    /// [`ScheduleStoreError::ScheduleNotFound`] also for the host's own
+    /// schedule.
+    pub async fn update_with_options_at_callers_door(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+        options: &crate::ScheduleDefinitionOptions,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_through(schedule_id, request, options, true)
+            .await
     }
 
     async fn update_through(
         &self,
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
+        options: &crate::ScheduleDefinitionOptions,
         callers_door: bool,
     ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        refuse_unwritable_references(options)?;
+        self.refuse_unregistered_condition(options)?;
+        self.refuse_unknown_successor(options, Some(schedule_id))
+            .await?;
         if let Some(target) = &request.target {
             self.refuse_undeliverable_identity_target(target).await?;
         }
@@ -836,7 +1371,8 @@ impl ScheduleService {
                         }
                         .into());
                     }
-                    self.update_once(read.schedule, read.pending, request).await
+                    self.update_once(read.schedule, read.pending, request, options)
+                        .await
                 }
             },
         )
@@ -848,16 +1384,18 @@ impl ScheduleService {
         current: Schedule,
         pending: Vec<Occurrence>,
         request: UpdateScheduleRequest,
+        options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
         let store_now = self.store.get_store_time_utc().await?;
-        let mut mutator = Schedule::apply(
-            Some(current),
-            ScheduleLifecycleInput::Update {
-                request,
-                at_utc: store_now,
-            },
-        )
-        .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
+        let latest_only_cannot_apply = names_latest_only_without_catch_up(
+            options,
+            request
+                .misfire_policy
+                .as_ref()
+                .unwrap_or(&current.misfire_policy),
+        );
+        let mut mutator = Schedule::update_with_options(current, request, store_now, options)
+            .map_err(|error| refused_definition(&error, latest_only_cannot_apply))?;
         // A redefinition is commissioned by the mandate that made it: a
         // schedule never fires another agent's redefinition under the
         // mandate it was first created with.
@@ -1406,6 +1944,12 @@ impl ScheduleService {
     /// this repository answer two that way: their rule of one occurrence
     /// per due time, and a write precondition that no longer holds because
     /// another writer changed the schedule first.
+    ///
+    /// A plan that holds no planning window may end the schedule instead:
+    /// as expired when its expiry has passed, as spent when its trigger is
+    /// used up and no occurrence of the revision is still on its way. That
+    /// is judged on the schedule the plan was made from: the one read
+    /// first, or, after a refused batch, the one the store holds then.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,
@@ -1414,14 +1958,33 @@ impl ScheduleService {
         let schedule = self.get(schedule_id).await?;
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self.plan_schedule_occurrences(&schedule, store_now).await?;
-        let mut writes = planned.schedule_mutator.is_some();
-        let mut refill = self.commit_planned_refill(planned).await;
-        if Self::refused_by_the_store(&refill) {
-            let (_schedule, planned) = self.plan_refill_from_store(schedule_id).await?;
-            writes = planned.schedule_mutator.is_some();
-            refill = self.commit_planned_refill(planned).await;
+        if planned.schedule_mutator.is_none() {
+            // This call is offered under no refill deadline and records
+            // none: while an occurrence is in flight, the driver's own
+            // refill of the schedule (due since that occurrence left
+            // Pending) records the recheck time.
+            if self
+                .settle_refill_with_nothing_planned(&schedule, store_now, None, &planned)
+                .await?
+            {
+                self.notify_mutation();
+            }
+            return self.commit_planned_refill(planned).await;
         }
-        let occurrences = refill?;
+        let refill = self.commit_planned_refill(planned).await;
+        if !Self::refused_by_the_store(&refill) {
+            let occurrences = refill?;
+            self.notify_mutation();
+            return Ok(occurrences);
+        }
+        let (schedule, store_now, planned) = self.plan_refill_from_store(schedule_id).await?;
+        let writes = if planned.schedule_mutator.is_none() {
+            self.settle_refill_with_nothing_planned(&schedule, store_now, None, &planned)
+                .await?
+        } else {
+            true
+        };
+        let occurrences = self.commit_planned_refill(planned).await?;
         if writes {
             self.notify_mutation();
         }
@@ -1468,6 +2031,7 @@ impl ScheduleService {
         if planned.schedule_mutator.is_none() {
             self.settle_refill_with_nothing_planned(
                 &candidate.schedule,
+                store_now_utc,
                 Some(candidate.refill_at_utc),
                 &planned,
             )
@@ -1478,7 +2042,7 @@ impl ScheduleService {
         if !Self::refused_by_the_store(&refill) {
             return refill;
         }
-        let (schedule, planned) = self
+        let (schedule, store_now_utc, planned) = self
             .plan_refill_from_store(&candidate.schedule.schedule_id)
             .await?;
         if planned.schedule_mutator.is_none() {
@@ -1487,40 +2051,77 @@ impl ScheduleService {
             // another writer did, a deadline that writer's commit set
             // stands, and if it set none the candidate's due deadline
             // stands: the next tick offers the schedule again and records
-            // it then, one tick later.
+            // it then, one tick later. An end (expired or spent) is judged
+            // on the schedule and the store time this second plan read.
             let offered_deadline_utc =
                 (schedule == candidate.schedule).then_some(candidate.refill_at_utc);
-            self.settle_refill_with_nothing_planned(&schedule, offered_deadline_utc, &planned)
-                .await?;
+            self.settle_refill_with_nothing_planned(
+                &schedule,
+                store_now_utc,
+                offered_deadline_utc,
+                &planned,
+            )
+            .await?;
         }
         self.commit_planned_refill(planned).await
     }
 
     /// What a refill does for a schedule when its plan holds no planning
-    /// window, so no occurrence: it records the plan's next refill time
-    /// against `offered_deadline_utc`, the refill deadline the schedule was
-    /// offered under, where the caller has one that is still the
-    /// schedule's. Both passes of a candidate's refill end here when they
-    /// plan nothing; a refusal of the record (the deadline is no longer
-    /// current) is the refill's error. `refill_horizon` is offered under no
-    /// deadline and records none, so it has nothing to do here.
+    /// window, so no occurrence. First it ends the schedule where the plan
+    /// says so: as expired when the plan found the expiry passed with no
+    /// due time at or before it left to plan, and as spent when the plan
+    /// found the trigger used up with nothing pending and no occurrence of
+    /// the revision is still in flight. Such a commit clears the schedule's
+    /// refill time, so nothing visits it again; the answer is whether the
+    /// schedule was written. Otherwise it records the plan's next refill
+    /// time against `offered_deadline_utc`, the refill deadline the
+    /// schedule was offered under, where the caller has one that is still
+    /// the schedule's (for a used-up trigger that time is the recheck time:
+    /// an occurrence is still pending or in flight). A refusal of the
+    /// record (the deadline is no longer current) is the refill's error.
+    ///
+    /// `schedule` and `store_now_utc` are the ones the plan was made from:
+    /// both passes of a candidate's refill and both of `refill_horizon` end
+    /// here when they plan nothing, the second pass with what it read from
+    /// the store. `refill_horizon` is offered under no deadline and records
+    /// none.
     async fn settle_refill_with_nothing_planned(
         &self,
         schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
         offered_deadline_utc: Option<chrono::DateTime<Utc>>,
         planned: &PlannedScheduleOccurrences,
-    ) -> Result<(), ScheduleDomainError> {
+    ) -> Result<bool, ScheduleDomainError> {
+        let ended = if planned.expiry_passed {
+            self.record_expired(schedule, store_now_utc).await?
+        } else {
+            planned.trigger_exhausted_nothing_pending
+                && self
+                    .record_spent_unless_in_flight(schedule, store_now_utc)
+                    .await?
+        };
+        if ended {
+            return Ok(true);
+        }
+        // An expired schedule that names no successor owes its host one
+        // telling. The expiry's own write kept this visit for it; a host
+        // that does not take it keeps a later one.
+        let next_refill_at_utc = match self.tell_owed_expiry(schedule, store_now_utc).await? {
+            ExpiryTelling::Told => return Ok(true),
+            ExpiryTelling::StillOwed => Some(store_now_utc + EXPIRY_TELLING_RETRY),
+            ExpiryTelling::NotOwed => planned.next_refill_at_utc,
+        };
         if let Some(offered_deadline_utc) = offered_deadline_utc {
             self.store
                 .record_refill_deadline_if_current(
                     &schedule.schedule_id,
                     schedule.revision,
                     offered_deadline_utc,
-                    planned.next_refill_at_utc,
+                    next_refill_at_utc,
                 )
                 .await?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Write a planned batch with its planning window in one store commit,
@@ -1550,6 +2151,89 @@ impl ScheduleService {
         Ok(occurrences)
     }
 
+    /// End `schedule` as spent when no occurrence of its current revision is
+    /// still on its way: the planner found its trigger exhausted with
+    /// nothing Pending, and this reads whether a claimed or dispatched one
+    /// is left. With none, [`Schedule::record_spent`] is applied at
+    /// `store_now_utc` and committed with no occurrences and no next refill,
+    /// so nothing visits
+    /// the schedule again; the answer is whether that was written. An
+    /// occurrence in flight can still fail back to Pending, so the schedule
+    /// is left as it is and the caller looks again later.
+    async fn record_spent_unless_in_flight(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+    ) -> Result<bool, ScheduleDomainError> {
+        let unfinished = self
+            .store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule.schedule_id.clone()),
+                include_terminal: false,
+                ..OccurrenceFilter::default()
+            })
+            .await?;
+        if unfinished
+            .iter()
+            .any(|occurrence| occurrence.schedule_revision == schedule.revision)
+        {
+            return Ok(false);
+        }
+        let mutator = Schedule::record_spent(schedule.clone(), store_now_utc)
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        // The machine left the schedule as it was: nothing is written.
+        if mutator.schedule() == schedule {
+            return Ok(false);
+        }
+        let expected = ExpectedScheduleTransition::from_mutator(&mutator);
+        let committed = self
+            .store
+            .commit_schedule_refill(mutator.into_authorized_write(), Vec::new(), None)
+            .await?;
+        let _schedule = Self::observe_schedule_commit(committed, expected)?;
+        Ok(true)
+    }
+
+    /// End `schedule` as expired: the planner found the store's time at
+    /// or past the expiry the schedule carries. `Expire` is applied at
+    /// `store_now_utc`, where the schedule authority makes the comparison
+    /// itself, and committed with no occurrences and no next refill, so
+    /// nothing visits the schedule again; the answer is whether that was
+    /// written. Occurrences due at or before the expiry are left as they
+    /// are: they still fire as the misfire policy allows.
+    async fn record_expired(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+    ) -> Result<bool, ScheduleDomainError> {
+        let mutator = Schedule::expire(schedule.clone(), store_now_utc)
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        // The machine left the schedule as it was: nothing is written.
+        if mutator.schedule() == schedule {
+            return Ok(false);
+        }
+        // An expired schedule that names no successor owes its host one
+        // telling. The telling is not made in this write: the write keeps
+        // one more visit, due at once, and that visit tells. So an expiry
+        // whose telling a crash prevented is told after the restart, by
+        // the visit the store still holds. With a successor, or with no
+        // host to tell, nothing visits the schedule again.
+        let visit_for_the_telling = (Self::owes_expiry_telling(mutator.schedule())
+            && self.telling_host().is_some())
+        .then_some(store_now_utc);
+        let expected = ExpectedScheduleTransition::from_mutator(&mutator);
+        let committed = self
+            .store
+            .commit_schedule_refill(
+                mutator.into_authorized_write(),
+                Vec::new(),
+                visit_for_the_telling,
+            )
+            .await?;
+        let _schedule = Self::observe_schedule_commit(committed, expected)?;
+        Ok(true)
+    }
+
     /// Whether the store answered a refill's commit with
     /// [`ScheduleStoreError::Concurrency`]: the store's rule of one
     /// occurrence per due time, or a write precondition that no longer
@@ -1572,11 +2256,14 @@ impl ScheduleService {
     /// beyond the planning cursor and no longer pending is outside it; this
     /// read brings those in, and the walk then starts after the newest of
     /// them. The read is bounded by its due time: a schedule's history
-    /// before the walk's start is not read.
+    /// before the walk's start is not read. The answer holds the schedule
+    /// and the store time the plan was made from, so that a plan which ends
+    /// the schedule is judged on them.
     async fn plan_refill_from_store(
         &self,
         schedule_id: &ScheduleId,
-    ) -> Result<(Schedule, PlannedScheduleOccurrences), ScheduleDomainError> {
+    ) -> Result<(Schedule, chrono::DateTime<Utc>, PlannedScheduleOccurrences), ScheduleDomainError>
+    {
         let schedule = self.get(schedule_id).await?;
         let store_now_utc = self.store.get_store_time_utc().await?;
         let mut held = self
@@ -1613,7 +2300,7 @@ impl ScheduleService {
             &held,
             &fired_earlier,
         )?;
-        Ok((schedule, planned))
+        Ok((schedule, store_now_utc, planned))
     }
 
     pub async fn sync_occurrence_target_with_schedule(
@@ -1901,17 +2588,111 @@ impl ScheduleService {
         existing: &[Occurrence],
         fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
     ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
-        if schedule.phase != SchedulePhase::Active {
+        // An ended schedule plans nothing and has no next refill: nothing
+        // more is coming under the definition it has.
+        if schedule.phase != SchedulePhase::Active || schedule.ended().is_some() {
             return Ok(PlannedScheduleOccurrences::default());
         }
+        let Some(expires_at_utc) = schedule.expires_at_utc() else {
+            return self.plan_within(schedule, store_now_utc, existing, fired_earlier, None);
+        };
+        // The expiry bounds DUE TIMES: no due time after it is ever
+        // planned, and one at or before it is planned as any other, also
+        // after the expiry has passed (it then fires or misfires as the
+        // misfire policy says).
+        let mut planned = self.plan_within(
+            schedule,
+            store_now_utc,
+            existing,
+            fired_earlier,
+            Some(expires_at_utc),
+        )?;
+        if expires_at_utc > store_now_utc {
+            // The expiry is ahead: the schedule is looked at again no later
+            // than the expiry, so that its end is recorded then even if no
+            // occurrence leaves before.
+            planned.next_refill_at_utc = Some(
+                planned
+                    .next_refill_at_utc
+                    .map_or(expires_at_utc, |next| next.min(expires_at_utc)),
+            );
+            return Ok(planned);
+        }
+        // The expiry has passed. The schedule ends once no due time at or
+        // before the expiry is left to plan: nothing was planned now and
+        // the trigger's next due time after the newest planned one lies
+        // past the expiry, or there is none. The newest planned one is the
+        // later of the newest pending occurrence and the planning cursor,
+        // as for the walk: counted from an older pending occurrence, the
+        // next due time would be one that already has an occurrence.
+        if planned.occurrences.is_empty() {
+            let more_to_plan = match newest_planned_due_utc(schedule, existing) {
+                Some(planned_through_utc) => {
+                    next_due_after(&schedule.trigger, Some(planned_through_utc))?
+                        .is_some_and(|next_due| next_due <= expires_at_utc)
+                }
+                None => false,
+            };
+            if !more_to_plan {
+                // The refill that reads this records the end. A write that
+                // finds it (a create or an update whose expiry is already
+                // past and leaves nothing to plan) asks for that refill at
+                // once.
+                planned.expiry_passed = true;
+                planned.trigger_exhausted_nothing_pending = false;
+                planned.next_refill_at_utc = Some(store_now_utc);
+            }
+        }
+        Ok(planned)
+    }
 
+    /// Plan the schedule's horizon. `expires_at_utc` is the schedule's
+    /// expiry where it is still ahead: no due time after it is planned.
+    /// A due time in `fired_earlier`, which an earlier revision of the
+    /// schedule already fired, is left out as one `existing` holds is.
+    fn plan_within(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+        fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
+        expires_at_utc: Option<chrono::DateTime<Utc>>,
+    ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
         let horizon_duration = Duration::days(i64::from(schedule.config.planning_horizon_days));
         let horizon_end_utc = store_now_utc + horizon_duration;
+        let horizon_end_utc =
+            expires_at_utc.map_or(horizon_end_utc, |expiry| expiry.min(horizon_end_utc));
         let existing_due: BTreeSet<_> = existing
             .iter()
             .filter(|occurrence| occurrence.schedule_revision == schedule.revision)
             .map(|occurrence| occurrence.due_at_utc)
             .collect();
+
+        // The walk starts after the newest due time that was planned
+        // (`newest_planned_due_utc`): a walk from an older pending
+        // occurrence would plan due times that already have an occurrence.
+        let cursor = newest_planned_due_utc(schedule, existing)
+            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
+
+        // Latest wins among overdue occurrences (a choice of the catch-up
+        // policy). Planning walks forward from its cursor and stops at the
+        // horizon, so after a long outage it would plan the missed due times
+        // batch by batch and each batch would fire its own newest. Under the
+        // choice it resumes at the newest due time that has passed, inside
+        // the catch-up window, and a pending occurrence that already has a
+        // later passed due time holds no place in the horizon: the planner is
+        // never blocked behind occurrences the claim scan is about to end.
+        // With an expiry, a due time counts as passed only up to it.
+        let passed_until_utc =
+            expires_at_utc.map_or(store_now_utc, |expiry| expiry.min(store_now_utc));
+        let latest_only = LatestOnlyPlanning::read(schedule, existing, cursor, passed_until_utc)?;
+        // What a full horizon counts its next planning time from: the newest
+        // due time that was planned. That is the walk's own start, the later
+        // of the newest pending occurrence and the recorded planning cursor,
+        // before the newest-only choice moves the walk: counting from an
+        // older pending occurrence would name a time already passed.
+        let planned_through_utc = cursor;
+        let cursor = latest_only.resume_cursor(cursor);
 
         let future_pending_count = existing
             .iter()
@@ -1919,21 +2700,23 @@ impl ScheduleService {
                 occurrence.schedule_revision == schedule.revision
                     && occurrence.due_at_utc <= horizon_end_utc
                     && occurrence.phase == OccurrencePhase::Pending
+                    && !latest_only.is_stale(occurrence.due_at_utc)
             })
             .count();
 
         let desired_count =
             usize::try_from(schedule.config.planning_horizon_occurrences).unwrap_or(usize::MAX);
-        if desired_count == 0 || future_pending_count >= desired_count {
+        if desired_count == 0 {
             return Ok(PlannedScheduleOccurrences::default());
+        }
+        if future_pending_count >= desired_count {
+            return Ok(PlannedScheduleOccurrences {
+                next_refill_at_utc: latest_only.refill_when_full(schedule, planned_through_utc)?,
+                ..PlannedScheduleOccurrences::default()
+            });
         }
 
         let remaining = desired_count.saturating_sub(future_pending_count);
-        // The walk starts after the newest due time that was planned
-        // (`newest_planned_due_utc`): a walk from an older pending
-        // occurrence would plan due times that already have an occurrence.
-        let cursor = newest_planned_due_utc(schedule, existing)
-            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
 
         let due_times = occurrences_for_horizon(
             &schedule.trigger,
@@ -1953,10 +2736,11 @@ impl ScheduleService {
             if fired_earlier.contains(&due_at_utc) {
                 continue;
             }
-            let occurrence = Occurrence::planned_write_from_schedule(
+            let occurrence = Occurrence::planned_write_standing_for(
                 schedule,
                 next_occurrence_ordinal,
                 due_at_utc,
+                latest_only.stands_for(due_at_utc),
             )
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
             next_occurrence_ordinal = next_occurrence_ordinal.next();
@@ -1967,15 +2751,41 @@ impl ScheduleService {
         }
 
         let pending_after_plan = future_pending_count.saturating_add(planned.len());
+        let mut trigger_exhausted_nothing_pending = false;
         let next_refill_at_utc = if pending_after_plan >= desired_count {
-            None
+            let newest_planned_utc = planned
+                .last()
+                .map(|write| write.occurrence().due_at_utc)
+                .unwrap_or(planned_through_utc);
+            latest_only.refill_when_full(schedule, newest_planned_utc)?
         } else {
             let next_cursor = planned
                 .last()
                 .map(|write| write.occurrence().due_at_utc)
                 .unwrap_or(cursor);
-            next_due_after(&schedule.trigger, Some(next_cursor))?
-                .map(|next_due| (next_due - horizon_duration).max(store_now_utc))
+            match next_due_after(&schedule.trigger, Some(next_cursor))? {
+                // The next due time lies past the expiry: it is never
+                // planned, so nothing asks to come back for it. The caller
+                // comes back at the expiry.
+                Some(next_due) if expires_at_utc.is_some_and(|expiry| next_due > expiry) => None,
+                Some(next_due) => Some((next_due - horizon_duration).max(store_now_utc)),
+                // The trigger yields no due time after the last one planned
+                // or already there: it is used up. The schedule is not
+                // spent while an occurrence is still on its way, so the
+                // planner asks to be called again: not before that last due
+                // time, and a recheck delay from now when it has passed.
+                None => {
+                    trigger_exhausted_nothing_pending = planned.is_empty()
+                        && !existing.iter().any(|occurrence| {
+                            occurrence.schedule_revision == schedule.revision
+                                && occurrence.phase == OccurrencePhase::Pending
+                        });
+                    Some(
+                        next_cursor
+                            .max(store_now_utc + Duration::seconds(SPENT_RECHECK_DELAY_SECONDS)),
+                    )
+                }
+            }
         };
 
         if !planned.is_empty() {
@@ -1986,6 +2796,8 @@ impl ScheduleService {
                     occurrences: planned,
                     schedule_mutator: None,
                     next_refill_at_utc,
+                    trigger_exhausted_nothing_pending,
+                    expiry_passed: false,
                 });
             };
             let mutator = Schedule::apply(
@@ -2000,6 +2812,8 @@ impl ScheduleService {
                 occurrences: planned,
                 schedule_mutator: Some(mutator),
                 next_refill_at_utc,
+                trigger_exhausted_nothing_pending,
+                expiry_passed: false,
             });
         }
 
@@ -2007,15 +2821,33 @@ impl ScheduleService {
             occurrences: planned,
             schedule_mutator: None,
             next_refill_at_utc,
+            trigger_exhausted_nothing_pending,
+            expiry_passed: false,
         })
     }
 }
+
+/// How long the planner waits before it looks again at a schedule whose
+/// trigger is used up while an occurrence of it is still Pending past its
+/// due time or in flight. The schedule ends as spent on the first look that
+/// finds every occurrence terminal, so this bounds how long after its last
+/// occurrence ended a schedule can still read as not ended.
+const SPENT_RECHECK_DELAY_SECONDS: i64 = 30;
 
 #[derive(Default)]
 struct PlannedScheduleOccurrences {
     occurrences: Vec<AuthorizedOccurrenceWrite>,
     schedule_mutator: Option<ScheduleLifecycleMutator>,
     next_refill_at_utc: Option<chrono::DateTime<Utc>>,
+    /// The schedule's trigger yields no further due time, nothing was
+    /// planned, and no occurrence of its revision is Pending. Whether one
+    /// is still in flight is the caller's read: with none, the schedule is
+    /// spent.
+    trigger_exhausted_nothing_pending: bool,
+    /// The schedule's expiry is at or before the store's time: nothing was
+    /// planned, and the refill that reads this ends the schedule as
+    /// expired.
+    expiry_passed: bool,
 }
 
 #[cfg(test)]
@@ -2039,6 +2871,8 @@ mod tests {
         inner: Arc<dyn ScheduleStore>,
         atomic_calls: AtomicUsize,
         standalone_schedule_commits: AtomicUsize,
+        /// Every schedule a write handed this store, in order.
+        written_schedules: std::sync::Mutex<Vec<Schedule>>,
     }
 
     impl AtomicMutationProbeStore {
@@ -2047,7 +2881,26 @@ mod tests {
                 inner: Arc::new(MemoryScheduleStore::new()),
                 atomic_calls: AtomicUsize::new(0),
                 standalone_schedule_commits: AtomicUsize::new(0),
+                written_schedules: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn note_written(&self, write: &crate::AuthorizedScheduleWrite) {
+            self.written_schedules
+                .lock()
+                .expect("the probe's list is not poisoned")
+                .push(write.schedule().clone());
+        }
+
+        /// The schedules of every write of `schedule_id`, in order.
+        fn written(&self, schedule_id: &ScheduleId) -> Vec<Schedule> {
+            self.written_schedules
+                .lock()
+                .expect("the probe's list is not poisoned")
+                .iter()
+                .filter(|schedule| &schedule.schedule_id == schedule_id)
+                .cloned()
+                .collect()
         }
     }
 
@@ -2088,6 +2941,7 @@ mod tests {
         ) -> Result<crate::ScheduleTransitionCommit, ScheduleStoreError> {
             self.standalone_schedule_commits
                 .fetch_add(1, Ordering::SeqCst);
+            self.note_written(&write);
             self.inner.commit_schedule_write(write).await
         }
 
@@ -2125,6 +2979,7 @@ mod tests {
             occurrences: Vec<AuthorizedOccurrenceWrite>,
         ) -> Result<crate::ScheduleMutationCommit, ScheduleStoreError> {
             self.atomic_calls.fetch_add(1, Ordering::SeqCst);
+            self.note_written(&schedule);
             self.inner
                 .commit_schedule_mutation(schedule, occurrences)
                 .await
@@ -2137,6 +2992,7 @@ mod tests {
             next_refill_at_utc: Option<chrono::DateTime<Utc>>,
         ) -> Result<crate::ScheduleMutationCommit, ScheduleStoreError> {
             self.atomic_calls.fetch_add(1, Ordering::SeqCst);
+            self.note_written(&schedule);
             self.inner
                 .commit_schedule_refill(schedule, occurrences, next_refill_at_utc)
                 .await
@@ -2608,6 +3464,189 @@ mod tests {
         );
     }
 
+    /// Latest only, after an outage longer than the catch-up window. The
+    /// planner resumes at the newest due time that has passed, and the
+    /// occurrence it plans for that due time says how many due times it
+    /// stands for: every one between the planner's recorded cursor and it,
+    /// those older than the window included, since none of them is ever
+    /// planned. The planner is given the time the outage ends, so the row
+    /// waits for no real outage.
+    #[tokio::test]
+    async fn the_newest_planned_after_an_outage_counts_every_due_time_it_stands_for()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store.clone());
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create_with_options(
+                CreateScheduleRequest {
+                    name: Some("latest-only".into()),
+                    description: None,
+                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc,
+                        every_seconds: 10,
+                        end_at_utc: None,
+                    }),
+                    target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: SessionId::new(),
+                        action: plain_prompt_action(),
+                    }),
+                    misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+                    overlap_policy: OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: crate::MissingTargetPolicy::MarkMisfired,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(2),
+                },
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_overdue(crate::OverdueCatchUp::LatestOnly),
+            )
+            .await?;
+        // Planned before the outage: the first two due times. The schedule
+        // records the second as its planning cursor.
+        let schedule = service.get(&created.schedule_id).await?;
+        let before = service.list_occurrences(&schedule.schedule_id).await?;
+        assert_eq!(
+            before
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc, start_at_utc + Duration::seconds(10)]
+        );
+        assert_eq!(
+            schedule.planning_cursor_utc,
+            Some(start_at_utc + Duration::seconds(10))
+        );
+        assert!(
+            before
+                .iter()
+                .all(|occurrence| occurrence.missed_due_times().is_none()),
+            "a schedule's first plan stands for no missed due time"
+        );
+
+        // The outage ends 155 seconds after the first due time: the due
+        // times at 20 to 140 seconds were never planned (thirteen of them,
+        // eight older than the window of one minute), and the newest that
+        // has passed is at 150 seconds.
+        let outage_end_utc = start_at_utc + Duration::seconds(155);
+        let planned =
+            service.plan_schedule_occurrences_from_snapshot(&schedule, outage_end_utc, &before)?;
+        let planned: Vec<(chrono::DateTime<Utc>, Option<u64>)> = planned
+            .occurrences
+            .iter()
+            .map(|write| {
+                let occurrence = write.occurrence();
+                (occurrence.due_at_utc, occurrence.missed_due_times())
+            })
+            .collect();
+        assert_eq!(
+            planned,
+            [
+                (start_at_utc + Duration::seconds(150), Some(13)),
+                (start_at_utc + Duration::seconds(160), None),
+            ],
+            "the newest passed due time is planned first and stands for the thirteen skipped ones; the next one stands for none"
+        );
+        Ok(())
+    }
+
+    /// A full horizon is planned again at the first due time after the
+    /// newest one that was PLANNED, also when the only pending occurrence
+    /// is older than that one: it was claimed and went back to pending
+    /// while a later one fired. Counted from the older occurrence, the next
+    /// planning time would be a due time that has already passed, and the
+    /// schedule would be offered for planning at every tick with nothing to
+    /// plan. The planner is given its times, so the row waits for none.
+    #[tokio::test]
+    async fn a_full_horizon_behind_a_fired_occurrence_is_planned_again_at_a_due_time_ahead()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store.clone());
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create_with_options(
+                CreateScheduleRequest {
+                    name: Some("latest-only".into()),
+                    description: None,
+                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc,
+                        every_seconds: 10,
+                        end_at_utc: None,
+                    }),
+                    target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: SessionId::new(),
+                        action: plain_prompt_action(),
+                    }),
+                    misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+                    overlap_policy: OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: crate::MissingTargetPolicy::MarkMisfired,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_overdue(crate::OverdueCatchUp::LatestOnly),
+            )
+            .await?;
+        // A horizon of one: the first due time is planned and is the cursor.
+        let schedule = service.get(&created.schedule_id).await?;
+        let first = service.list_occurrences(&schedule.schedule_id).await?;
+        assert_eq!(
+            first
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc]
+        );
+
+        // The first occurrence is claimed and leaves the pending set, so the
+        // planner plans the second due time and records it as its cursor.
+        let second_due_utc = start_at_utc + Duration::seconds(10);
+        let planned = service.plan_schedule_occurrences_from_snapshot(
+            &schedule,
+            start_at_utc + Duration::seconds(1),
+            &[],
+        )?;
+        assert_eq!(
+            planned
+                .occurrences
+                .iter()
+                .map(|write| write.occurrence().due_at_utc)
+                .collect::<Vec<_>>(),
+            [second_due_utc]
+        );
+        let schedule = planned
+            .schedule_mutator
+            .as_ref()
+            .expect("planning an occurrence records the planning window")
+            .schedule()
+            .clone();
+        assert_eq!(schedule.planning_cursor_utc, Some(second_due_utc));
+
+        // Fifteen seconds in: the second occurrence fired and is in flight,
+        // and the first is pending again. The pending set is the first
+        // alone, older than the cursor, and the horizon of one is full.
+        let now_utc = start_at_utc + Duration::seconds(15);
+        let planned =
+            service.plan_schedule_occurrences_from_snapshot(&schedule, now_utc, &first)?;
+        assert!(
+            planned.occurrences.is_empty(),
+            "the horizon is full: nothing is planned"
+        );
+        assert_eq!(
+            planned.next_refill_at_utc,
+            Some(start_at_utc + Duration::seconds(20)),
+            "the next planning time is the first due time after the newest planned one, which is ahead of {now_utc}"
+        );
+        Ok(())
+    }
+
     fn interval_request(
         name: &str,
         start_at_utc: chrono::DateTime<Utc>,
@@ -2641,6 +3680,175 @@ mod tests {
             .iter()
             .map(|write| write.occurrence().due_at_utc)
             .collect()
+    }
+
+    /// A write names at most a bounded list of references, each within its
+    /// own bound and of a kind this build writes. A list over a bound, an
+    /// empty id or path, and a reference of an unknown kind are refused as
+    /// an invalid schedule, on a create and on an update, and a refused
+    /// update leaves the schedule's list as it was. A list at the bounds is
+    /// taken.
+    #[tokio::test]
+    async fn a_write_refuses_references_over_their_bounds_or_of_an_unknown_kind()
+    -> Result<(), ScheduleDomainError> {
+        use crate::ScheduleWakeReference as Reference;
+
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc::now() + Duration::seconds(3600);
+        let options = |list: Vec<Reference>| {
+            crate::ScheduleDefinitionOptions::default().with_read_at_wake(list)
+        };
+
+        // At the bounds: as many references as a schedule holds, a path and
+        // an id of exactly their greatest length.
+        let mut at_the_bounds: Vec<Reference> = (2..crate::SCHEDULE_READ_AT_WAKE_MAX_REFERENCES)
+            .map(|index| Reference::work_item(format!("item-{index}")))
+            .collect();
+        at_the_bounds.push(Reference::file(
+            "p".repeat(crate::SCHEDULE_WAKE_FILE_PATH_MAX_BYTES),
+        ));
+        at_the_bounds.push(Reference::work_item(
+            "i".repeat(crate::SCHEDULE_WAKE_WORK_ITEM_ID_MAX_BYTES),
+        ));
+        assert_eq!(
+            at_the_bounds.len(),
+            crate::SCHEDULE_READ_AT_WAKE_MAX_REFERENCES
+        );
+        let created = service
+            .create_with_options(
+                interval_request("references-at-the-bounds", start_at_utc, 60, 1),
+                &options(at_the_bounds.clone()),
+            )
+            .await?;
+        assert_eq!(created.read_at_wake(), at_the_bounds);
+
+        let unknown_kind: Reference =
+            serde_json::from_value(serde_json::json!({"kind": "memory", "id": "mem-7"}))
+                .expect("a stored reference of an unknown kind reads");
+        let mut one_too_many = at_the_bounds.clone();
+        one_too_many.push(Reference::work_item("one-more"));
+        let refused: Vec<(&str, Vec<Reference>)> = vec![
+            ("more references than a schedule holds", one_too_many),
+            (
+                "a path over its bound",
+                vec![Reference::file(
+                    "p".repeat(crate::SCHEDULE_WAKE_FILE_PATH_MAX_BYTES + 1),
+                )],
+            ),
+            ("an empty path", vec![Reference::file("")]),
+            (
+                "an id over its bound",
+                vec![Reference::work_item(
+                    "i".repeat(crate::SCHEDULE_WAKE_WORK_ITEM_ID_MAX_BYTES + 1),
+                )],
+            ),
+            ("an empty id", vec![Reference::work_item("")]),
+            ("a kind this build does not write", vec![unknown_kind]),
+        ];
+        for (what, list) in refused {
+            let on_create = service
+                .create_with_options(
+                    interval_request("references-refused", start_at_utc, 60, 1),
+                    &options(list.clone()),
+                )
+                .await;
+            assert!(
+                matches!(
+                    &on_create,
+                    Err(ScheduleDomainError::InvalidSchedule(reason)) if reason.contains("read_at_wake")
+                ),
+                "a create with {what} is refused as an invalid schedule that names the member: \
+                 {on_create:?}"
+            );
+            let on_update = service
+                .update_with_options(
+                    &created.schedule_id,
+                    UpdateScheduleRequest::default(),
+                    &options(list),
+                )
+                .await;
+            assert!(
+                matches!(
+                    &on_update,
+                    Err(ScheduleDomainError::InvalidSchedule(reason)) if reason.contains("read_at_wake")
+                ),
+                "an update with {what} is refused as an invalid schedule that names the member: \
+                 {on_update:?}"
+            );
+        }
+        assert_eq!(
+            service.get(&created.schedule_id).await?.read_at_wake(),
+            at_the_bounds,
+            "a refused update leaves the schedule's references as they were"
+        );
+        assert_eq!(
+            service.list().await?.len(),
+            1,
+            "a refused create stores no schedule"
+        );
+        Ok(())
+    }
+
+    /// A schedule whose expiry has passed ends once no due time at or before
+    /// the expiry is left to plan, also when its only pending occurrence is
+    /// older than the planning cursor: it was claimed and went back to
+    /// pending while a later one fired. Counted from the older occurrence,
+    /// the next due time would be the one that already fired, which lies
+    /// before the expiry, so the planner would answer that more is left to
+    /// plan, and the end would not be recorded until the older occurrence
+    /// left. The planner is given its times, so the row waits for none.
+    #[tokio::test]
+    async fn an_expired_schedule_behind_a_fired_occurrence_ends_as_expired()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        // The expiry lies between the second due time and the third.
+        let expires_at_utc = start_at_utc + Duration::seconds(15);
+        let created = service
+            .create_with_options(
+                interval_request("expires-after-two", start_at_utc, 10, 2),
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_expiry(crate::ScheduleExpiryChange::Set(expires_at_utc)),
+            )
+            .await?;
+        // A horizon of two: both due times before the expiry are planned,
+        // and the second is the planning cursor.
+        let schedule = service.get(&created.schedule_id).await?;
+        let planned = service.list_occurrences(&schedule.schedule_id).await?;
+        assert_eq!(
+            planned
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc, start_at_utc + Duration::seconds(10)]
+        );
+        assert_eq!(
+            schedule.planning_cursor_utc,
+            Some(start_at_utc + Duration::seconds(10))
+        );
+
+        // Twenty seconds in the expiry has passed. The second occurrence
+        // fired and is no longer pending; the first is pending again. The
+        // pending set is the first alone, older than the cursor.
+        let refilled = service.plan_schedule_occurrences_from_snapshot(
+            &schedule,
+            start_at_utc + Duration::seconds(20),
+            &planned[..1],
+        )?;
+        assert!(
+            refilled.occurrences.is_empty(),
+            "the third due time lies past the expiry: nothing is planned"
+        );
+        assert!(
+            refilled.expiry_passed,
+            "no due time at or before the expiry is left to plan: the end as expired is owed"
+        );
+        Ok(())
     }
 
     /// A created schedule holds [`FIRST_SCHEDULE_REVISION`] and a revise
@@ -3651,6 +4859,95 @@ mod tests {
             store.standalone_schedule_commits.load(Ordering::SeqCst),
             0,
             "update should not fall back to standalone schedule commits"
+        );
+        Ok(())
+    }
+
+    /// A create or an update that states an expiry and an overdue choice
+    /// reaches the store as writes of a schedule that already holds both.
+    /// The released machine input and its companions are applied under one
+    /// hold of the schedule authority before anything is written, so no
+    /// write the store ever sees shows the schedule without what the act
+    /// stated, and a crash between them cannot be observed.
+    #[tokio::test]
+    async fn no_schedule_write_lacks_the_expiry_or_the_choice_its_act_stated()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(AtomicMutationProbeStore::new());
+        let service = ScheduleService::new(store.clone() as Arc<dyn ScheduleStore>);
+        let expires_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::days(2)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+
+        let created = service
+            .create_with_options(
+                CreateScheduleRequest {
+                    name: Some("one-write".into()),
+                    description: None,
+                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc: Utc::now() + Duration::minutes(1),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                        session_id: SessionId::new(),
+                        action: plain_prompt_action(),
+                    }),
+                    misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+                    overlap_policy: OverlapPolicy::SkipIfRunning,
+                    missing_target_policy: crate::MissingTargetPolicy::MarkMisfired,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(4),
+                },
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_expiry(crate::ScheduleExpiryChange::Set(expires_at_utc))
+                    .with_overdue(crate::OverdueCatchUp::LatestOnly),
+            )
+            .await?;
+        let written = store.written(&created.schedule_id);
+        assert!(!written.is_empty(), "the create wrote the schedule");
+        for schedule in &written {
+            assert_eq!(
+                schedule.expires_at_utc(),
+                Some(expires_at_utc),
+                "revision {:?}: no write of the created schedule lacks its expiry",
+                schedule.revision
+            );
+            assert_eq!(schedule.overdue(), crate::OverdueCatchUp::LatestOnly);
+        }
+
+        // An update that moves the expiry and names the other choice.
+        let moved_utc = expires_at_utc + Duration::days(1);
+        let writes_before = written.len();
+        service
+            .update_with_options(
+                &created.schedule_id,
+                UpdateScheduleRequest::default(),
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_expiry(crate::ScheduleExpiryChange::Set(moved_utc))
+                    .with_overdue(crate::OverdueCatchUp::Each),
+            )
+            .await?;
+        let written = store.written(&created.schedule_id);
+        let after_update = &written[writes_before..];
+        assert!(!after_update.is_empty(), "the update wrote the schedule");
+        for schedule in after_update {
+            assert!(
+                schedule.revision > created.revision,
+                "the update's writes are of the new revision"
+            );
+            assert_eq!(
+                schedule.expires_at_utc(),
+                Some(moved_utc),
+                "no write of the revised schedule holds the old expiry"
+            );
+            assert_eq!(schedule.overdue(), crate::OverdueCatchUp::Each);
+        }
+        assert_eq!(
+            store.standalone_schedule_commits.load(Ordering::SeqCst),
+            0,
+            "neither act wrote the schedule apart from its occurrences"
         );
         Ok(())
     }

@@ -59,7 +59,7 @@ fn smoke_model() -> String {
     } else if gemini_api_key().is_some() {
         "gemini-3.1-pro".to_string()
     } else {
-        "claude-sonnet-4-5".to_string()
+        "claude-sonnet-4-6".to_string()
     }
 }
 

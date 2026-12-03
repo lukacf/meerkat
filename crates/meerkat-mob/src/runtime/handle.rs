@@ -3035,6 +3035,9 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         | MobError::MemberSessionNotLive { .. }
         | MobError::AgentEventCursorRejected { .. }
         | MobError::RuntimeOwnerConflict
+        // A dispatch's refusal: no member spawn meets it. It was an internal
+        // error before it was typed, and it keeps that cause.
+        | MobError::MemberOperationOwnerEnded
         | MobError::ToolBundleUnavailable { .. }
         | MobError::ToolBundleNotOffered { .. }
         | MobError::HeldProvisionUnsupported { .. }
@@ -3599,6 +3602,80 @@ pub struct OwnerBridgeSessionLifecycleAuthority {
     pub implicit_delegation_mob: bool,
 }
 
+/// A mob's owner bridge-session binding together with whether the host
+/// cleared the owner-archive cleanup the binding owes, read in one snapshot
+/// ([`MobHandle::owner_bridge_session_lifecycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+#[non_exhaustive]
+pub struct OwnerBridgeSessionLifecycle {
+    /// The binding, as
+    /// [`MobHandle::owner_bridge_session_lifecycle_authority`] answers it.
+    pub authority: OwnerBridgeSessionLifecycleAuthority,
+    /// The host cleared the owner-archive cleanup
+    /// ([`MobHandle::clear_owner_archive_cleanup`]): the mob stands although
+    /// `destroy_on_owner_archive` is still as bound.
+    pub owner_archive_cleanup_cleared: bool,
+}
+
+impl OwnerBridgeSessionLifecycle {
+    /// The binding `authority` with whether the host cleared the
+    /// owner-archive cleanup it owes, for a read that holds the two facts
+    /// apart and answers [`Self::destroys_at_owner_archive`] through this
+    /// type.
+    pub fn new(
+        authority: OwnerBridgeSessionLifecycleAuthority,
+        owner_archive_cleanup_cleared: bool,
+    ) -> Self {
+        Self {
+            authority,
+            owner_archive_cleanup_cleared,
+        }
+    }
+
+    /// Whether the archive of the owner session still destroys the mob: the
+    /// binding owes the cleanup and the host has not cleared it.
+    pub fn destroys_at_owner_archive(&self) -> bool {
+        self.authority.destroy_on_owner_archive && !self.owner_archive_cleanup_cleared
+    }
+}
+
+/// What a release of a member did ([`MobHandle::release_member_detailed`],
+/// [`MobHandle::release_member_at_scope_detailed`]), as the mob's actor
+/// decided it in the step that handled the release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberReleaseDetail {
+    /// The member's live registration in this process was closed, or the
+    /// release set out to close it and found it already gone or being
+    /// closed by another call.
+    Released,
+    /// This call released nothing: nothing of the member was materialized
+    /// here, or the session service keeps no durable sessions and the
+    /// member stays materialized.
+    NothingToRelease,
+    /// The scope names an incarnation that is not current (another runtime
+    /// id, fence or session, another incarnation of the mob, or no member):
+    /// nothing is released.
+    Stale,
+}
+
+/// What [`MobHandle::clear_owner_archive_cleanup`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerArchiveCleanupClear {
+    /// This call cleared the owner-archive cleanup, and the mob's journal
+    /// holds the record of it.
+    Cleared,
+    /// There was nothing to clear: the mob owes no such cleanup, it is
+    /// cleared already, or the mob is an implicit delegation mob, which
+    /// ends with its delegation.
+    NothingToClear,
+    /// The mob owes the cleanup and this call did not record that it is
+    /// cleared: why.
+    NotRecorded(meerkat_contracts::MobKeepNotRecordedReason),
+}
+
 /// Structured error for direct-Rust respawn failures.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -3644,6 +3721,54 @@ pub enum MobRespawnError {
 // NOTE (ADJ-P7-4): `MobRespawnError::wire_detail()` — the delegating §17.4
 // console wire projection — lives in `crate::error` beside the `MobError`
 // projection (that module owns the variant→code knowledge), not here.
+
+/// The start of the mob actor's refusal of turn metadata a member's delivery
+/// lane cannot carry. The names of the fields it refuses follow it,
+/// separated by ", ".
+pub(crate) const UNREPRESENTABLE_TURN_METADATA_REASON: &str =
+    "turn metadata fields are not representable on this member delivery path: ";
+
+/// The name of the request-only turn context among those fields.
+pub(crate) const TRANSIENT_TURN_CONTEXT_FIELD: &str = "transient_turn_context";
+
+/// Whether `error` is the mob actor's refusal of a turn's request-only
+/// context on an autonomous member's delivery lane.
+///
+/// An autonomous member takes work through its inbox, which carries no turn
+/// context. The actor refuses a send that holds one when it validates the
+/// send, before anything is admitted, so a caller that gets this answer may
+/// send again without the context under the same delivery identity
+/// ([`MemberHandle::send_scheduled_wake`] does). Every other refusal answers
+/// false, another refusal of an autonomous member included.
+#[must_use]
+pub fn turn_context_refused_on_autonomous_lane(error: &MobError) -> bool {
+    match error {
+        MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::AutonomousHost,
+            reason,
+        } => reason
+            .strip_prefix(UNREPRESENTABLE_TURN_METADATA_REASON)
+            .is_some_and(|fields| {
+                fields
+                    .split(", ")
+                    .any(|field| field == TRANSIENT_TURN_CONTEXT_FIELD)
+            }),
+        _ => false,
+    }
+}
+
+/// Whether a scheduled wake's request-only context rode the turn the wake
+/// started ([`MemberHandle::send_scheduled_wake`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduledWakeContext {
+    /// The member's delivery lane carried the context to the turn.
+    Carried,
+    /// The member's delivery lane carries none (an autonomous member's
+    /// inbox delivery): the released delivery was made, with the authored
+    /// content alone.
+    NotCarried,
+}
 
 /// Receipt returned by member message delivery.
 #[derive(Debug, Clone, Serialize)]
@@ -6659,6 +6784,11 @@ pub struct MobHandle {
     pub(super) session_service: Arc<dyn MobSessionService>,
     #[cfg(feature = "runtime-adapter")]
     pub(super) runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
+    /// The mob's session operation bindings, shared with its actor and its
+    /// provisioner. The handle only reads them
+    /// ([`Self::members_reporting_to_session`]).
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) session_ops_adapter: Arc<super::ops_adapter::MobOpsAdapter>,
     pub(super) restore_diagnostics: Arc<RwLock<HashMap<AgentIdentity, RestoreFailureDiagnostic>>>,
     pub(super) supervisor_bridge: Arc<MobSupervisorBridge>,
     /// Read-only projection of the actor-owned MobMachine state. The actor is
@@ -7190,7 +7320,10 @@ pub struct MobEventsSubscription {
 
 /// Store catch-up reads a structural subscription performed. Live delivery
 /// takes none; a start after an explicit cursor, a cursor gap or a lagged
-/// broadcast takes one. Counted only in tests.
+/// broadcast takes one. A host's record in the journal
+/// ([`crate::event::MobJournalRecord`]) takes a cursor and is not delivered,
+/// so the event after it arrives across such a gap: it is delivered after
+/// one catch-up read that finds nothing. Counted only in tests.
 #[derive(Clone, Default)]
 struct StructuralCatchUpReads {
     #[cfg(test)]
@@ -10362,13 +10495,42 @@ impl MobHandle {
     pub fn owner_bridge_session_lifecycle_authority(
         &self,
     ) -> Option<OwnerBridgeSessionLifecycleAuthority> {
+        self.owner_bridge_session_lifecycle()
+            .map(|lifecycle| lifecycle.authority)
+    }
+
+    /// Read-only projection of the same authority together with whether the
+    /// host cleared the owner-archive cleanup, both from one snapshot of the
+    /// generated machine's state.
+    #[doc(hidden)]
+    pub fn owner_bridge_session_lifecycle(&self) -> Option<OwnerBridgeSessionLifecycle> {
         let machine_state = self.machine_state_watch_rx.borrow();
         let bridge_session_id = machine_state.owner_bridge_session_id.as_ref()?;
-        Some(OwnerBridgeSessionLifecycleAuthority {
-            bridge_session_id: SessionId::parse(&bridge_session_id.0).ok()?,
-            destroy_on_owner_archive: machine_state.owner_bridge_destroy_on_archive,
-            implicit_delegation_mob: machine_state.implicit_delegation_mob,
+        Some(OwnerBridgeSessionLifecycle {
+            authority: OwnerBridgeSessionLifecycleAuthority {
+                bridge_session_id: SessionId::parse(&bridge_session_id.0).ok()?,
+                destroy_on_owner_archive: machine_state.owner_bridge_destroy_on_archive,
+                implicit_delegation_mob: machine_state.implicit_delegation_mob,
+            },
+            owner_archive_cleanup_cleared: machine_state.owner_archive_cleanup_cleared,
         })
+    }
+
+    /// Keep this mob past the archive of its owner session: MobMachine
+    /// clears the owner-archive cleanup the mob's binding owes, and the mob
+    /// records it, so a later start of the host resumes the mob although its
+    /// owner session is archived. The binding itself is untouched: the mob
+    /// stays indexed to its owner session and stays a mob a member created.
+    ///
+    /// A host act: nothing calls it at a retire, at a restore or at an
+    /// upgrade, and no agent tool reaches it. Answers what this call did
+    /// ([`OwnerArchiveCleanupClear`]): it cleared the cleanup, there was
+    /// nothing to clear, or the mob owes the cleanup and the call did not
+    /// record that it is cleared, with why. Gated by
+    /// [`crate::ControlScope::Retire`].
+    pub async fn clear_owner_archive_cleanup(&self) -> Result<OwnerArchiveCleanupClear, MobError> {
+        self.send_actor_command(|reply_tx| MobCommand::ClearOwnerArchiveCleanup { reply_tx })
+            .await?
     }
 
     /// Answer a presented callback claim token with the verifier this mob's
@@ -11719,9 +11881,25 @@ impl MobHandle {
     /// list is that read's word that none was left), `None` when it is not
     /// known (no session was archived, the service could not say or refused
     /// the read, or the row is an earlier release's). `None` is never "no
-    /// job survived". The page's `next` is the cursor to
-    /// read the next page after; a page that read nothing answers the cursor
-    /// it was asked for.
+    /// job survived".
+    ///
+    /// The page's `next` is the cursor to read the next page after. A page
+    /// that filled its limit answers the cursor of its last event. A page
+    /// that read every event after `after` (fewer than its limit, or none)
+    /// stands at the journal's end: it answers the larger of the page's own
+    /// next (its last event, or `after` when it read none) and the
+    /// journal's latest cursor as it was read before the page's events. An
+    /// event that lands between those two reads is in the page, and `next`
+    /// is then that event's cursor. The journal's latest cursor is a host's
+    /// record's when records are the journal's last rows (a record takes a
+    /// cursor of the journal and is no event), so a caller that reads the
+    /// journal up to its latest cursor gets there. No event is passed over:
+    /// every row at or before that cursor was in the journal before the
+    /// events were read, and a read that answers fewer events than its limit
+    /// answers every event after its cursor. With nothing after `after`,
+    /// `next` is `after`. A prune or a clear between the page's two reads
+    /// can make a page that then reads nothing answer the latest cursor it
+    /// read first; nothing that exists is passed over.
     ///
     /// A store read: no actor command (a busy actor cannot delay it), and it
     /// never wakes a member. The handle's principal must hold
@@ -11733,12 +11911,17 @@ impl MobHandle {
     ) -> Result<super::MemberLifecyclePage, MobError> {
         self.read_published_machine_state(crate::ControlScope::SubscribeEvents, |_| ())?;
         let limit = limit.clamp(1, super::IDENTITY_ENTRY_PAGE_MAX);
+        // Read before the events: every row at or before this cursor is in
+        // the journal when the events are read.
+        let latest = self.events.latest_cursor().await?;
         let events = self.events.poll(after.get(), limit).await?;
-        Ok(super::identity_entry::member_lifecycle_page(
-            self.mob_id(),
-            after,
-            &events,
-        ))
+        let mut page = super::identity_entry::member_lifecycle_page(self.mob_id(), after, &events);
+        if events.len() < limit {
+            // The read answered every event after `after`: the rows up to
+            // `latest` that it did not answer are a host's records.
+            page.next = page.next.max(super::MobJournalCursor::new(latest));
+        }
+        Ok(page)
     }
 
     /// Adopt a legacy member as an identity entry, once, in the first
@@ -14521,6 +14704,66 @@ impl MobHandle {
             .await
             .get_by_identity(identity)
             .and_then(|entry| entry.member_ref.bridge_session_id().cloned())
+    }
+
+    /// The members of this mob, live in this process, whose dispatched work
+    /// reports to `owner_session_id`, a session other than their own: the
+    /// members another session seated under its owner context (the member
+    /// spawn tools do) that have not been built under their own session
+    /// since. When that owner session's registration ends (its member is
+    /// retired, or released), their dispatches are refused until each is
+    /// released ([`Self::release_member`]) and woken, which builds it under
+    /// its own session.
+    ///
+    /// It reads the mob's live operation bindings, not the stored spawn
+    /// records, and acts on nothing. A member MobMachine holds Dormant (not
+    /// materialized in this process) is left out: its next wake reads its
+    /// owner again, and builds it under its own session once that owner has
+    /// ended. Sorted by identity.
+    pub async fn members_reporting_to_session(
+        &self,
+        owner_session_id: &SessionId,
+    ) -> Vec<AgentIdentity> {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let sessions = self
+                .session_ops_adapter
+                .sessions_reporting_to(owner_session_id);
+            let mut members = Vec::new();
+            for session_id in sessions {
+                let identity = self
+                    .roster
+                    .read()
+                    .await
+                    .list_all()
+                    .find(|entry| {
+                        entry
+                            .member_ref
+                            .bridge_session_id()
+                            .is_some_and(|bound| bound == &session_id)
+                    })
+                    .map(|entry| entry.agent_identity.clone());
+                let Some(identity) = identity else {
+                    continue;
+                };
+                // Residency is MobMachine state: a member the machine holds
+                // Dormant is not materialized in this process.
+                let dormant = super::boot_plan::domain_member_is_dormant(
+                    &self.machine_state_watch_rx.borrow(),
+                    &identity,
+                );
+                if !dormant {
+                    members.push(identity);
+                }
+            }
+            members.sort_by_key(ToString::to_string);
+            members
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        {
+            let _ = owner_session_id;
+            Vec::new()
+        }
     }
 
     /// Submit one already-bound governed input to a member's current
@@ -23356,6 +23599,15 @@ impl MobHandle {
     /// on that session. A host that releases idle members to free memory
     /// frees nothing on such a service.
     pub async fn release_member(&self, identity: &AgentIdentity) -> Result<(), MobError> {
+        self.release_member_detailed(identity).await.map(|_| ())
+    }
+
+    /// [`Self::release_member`], answering what the release did: the
+    /// member's live registration was closed, or the call released nothing.
+    pub async fn release_member_detailed(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
         let agent_identity = identity.clone();
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
@@ -23363,7 +23615,6 @@ impl MobHandle {
             reply_tx,
         })
         .await?
-        .map(|_| ())
     }
 
     /// [`Self::release_member`] for exactly the member incarnation `scope`
@@ -23380,11 +23631,28 @@ impl MobHandle {
         &self,
         scope: &super::MemberDeliveryScope,
     ) -> Result<super::ReleaseOutcome, MobError> {
+        self.release_member_at_scope_detailed(scope)
+            .await
+            .map(|detail| match detail {
+                MemberReleaseDetail::Stale => super::ReleaseOutcome::Stale,
+                MemberReleaseDetail::Released | MemberReleaseDetail::NothingToRelease => {
+                    super::ReleaseOutcome::Released
+                }
+            })
+    }
+
+    /// [`Self::release_member_at_scope`], answering what the release did:
+    /// the member's live registration was closed, the call released
+    /// nothing, or the scope is not current.
+    pub async fn release_member_at_scope_detailed(
+        &self,
+        scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
         // A scope from another incarnation of this mob names no member of
         // this one.
         match self.require_scope_incarnation(scope).await {
             Ok(()) => {}
-            Err(MobError::IncarnationMismatch { .. }) => return Ok(super::ReleaseOutcome::Stale),
+            Err(MobError::IncarnationMismatch { .. }) => return Ok(MemberReleaseDetail::Stale),
             Err(error) => return Err(error),
         }
         let agent_identity = scope.agent_identity().clone();
@@ -24344,6 +24612,63 @@ impl MemberHandle {
             None,
         )
         .await
+    }
+
+    /// Submit a scheduled wake: external work under one caller-stable durable
+    /// admission identity, queued, with the request-only context its host
+    /// composed for the turn it starts.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a send when it validates it, before anything is
+    /// admitted, and this method then makes the released delivery
+    /// ([`Self::send_with_render_metadata_and_external_identity`]) under
+    /// the same identity, without the context, and answers
+    /// [`ScheduledWakeContext::NotCarried`]. Which lane carries one is the
+    /// actor's rule and is not read here.
+    pub async fn send_scheduled_wake(
+        &self,
+        content: impl Into<meerkat_core::types::ContentInput>,
+        render_metadata: Option<RenderMetadata>,
+        identity: crate::store::MobExternalDeliveryIdentity,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<ScheduledWakeContext, MobError> {
+        let content = content.into();
+        let with_context = RuntimeTurnMetadata {
+            render_metadata: render_metadata.clone(),
+            transient_turn_context: Some(context),
+            ..Default::default()
+        };
+        match self
+            .send_with_internal_turn_metadata(
+                content.clone(),
+                HandlingMode::Queue,
+                Some(with_context),
+                Some(identity.clone()),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(ScheduledWakeContext::Carried),
+            // Refused at validation, before anything was admitted: the
+            // released delivery is made under the same identity.
+            Err(error) if turn_context_refused_on_autonomous_lane(&error) => {
+                tracing::info!(
+                    member = %self.agent_identity,
+                    "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
+                );
+                self.send_with_render_metadata_and_external_identity(
+                    content,
+                    HandlingMode::Queue,
+                    render_metadata,
+                    identity,
+                )
+                .await
+                .map(|_| ScheduledWakeContext::NotCarried)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Start an external member turn with host-owned runtime options and an

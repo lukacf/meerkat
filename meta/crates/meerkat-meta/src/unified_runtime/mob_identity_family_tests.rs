@@ -5584,3 +5584,8 @@ async fn a_held_change_whose_body_names_no_incarnation_is_carried_out_in_no_mob(
         "the removal the family holds for that mob is still open"
     );
 }
+
+// ---- A profile that denies an identity tool, over a restart ----
+
+#[path = "mob_identity_deny_restart_tests.rs"]
+mod deny_over_a_restart;

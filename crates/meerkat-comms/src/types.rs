@@ -863,6 +863,55 @@ mod tests {
         assert!(envelope.verify(), "signed envelope should verify");
     }
 
+    /// One fixed key and one fixed message give one signed envelope, byte
+    /// for byte: Ed25519 fixes the signature, and the frame is the CBOR of
+    /// the envelope with it.
+    #[test]
+    fn a_fixed_key_and_message_give_the_pinned_signed_envelope_frame() {
+        use crate::identity::Keypair;
+
+        let keypair = Keypair::from_secret([7u8; 32]);
+        let mut envelope = Envelope {
+            id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            from: keypair.public_key(),
+            to: PubKey::new([2u8; 32]),
+            kind: MessageKind::Message {
+                objective_id: None,
+                body: "hello".to_string(),
+                blocks: None,
+                content_taint: None,
+                handling_mode: None,
+                in_reply_to: None,
+            },
+            sig: Signature::new([0u8; 64]),
+        };
+        envelope.sign(&keypair);
+        assert!(envelope.verify());
+
+        let hex = |bytes: &[u8]| -> String {
+            use std::fmt::Write as _;
+            bytes.iter().fold(String::new(), |mut text, byte| {
+                let _ = write!(text, "{byte:02x}");
+                text
+            })
+        };
+        assert_eq!(
+            hex(envelope.sig.as_bytes()),
+            "ff9a71c9648c817d190c1b97187e6196754b04235150a772f141a7b6ce517bc13dfad9e79a2286a8f8f85aeeab68aca3751f3c9146d994938965e9bcdf6f4506"
+        );
+
+        let mut frame = Vec::new();
+        ciborium::into_writer(&envelope, &mut frame).unwrap();
+        assert_eq!(
+            hex(&frame),
+            "a562696450550e8400e29b41d4a7164466554400006466726f6d5820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c62746f58200202020202020202020202020202020202020202020202020202020202020202646b696e64a26474797065676d65737361676564626f64796568656c6c6f637369675840ff9a71c9648c817d190c1b97187e6196754b04235150a772f141a7b6ce517bc13dfad9e79a2286a8f8f85aeeab68aca3751f3c9146d994938965e9bcdf6f4506"
+        );
+
+        let decoded: Envelope = ciborium::from_reader(&frame[..]).unwrap();
+        assert_eq!(decoded, envelope);
+        assert!(decoded.verify());
+    }
+
     #[test]
     fn test_rct_contracts_envelope_signable_bytes_are_canonical() {
         let envelope = Envelope {

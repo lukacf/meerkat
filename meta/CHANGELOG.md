@@ -141,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `parseMobStanding`, and the same vocabularies). See
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
+- `GatewayPeerKeys::sign(message)` (Rust) signs with the gateway's key and
+  answers the 64 bytes of the Ed25519 signature; the key whose bytes
+  `GatewayPeerKeys::pubkey_bytes()` gives verifies it. The gateway signs its
+  control requests and responses through it, with the same bytes as before.
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
@@ -256,6 +261,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - While the launch's record has not decided whose a mob's members are (a creation on the way to it is not read yet), they use the launch's store, as before; from the decision on their reads and writes go to the store it names. A session's runtime driver has the launch's store until the session is built and given its own.
   - Where the launch's blob store was given by the embedder, a mob the host creates uses the store the embedder's answers for it (`BlobStore::store_of_mob`), and where it answers none, the embedder's store itself, as before.
   - Peer attachments read the same store: a member attaches from, and is shown, what its mob's store reads. A reference to a blob only a host-created mob's own store holds reads `not readable here` for a member of another mob.
+
+### Deprecated
+
+- `GatewayPeerKeys::verifying_key()` and `GatewayPeerKeys::signing_key()`
+  (Rust), which return types of the signing dependency. Use
+  `GatewayPeerKeys::pubkey_bytes()` and `GatewayPeerKeys::sign(message)`.
+  Both work as before; nothing is removed here.
 
 ### Fixed
 

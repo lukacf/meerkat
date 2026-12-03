@@ -4437,12 +4437,21 @@ impl SessionRuntime {
         session_id: &SessionId,
         boundary: LlmReconfigureBoundaryOwnership,
     ) -> Result<(), RpcError> {
+        self.prepare_cold_attach_typed(session_id, boundary)
+            .await
+            .map_err(session_error_to_rpc)
+    }
+
+    /// [`Self::prepare_cold_attach_with_turn_boundary`] with the refusal as
+    /// the session error it is: the hosting claim's, or the cold attach's.
+    async fn prepare_cold_attach_typed(
+        &self,
+        session_id: &SessionId,
+        boundary: LlmReconfigureBoundaryOwnership,
+    ) -> Result<(), SessionError> {
         // #1813: the hosting claim is taken first and handed over by move; a
         // session another process hosts is refused typed here.
-        let claim = self
-            .service
-            .grant_session_hosting(session_id)
-            .map_err(session_error_to_rpc)?;
+        let claim = self.service.grant_session_hosting(session_id)?;
         match boundary {
             LlmReconfigureBoundaryOwnership::Acquire => {
                 self.service.prepare_cold_attach(session_id, claim).await
@@ -4453,7 +4462,6 @@ impl SessionRuntime {
                     .await
             }
         }
-        .map_err(session_error_to_rpc)
     }
 
     pub async fn reject_archived_persisted_session_without_live(
@@ -9981,6 +9989,36 @@ impl SessionRuntime {
         session_id: &SessionId,
         boundary: LlmReconfigureBoundaryOwnership,
     ) -> Result<(), RpcError> {
+        self.ensure_runtime_executor_on_adapter_typed(adapter, session_id, boundary)
+            .await
+            .map_err(RuntimeExecutorUnready::into_rpc)
+    }
+
+    /// [`Self::ensure_runtime_executor`] with a refusal of the hosting claim
+    /// or of the cold attach kept as the session error it is, for a caller
+    /// that answers by that error's typed class.
+    async fn ensure_runtime_executor_typed(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> Result<(), RuntimeExecutorUnready> {
+        self.ensure_runtime_executor_on_adapter_typed(
+            &self.runtime_adapter,
+            session_id,
+            LlmReconfigureBoundaryOwnership::Acquire,
+        )
+        .await
+    }
+
+    /// The one body of [`Self::ensure_runtime_executor_on_adapter_with_turn_boundary`].
+    /// Every refusal is the RPC error that function answers, except the
+    /// hosting claim's and the cold attach's, which stay the session error
+    /// until [`RuntimeExecutorUnready::into_rpc`] maps it as before.
+    async fn ensure_runtime_executor_on_adapter_typed(
+        self: &Arc<Self>,
+        adapter: &Arc<MeerkatMachine>,
+        session_id: &SessionId,
+        boundary: LlmReconfigureBoundaryOwnership,
+    ) -> Result<(), RuntimeExecutorUnready> {
         // A runtime whose shutdown began registers no session: refuse before
         // any attach work (see `refuse_admission_after_shutdown`). A session
         // it still serves keeps its executor, so the work that executor is
@@ -9991,7 +10029,7 @@ impl SessionRuntime {
                 .await
                 .map_err(runtime_driver_error_to_rpc)?
         {
-            return Err(Self::runtime_shutting_down_rpc(session_id));
+            return Err(Self::runtime_shutting_down_rpc(session_id).into());
         }
         // A session whose task ended with the host's runtime it ran on, and
         // whose registration already waits for its reload, takes no input in
@@ -10007,19 +10045,20 @@ impl SessionRuntime {
                 .await
                 .is_some()
         {
-            return Err(Self::host_runtime_stopped_rpc(session_id));
+            return Err(Self::host_runtime_stopped_rpc(session_id).into());
         }
         // An executor means agent work can run, and agent work can author
         // schedules against this runtime's store — the firing host must be
         // live in the same process (see arm_schedule_host_for_agent_tools).
         self.arm_schedule_host_for_agent_tools().await;
-        self.prepare_cold_attach_with_turn_boundary(session_id, boundary)
-            .await?;
+        self.prepare_cold_attach_typed(session_id, boundary)
+            .await
+            .map_err(|error| RuntimeExecutorUnready::ColdAttach(Box::new(error)))?;
         if self
             .archived_persisted_session_without_live(session_id)
             .await?
         {
-            return Err(Self::session_not_found_rpc(session_id));
+            return Err(Self::session_not_found_rpc(session_id).into());
         }
         // Check for a live executor (not just registration). Sessions
         // registered via `prepare_bindings()` exist in the adapter map but
@@ -10060,11 +10099,12 @@ impl SessionRuntime {
         // captured unregister: the loop fails the apply, observes its stop and
         // hands the executor off, and the unregister completes.
         if matches!(boundary, LlmReconfigureBoundaryOwnership::AlreadyHeld) {
-            return Err(runtime_driver_error_to_rpc(
-                RuntimeDriverError::UnregisterInProgress {
+            return Err(
+                runtime_driver_error_to_rpc(RuntimeDriverError::UnregisterInProgress {
                     runtime_id: meerkat_runtime::LogicalRuntimeId::for_session(session_id),
-                },
-            ));
+                })
+                .into(),
+            );
         }
 
         // Existence is committed metadata: a session whose durable run is
@@ -10087,7 +10127,7 @@ impl SessionRuntime {
             && match self.service.has_live_session(session_id).await {
                 Ok(exists) => exists,
                 Err(SessionError::NotFound { .. }) => false,
-                Err(error) => return Err(session_error_to_rpc(error)),
+                Err(error) => return Err(session_error_to_rpc(error).into()),
             };
         let session_exists = adapter_registration_exists
             || self.staged_sessions.contains(session_id).await
@@ -10098,7 +10138,8 @@ impl SessionRuntime {
                 code: error::SESSION_NOT_FOUND,
                 message: format!("session not found: {session_id}"),
                 data: None,
-            });
+            }
+            .into());
         }
 
         // Actor witness consumption and attachment follow the canonical B -> M
@@ -10166,7 +10207,8 @@ impl SessionRuntime {
                             "{commit_error}; boundary-aware exact attachment cleanup also failed: {cleanup_error}"
                         )),
                         None => commit_error,
-                    }));
+                    })
+                    .into());
                 }
             }
             meerkat_runtime::EnsureRuntimeExecutorAttachment::Existing(witness) => {
@@ -17345,6 +17387,34 @@ pub(crate) fn session_instruction_error_to_rpc(
                 data: None,
             },
         },
+    }
+}
+
+/// Why readying a session's runtime executor refused. A refusal of the
+/// hosting claim or of the cold attach is kept as the session error it is,
+/// so that a caller can answer by its typed class; every other refusal is
+/// the RPC error a caller of the RPC surface is answered.
+enum RuntimeExecutorUnready {
+    /// The hosting claim or the cold attach refused.
+    ColdAttach(Box<SessionError>),
+    /// Any other refusal.
+    Rpc(RpcError),
+}
+
+impl From<RpcError> for RuntimeExecutorUnready {
+    fn from(error: RpcError) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+impl RuntimeExecutorUnready {
+    /// The RPC error a caller of the RPC surface is answered: a session
+    /// error by [`session_error_to_rpc`], any other refusal as it is.
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::ColdAttach(error) => session_error_to_rpc(*error),
+            Self::Rpc(error) => error,
+        }
     }
 }
 

@@ -789,3 +789,40 @@ async fn a_row_rewritten_without_its_turn_context_is_staged_with_none_and_runs()
         "the event still runs"
     );
 }
+
+/// An event admitted beside its turn context whose later step fails answers
+/// that step's error, as a released accept answers it: the admission's
+/// answer carries no completion beside an error, and the error is the
+/// step's own, not an internal error that reports an accept result nobody
+/// expected. The event stands admitted, so the same event under its key is
+/// a duplicate afterwards.
+#[tokio::test]
+async fn an_event_admitted_beside_turn_context_whose_later_step_fails_answers_that_steps_error() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = registered(&machine).await;
+    let line = wake_line("occ-1");
+
+    machine.arm_test_accept_fault_after_admission(TestAcceptFaultAfterAdmission::Stage);
+    let error = machine
+        .accept_queued_external_event_with_turn_context(
+            &session_id,
+            queued_event("occ-1"),
+            context(&line),
+        )
+        .await
+        .expect_err("the failed step's error is answered");
+    let (again, _completion) =
+        admit_with_context(&machine, &session_id, queued_event("occ-1"), &line).await;
+
+    let text = error.to_string();
+    assert_eq!(
+        (
+            text.contains("stage failed after admission"),
+            text.contains("unexpected accept result"),
+            again.is_deduplicated(),
+        ),
+        (true, false, true),
+        "the error names the failed step; it is not the internal error of an accept result \
+         nobody expected; the same event under its key is a duplicate: {error}; {again:?}"
+    );
+}

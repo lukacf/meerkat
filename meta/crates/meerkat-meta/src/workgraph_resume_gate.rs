@@ -516,11 +516,20 @@ impl WorkGraphResumeGate {
             .await
         {
             Ok(item) => item,
+            // A missing item is answered as an item not every reader is
+            // given is ([`SUPERSEDED_WITHOUT_CAUSE`]): with a reason of its
+            // own for a missing item, that sentence would tell the reader
+            // of the run's record that the run's item exists and is
+            // confidential. The cause goes to the host's log.
             Err(WorkGraphError::NotFound { .. }) => {
-                return Ok(ResumeCheck::Superseded(format!(
-                    "its work item {} no longer exists",
-                    work_ref.item_id
-                )));
+                tracing::info!(
+                    item = %work_ref.item_id,
+                    "durable resume gate: the run's work item no longer exists; the run is \
+                     superseded and the cause is not handed on"
+                );
+                return Ok(ResumeCheck::Superseded(
+                    SUPERSEDED_WITHOUT_CAUSE.to_string(),
+                ));
             }
             Err(error) => return Err(error),
         };
@@ -815,7 +824,9 @@ impl WorkGraphResumeGate {
 /// What a superseded run is told where its cause is a fact of a work item
 /// that not every reader of the namespace is given
 /// ([`WorkGraphResumeGate::reason_handed_on`]): that it is superseded, and
-/// nothing of the item, its claim or its binding.
+/// nothing of the item, its claim or its binding. A run whose work item no
+/// longer exists is told the same, so the sentence does not say which of
+/// the two it is.
 const SUPERSEDED_WITHOUT_CAUSE: &str = "its work is no longer this run's to continue";
 
 /// The wire name of a terminal work status; `None` for a live one.
@@ -1411,8 +1422,15 @@ mod tests {
         gone.work_ref.item_id = WorkItemId::generated();
         let next = worker.next_run();
         let missing = gate.check_worker(next.resuming(Some(&gone))).await;
+        // A missing item is told as an item not every reader is given is:
+        // the one sentence, with neither the id nor that it is gone.
+        assert_eq!(
+            superseded_reason(&missing),
+            SUPERSEDED_WITHOUT_CAUSE,
+            "{missing:?}"
+        );
         assert!(
-            superseded_reason(&missing).contains("no longer exists"),
+            !superseded_reason(&missing).contains(&gone.work_ref.item_id.to_string()),
             "{missing:?}"
         );
     }

@@ -282,9 +282,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A store that cannot be answered for another reason ends nothing: the recovery pass is run again, and a callback job stays as it is with nothing claimed.
 - **WorkGraph: the host's own decisions count a work item confidential to a named audience, and tell nothing of it to a reader outside the audience.** On a store that keeps named audiences, a target that such an item's binding occupies is occupied for every caller, a binding of such an item onto a member private to a person is held paused at the start like any other, and a resumed run whose claim on such an item lapsed is superseded. What those decisions hand on is reduced where its reader is not given the item:
   - The refusal of an occupied target (creating a goal, reassigning attention, resuming a binding) names the occupying binding only to a caller that reads it. Any other caller gets the same error code with a text that says the target is occupied and names neither the binding nor its state.
-  - The reason of a superseded resumed run is `its work is no longer this run's to continue` where its cause is a fact of such an item. The cause is in the host's log.
+  - The reason of a superseded resumed run is `its work is no longer this run's to continue` where its cause is a fact of such an item, and also where the run's work item no longer exists, so the sentence does not say which. The cause is in the host's log.
   - The storage health slot `workgraph_attention` counts a held binding of such an item and does not name it.
-  - A store that keeps no named audiences answers as before.
+  - A store that keeps no named audiences answers as before, except that a run whose work item no longer exists gets that sentence there too.
 
 ### Fixed
 

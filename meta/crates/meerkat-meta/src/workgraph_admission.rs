@@ -1300,13 +1300,12 @@ pub(crate) async fn held_bindings_health_detail(
         ),
         (true, _) => format!(
             "{total} attention binding(s) name a member private to a person and are held \
-             paused; none is named here, each is of a work item confidential to a named \
-             audience; reassign each to another member or close its goal"
+             paused; none is named here; reassign each to another member or close its goal"
         ),
         (false, _) => format!(
             "{total} attention binding(s) name a member private to a person and are held \
-             paused: {named}, and {not_named} more of work items confidential to a named \
-             audience, not named here; reassign each to another member or close its goal"
+             paused: {named}, and {not_named} more that are not named here; reassign each to \
+             another member or close its goal"
         ),
     })
 }

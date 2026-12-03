@@ -88,11 +88,16 @@ async fn a_dormant_members_fire_on_the_internal_lane_wakes_it_before_its_work_it
     let state = temp_dir.path().join("state");
     std::fs::create_dir_all(&state).expect("state dir");
     let session_store: Arc<dyn meerkat::SessionStore> = Arc::new(
-        meerkat_store::SqliteSessionStore::open(state.join("sessions.db")).expect("session store"),
+        meerkat_store::SqliteSessionStore::open(
+            state.join(crate::storage_layout::CANONICAL_SESSIONS_DB_FILE_NAME),
+        )
+        .expect("session store"),
     );
     let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
-        meerkat_runtime::store::SqliteRuntimeStore::new(state.join("runtime.sqlite"))
-            .expect("runtime store"),
+        meerkat_runtime::store::SqliteRuntimeStore::new(
+            state.join(crate::storage_layout::RUNTIME_DB_FILE_NAME),
+        )
+        .expect("runtime store"),
     );
     let blob_store: Arc<dyn meerkat_core::BlobStore> =
         Arc::new(meerkat_store::MemoryBlobStore::new());

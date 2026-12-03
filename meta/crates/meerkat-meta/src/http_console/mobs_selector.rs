@@ -49,6 +49,7 @@ const QUERY_TIMELINE_METHOD: &str = "meta/console/query_timeline";
 const HOST_LIST_METHODS: &[&str] = &[
     "meta/console/attention",
     "meta/console/audit",
+    "meta/gating/alerts",
     "meta/gating/audit",
     "meta/gating/pending",
     "meta/gating/questions",
@@ -66,7 +67,8 @@ const HOST_LIST_METHODS: &[&str] = &[
 /// preview, the blob upload, the caller's own attention entries and their
 /// dismissal, the console audit read, who the caller is, the decision list
 /// and its rendering, and the host's one gating state (its pending
-/// entries, its audit, its decision and its open question sets). The
+/// entries, its audit, its decision, its open question sets and its open
+/// alerts). The
 /// lists among them
 /// ([`HOST_LIST_METHODS`]) answer, of the entries members made, the launch
 /// mob's members' alone unless the request selects every mob. A method
@@ -89,6 +91,7 @@ pub(super) const CONSOLE_METHODS_OF_THE_HOST: &[&str] = &[
     "meta/console/whoami",
     "meta/decisions/list",
     "meta/decisions/rendering",
+    "meta/gating/alerts",
     "meta/gating/audit",
     "meta/gating/decide",
     "meta/gating/pending",
@@ -588,6 +591,12 @@ mod tests {
             ),
             (
                 "meta/gating/questions",
+                json!({ "mobs": "*" }),
+                Ok(MobsSelector::EveryAddressable),
+                json!({}),
+            ),
+            (
+                "meta/gating/alerts",
                 json!({ "mobs": "*" }),
                 Ok(MobsSelector::EveryAddressable),
                 json!({}),

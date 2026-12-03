@@ -1599,10 +1599,11 @@ mod tests {
         }
     }
 
-    /// The stock composition attaches no host for expiries: no stock host
-    /// holds a standing session of its own to wake, so a schedule that
-    /// expires naming no successor is recorded and nobody is told. The
-    /// fallback wake is an embedder's to attach
+    /// The stock composition attaches no expiry host of its own: no stock
+    /// host holds a standing session of its own to wake, so a schedule that
+    /// expires naming no successor is told by the adapter's default, to the
+    /// schedule's own target. A session of the host's choice is an
+    /// embedder's to attach
     /// ([`SharedScheduleTargetAdapter::with_expiry_fallback`]).
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     #[tokio::test]
@@ -1629,7 +1630,7 @@ mod tests {
         );
         assert!(
             schedule_service.expiry_host().is_none(),
-            "the stock composition tells nobody of an expiry"
+            "the stock composition attaches no expiry host of its own"
         );
     }
 

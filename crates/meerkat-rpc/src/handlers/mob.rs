@@ -21,14 +21,14 @@ use meerkat_contracts::{
     MobHelperResult, MobLifecycleResult, MobListResult, MobMemberListEntryWire,
     MobMemberToolDeclarationParams, MobMemberToolDeclarationResult, MobMembersResult,
     MobProfileDeleteResult, MobResolveIdentityConvergenceBlockParams,
-    MobResolveIdentityConvergenceBlockResult, MobRespawnReceipt, MobRespawnResult, MobRetireResult,
-    MobRotateSupervisorResult, MobRunParams, MobRunResult, MobRunResultParams, MobSnapshotResult,
-    MobSpawnManyResult, MobSpawnManyResultEntry, MobSpawnResult, MobStatusResult, MobUnwireResult,
-    MobWaitMembersResult, MobWireMembersBatchEdge, MobWireMembersBatchParams,
-    MobWireMembersBatchResult, MobWireResult, SupervisorRotationIncompleteDataWire,
-    SupervisorRotationIncompleteDetailsWire, SupervisorRotationReportWire,
-    SupervisorRotationRetryAuthority, SupervisorRotationRetryScope, WireMobBackendKind,
-    WireMobMemberStatus, WireMobRespawnOutcome, WireMobRuntimeMode,
+    MobResolveIdentityConvergenceBlockResult, MobRespawnReceipt, MobRespawnResult,
+    MobRetireMemberResult, MobRotateSupervisorResult, MobRunParams, MobRunResult,
+    MobRunResultParams, MobSnapshotResult, MobSpawnManyResult, MobSpawnManyResultEntry,
+    MobSpawnResult, MobStatusResult, MobUnwireResult, MobWaitMembersResult,
+    MobWireMembersBatchEdge, MobWireMembersBatchParams, MobWireMembersBatchResult, MobWireResult,
+    SupervisorRotationIncompleteDataWire, SupervisorRotationIncompleteDetailsWire,
+    SupervisorRotationReportWire, SupervisorRotationRetryAuthority, SupervisorRotationRetryScope,
+    WireMobBackendKind, WireMobMemberStatus, WireMobRespawnOutcome, WireMobRuntimeMode,
 };
 use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
 use meerkat_core::service::AppendSystemContextRequest;
@@ -1000,10 +1000,60 @@ pub async fn handle_retire(
         Err(resp) => return resp,
     };
     match state
-        .mob_retire(&mob_id, AgentIdentity::from(params.agent_identity.as_str()))
+        .mob_retire_reporting(&mob_id, AgentIdentity::from(params.agent_identity.as_str()))
         .await
     {
-        Ok(()) => RpcResponse::success(id, MobRetireResult { retired: true }),
+        Ok(reporting) => RpcResponse::success(
+            id,
+            MobRetireMemberResult::new(true, reporting_members_wire(reporting)),
+        ),
+        Err(err) => mob_call_error(id, &err),
+    }
+}
+
+/// The wire form of the members a retire or a release leaves refused until
+/// each is released.
+fn reporting_members_wire(
+    reporting: Vec<(MobId, AgentIdentity)>,
+) -> Vec<meerkat_contracts::MobReportingMember> {
+    reporting
+        .into_iter()
+        .map(|(mob_id, member)| meerkat_contracts::MobReportingMember {
+            mob_id: mob_id.to_string(),
+            agent_identity: member.to_string(),
+        })
+        .collect()
+}
+
+/// Handle `mob/release_member`: release an idle member's live session in
+/// this process. The member stays seated on its session and its next
+/// delivery wakes it.
+pub async fn handle_release_member(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    state: &Arc<MobMcpState>,
+) -> RpcResponse {
+    let params: meerkat_contracts::MobReleaseMemberParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(resp) => return resp.with_id(id),
+    };
+    let mob_id = match parse_mob_id(id.clone(), &params.mob_id) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let identity = AgentIdentity::from(params.agent_identity.as_str());
+    match state
+        .mob_release_member_expecting_wire(
+            &mob_id,
+            &identity,
+            params.expected_session_id.as_deref(),
+        )
+        .await
+    {
+        Ok(released) => RpcResponse::success(
+            id,
+            released.into_wire(mob_id.to_string(), identity.to_string()),
+        ),
         Err(err) => mob_call_error(id, &err),
     }
 }
@@ -5926,5 +5976,39 @@ mod tests {
         assert_eq!(data["provider"], "openai");
         assert_eq!(data["realm_id"], "global");
         assert_eq!(data["binding_id"], "openai");
+    }
+
+    /// The typed refusal of a retired operation owner keeps the code the
+    /// internal error it used to be was answered with (`INVALID_PARAMS`)
+    /// and the published phrase in its message; only `data` is new, and it
+    /// names no one.
+    #[test]
+    fn mob_call_error_answers_a_retired_operation_owner_with_the_old_code_and_new_data() {
+        let before = MobError::Internal("operation owner is retired".to_string());
+        let before = mob_call_error(Some(RpcId::Num(6)), &before)
+            .error
+            .expect("the internal error's answer");
+        assert_eq!(before.code, crate::error::INVALID_PARAMS);
+        assert!(before.data.is_none());
+
+        let err = MobError::MemberOperationOwnerEnded;
+        let error = mob_call_error(Some(RpcId::Num(7)), &err)
+            .error
+            .expect("the typed refusal's answer");
+        assert_eq!(error.code, before.code, "the code is unchanged");
+        assert_eq!(error.message, err.to_string());
+        assert!(
+            error.message.contains("operation owner is retired"),
+            "the published phrase stays in the message: {}",
+            error.message
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })),
+            "the data is exactly the kind and that a repeat alone does not help"
+        );
     }
 }

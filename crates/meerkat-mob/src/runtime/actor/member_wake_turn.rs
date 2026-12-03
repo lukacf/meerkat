@@ -674,7 +674,10 @@ impl MobActor {
                         "the test probe ended this member wake restore at its start".to_string(),
                     ))));
                 }
-                WakeStep::Planned(Box::new(plan_member_wake(input).await))
+                WakeStep::Planned(Box::new(
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| plan_member_wake(input))
+                        .await,
+                ))
             },
         );
     }
@@ -731,9 +734,15 @@ impl MobActor {
             // The session is found by the roster's member ref, or by the
             // step's own rollback when it carried one; a session the restore
             // step was still building when it ended is not found here.
-            self.release_restored_member_listeners(&run.identity).await;
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.release_restored_member_listeners(&run.identity)
+            })
+            .await;
             if let Some(rollback) = &rollback {
-                release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref).await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref)
+                })
+                .await;
             }
             let _ = self
                 .durable_uncertainty_fail_stop
@@ -745,14 +754,19 @@ impl MobActor {
         match step {
             WakeStep::Planned(planned) => match *planned {
                 Ok(plan) => {
-                    self.commit_member_wake_plan(run, plan, settlement.fence.is_current())
-                        .await;
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.commit_member_wake_plan(run, plan, settlement.fence.is_current())
+                    })
+                    .await;
                 }
                 // Work still in flight on the member's session (its
                 // attachment's takeover) or a store that cannot serve it now
                 // never breaks the member: the wake ends retryable.
                 Err(error) if restore_error_is_retryable(&error) => {
-                    self.end_member_wake_retryable(&run, error).await;
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.end_member_wake_retryable(&run, error)
+                    })
+                    .await;
                 }
                 Err(error) => self.fail_member_wake(&run, None, &error).await,
             },
@@ -763,8 +777,10 @@ impl MobActor {
                     self.roll_back_member_wake(run, rollback);
                     return;
                 }
-                self.prepare_member_wake_instructions(run, rollback, epoch, own_bodies)
-                    .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.prepare_member_wake_instructions(run, rollback, epoch, own_bodies)
+                })
+                .await;
             }
             WakeStep::InstructionRecord(record) => {
                 if !settlement.fence.is_current()
@@ -775,13 +791,20 @@ impl MobActor {
                     self.roll_back_member_wake(run, rollback);
                     return;
                 }
-                self.settle_member_instructions_recorded_at_wake(&run.identity, record)
-                    .await;
-                self.dispatch_member_wake_readiness(run, rollback).await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.settle_member_instructions_recorded_at_wake(&run.identity, record)
+                })
+                .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.dispatch_member_wake_readiness(run, rollback)
+                })
+                .await;
             }
             WakeStep::Ready(result) => {
-                self.member_wake_ready(run, rollback, settlement.fence.is_current(), result)
-                    .await;
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.member_wake_ready(run, rollback, settlement.fence.is_current(), result)
+                })
+                .await;
             }
             WakeStep::Topology {
                 mut topology,
@@ -838,8 +861,10 @@ impl MobActor {
                     )
                     .await;
                 } else {
-                    self.finish_closed_member_wake(&run.identity, run.attempt)
-                        .await;
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.finish_closed_member_wake(&run.identity, run.attempt)
+                    })
+                    .await;
                 }
             }
             WakeStep::Unsettled => {}
@@ -922,13 +947,15 @@ impl MobActor {
                         "the member's wake is to be retried"
                     );
                     self.member_wakes.running.remove(&run.attempt);
-                    self.resolve_member_wake_retryable(
-                        &run.identity,
-                        run.attempt,
-                        cause.wake_kind(),
-                        cause.wake_refusal(),
-                        "member_wake_restore_retryable",
-                    )
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.resolve_member_wake_retryable(
+                            &run.identity,
+                            run.attempt,
+                            cause.wake_kind(),
+                            cause.wake_refusal(),
+                            "member_wake_restore_retryable",
+                        )
+                    })
                     .await;
                     return;
                 }
@@ -963,15 +990,17 @@ impl MobActor {
         if let Some(successor) = successor.as_ref() {
             // The successor repoint is durable history before it is
             // authority (journal first), exactly as a boot repoints.
-            match append_recovered_session_binding(
-                &mut self.dsl_authority,
-                &self.events,
-                &self.definition.id,
-                &entry,
-                successor,
-                None,
-                "member_wake_repoint_missing_member_session_binding",
-            )
+            match meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                append_recovered_session_binding(
+                    &mut self.dsl_authority,
+                    &self.events,
+                    &self.definition.id,
+                    &entry,
+                    successor,
+                    None,
+                    "member_wake_repoint_missing_member_session_binding",
+                )
+            })
             .await
             {
                 Ok(event) => self.roster.write().await.apply_event(&event),
@@ -981,7 +1010,10 @@ impl MobActor {
                 }
             }
         }
-        let applied = self.apply_member_wake_plan(&entry, plan).await;
+        let applied = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.apply_member_wake_plan(&entry, plan)
+        })
+        .await;
         self.publish_machine_state_projection();
         // The plan's seeded inputs ran on the authority directly; realize
         // the member's wake route from the state they left (a successor
@@ -998,7 +1030,11 @@ impl MobActor {
             Ok(()) => {
                 // The turn recorded a per-member failure (its binding or its
                 // runtime binding was refused): Broken, through the machine.
-                match self.restore_failure_for(&run.identity).await {
+                match meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.restore_failure_for(&run.identity)
+                })
+                .await
+                {
                     Some(diagnostic) => {
                         self.roll_back_member_wake_provision(&run, plan_rollback.clone());
                         self.fail_member_wake_with(&run, diagnostic).await;
@@ -1038,13 +1074,18 @@ impl MobActor {
         // before its Ready verdict: a member owed EndpointPending is never
         // Live without one. A registration MobMachine refuses fails the wake.
         if let WakeEndpoint::Record(spec) = endpoint
-            && let Err(error) = self.record_woken_member_endpoint(&run.identity, spec).await
+            && let Err(error) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.record_woken_member_endpoint(&run.identity, spec)
+            })
+            .await
         {
             self.fail_member_wake(&run, plan_rollback, &error).await;
             return;
         }
-        self.dispatch_member_wake_instructions(run, plan_rollback)
-            .await;
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.dispatch_member_wake_instructions(run, plan_rollback)
+        })
+        .await;
     }
 
     /// Apply a plan through `apply_member_restore_plan` over the
@@ -1586,6 +1627,21 @@ impl MobActor {
         &mut self,
         run: WakeRun,
         rollback: Option<WakeRollback>,
+        topology: WakeTopology,
+    ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.advance_member_wake_topology_body(run, rollback, topology)
+        })
+        .await;
+    }
+
+    /// [`Self::advance_member_wake_topology`]'s body, built in a frame of its own.
+    async fn advance_member_wake_topology_body(
+        &mut self,
+        run: WakeRun,
+        rollback: Option<WakeRollback>,
         mut topology: WakeTopology,
     ) {
         loop {
@@ -1796,6 +1852,21 @@ impl MobActor {
         rollback: Option<WakeRollback>,
         error: &MobError,
     ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.fail_member_wake_body(run, rollback, error)
+        })
+        .await;
+    }
+
+    /// [`Self::fail_member_wake`]'s body, built in a frame of its own.
+    async fn fail_member_wake_body(
+        &mut self,
+        run: &WakeRun,
+        rollback: Option<WakeRollback>,
+        error: &MobError,
+    ) {
         self.roll_back_member_wake_provision(run, rollback);
         let session_id = self
             .roster
@@ -1855,6 +1926,20 @@ impl MobActor {
         run: &WakeRun,
         diagnostic: super::super::handle::RestoreFailureDiagnostic,
     ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.fail_member_wake_with_body(run, diagnostic)
+        })
+        .await;
+    }
+
+    /// [`Self::fail_member_wake_with`]'s body, built in a frame of its own.
+    async fn fail_member_wake_with_body(
+        &mut self,
+        run: &WakeRun,
+        diagnostic: super::super::handle::RestoreFailureDiagnostic,
+    ) {
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&run.identity);
         let signal = match diagnostic.registration_refusal {
             Some(call) => mob_dsl::MobMachineSignal::ResolveMemberRevivalHostRefused {
@@ -1895,6 +1980,21 @@ impl MobActor {
     /// the member Dormant; ReadinessFailed and TopologyFailed leave it Broken
     /// with `reason`.
     async fn abandon_member_wake(
+        &mut self,
+        run: &WakeRun,
+        kind: mob_dsl::MemberWakeAbandonKind,
+        reason: Option<String>,
+    ) {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.abandon_member_wake_body(run, kind, reason)
+        })
+        .await;
+    }
+
+    /// [`Self::abandon_member_wake`]'s body, built in a frame of its own.
+    async fn abandon_member_wake_body(
         &mut self,
         run: &WakeRun,
         kind: mob_dsl::MemberWakeAbandonKind,

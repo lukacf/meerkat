@@ -1,5 +1,6 @@
 import { approvalMatchesConversation, type ApprovalAction, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
 import { hostDecideLinks } from "../../../console-core/src/host-attention";
+import { ConversationAlerts } from "./alert-card";
 import { ApprovalCard, useHostDecideSources } from "./approval-card";
 import { ConversationQuestionReceipts, ConversationQuestionSets } from "./question-set-card";
 
@@ -45,9 +46,10 @@ export function ConversationApprovals({ approvalSnapshot, approvalIdentity, onAp
   // person sit with the conversation's own approvals (the placement without
   // interaction IDs), above them, once per conversation. They come from
   // QuestionSetsProvider. The receipts of the closed ones come first: they
-  // are the past of this place.
+  // are the past of this place. The alerts the agent raised (AlertsProvider)
+  // stand in the same place, above its question sets.
   const receipts = <ConversationQuestionReceipts identity={approvalIdentity} pendingIds={questionReceiptIds} />;
-  const questionSets = interactionIds ? receipts : <>{receipts}<ConversationQuestionSets identity={approvalIdentity} /></>;
+  const questionSets = interactionIds ? receipts : <>{receipts}<ConversationAlerts identity={approvalIdentity} /><ConversationQuestionSets identity={approvalIdentity} /></>;
   if (!approvalSnapshot || !approvalIdentity) return questionSets;
   const requests = approvalSnapshot.requests.filter((request) =>
     Boolean(request.origin?.interactionId) === Boolean(interactionIds)

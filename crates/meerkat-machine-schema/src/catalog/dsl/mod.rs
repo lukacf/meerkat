@@ -5671,6 +5671,18 @@ runtime_internal_inputs!(
         // instructions, applied by the fork's seat and by the replay of a
         // spawn row that carries the root. Not a surface command.
         RecordMemberInstructionLineage,
+        // The host's keep of a mob past the archive of its owner session,
+        // sent by the handle for the host's explicit release. Not a surface
+        // command of its own.
+        ClearOwnerArchiveCleanup,
+        // The record of the end of a member's operation owner, its removal
+        // when that end was not applied, and the host's release of a member
+        // from its operation owner: sent by the actor around the verbs that
+        // end an owner and by the host's release. Not surface commands of
+        // their own.
+        MarkMemberOperationOwnerEnded,
+        UnmarkMemberOperationOwnerEnded,
+        ReleaseMemberOperationOwner,
     ]
 );
 

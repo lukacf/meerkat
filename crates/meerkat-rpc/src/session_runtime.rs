@@ -309,7 +309,7 @@ impl TurnFirstApplyFailure {
 /// admitted `input_id`: the typed failure of its session's build when that
 /// apply failed for one ([`TurnFirstApplyFailure`]), `None` while it runs
 /// and when it left any other way.
-struct TurnProviderAuthFailureEntry {
+struct TurnFirstApplyFailureEntry {
     input_id: InputId,
     failure: Option<TurnFirstApplyFailure>,
 }
@@ -320,7 +320,7 @@ struct TurnProviderAuthFailureEntry {
 /// drops it, oldest first. An input whose entry was dropped is answered with
 /// the turn's error as the runtime gives it: the failure's sentence, no
 /// typed data.
-const TURN_PROVIDER_AUTH_FAILURES_PER_SESSION: usize = 32;
+const TURN_FIRST_APPLY_FAILURES_PER_SESSION: usize = 32;
 
 /// Where the turn that applies one admitted input writes its `session/event`
 /// copies, as the request that admitted the input asked: to that request's
@@ -3373,8 +3373,7 @@ pub struct SessionRuntime {
     /// does not serve), by session and by the input the failed apply was
     /// for (see [`Self::record_turn_first_apply_failure`]). In process
     /// only: nothing of it is stored or sent.
-    turn_provider_auth_failures:
-        Arc<StdMutex<HashMap<SessionId, Vec<TurnProviderAuthFailureEntry>>>>,
+    turn_first_apply_failures: Arc<StdMutex<HashMap<SessionId, Vec<TurnFirstApplyFailureEntry>>>>,
     /// The inputs whose admitting request is still waiting, with where the
     /// turn applying each one writes its `session/event` copies (see
     /// [`TurnSessionEventsRequest`]).
@@ -4661,7 +4660,7 @@ impl SessionRuntime {
             pending_session_event_streams,
             staged_capacity_admissions,
             runtime_pre_admissions: Arc::new(StdMutex::new(HashMap::new())),
-            turn_provider_auth_failures: Arc::new(StdMutex::new(HashMap::new())),
+            turn_first_apply_failures: Arc::new(StdMutex::new(HashMap::new())),
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
@@ -4848,7 +4847,7 @@ impl SessionRuntime {
             pending_session_event_streams,
             staged_capacity_admissions,
             runtime_pre_admissions: Arc::new(StdMutex::new(HashMap::new())),
-            turn_provider_auth_failures: Arc::new(StdMutex::new(HashMap::new())),
+            turn_first_apply_failures: Arc::new(StdMutex::new(HashMap::new())),
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
@@ -5420,7 +5419,7 @@ impl SessionRuntime {
     /// admitting request is answered for
     /// ([`Self::turn_completion_to_rpc_result`]), never of a later one.
     ///
-    /// A session keeps at most [`TURN_PROVIDER_AUTH_FAILURES_PER_SESSION`]
+    /// A session keeps at most [`TURN_FIRST_APPLY_FAILURES_PER_SESSION`]
     /// records and drops the oldest beyond that; all of a session's
     /// records go when it is archived.
     pub(crate) fn begin_turn_first_apply(
@@ -5432,7 +5431,7 @@ impl SessionRuntime {
             return Vec::new();
         }
         let mut failures = self
-            .turn_provider_auth_failures
+            .turn_first_apply_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = failures.entry(session_id.clone()).or_default();
@@ -5441,10 +5440,10 @@ impl SessionRuntime {
             if entries.iter().any(|entry| &entry.input_id == input_id) {
                 continue;
             }
-            while entries.len() >= TURN_PROVIDER_AUTH_FAILURES_PER_SESSION {
+            while entries.len() >= TURN_FIRST_APPLY_FAILURES_PER_SESSION {
                 entries.remove(0);
             }
-            entries.push(TurnProviderAuthFailureEntry {
+            entries.push(TurnFirstApplyFailureEntry {
                 input_id: input_id.clone(),
                 failure: None,
             });
@@ -5468,7 +5467,7 @@ impl SessionRuntime {
         failure: &TurnFirstApplyFailure,
     ) {
         let mut failures = self
-            .turn_provider_auth_failures
+            .turn_first_apply_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entries) = failures.get_mut(session_id) else {
@@ -5526,7 +5525,7 @@ impl SessionRuntime {
         input_id: &InputId,
     ) -> Option<TurnFirstApplyFailure> {
         let mut failures = self
-            .turn_provider_auth_failures
+            .turn_first_apply_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = failures.get_mut(session_id)?;
@@ -5555,8 +5554,8 @@ impl SessionRuntime {
     }
 
     /// Forget every record of `session_id`.
-    fn forget_turn_provider_auth_failures(&self, session_id: &SessionId) {
-        self.turn_provider_auth_failures
+    fn forget_turn_first_apply_failures(&self, session_id: &SessionId) {
+        self.turn_first_apply_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
@@ -14315,7 +14314,7 @@ impl SessionRuntime {
             // and no turn left to write session/event copies for.
             self.unbind_session_callback_route(session_id);
             self.release_session_event_route(session_id);
-            self.forget_turn_provider_auth_failures(session_id);
+            self.forget_turn_first_apply_failures(session_id);
         }
         archived
     }
@@ -15327,7 +15326,7 @@ impl SessionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.turn_provider_auth_failures
+        self.turn_first_apply_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -32623,7 +32622,7 @@ mod tests {
             &failure,
         );
 
-        let inputs: Vec<InputId> = (0..=TURN_PROVIDER_AUTH_FAILURES_PER_SESSION)
+        let inputs: Vec<InputId> = (0..=TURN_FIRST_APPLY_FAILURES_PER_SESSION)
             .map(|_| InputId::new())
             .collect();
         for input_id in &inputs {
@@ -46649,7 +46648,7 @@ mod tests {
         assert!(
             !door
                 .runtime
-                .turn_provider_auth_failures
+                .turn_first_apply_failures
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&session_id),
@@ -46808,7 +46807,7 @@ mod tests {
             .expect("a create stages the session; its first turn builds it");
         let holds_a_record = || {
             door.runtime
-                .turn_provider_auth_failures
+                .turn_first_apply_failures
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&session_id)

@@ -810,32 +810,124 @@ async fn a_refused_topology_apply_whose_record_cannot_be_written_answers_alike_f
     Ok(())
 }
 
-/// Rules that allow the topology's actions under exactly the name a hidden
-/// member holds do not allow the name no member holds that stands in for
-/// it: the caller reads the rules' refusal, as for a name no member holds.
+/// Rules that allow the topology's actions under exact names. A plan and
+/// an apply whose end is a name a member hidden from the caller holds are
+/// answered the same bytes as the same request for a name no member holds,
+/// under every rule shape: the rules judge the end as the caller spelled
+/// it, and the topology answers it as it answers an end no member holds.
+/// Under an allow of exactly the names neither answer is the rules'
+/// refusal. Each request leaves the same count of operation records for
+/// the one name as for the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_allowed_the_topology_actions_under_exactly_a_hidden_name_reads_the_rules_refusal()
+async fn a_topology_plan_and_apply_answer_a_hidden_end_as_a_name_no_member_holds_under_every_rule_shape()
 -> TestResult {
-    let (_state, _runtime, app, _topology) = topology_console(
-        "apply-exact-name",
-        bob_also(
-            bob_is_refused(),
-            "bob-wires-two-names",
-            &["topology.*"],
-            &[HIDDEN, SOURCE],
-        ),
-        crate::topology_control::TopologyController::default(),
-    )
-    .await?;
-    let (hidden, absent) = apply_answers(&app).await;
-    assert!(
-        hidden.contains("\"code\":-32030") && hidden.contains("access denied: topology."),
-        "the hidden endpoint is refused by the rules: {hidden}"
+    let shapes = rule_shapes(
+        &[BOB],
+        &["agent.view", "topology.*"],
+        &[HIDDEN, NOBODY, SOURCE],
     );
-    assert_eq!(
-        hidden, absent,
-        "the hidden endpoint against a name no member holds"
-    );
+    let state = tempfile::tempdir()?;
+    let runtime =
+        persistent_gateway_runtime_in(state.path(), "topology-shapes-alike", "", "").await?;
+    seeded_member(&runtime, "worker", SOURCE, &[]).await?;
+    let mut consoles = Vec::new();
+    for (index, (_, config, _)) in shapes.iter().enumerate() {
+        // A topology that takes an apply, so a request for an end no member
+        // holds is answered by the topology itself.
+        let controller = crate::topology_control::TopologyController::load_or_default(
+            crate::topology_control::TopologyControlPolicy {
+                mode: crate::topology_control::TopologyControlMode::Editable,
+                ..crate::topology_control::TopologyControlPolicy::default()
+            },
+            state.path().join(format!("topology-intent-{index}.json")),
+        )
+        .map_err(|error| error.to_string())?;
+        let topology = crate::topology_control::TopologyRuntimeHandle::new(
+            runtime.handle(),
+            None,
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::BTreeSet::new())),
+            controller,
+            None,
+            false,
+        );
+        let mut console = enforced_console(&runtime, Some(AccessController::new(config.clone())?));
+        console.topology = Some(topology.clone());
+        consoles.push((console_json_router_with_state(console), topology));
+    }
+    let forking = console_json_router_with_state(enforced_console(
+        &runtime,
+        Some(AccessController::new(bob_is_allowed())?),
+    ));
+    let forked = fork_on_console(&forking, Some(&bearer(alice_claims())), SOURCE, HIDDEN).await;
+    assert!(forked["error"].is_null(), "the side chat opens: {forked}");
+
+    let bob = bearer(bob_claims());
+    let request = |method: &str, name: &str| {
+        let mut request = apply_naming(name);
+        if method == crate::rpc::topology_methods::TOPOLOGY_PLAN_METHOD
+            && let Some(request) = request.as_object_mut()
+        {
+            request.remove("idempotency_key");
+        }
+        request
+    };
+    let mut wrong = Vec::new();
+    for ((shape, _, refused), (app, topology)) in shapes.iter().zip(&consoles) {
+        for method in [
+            crate::rpc::topology_methods::TOPOLOGY_PLAN_METHOD,
+            crate::rpc::topology_methods::TOPOLOGY_APPLY_METHOD,
+        ] {
+            let mut answers = Vec::new();
+            let mut records = Vec::new();
+            for name in [HIDDEN, NOBODY] {
+                let before = topology
+                    .controller()
+                    .all_operation_records_after(None)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .records
+                    .len();
+                let answer = rpc_answer(app, &bob, method, request(method, name)).await;
+                let after = topology
+                    .controller()
+                    .all_operation_records_after(None)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .records
+                    .len();
+                answers.push(answer.to_string().replace(name, "<member>"));
+                records.push(after - before);
+            }
+            let (hidden, absent) = (&answers[0], &answers[1]);
+            println!(
+                "ROW: {shape}, {method}: hidden {hidden} ({} records)",
+                records[0]
+            );
+            println!(
+                "ROW: {shape}, {method}: absent {absent} ({} records)",
+                records[1]
+            );
+            if hidden != absent {
+                wrong.push(format!("{shape}, {method}:\n  {hidden}\n  {absent}"));
+            }
+            if absent.contains("access denied") != *refused {
+                wrong.push(format!(
+                    "{shape}, {method}: refused by the rules {}, expected {refused}: {absent}",
+                    !refused
+                ));
+            }
+            // Each request leaves the same count of operation records for
+            // the one name as for the other, refused by the rules or not.
+            if records[0] != records[1] {
+                wrong.push(format!(
+                    "{shape}, {method}: the hidden end leaves {} operation records, the name no \
+                     member holds {}",
+                    records[0], records[1]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
 
@@ -856,17 +948,27 @@ async fn a_topology_apply_naming_a_hidden_endpoint_is_answered_as_a_name_no_memb
     Ok(())
 }
 
-/// What stays: on a console with topology control a caller the rules allow
-/// is answered, for an endpoint a hidden member holds, in the words the
-/// topology answers an end no member holds in, under the name as sent, and
-/// no operation is recorded.
+/// What stays: on a console whose topology control takes an apply, a caller
+/// the rules allow is answered, for an endpoint a hidden member holds, in
+/// the words the topology answers an end no member holds in, under the name
+/// as sent. The request is kept as one operation record that holds no
+/// operation and no name, as the same request for a name no member holds
+/// is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_caller_the_rules_allow_is_answered_for_a_hidden_endpoint_in_the_words_of_an_end_no_member_holds()
 -> TestResult {
+    let intent = tempfile::tempdir()?;
     let (_state, _runtime, app, topology) = topology_console(
         "apply-allowed",
         bob_is_allowed(),
-        crate::topology_control::TopologyController::default(),
+        crate::topology_control::TopologyController::load_or_default(
+            crate::topology_control::TopologyControlPolicy {
+                mode: crate::topology_control::TopologyControlMode::Editable,
+                ..crate::topology_control::TopologyControlPolicy::default()
+            },
+            intent.path().join("topology-intent.json"),
+        )
+        .map_err(|error| error.to_string())?,
     )
     .await?;
 
@@ -890,7 +992,87 @@ async fn a_caller_the_rules_allow_is_answered_for_a_hidden_endpoint_in_the_words
         .await
         .map_err(|error| error.to_string())?
         .records;
-    assert!(records.is_empty(), "no operation is recorded: {records:?}");
+    assert!(
+        records.len() == 1 && records.iter().all(|record| record.operations.is_empty()),
+        "the request is kept as one record that holds no operation: {records:?}"
+    );
+    let stored = serde_json::to_string(&records)?;
+    assert!(
+        !stored.contains(HIDDEN),
+        "no record stores the name: {stored}"
+    );
+    Ok(())
+}
+
+/// A topology apply the topology takes is kept as a record that holds the
+/// request's operations and the operation id of its receipt, whatever form
+/// the record was written from at admission; so is the same apply when it
+/// is answered with the receipt of the filed operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_topology_apply_the_topology_takes_is_recorded_with_its_operations_and_its_receipts_operation_id()
+-> TestResult {
+    const OTHER: &str = "beta";
+    let intent = tempfile::tempdir()?;
+    let (_state, runtime, _app, topology) = topology_console(
+        "apply-taken-record",
+        bob_is_allowed(),
+        crate::topology_control::TopologyController::load_or_default(
+            crate::topology_control::TopologyControlPolicy {
+                mode: crate::topology_control::TopologyControlMode::Editable,
+                ..crate::topology_control::TopologyControlPolicy::default()
+            },
+            intent.path().join("topology-intent.json"),
+        )
+        .map_err(|error| error.to_string())?,
+    )
+    .await?;
+    seeded_member(&runtime, "worker", OTHER, &[]).await?;
+    let request: crate::topology_control::TopologyApplyRequest =
+        serde_json::from_value(apply_under(OTHER, "wire-beta"))?;
+    // The form a surface hands for the record when an end of the request
+    // was one no member held at its own read, right before the apply.
+    let without_operations = crate::topology_control::TopologyApplyRequest {
+        operations: Vec::new(),
+        ..request.clone()
+    };
+    let mut wrong = Vec::new();
+    for case in [
+        "an apply the topology takes",
+        "the same apply answered with its filed receipt",
+    ] {
+        let receipt = topology
+            .apply_recorded_in_scope(
+                request.clone(),
+                Some(&without_operations),
+                &crate::topology_control::TopologyApplyScope::Host,
+                Some(BOB),
+                "local-host",
+            )
+            .await
+            .map_err(|error| format!("fixture: {case}: {error}"))?;
+        let records = topology
+            .controller()
+            .all_operation_records_after(None)
+            .await
+            .map_err(|error| error.to_string())?
+            .records;
+        let record = records.last().ok_or("fixture: the apply wrote a record")?;
+        let stored = serde_json::to_string(record)?;
+        println!(
+            "ROW: {case}: status {:?}, {} operations, operation id of the receipt {}",
+            record.status,
+            record.operations.len(),
+            record.operation_id == receipt.operation_id
+        );
+        if record.operations.len() != 1
+            || !stored.contains(OTHER)
+            || record.operation_id != receipt.operation_id
+        {
+            wrong.push(format!("{case}: {stored}"));
+        }
+    }
+    println!("ROW: 2 cases, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -1094,23 +1276,23 @@ fn every_caller_of_the_member_resolution_gives_the_recorded_refusal_or_names_no_
     );
 }
 
-/// The one answer that changes for a caller the rules allow: rules that
-/// allow the seat under exactly the hidden name. The caller reads the
-/// rules' refusal, with the name as the caller spelled it.
+/// Rules that allow the seat under exactly the hidden name: the rules
+/// judge the name as the caller spelled it and allow the request, and the
+/// caller is answered as every caller the rules allow is, `unknown
+/// identity` with the name as the caller spelled it. Nothing is seated
+/// and the hidden member stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_allowed_a_seat_under_exactly_a_hidden_name_reads_the_rules_refusal() -> TestResult
-{
+async fn a_caller_allowed_a_seat_under_exactly_a_hidden_name_is_answered_unknown_identity()
+-> TestResult {
     let (_state, runtime, apps) =
         consoles("exact-name", vec![bob_may_seat_exactly(HIDDEN)]).await?;
     let bob = bearer(bob_claims());
+    let expected = serde_json::to_value(unknown_identity_rpc_error(HIDDEN))?;
     let mut wrong = Vec::new();
     for method in SEAT_METHODS {
         let request = requests_naming(method, HIDDEN).swap_remove(0);
         let answer = rpc_answer(&apps[0], &bob, method, request).await;
-        if answer["error"]["code"] != json!(ACCESS_DENIED_RPC_CODE)
-            || answer["error"]["message"] != json!("access denied: agent.spawn")
-            || answer["error"]["data"]["resource"] != json!(HIDDEN)
-        {
+        if answer["error"] != expected || !answer["result"].is_null() {
             wrong.push(format!("{method}: {answer}"));
         }
     }
@@ -1162,5 +1344,703 @@ async fn a_refused_request_seats_and_records_nothing() -> TestResult {
     assert_eq!(roster(&runtime).await, before, "the roster is as it was");
     assert!(!seated(&runtime, NOBODY).await?);
     assert!(!seated(&runtime, "a-new-name").await?);
+    Ok(())
+}
+
+/// The methods judged on the member a request names in a subject field: a
+/// read of the roster's row, a read of the member's status, and a
+/// lifecycle change.
+const MEMBER_JUDGED_METHODS: [&str; 3] = [
+    "meta/member_status",
+    "meta/get_member",
+    "meta/retire_member",
+];
+
+/// One rule for Bob over the two names the rows ask about, the name the
+/// hidden member holds and the name no member holds, with `effect` and
+/// what the rule selects set by `selecting`.
+fn bob_rule(
+    id: &str,
+    effect: crate::access::AccessEffect,
+    selecting: impl FnOnce(&mut AccessRule),
+) -> AccessRule {
+    let mut rule = AccessRule {
+        id: id.to_string(),
+        effect,
+        subjects: vec![BOB.to_string()],
+        actions: vec!["agent.view".to_string(), "agent.retire".to_string()],
+        ..AccessRule::default()
+    };
+    selecting(&mut rule);
+    rule
+}
+
+/// The holder of `bearer`'s answers on `app` to `method` naming [`HIDDEN`]
+/// and naming [`NOBODY`], each with its name masked.
+async fn answers_for_the_two_names(app: &Router, bearer: &str, method: &str) -> (String, String) {
+    let hidden = rpc_answer(app, bearer, method, json!({ "member_id": HIDDEN })).await;
+    let absent = rpc_answer(app, bearer, method, json!({ "member_id": NOBODY })).await;
+    (
+        hidden.to_string().replace(HIDDEN, "<member>"),
+        absent.to_string().replace(NOBODY, "<member>"),
+    )
+}
+
+/// A caller whose only allow names exact names is answered the same bytes
+/// for a name a member hidden from the caller holds and for a name no
+/// member holds: the rules judge the name as the caller spelled it, and
+/// the method answers it as it answers a name no member holds. The allow
+/// reaches both names, so neither answer is the rules' refusal, and the
+/// hidden member stays seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_allowed_exactly_by_name_is_answered_alike_for_a_hidden_member_and_no_member()
+-> TestResult {
+    let allowed_by_name = rules_with(vec![bob_rule(
+        "bob-two-exact-names",
+        crate::access::AccessEffect::Allow,
+        |rule| rule.agents = vec![HIDDEN.to_string(), NOBODY.to_string()],
+    )]);
+    let (_state, runtime, apps) = consoles("exact-names-alike", vec![allowed_by_name]).await?;
+    let bob = bearer(bob_claims());
+    let mut wrong = Vec::new();
+    for method in MEMBER_JUDGED_METHODS {
+        let (hidden, absent) = answers_for_the_two_names(&apps[0], &bob, method).await;
+        println!("ROW: {method}: hidden {hidden}");
+        println!("ROW: {method}: absent {absent}");
+        if absent.contains("access denied") {
+            wrong.push(format!(
+                "{method}: the allow does not reach a name no member holds: {absent}"
+            ));
+        }
+        if hidden != absent {
+            wrong.push(format!(
+                "{method}: a hidden member's name against a name no member holds:\n  {hidden}\n  \
+                 {absent}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "an allow by exact name: {wrong:#?}");
+    assert!(seated(&runtime, HIDDEN).await?, "the hidden member stays");
+    Ok(())
+}
+
+/// What stays for the other rule shapes and for an administrator. A deny
+/// that names the names beside a wider allow, an allow for every agent, an
+/// allow by role alone, and a console whose rules are off each answer the
+/// two names the same bytes; the deny and the role allow with the rules'
+/// refusal, the other two with the method's own answer. An administrator
+/// reads the hidden member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_other_rule_shapes_answer_a_hidden_member_and_no_member_alike_as_before() -> TestResult
+{
+    use crate::access::AccessEffect::{Allow, Deny};
+    let every_agent = |rule: &mut AccessRule| rule.agents = vec!["*".to_string()];
+    let shapes = [
+        (
+            "a deny that names the names",
+            rules_with(vec![
+                bob_rule("bob-every-agent", Allow, every_agent),
+                bob_rule("bob-not-these", Deny, |rule| {
+                    rule.agents = vec![HIDDEN.to_string(), NOBODY.to_string()];
+                }),
+            ]),
+            true,
+        ),
+        (
+            "an allow for every agent",
+            rules_with(vec![bob_rule("bob-every-agent", Allow, every_agent)]),
+            false,
+        ),
+        (
+            "an allow by role alone",
+            rules_with(vec![bob_rule("bob-by-role", Allow, |rule| {
+                rule.roles = vec!["worker".to_string()];
+            })]),
+            true,
+        ),
+        ("rules that are off", AccessControlConfig::default(), false),
+    ];
+    let (names, configs, refused): (Vec<_>, Vec<_>, Vec<_>) =
+        shapes
+            .into_iter()
+            .fold((Vec::new(), Vec::new(), Vec::new()), |mut all, shape| {
+                all.0.push(shape.0);
+                all.1.push(shape.1);
+                all.2.push(shape.2);
+                all
+            });
+    let (_state, runtime, apps) = consoles("other-shapes-alike", configs).await?;
+    let bob = bearer(bob_claims());
+    let mut wrong = Vec::new();
+    for ((shape, app), refused) in names.iter().zip(&apps).zip(&refused) {
+        for method in MEMBER_JUDGED_METHODS {
+            let (hidden, absent) = answers_for_the_two_names(app, &bob, method).await;
+            if hidden != absent {
+                wrong.push(format!("{shape}, {method}:\n  {hidden}\n  {absent}"));
+            }
+            if absent.contains("access denied") != *refused {
+                wrong.push(format!(
+                    "{shape}, {method}: refused by the rules {}, expected {refused}: {absent}",
+                    !refused
+                ));
+            }
+        }
+    }
+    // An administrator is hidden nothing: the read answers the member.
+    let root = bearer(root_claims());
+    let read = rpc_answer(
+        &apps[0],
+        &root,
+        "meta/get_member",
+        json!({ "member_id": HIDDEN }),
+    )
+    .await;
+    if read["result"].is_null() || !read["error"].is_null() {
+        wrong.push(format!(
+            "an administrator's read of the hidden member: {read}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(seated(&runtime, HIDDEN).await?, "the hidden member stays");
+    Ok(())
+}
+
+/// The rule shapes the rows below ask about, each with its name, its rules
+/// and whether those rules refuse a name no member holds. Each gives
+/// `subjects` (nobody named: every caller) `actions` by another selection:
+/// an allow of exactly `names`; a deny of the two names the rows compare
+/// beside an allow for every agent; an allow for every agent; an allow by
+/// role alone; and rules that are off.
+fn rule_shapes(
+    subjects: &[&str],
+    actions: &[&str],
+    names: &[&str],
+) -> Vec<(&'static str, AccessControlConfig, bool)> {
+    use crate::access::AccessEffect::{Allow, Deny};
+    let rule =
+        |id: &str, effect: crate::access::AccessEffect, selecting: &dyn Fn(&mut AccessRule)| {
+            let mut rule = AccessRule {
+                id: id.to_string(),
+                effect,
+                subjects: subjects.iter().map(ToString::to_string).collect(),
+                actions: actions.iter().map(ToString::to_string).collect(),
+                ..AccessRule::default()
+            };
+            selecting(&mut rule);
+            rule
+        };
+    let every_agent = |rule: &mut AccessRule| rule.agents = vec!["*".to_string()];
+    vec![
+        (
+            "an allow of exact names",
+            rules_with(vec![rule("exact-names", Allow, &|rule| {
+                rule.agents = names.iter().map(ToString::to_string).collect();
+            })]),
+            false,
+        ),
+        (
+            "a deny that names the names",
+            rules_with(vec![
+                rule("every-agent", Allow, &every_agent),
+                rule("not-these", Deny, &|rule| {
+                    rule.agents = vec![HIDDEN.to_string(), NOBODY.to_string()];
+                }),
+            ]),
+            true,
+        ),
+        (
+            "an allow for every agent",
+            rules_with(vec![rule("every-agent", Allow, &every_agent)]),
+            false,
+        ),
+        (
+            "an allow by role alone",
+            rules_with(vec![rule("by-role", Allow, &|rule| {
+                rule.roles = vec!["worker".to_string()];
+            })]),
+            true,
+        ),
+        ("rules that are off", AccessControlConfig::default(), false),
+    ]
+}
+
+/// The source of a fork. Under every rule shape a fork from a member hidden
+/// from the caller is answered the same bytes as the same fork from a name
+/// no member holds, by both fork methods: the rules judge the source as the
+/// caller spelled it, and the fork answers it as it answers a source no
+/// member holds. Under an allow of exactly the two names neither answer is
+/// the rules' refusal. Nothing is seated and the hidden member stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_from_a_hidden_source_is_answered_as_one_from_a_name_no_member_holds_under_every_rule_shape()
+-> TestResult {
+    // The read of a source and, for a side chat, the send to it; every
+    // shape also lets the caller seat the fork's child.
+    let shapes = rule_shapes(&[BOB], &["agent.view", "agent.send"], &[HIDDEN, NOBODY]);
+    let configs = shapes
+        .iter()
+        .map(|(_, config, _)| {
+            if config.enabled {
+                bob_also(
+                    config.clone(),
+                    "bob-seats-any-name",
+                    &["agent.spawn"],
+                    &["*"],
+                )
+            } else {
+                config.clone()
+            }
+        })
+        .collect();
+    let (_state, runtime, apps) = consoles("fork-source-shapes-alike", configs).await?;
+    let bob = bearer(bob_claims());
+    let mut wrong = Vec::new();
+    let mut children = Vec::new();
+    for (index, ((shape, _, refused), app)) in shapes.iter().zip(&apps).enumerate() {
+        for method in FORK_METHODS {
+            let kind = method.trim_start_matches("meta/fork_");
+            let mut answers = Vec::new();
+            for (which, source) in [("first", HIDDEN), ("second", NOBODY)] {
+                let child = format!("child-{index}-{which}-{kind}");
+                let mut request = requests_naming(method, &child).swap_remove(0);
+                request["source_member_id"] = json!(source);
+                let answer = rpc_answer(app, &bob, method, request).await;
+                answers.push(
+                    answer
+                        .to_string()
+                        .replace(&child, "<child>")
+                        .replace(source, "<source>"),
+                );
+                children.push(child);
+            }
+            let (hidden, absent) = (&answers[0], &answers[1]);
+            println!("ROW: {shape}, {method}: hidden {hidden}");
+            println!("ROW: {shape}, {method}: absent {absent}");
+            if hidden != absent {
+                wrong.push(format!("{shape}, {method}:\n  {hidden}\n  {absent}"));
+            }
+            if absent.contains("access denied") != *refused {
+                wrong.push(format!(
+                    "{shape}, {method}: refused by the rules {}, expected {refused}: {absent}",
+                    !refused
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for child in children {
+        assert!(!seated(&runtime, &child).await?, "{child} is not seated");
+    }
+    assert!(seated(&runtime, HIDDEN).await?, "the hidden member stays");
+    Ok(())
+}
+
+/// The agent event stream. Under every rule shape the stream of a member
+/// hidden from the caller is answered the same status and body as the
+/// stream of a name no member holds: the rules judge the name the request
+/// used, and a name they allow is answered as a member the console does not
+/// hold. Under an allow of exactly the two names neither answer is the
+/// rules' refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_event_stream_of_a_hidden_member_is_answered_as_one_of_a_name_no_member_holds_under_every_rule_shape()
+-> TestResult {
+    use tower::ServiceExt;
+    // Every caller of the stream route, which this row calls with no token.
+    let shapes = rule_shapes(&[], &["agent.view"], &[HIDDEN, NOBODY]);
+    let (_state, runtime, _apps) = consoles("stream-shapes-alike", vec![bob_is_allowed()]).await?;
+    // The stream of a name no member holds does not open.
+    let subscribe: crate::http_sse::AgentEventReplaySubscribeFn =
+        std::sync::Arc::new(move |agent_id, _cursor| {
+            Box::pin(async move {
+                Err::<crate::http_sse::AgentEventReplay, _>(
+                    crate::mob_handle_runtime::MobRuntimeError::Mob(
+                        meerkat_mob::MobError::MemberNotFound(meerkat_mob::AgentIdentity::from(
+                            agent_id.as_str(),
+                        )),
+                    ),
+                )
+            })
+        });
+    let mut wrong = Vec::new();
+    for (shape, config, refused) in shapes {
+        let app = crate::http_sse::agent_events_sse_router_with_access_and_priming(
+            std::sync::Arc::clone(&subscribe),
+            None,
+            Some(AccessController::new(config)?),
+            Some(runtime.clone()),
+            None,
+            std::sync::Arc::new(crate::console_aggregator::AllowAllConsoleVisibilityPolicy),
+            crate::auth::session_fence::ConsoleSessionFences::detached(),
+        );
+        let mut answers = Vec::new();
+        for name in [HIDDEN, NOBODY] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/agents/{name}/events"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+            answers.push(
+                format!("{status} {}", String::from_utf8_lossy(&body)).replace(name, "<member>"),
+            );
+        }
+        let (hidden, absent) = (&answers[0], &answers[1]);
+        println!("ROW: {shape}: hidden {hidden}");
+        println!("ROW: {shape}: absent {absent}");
+        if hidden != absent {
+            wrong.push(format!("{shape}:\n  {hidden}\n  {absent}"));
+        }
+        if absent.starts_with("403") != refused {
+            wrong.push(format!(
+                "{shape}: refused by the rules {}, expected {refused}: {absent}",
+                !refused
+            ));
+        }
+        if !refused && !absent.starts_with("404") {
+            wrong.push(format!(
+                "{shape}: a name no member holds is not answered as a member the console does \
+                 not hold: {absent}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// The door of a console with no runtime of its own asks the rules about
+/// the name as the caller spelled it too. Under an allow of exactly the two
+/// names, a method judged on the member it names answers a name a member
+/// hidden from the caller holds the same bytes as a name no member holds,
+/// and neither with the rules' refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_door_of_a_console_with_no_runtime_asks_the_rules_about_the_name_as_spelled()
+-> TestResult {
+    let controller = AccessController::new(rules_with(vec![bob_rule(
+        "bob-two-exact-names",
+        crate::access::AccessEffect::Allow,
+        |rule| rule.agents = vec![HIDDEN.to_string(), NOBODY.to_string()],
+    )]))?;
+    controller.record_agent_attributes(crate::access::AgentResourceAttributes {
+        identity: HIDDEN.to_string(),
+        agent_id: None,
+        role: None,
+        labels: std::collections::BTreeMap::from([(
+            crate::access::PRIVATE_TO_LABEL.to_string(),
+            "person:alice".to_string(),
+        )]),
+    });
+    let view = controller.view_for_caller(Some(BOB), Some("person:bob"));
+    assert!(
+        view.hides_agent(HIDDEN),
+        "the member is hidden from the caller"
+    );
+    let mut wrong = Vec::new();
+    for method in MEMBER_JUDGED_METHODS {
+        let mut answers = Vec::new();
+        for name in [HIDDEN, NOBODY] {
+            let answer = handle_console_aggregator_rpc(
+                None,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(json!(1)),
+                    method: method.to_string(),
+                    params: json!({ "member_id": name }),
+                },
+                true,
+                false,
+                Some(&controller),
+                Some(&view),
+                &crate::console_aggregator::ConsoleSendScope::Anonymous,
+                None,
+            )
+            .await;
+            answers.push(answer.to_string().replace(name, "<member>"));
+        }
+        let (hidden, absent) = (&answers[0], &answers[1]);
+        println!("ROW: {method}: hidden {hidden}");
+        println!("ROW: {method}: absent {absent}");
+        if absent.contains("access denied") {
+            wrong.push(format!(
+                "{method}: the allow does not reach a name no member holds: {absent}"
+            ));
+        }
+        if hidden != absent {
+            wrong.push(format!("{method}:\n  {hidden}\n  {absent}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Every refusal of a topology apply. For a caller the rules allow
+/// everything, an apply whose end is a name a member hidden from the caller
+/// holds is answered the same bytes as the same apply for a name no member
+/// holds at each of the topology's refusals: a topology control that is
+/// off, one that is read-only, more than one operation where that is off,
+/// more operations than the policy takes, a risk tier the topology does
+/// not take, a revision the topology is not at, an idempotency key filed
+/// for another request, and an end no member holds. Each of the two
+/// requests leaves the same operation records, in count and in what they
+/// hold, and moves what the caller reads of the records alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_topology_apply_naming_a_hidden_end_is_answered_and_recorded_as_one_naming_no_member_at_every_refusal()
+-> TestResult {
+    use crate::topology_control::{
+        TopologyControlMode, TopologyControlPolicy, TopologyController, TopologyRuntimeHandle,
+    };
+    /// A second member every caller may see.
+    const OTHER: &str = "beta";
+    struct Case {
+        name: &'static str,
+        policy: TopologyControlPolicy,
+        /// The kind of the refusal a name no member holds reads.
+        kind: &'static str,
+        revision: u64,
+        two_operations: bool,
+        risk_tier: Option<&'static str>,
+        /// The request's key is filed first, by an apply that is taken.
+        key_filed: bool,
+    }
+    let editable = |allow_bulk: bool, max_batch_size: usize| TopologyControlPolicy {
+        mode: TopologyControlMode::Editable,
+        allow_bulk,
+        max_batch_size,
+        ..TopologyControlPolicy::default()
+    };
+    let default_batch = TopologyControlPolicy::default().max_batch_size;
+    let case = |name: &'static str, policy: TopologyControlPolicy, kind: &'static str| Case {
+        name,
+        policy,
+        kind,
+        revision: 0,
+        two_operations: false,
+        risk_tier: None,
+        key_filed: false,
+    };
+    let cases = vec![
+        case(
+            "a topology control that is off",
+            TopologyControlPolicy::default(),
+            "topology_control_disabled",
+        ),
+        case(
+            "a topology control that is read-only",
+            TopologyControlPolicy {
+                mode: TopologyControlMode::ReadOnly,
+                ..TopologyControlPolicy::default()
+            },
+            "topology_control_read_only",
+        ),
+        Case {
+            two_operations: true,
+            ..case(
+                "more than one operation where that is off",
+                editable(false, default_batch),
+                "topology_bulk_disabled",
+            )
+        },
+        Case {
+            two_operations: true,
+            ..case(
+                "more operations than the policy takes",
+                editable(true, 1),
+                "topology_batch_too_large",
+            )
+        },
+        Case {
+            risk_tier: Some("r2"),
+            ..case(
+                "a risk tier the topology does not take",
+                editable(false, default_batch),
+                "topology_approval_unsupported",
+            )
+        },
+        Case {
+            revision: 7,
+            ..case(
+                "a revision the topology is not at",
+                editable(false, default_batch),
+                "topology_revision_conflict",
+            )
+        },
+        case(
+            "an end no member holds",
+            editable(false, default_batch),
+            "topology_member_not_found",
+        ),
+        Case {
+            key_filed: true,
+            ..case(
+                "an idempotency key filed for another request",
+                editable(false, default_batch),
+                "topology_idempotency_conflict",
+            )
+        },
+    ];
+
+    let state = tempfile::tempdir()?;
+    let runtime =
+        persistent_gateway_runtime_in(state.path(), "apply-every-refusal", "", "").await?;
+    seeded_member(&runtime, "worker", SOURCE, &[]).await?;
+    seeded_member(&runtime, "worker", OTHER, &[]).await?;
+    let forking = console_json_router_with_state(enforced_console(
+        &runtime,
+        Some(AccessController::new(bob_is_allowed())?),
+    ));
+    let forked = fork_on_console(&forking, Some(&bearer(alice_claims())), SOURCE, HIDDEN).await;
+    assert!(forked["error"].is_null(), "the side chat opens: {forked}");
+
+    let bob = bearer(bob_claims());
+    let method = crate::rpc::topology_methods::TOPOLOGY_APPLY_METHOD;
+    let connect = |a: &str, b: &str| json!({ "action": "connect", "edge": { "a": { "identity": a }, "b": { "identity": b } } });
+    // A record as it is kept, without what differs between any two
+    // records, and with `name` written as a placeholder.
+    let kept = |record: &crate::topology_control::TopologyOperationRecord,
+                name: &str|
+     -> TestResult<String> {
+        let mut record = serde_json::to_value(record)?;
+        if let Some(record) = record.as_object_mut() {
+            for volatile in ["seq", "record_id", "requested_at", "updated_at"] {
+                record.remove(volatile);
+            }
+        }
+        Ok(record.to_string().replace(name, "<member>"))
+    };
+    let mut wrong = Vec::new();
+    for (index, case) in cases.into_iter().enumerate() {
+        let controller = TopologyController::load_or_default(
+            case.policy.clone(),
+            state.path().join(format!("topology-intent-{index}.json")),
+        )
+        .map_err(|error| error.to_string())?;
+        let topology = TopologyRuntimeHandle::new(
+            runtime.handle(),
+            None,
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::BTreeSet::new())),
+            controller,
+            None,
+            false,
+        );
+        let mut console =
+            enforced_console(&runtime, Some(AccessController::new(bob_is_allowed())?));
+        console.topology = Some(topology.clone());
+        let app = console_json_router_with_state(console);
+        let key = format!("key-{index}");
+        let mut revision = case.revision;
+        if case.key_filed {
+            let filed = rpc_answer(
+                &app,
+                &bob,
+                method,
+                json!({
+                    "expected_revision": 0,
+                    "idempotency_key": key,
+                    "operations": [connect(SOURCE, OTHER)],
+                }),
+            )
+            .await;
+            if filed["result"]["status"] != json!("applied") {
+                wrong.push(format!(
+                    "{}: the key was not filed by an apply that is taken: {filed}",
+                    case.name
+                ));
+                continue;
+            }
+            revision = filed["result"]["revision"].as_u64().unwrap_or(1);
+        }
+        let read_by_the_caller = |page: &Value| {
+            (
+                page["records"].as_array().map_or(0, Vec::len),
+                page["latest_seq"].as_u64().unwrap_or_default(),
+            )
+        };
+        let mut answers = Vec::new();
+        let mut records = Vec::new();
+        let mut moved = Vec::new();
+        for name in [HIDDEN, NOBODY] {
+            let held_before = topology
+                .controller()
+                .all_operation_records_after(None)
+                .await
+                .map_err(|error| error.to_string())?
+                .records
+                .len();
+            let read_before = read_by_the_caller(&operation_records_page(&app, &bob).await?);
+            let operations = if case.two_operations {
+                json!([connect(name, SOURCE), connect(name, OTHER)])
+            } else {
+                json!([connect(name, SOURCE)])
+            };
+            let mut request = json!({
+                "expected_revision": revision,
+                "idempotency_key": key,
+                "operations": operations,
+            });
+            if let Some(tier) = case.risk_tier {
+                request["risk_tier"] = json!(tier);
+            }
+            let answer = rpc_answer(&app, &bob, method, request).await;
+            let held = topology
+                .controller()
+                .all_operation_records_after(None)
+                .await
+                .map_err(|error| error.to_string())?
+                .records;
+            let mut left = Vec::new();
+            for record in held.iter().skip(held_before) {
+                left.push(kept(record, name)?);
+            }
+            let read_after = read_by_the_caller(&operation_records_page(&app, &bob).await?);
+            answers.push(answer.to_string().replace(name, "<member>"));
+            records.push(left);
+            moved.push((
+                read_after.0.saturating_sub(read_before.0),
+                read_after.1.saturating_sub(read_before.1),
+            ));
+        }
+        let (hidden, absent) = (&answers[0], &answers[1]);
+        println!("ROW: {}: hidden {hidden}", case.name);
+        println!("ROW: {}: absent {absent}", case.name);
+        println!(
+            "ROW: {}: hidden leaves {:?}, read by the caller {:?}",
+            case.name, records[0], moved[0]
+        );
+        println!(
+            "ROW: {}: absent leaves {:?}, read by the caller {:?}",
+            case.name, records[1], moved[1]
+        );
+        if !absent.contains(&format!("\"kind\":\"{}\"", case.kind)) {
+            wrong.push(format!(
+                "{}: a name no member holds is not answered {}: {absent}",
+                case.name, case.kind
+            ));
+        }
+        if hidden != absent {
+            wrong.push(format!("{}:\n  {hidden}\n  {absent}", case.name));
+        }
+        if records[0] != records[1] {
+            wrong.push(format!(
+                "{}: the hidden end leaves {:?}, the name no member holds {:?}",
+                case.name, records[0], records[1]
+            ));
+        }
+        if records[1].len() != 1 || records[1].iter().any(|record| record.contains("<member>")) {
+            wrong.push(format!(
+                "{}: a name no member holds does not leave one record that holds no name: {:?}",
+                case.name, records[1]
+            ));
+        }
+        if moved[0] != moved[1] {
+            wrong.push(format!(
+                "{}: what the caller reads of the records moves by {:?} for the hidden end, by \
+                 {:?} for the name no member holds",
+                case.name, moved[0], moved[1]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

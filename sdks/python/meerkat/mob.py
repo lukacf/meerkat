@@ -23,6 +23,8 @@ from .generated.types import (
     MobStopMemberRunResult,
     MobCompactMemberResult,
     MobMemberInboxResult,
+    MobReleaseMemberResult,
+    MobRetireMemberResult,
     MobAdoptMemberIdentityDeclarationParams,
     MobRevokeHostResult,
     MobRouteInstallsResult,
@@ -492,6 +494,32 @@ class Mob:
 
     async def retire(self, agent_identity: str) -> None:
         await self._client.retire_mob_member(self.id, agent_identity)
+
+    async def retire_with_result(self, agent_identity: str) -> MobRetireMemberResult:
+        """Retire a member and return the answer. :meth:`retire` makes the
+        same call and returns nothing. ``reporting_members`` of the answer
+        names the members that reported their work to it: each is refused
+        until the host releases it (:meth:`release_member`)."""
+        return await self._client.retire_mob_member_with_result(
+            self.id, agent_identity
+        )
+
+    async def release_member(
+        self, agent_identity: str, expected_session_id: str | None = None
+    ) -> MobReleaseMemberResult:
+        """Release an idle member's live session in the host process.
+
+        The member stays seated on its session and its next delivery wakes
+        it. A member with work in flight is refused and nothing is
+        interrupted. With ``expected_session_id`` the member is released
+        only while it is on that session; otherwise nobody is released
+        (``release`` is ``"stale"``). ``reporting_members`` of the answer
+        names the members that reported their work to it: each is refused
+        until the host releases it too, after this member.
+        """
+        return await self._client.release_mob_member(
+            self.id, agent_identity, expected_session_id
+        )
 
     async def respawn(
         self,

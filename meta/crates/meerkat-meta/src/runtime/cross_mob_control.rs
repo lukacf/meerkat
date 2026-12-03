@@ -3285,7 +3285,7 @@ async fn handle_inject(
         context: inject,
         source,
     } = delivery;
-    let content_input: meerkat_core::ContentInput = match serde_json::from_value(content) {
+    let cross_mob_content = match crate::cross_mob_source::CrossMobContent::decode(&content) {
         Ok(c) => c,
         Err(err) => {
             return ControlResponse::Err {
@@ -3332,6 +3332,16 @@ async fn handle_inject(
         },
         None => None,
     };
+    let (content_input, notice) = match cross_mob_content.into_delivery(handle, &member_alias).await
+    {
+        Ok(delivery) => delivery,
+        Err(err) => {
+            return ControlResponse::Err {
+                code: "decode".into(),
+                message: format!("content: {err}"),
+            };
+        }
+    };
     if let Some(runtime) = identity_runtime
         && let Some(identity) = identity
     {
@@ -3345,6 +3355,7 @@ async fn handle_inject(
                     handle,
                     &member_alias,
                     source,
+                    notice,
                 )
                 .await;
                 ControlResponse::Injected {
@@ -3409,6 +3420,7 @@ async fn handle_inject(
                 handle,
                 &member_alias,
                 source,
+                notice,
             )
             .await;
             ControlResponse::Injected {

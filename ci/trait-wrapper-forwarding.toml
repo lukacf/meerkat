@@ -66,6 +66,14 @@ name = "CommsRuntime"
 file = "crates/meerkat-core/src/agent.rs"
 min_methods = 48
 
+# Meta's gateway host trait, declared for its production implementors under
+# connect/. Test doubles that implement it sit in test-only modules, and
+# Meta's own implementors lie outside the scan roots: neither is read.
+[[trait]]
+name = "GatewayHostComposition"
+file = "meta/crates/meerkat-meta/src/rpc_gateway.rs"
+min_methods = 24
+
 [[impl]]
 trait = "CommsRuntime"
 target = "CommsRuntime"
@@ -366,3 +374,27 @@ target = "RunMobSessionService"
 file = "crates/meerkat-cli/src/main.rs"
 role = "unused"
 reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "ToolkitGatewayHost"
+file = "connect/crates/toolkit-mobkit/src/host_gateway.rs"
+role = "base"
+reason = "the Toolkit's installed host itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "Driver"
+file = "connect/crates/meerkat-connect/src/application_driver.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "identity_creation_policy", reason = "the gateway takes it once at init, before the identity bootstrap in which this host adopts the Toolkit host it comes to hold: there is no held host to ask then, and no policy of its own is this host's answer" },
+  { method = "operation_refusal_observer", reason = "asked once per gateway member factory at the factory's construction, before the identity bootstrap in which this host adopts the Toolkit host it comes to hold; no host under connect/ has a refusal observer (the Toolkit host keeps the default), so installing none loses no refusal" },
+  { method = "provider_auth_persistence", reason = "asked once per launch before any agent factory is built, so before the identity bootstrap in which this host adopts the Toolkit host it comes to hold: there is no held host to ask then, and the process default store is this host's answer" },
+]
+
+[[impl]]
+trait = "GatewayHostComposition"
+target = "InstalledWorkflowHost"
+file = "connect/crates/meerkat-connect/src/application_acquisition/workflow/installed.rs"
+role = "wrapper"

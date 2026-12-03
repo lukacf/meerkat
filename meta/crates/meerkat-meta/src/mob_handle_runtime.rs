@@ -3158,9 +3158,13 @@ impl AutoWireParentMobToolDispatcher {
             // own future, whose layout every member build computes.
             return Box::pin(self.dispatch_identity_tool(call, context)).await;
         }
-        // The inbox read checks its member argument for Meta's reserved
+        // The reads of one member (its inbox, why one of its inputs is where
+        // it is, its load) check their member argument for Meta's reserved
         // spelling first, before any member is looked up.
-        if call.name == "mob_member_inbox" {
+        if matches!(
+            call.name,
+            "mob_member_inbox" | "mob_member_input_cause" | "mob_member_load"
+        ) {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
             })?;
@@ -3176,7 +3180,11 @@ impl AutoWireParentMobToolDispatcher {
         // the caller it exists, and nothing is done to it.
         if matches!(
             call.name,
-            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+            "mob_check_member"
+                | "mob_member_inbox"
+                | "mob_member_input_cause"
+                | "mob_member_load"
+                | "mob_retire_member"
         ) && let Some(caller) = self.caller.as_ref()
         {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
@@ -3424,6 +3432,8 @@ fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str
         | "mob_spawn_member"
         | "mob_retire_member"
         | "mob_member_inbox"
+        | "mob_member_input_cause"
+        | "mob_member_load"
         | "spawn_member"
         | "retire_member"
         | "force_cancel_member"

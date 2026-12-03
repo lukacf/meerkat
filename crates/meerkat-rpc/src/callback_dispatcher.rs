@@ -1216,10 +1216,14 @@ impl CallbackToolDispatcher {
         }) {
             match runtime.service.request_cancel(&job.job_id).await {
                 Ok(_) => {}
-                // Another writer moved the record after it was listed: the
-                // next pass reads it again.
-                Err(meerkat::DetachedJobError::StaleRevision { .. })
-                | Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {}
+                // The machine does not take the stored record: it is left
+                // as it is and named by its id, and the pass goes on.
+                Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {
+                    tracing::warn!(
+                        job_id = %job.job_id,
+                        "a detached callback job whose cancel request stands was not ended"
+                    );
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -2105,6 +2109,22 @@ async fn start_detached_callback_attempt(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("detached callback job {job_id} disappeared after submission"))?;
+    // A cancel request stands until the job ends. A job that waits for a
+    // retry with its request set is ended by that request and is not
+    // claimed: the claim would start an attempt with the request cleared.
+    // Every start passes here (the start pass's, and the one a detached
+    // call spawns for the job its receipt names, which a repeated call
+    // finds already there).
+    if stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
+        && stored.machine_state.cancel_requested
+    {
+        return runtime
+            .service
+            .request_cancel(&job_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
     let claimed_at_ms = unix_time_ms()?;
     let runnable = stored.machine_state.lifecycle_phase == meerkat::JobPhase::Queued
         || (stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
@@ -5052,6 +5072,60 @@ mod tests {
         assert!(
             callback_rx.try_recv().is_err(),
             "the due retry is not started: no host is asked"
+        );
+    }
+
+    /// Every start of a callback attempt passes through one function: the
+    /// start pass's, and the one a detached call spawns for its receipt's
+    /// job (a call repeated under the same submission key is answered with
+    /// the job that is already there). That function ends a job that waits
+    /// for a retry with its cancel request standing and does not claim it,
+    /// so a start that reaches the record before any pass has ended it does
+    /// not run the job again.
+    #[tokio::test]
+    async fn a_start_ends_a_retry_scheduled_job_with_a_standing_cancel_request() {
+        let (service, dispatcher, mut callback_rx, job_id, attempt_count) =
+            retry_scheduled_callback_job_with_a_standing_cancel_request(
+                "started-with-standing-cancel",
+            )
+            .await;
+        let runtime = dispatcher.detached_jobs.clone().unwrap();
+        let route = dispatcher.job_route().unwrap();
+        let acting = ActingRoute {
+            route_id: route.route_id().clone(),
+            tool_binding: registered_tool_binding_in(&route.registry(), "durable"),
+        };
+
+        let start = tokio::spawn(start_detached_callback_attempt(
+            runtime,
+            route.sender(),
+            route.id_counter(),
+            job_id.clone(),
+            acting,
+        ));
+        let asked = tokio::select! {
+            ended = start => {
+                ended.unwrap().unwrap();
+                None
+            }
+            envelope = callback_rx.recv() => {
+                envelope.map(|envelope| envelope.into_parts().0.method)
+            }
+        };
+        assert_eq!(asked, None, "no host is asked to start the job");
+        let after = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                after.phase,
+                after.terminal_result.clone(),
+                after.attempt_count
+            ),
+            (
+                meerkat::JobPhase::Cancelled,
+                Some(meerkat::JobTerminalResult::Cancelled),
+                attempt_count
+            ),
+            "a start ends a job whose cancel request stands, on the attempt it had"
         );
     }
 

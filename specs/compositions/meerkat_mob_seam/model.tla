@@ -46662,7 +46662,7 @@ meerkat_ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(arg_operation_
        /\ ((IF (packet.payload.status = "Completed") THEN TRUE ELSE (IF (packet.payload.status = "Failed") THEN TRUE ELSE (IF (packet.payload.status = "Aborted") THEN TRUE ELSE (IF (packet.payload.status = "Cancelled") THEN TRUE ELSE (IF (packet.payload.status = "Retired") THEN TRUE ELSE (packet.payload.status = "Terminated")))))) /\ (packet.payload.terminal_outcome_present = TRUE) /\ (packet.payload.terminal_payload_present = TRUE) /\ (packet.payload.completion_sequence_present = TRUE))
        /\ ((packet.payload.kind = "BackgroundToolOp") /\ (packet.payload.source # None) /\ ((IF "value" \in DOMAIN packet.payload.source THEN packet.payload.source["value"] ELSE None).kind = "DetachedJob"))
        /\ meerkat_phase' = "Idle"
-       /\ UnchangedFrame_992f2068e568b466
+       /\ UnchangedFrame_1170956b2c7df486
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes

@@ -18549,6 +18549,7 @@ pub mod inputs {
         pub terminal_outcome_present: bool,
         pub terminal_payload_present: bool,
         pub completion_sequence_present: bool,
+        pub source: Option<OperationSource>,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoverCompletionFeedEntry {
@@ -28148,6 +28149,7 @@ pub enum TransitionId {
     RecordRecoveryDiscardedCursorInputInitializing,
     RecordRecoveryDiscardedCursorInputIdle,
     RecordRecoveryDiscardedCursorInputAttached,
+    ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

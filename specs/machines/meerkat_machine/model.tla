@@ -22182,7 +22182,7 @@ ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle(operation_id, status, 
     /\ ((kind = "BackgroundToolOp") /\ (source # None) /\ ((IF "value" \in DOMAIN source THEN source["value"] ELSE None).kind = "DetachedJob"))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_d9d2c68c9eaea9e4
+    /\ UnchangedFrame_2525500016a12104
 
 
 RecoverCompletionFeedEntryIdle(operation_id, kind, arg_terminal_outcome, terminal_payload, completion_sequence) ==

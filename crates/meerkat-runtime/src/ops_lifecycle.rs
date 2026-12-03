@@ -2482,6 +2482,28 @@ impl Default for OpsLifecycleConfig {
 #[derive(Debug)]
 pub struct RuntimeOpsLifecycleRegistry {
     state: Arc<RwLock<ShellState>>,
+    job_end_delivery_ledger: InstalledJobEndDeliveryLedger,
+}
+
+/// The ledger of job end delivery installed on a registry: a handle to the
+/// owner of the durable job records, not a fact of this registry. The facts
+/// it writes are typed state of those records' own machine.
+#[derive(Default)]
+struct InstalledJobEndDeliveryLedger(
+    std::sync::Mutex<Option<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>>,
+);
+
+impl std::fmt::Debug for InstalledJobEndDeliveryLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let installed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("InstalledJobEndDeliveryLedger")
+            .field("installed", &installed)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2499,6 +2521,7 @@ impl Default for RuntimeOpsLifecycleRegistry {
     fn default() -> Self {
         Self {
             state: Arc::new(RwLock::new(ShellState::default())),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 }
@@ -2526,6 +2549,7 @@ impl RuntimeOpsLifecycleRegistry {
                 owner_retired: false,
                 quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 
@@ -2535,6 +2559,7 @@ impl RuntimeOpsLifecycleRegistry {
                 config.max_completed,
                 config.max_concurrent,
             ))),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         }
     }
 
@@ -3099,6 +3124,7 @@ impl RuntimeOpsLifecycleRegistry {
 
         Ok(Self {
             state: Arc::new(RwLock::new(shell)),
+            job_end_delivery_ledger: InstalledJobEndDeliveryLedger::default(),
         })
     }
 
@@ -3182,6 +3208,44 @@ impl RuntimeOpsLifecycleRegistry {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a job end that a run of the agent carried is still taken by
+    /// no completed run, for the empty-resume verdict
+    /// (`ResolveEmptyResumeRetirement`): a registration that holds such an
+    /// end is not retired by a notice-only wake, because its unregister
+    /// deletes this registry's state, and with it the carry that tells the
+    /// end to the next run.
+    ///
+    /// The rule is the machine's: this asks
+    /// `ClassifyAgentCompletionCarryOutstanding` on the registry's own
+    /// instance and reads which arm answered.
+    pub fn carried_completion_outstanding(&self) -> Result<bool, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionCarryOutstanding,
+            "ClassifyAgentCompletionCarryOutstanding",
+        )?;
+        let mut outstanding = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionCarryOutstandingClassified {
+                    outstanding: answer,
+                } if outstanding.is_none() => {
+                    outstanding = Some(answer);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated carry-outstanding effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        outstanding.ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated carry-outstanding classification emitted no answer".into(),
+            )
+        })
     }
 
     /// The end of the starter job `job_id` as the retained-work carrier
@@ -4218,6 +4282,27 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         Ok(collected)
     }
 
+    fn install_job_end_delivery_ledger(
+        &self,
+        ledger: Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>,
+    ) {
+        *self
+            .job_end_delivery_ledger
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
+    }
+
+    fn job_end_delivery_ledger(
+        &self,
+    ) -> Option<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>> {
+        self.job_end_delivery_ledger
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn completion_feed(&self) -> Option<Arc<dyn CompletionFeed>> {
         Some(self.completion_feed_handle())
     }
@@ -4301,6 +4386,124 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
                 ?consumer,
                 %error,
                 "the advanced completion cursor was not persisted; the next start reads the completion as owed"
+            );
+        }
+        Ok(advanced)
+    }
+
+    fn classify_completion_told_through(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<meerkat_core::ops_lifecycle::CompletionToldThrough>, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionToldThrough {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+            },
+            "ClassifyAgentCompletionToldThrough",
+        )?;
+        let mut answer = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionToldThrough {
+                    cursor,
+                    first_told_after,
+                } if answer.is_none() => {
+                    answer = Some(meerkat_core::ops_lifecycle::CompletionToldThrough::new(
+                        cursor,
+                        first_told_after,
+                    ));
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated told-through effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        answer.map(Some).ok_or_else(|| {
+            OpsLifecycleError::Internal(
+                "generated told-through classification emitted no answer".into(),
+            )
+        })
+    }
+
+    fn carry_completion_cursor(
+        &self,
+        run_id: &RunId,
+        cursor: CompletionSeq,
+    ) -> Result<CompletionSeq, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CarryAgentCompletionCursor {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+                cursor,
+            },
+            "CarryAgentCompletionCursor",
+        )?;
+        // Nothing is written: the carry is a fact of this process. A
+        // snapshot written while a run carries holds the agent-applied
+        // cursor, which completed runs alone have moved, so a restart reads
+        // an end a run in flight was told as not taken: it is told again,
+        // never lost.
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionCursorCarried { cursor } => {
+                    Some(cursor)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                OpsLifecycleError::Internal(
+                    "generated completion carry emitted no carried cursor".into(),
+                )
+            })
+    }
+
+    fn commit_carried_completions(
+        &self,
+        run_id: &RunId,
+        projection: Option<&meerkat_core::EpochCursorState>,
+    ) -> Result<Option<CompletionSeq>, OpsLifecycleError> {
+        let mut state = self.write_state()?;
+        state.ensure_owner_active()?;
+        let effects = state.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CommitAgentCarriedCompletions {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+            },
+            "CommitAgentCarriedCompletions",
+        )?;
+        // The arm that takes this run's carry emits the advanced cursor; the
+        // arm for a run that carries nothing emits none.
+        let advanced = effects.into_iter().find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::AgentCompletionCursorAdvanced { cursor } => Some(cursor),
+            _ => None,
+        });
+        if let (Some(advanced), Some(projection)) = (advanced, projection) {
+            projection.project_authorized_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                advanced,
+            );
+        }
+        // The take is written with the snapshot. The run that told these
+        // ends has committed as completed, so the write can lose nothing: a
+        // host that stops before it reads the ends as not taken and tells
+        // them again, and a host that stops after it reads them as taken.
+        // Without the write the stored cursor would stay behind until a
+        // later operation ends, and a registration started from it would
+        // tell a settled end a second time. A commit that took nothing
+        // writes nothing. A failed write leaves the stored cursor behind,
+        // which at worst tells the ends once more at the next start: it does
+        // not fail the commit.
+        if advanced.is_some()
+            && let Err(error) = state.maybe_persist()
+        {
+            tracing::warn!(
+                %error,
+                "the cursor a completed run's commit raised was not persisted; the next start tells the ends it took again"
             );
         }
         Ok(advanced)
@@ -6248,6 +6451,514 @@ mod tests {
                 .map(|snapshot| snapshot.cursors.runtime_last_injected_seq),
             Some(seq),
             "the written snapshot carries the injected cursor"
+        );
+    }
+
+    /// A snapshot is written at every operation's end, also while a run is
+    /// in flight. An end a boundary of that run placed in a request is
+    /// carried, not taken: the snapshot holds the agent-applied cursor as
+    /// completed runs left it, so a host that stops before the run commits
+    /// reads the end as not taken and tells it again. Once the carrying run
+    /// has committed as completed, the next snapshot holds the end as taken.
+    #[tokio::test]
+    async fn a_snapshot_taken_while_a_run_carries_holds_the_committed_cursor_only() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        // Answers every persistence request; it ends when the registry's
+        // sender is dropped.
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        // One background operation ends: its completion's feed sequence.
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+        let last_written_agent_cursor = || {
+            persisted
+                .lock()
+                .expect("recorded snapshots")
+                .last()
+                .map(|snapshot| snapshot.cursors.agent_applied_cursor)
+        };
+
+        let told = end_one("told-in-the-running-turn");
+        let run = RunId::new();
+        // The running turn's boundary places the end in a request.
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the boundary carries the end");
+
+        // Another operation ends while that run is in flight: its terminal
+        // transition writes a snapshot.
+        let later = end_one("ends-while-the-run-is-in-flight");
+        assert!(later > told);
+        assert_eq!(
+            last_written_agent_cursor(),
+            Some(0),
+            "a snapshot written while the run carries holds no end as taken"
+        );
+
+        // The run commits as completed: the end it carried is taken, and
+        // the next snapshot says so.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered"),
+            Some(told)
+        );
+        end_one("ends-after-the-commit");
+        assert_eq!(
+            last_written_agent_cursor(),
+            Some(told),
+            "the snapshot after the commit holds the committed telling"
+        );
+    }
+
+    /// A host that stops while a run carries an end starts again from the
+    /// snapshot the row above shows. The registry recovered from it answers
+    /// the first run after the start that nothing above the committed
+    /// cursor is taken, and its feed lists the end to that run: the end is
+    /// told again. The carry itself is not stored; it is one process's fact.
+    #[tokio::test]
+    async fn a_registry_recovered_from_a_snapshot_taken_while_a_run_carried_lists_the_end_again() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+
+        let told = end_one("told-in-the-running-turn");
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, told)
+            .expect("the boundary carries the end");
+        // Another operation ends while that run is in flight: the snapshot
+        // its terminal transition writes is the last one before the stop.
+        let later = end_one("ends-while-the-run-is-in-flight");
+        let at_the_stop = persisted
+            .lock()
+            .expect("recorded snapshots")
+            .last()
+            .cloned()
+            .expect("a snapshot was written while the run carried");
+
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(at_the_stop)
+            .expect("the registry recovers from the snapshot");
+        let first_run_after_the_start = RunId::new();
+        let answer = recovered
+            .classify_completion_told_through(&first_run_after_the_start)
+            .expect("the recovered registry answers")
+            .expect("the recovered registry holds cursor authority");
+        assert_eq!(
+            answer.cursor, 0,
+            "the recovered registry holds an end as taken that no completed run took"
+        );
+        // The carry is not stored, so the recovered registry holds no fact
+        // that the end was told before the stop: the first run is told it as
+        // for the first time, and the boundary, which emits a host event for
+        // every end above `first_told_after`, emits this end's event again.
+        assert_eq!(
+            answer.first_told_after, 0,
+            "the recovered registry holds a telling that only the stopped process knew"
+        );
+        let listed: Vec<_> = recovered
+            .completion_feed_handle()
+            .list_since(answer.cursor)
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect();
+        assert!(
+            listed.contains(&told),
+            "the first run after the start is not listed the end the stopped run carried: {listed:?}"
+        );
+        assert!(
+            listed.contains(&later),
+            "the end that came while the run was in flight is not listed: {listed:?}"
+        );
+    }
+
+    /// What a settled end leaves behind. The commit of the run that carried
+    /// an end writes the cursor it raised: the stored state holds the end as
+    /// taken at once, not only when a later operation ends and writes the
+    /// next snapshot. A host that stops right after the commit starts again
+    /// from that state, and the registry recovered from it lists the settled
+    /// end to no run: nothing of it is left for the next registration to
+    /// tell again. A commit that takes nothing writes nothing.
+    #[tokio::test]
+    async fn a_completed_commit_writes_the_cursor_so_the_settled_end_is_told_to_no_later_registration()
+     {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        let end_one = |name: &str| {
+            let spec = background_spec(name);
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("the completion is durable");
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == op_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed")
+        };
+        let written = || persisted.lock().expect("recorded snapshots").len();
+
+        // Two ends overlap: both are in the feed before any run takes one.
+        let first = end_one("the-first-end");
+        let second = end_one("the-second-end");
+        assert!(second > first);
+        let run = RunId::new();
+        registry
+            .carry_completion_cursor(&run, second)
+            .expect("the boundary carries both ends");
+        let before_commit = written();
+
+        // A commit of a run that carries nothing takes nothing and writes
+        // nothing.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&RunId::new(), None)
+                .expect("the commit is answered"),
+            None
+        );
+        assert_eq!(
+            written(),
+            before_commit,
+            "a commit that took nothing wrote a snapshot"
+        );
+
+        // The carrying run commits as completed: both ends are taken, and
+        // the stored state says so at once.
+        assert_eq!(
+            registry
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered"),
+            Some(second)
+        );
+        let at_the_commit = persisted
+            .lock()
+            .expect("recorded snapshots")
+            .last()
+            .cloned()
+            .expect("a snapshot was written");
+        assert_eq!(
+            at_the_commit.cursors.agent_applied_cursor, second,
+            "the stored cursor does not hold the ends the completed run took"
+        );
+        assert_eq!(
+            written(),
+            before_commit + 1,
+            "the taking commit wrote one snapshot"
+        );
+
+        // A registration that starts from that state tells neither end.
+        let recovered = RuntimeOpsLifecycleRegistry::from_recovered(at_the_commit)
+            .expect("the registry recovers from the snapshot");
+        let answer = recovered
+            .classify_completion_told_through(&RunId::new())
+            .expect("the recovered registry answers")
+            .expect("the recovered registry holds cursor authority");
+        assert_eq!(answer.cursor, second);
+        let listed: Vec<_> = recovered
+            .completion_feed_handle()
+            .list_since(answer.cursor)
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "the recovered registration lists a settled end again: {listed:?}"
+        );
+        assert!(
+            !recovered
+                .carried_completion_outstanding()
+                .expect("the recovered registry answers"),
+            "the recovered registration holds a settled end as owed"
+        );
+    }
+
+    /// The registry's answer to the empty-resume verdict: an end a run
+    /// carried is outstanding until that run commits as completed. Another
+    /// run's commit takes nothing.
+    #[test]
+    fn the_registry_answers_a_carried_end_as_outstanding_until_its_run_commits() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let outstanding = || {
+            registry
+                .carried_completion_outstanding()
+                .expect("the registry answers whether a carried end is outstanding")
+        };
+        assert!(!outstanding(), "nothing carried owes nothing");
+
+        let carrying = RunId::new();
+        registry
+            .carry_completion_cursor(&carrying, 3)
+            .expect("the boundary carries the end");
+        assert!(outstanding(), "an end carried and not taken is owed");
+
+        assert_eq!(
+            registry
+                .commit_carried_completions(&RunId::new(), None)
+                .expect("the commit is answered"),
+            None
+        );
+        assert!(outstanding(), "another run's commit takes nothing");
+
+        assert_eq!(
+            registry
+                .commit_carried_completions(&carrying, None)
+                .expect("the commit is answered"),
+            Some(3)
+        );
+        assert!(!outstanding(), "the carrying run's commit settles the end");
+    }
+
+    /// A ledger of job end delivery that records what it is told was taken.
+    #[derive(Default)]
+    struct RecordingJobEndLedger {
+        taken: std::sync::Mutex<Vec<OperationId>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for RecordingJobEndLedger {
+        async fn durable_jobs_behind(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+            operations
+                .iter()
+                .map(|_| meerkat_core::ops_lifecycle::DurableJobBehind::NoRecord)
+                .collect()
+        }
+
+        async fn claim_end_host_events(
+            &self,
+            operations: &[OperationId],
+        ) -> Vec<meerkat_core::ops_lifecycle::EndHostEventClaim> {
+            operations
+                .iter()
+                .map(|_| meerkat_core::ops_lifecycle::EndHostEventClaim::RecordedNow)
+                .collect()
+        }
+
+        async fn record_ends_taken(&self, operations: &[OperationId]) {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(operations.iter().cloned());
+        }
+    }
+
+    /// The take names the ends a completed run took from the completion
+    /// feed, between the cursor before the commit and the cursor after it.
+    /// An end the feed's bounded window dropped between the two can no longer
+    /// be named. The registry's commit still takes it, so this registration
+    /// tells it to no later run; the ledger is not told that it was taken, so
+    /// its durable record keeps it as taken by no completed run. What a
+    /// registration built later does with such a record is the composition
+    /// rows' rule (an end no record holds as taken is told again, with no
+    /// second host event); this row holds the registry's and the ledger's
+    /// side of it.
+    #[tokio::test]
+    async fn an_end_the_feed_window_dropped_before_the_commit_is_not_recorded_as_taken() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let ledger = Arc::new(RecordingJobEndLedger::default());
+        registry.install_job_end_delivery_ledger(ledger.clone());
+        let end_one = |label: &str| {
+            let spec = background_spec(label);
+            let operation_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&operation_id).unwrap();
+            registry
+                .complete_operation(
+                    &operation_id,
+                    OperationResult {
+                        id: operation_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .unwrap();
+            let seq = registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .find(|entry| entry.operation_id == operation_id)
+                .map(|entry| entry.seq)
+                .expect("the completion is in the feed");
+            (operation_id, seq)
+        };
+
+        // A run's boundary tells the first end and carries it.
+        let run = RunId::new();
+        let (first_operation, first) = end_one("the-first-end");
+        registry
+            .carry_completion_cursor(&run, first)
+            .expect("the boundary carries the first end");
+
+        // The second end pushes the first out of the feed's window before
+        // the run commits; the run's next boundary carries the second too.
+        let (second_operation, second) = end_one("the-second-end");
+        assert!(second > first);
+        let window = registry.completion_feed_handle().list_since(0);
+        assert_eq!(
+            window.gap_after(0).map(|gap| gap.dropped_through),
+            Some(first),
+            "the first end is still in the feed's window"
+        );
+        registry
+            .carry_completion_cursor(&run, second)
+            .expect("the boundary carries the second end");
+
+        // The run commits as completed.
+        let taken_through =
+            meerkat_core::ops_lifecycle::take_carried_completions(&registry, &run, None)
+                .await
+                .expect("the take is answered");
+        assert_eq!(
+            taken_through,
+            Some(second),
+            "the registry's commit takes both ends"
+        );
+        let recorded = ledger
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![second_operation],
+            "the ledger was told of an end the take could not name, or not of the end it could"
+        );
+        assert!(
+            !recorded.contains(&first_operation),
+            "the dropped end was recorded as taken"
+        );
+
+        // This registration tells neither end to a later run.
+        let answer = registry
+            .classify_completion_told_through(&RunId::new())
+            .expect("the registry answers")
+            .expect("the registry holds cursor authority");
+        assert_eq!(answer.cursor, second);
+        assert!(
+            !registry
+                .carried_completion_outstanding()
+                .expect("the registry answers"),
+            "the registration holds a taken end as owed"
         );
     }
 

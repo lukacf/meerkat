@@ -8783,18 +8783,73 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
     async fn preflight_transcript_fork_blobs(
         &self,
+        source_member: Option<&meerkat_core::MobMemberBinding>,
         forked: &mut Session,
     ) -> Result<(), SessionError> {
         // This mutates only the not-yet-persisted child. Every inline image is
         // stored and read-back verified; every existing ref is read and
         // content-address verified before the session boundary can commit.
-        // The child still holds its source's metadata here, so the store is
-        // the source's: the references it verifies are the source's own.
-        let blobs = self.blob_store_of_session(forked)?;
+        // The child's prefix was cut without its source's session metadata,
+        // so the store is resolved from the source's own member binding:
+        // the references it verifies are the source's, in the source's
+        // store. A source with no canonical session metadata has no member
+        // binding, and neither has its child: both read the service's own
+        // store. A replacement's inline images are stored here too, so they
+        // are written to the source's store first and reach a child of
+        // another store by the copy
+        // ([`Self::copy_fork_blobs_to_child_store`]): the source's store
+        // then holds an image none of its sessions refers to.
+        let blobs = self.blob_store_of_member(source_member)?;
         forked
             .preflight_durable_fork_blobs(blobs.as_ref())
             .await
             .map_err(|error| SessionError::Store(Box::new(error)))
+    }
+
+    /// A fork child reads its images from its own blob store, and its
+    /// prefix refers to images its source wrote to the source's. Where the
+    /// child's member binding names another mob than its source's, or one
+    /// of the two names none, the two sessions' stores can differ: the
+    /// child's store is then given every image the child's prefix refers to
+    /// that it does not hold. Nothing is taken out of the source's store,
+    /// and a child of its source's own mob is given nothing.
+    ///
+    /// Call it once `forked` holds its own member binding and before the
+    /// child is committed, after [`Self::preflight_transcript_fork_blobs`].
+    /// A copy that fails part way refuses the fork and leaves the images it
+    /// had stored in the child's store, which no session refers to: they
+    /// are stored by their content's address, and a later fork of the same
+    /// prefix finds them there.
+    ///
+    /// The future is boxed here, at its definition: the fork's own future
+    /// then holds a pointer to it and not its state.
+    fn copy_fork_blobs_to_child_store<'a>(
+        &'a self,
+        source_member: Option<&'a meerkat_core::MobMemberBinding>,
+        forked: &'a Session,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let child_member = forked
+                .session_metadata()
+                .and_then(|metadata| metadata.mob_member_binding);
+            // A session's store is a function of its mob alone.
+            if source_member.map(|binding| binding.mob_id.as_str())
+                == child_member.as_ref().map(|binding| binding.mob_id.as_str())
+            {
+                return Ok(());
+            }
+            let from = self.blob_store_of_member(source_member)?;
+            let to = self.blob_store_of_member(child_member.as_ref())?;
+            if Arc::ptr_eq(&from, &to) {
+                // The service's store keeps both mobs' blobs itself.
+                return Ok(());
+            }
+            forked
+                .copy_durable_fork_blobs(from.as_ref(), to.as_ref())
+                .await
+                .map_err(|error| SessionError::Store(Box::new(error)))
+        })
     }
 
     /// Persist a real session fork at one complete transcript boundary while
@@ -8997,7 +9052,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 "session {source_session_id} carries a comms name that is not its member binding's"
             ))));
         }
-        self.preflight_transcript_fork_blobs(&mut planned).await?;
+        self.preflight_transcript_fork_blobs(metadata.mob_member_binding.as_ref(), &mut planned)
+            .await?;
         let prefix_digest = planned
             .transcript_prefix_digest(request.message_count)
             .map_err(|error| {
@@ -9869,7 +9925,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             Some(target) => target.cache_identity.as_ref(),
             None => generic_cache_identity.as_ref(),
         };
-        self.preflight_transcript_fork_blobs(&mut forked).await?;
+        self.preflight_transcript_fork_blobs(
+            source_execution
+                .metadata()
+                .and_then(|metadata| metadata.mob_member_binding.as_ref()),
+            &mut forked,
+        )
+        .await?;
         let cache_inheritance =
             Self::prepare_fork_cache_inheritance(&source, &mut forked, target_cache_identity, None);
         self.authorize_transcript_edit(source_session_id, TranscriptEditKind::Fork)?;
@@ -10000,6 +10062,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "failed to persist fork build state for session {source_session_id}: {error}"
                 )))
             })?;
+            // The child's member binding is its own from here on, and so is
+            // its blob store: give that store the images the child's prefix
+            // refers to before the child is committed.
+            self.copy_fork_blobs_to_child_store(source_member.as_ref(), &forked)
+                .await?;
             if let Some(target) = target.as_ref() {
                 let persisted = forked.try_session_metadata().map_err(|error| {
                     SessionError::Agent(AgentError::InternalError(format!(
@@ -18875,7 +18942,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // The machine registers a session by its id and so gave the driver
         // its own store: give it the session's, on the registration this
         // build serves, before the session's actor exists. A session the
-        // machine has no registration for has no driver to give it to.
+        // machine has no registration for has no driver to give it to. A
+        // create whose id this service generates has no id yet: it gives
+        // the store once the create returns one.
         if let Some(session_id) = known_session_id.as_ref() {
             let adapter = self
                 .runtime_adapter
@@ -19097,6 +19166,27 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 return Err(error);
             }
         };
+        // A create whose id this service generated had no id to give the
+        // machine the session's store under before the session existed.
+        // Give it under the new id now, before the id reaches the caller:
+        // the machine keeps it for the registration the caller makes, so
+        // that registration's driver keeps its inputs' images where the
+        // session's agent reads them. A registration of the id that stands
+        // already (its maker learned the id from the create's own events)
+        // had the machine's own store from its making until this bind,
+        // which gives its driver the session's.
+        if known_session_id.is_none() {
+            let adapter = self
+                .runtime_adapter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(adapter) = adapter {
+                let _registered = adapter
+                    .bind_session_blob_store(&result.session_id, Arc::clone(&session_blob_store))
+                    .await;
+            }
+        }
         // The actor's run checkpoints persist its live deferred-turn state. A
         // runtime-backed create runs no turn inside the inner create (an eager
         // create is refused above), so this attaches before the actor can run
@@ -21181,7 +21271,13 @@ impl<B: SessionAgentBuilder + 'static> SessionServiceTranscriptEditExt
         let cache_identity = source_execution
             .metadata()
             .map(meerkat_core::SessionMetadata::llm_identity);
-        self.preflight_transcript_fork_blobs(&mut forked).await?;
+        self.preflight_transcript_fork_blobs(
+            source_execution
+                .metadata()
+                .and_then(|metadata| metadata.mob_member_binding.as_ref()),
+            &mut forked,
+        )
+        .await?;
         let cache_inheritance = Self::prepare_fork_cache_inheritance(
             &source,
             &mut forked,
@@ -44685,6 +44781,424 @@ mod tests {
                 .await
                 .expect("read the service's store"),
             "the replacement's image must not be in the service's own store"
+        );
+    }
+
+    /// A payload the fork preflight accepts as a PNG.
+    const FORK_PNG: &str = "iVBORw0KGgo=";
+
+    /// `req` with a build state on the session it resumes: a fork source
+    /// needs one for its child to run a turn.
+    fn with_a_build_state(mut req: CreateSessionRequest) -> CreateSessionRequest {
+        req.build
+            .as_mut()
+            .expect("the request carries a build")
+            .resume_session
+            .as_mut()
+            .expect("the build resumes a session")
+            .set_build_state(meerkat_core::SessionBuildState::default())
+            .expect("the build state is stamped");
+        req
+    }
+
+    /// One committed turn whose prompt carries [`FORK_PNG`] inline, on a new
+    /// session of `req`: the session's id and the address its store keeps
+    /// the image under. The turn is committed as the runtime driver commits
+    /// it, so a fork of the session reads it.
+    async fn run_one_png_turn(
+        service: &PersistentSessionService<ImagePreservingBuilder>,
+        runtime_store: &dyn RuntimeStore,
+        req: CreateSessionRequest,
+    ) -> (SessionId, meerkat_core::BlobId) {
+        let created = service
+            .create_session(req)
+            .await
+            .expect("create_session should succeed");
+        let mut turn = runtime_content_turn_request("ignored");
+        turn.prompt = ContentInput::Blocks(vec![
+            ContentBlock::Text {
+                text: "look at this".to_string(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".to_string(),
+                data: ImageData::Inline {
+                    data: FORK_PNG.to_string(),
+                },
+            },
+        ]);
+        committed_turn_with_request(service, runtime_store, &created.session_id, turn).await;
+        (
+            created.session_id,
+            meerkat_core::blob::content_blob_id("image/png", FORK_PNG),
+        )
+    }
+
+    /// A fork child that is no member's reads the service's own store. Its
+    /// source, a member of a mob the service's store keeps apart, wrote its
+    /// turn's image to that mob's store. The fork gives the child's store
+    /// the image the child's prefix refers to, and the source's store keeps
+    /// it.
+    #[tokio::test]
+    async fn a_fork_child_of_no_member_holds_its_prefixs_image_in_the_services_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        );
+        let (source_id, blob_id) = run_one_png_turn(
+            &service,
+            runtime_store.as_ref(),
+            with_a_build_state(create_request_of_a_mob_member(MobRoutingBlobStore::APART)),
+        )
+        .await;
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the mob's own store"),
+            "the source's image is in its mob's own store"
+        );
+        assert!(
+            !blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "nothing wrote the service's own store before the fork"
+        );
+
+        let forked = service
+            .fork_durable_session(&source_id, None, None, None)
+            .await
+            .expect("the fork commits a child");
+        assert_eq!(
+            forked.message_count, 2,
+            "the child's prefix is the source's one turn: its image and the answer"
+        );
+
+        let childs = service
+            .blob_store_of_session_id(&forked.session_id)
+            .await
+            .expect("the child has a store");
+        assert!(
+            childs
+                .exists(&blob_id)
+                .await
+                .expect("read the child's store"),
+            "the child's store must hold the image the child's prefix refers to"
+        );
+        assert!(
+            blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "a child that is no member's reads the service's own store"
+        );
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the mob's own store"),
+            "the fork takes nothing out of the source's store"
+        );
+    }
+
+    /// The other way round: a source that is no member's wrote its turn's
+    /// image to the service's own store, and its fork child is seated in a
+    /// mob the service's store keeps apart. The fork gives that mob's store
+    /// the image the child's prefix refers to.
+    #[tokio::test]
+    async fn a_fork_child_in_a_mob_kept_apart_holds_its_prefixs_image_in_that_mobs_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        );
+        let (source_id, blob_id) = run_one_png_turn(
+            &service,
+            runtime_store.as_ref(),
+            with_a_build_state(create_request_with_metadata(
+                "seed",
+                InitialTurnPolicy::Defer,
+            )),
+        )
+        .await;
+        assert!(
+            blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "the source's image is in the service's own store"
+        );
+        assert!(
+            !blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the mob's own store"),
+            "nothing wrote the mob's own store before the fork"
+        );
+
+        let target = meerkat_core::DurableSessionForkTarget {
+            member_binding: meerkat_core::MobMemberBinding {
+                mob_id: MobRoutingBlobStore::APART.to_string(),
+                role: "worker".to_string(),
+                member: "child".to_string(),
+            },
+            cache_identity: None,
+            source_admission: meerkat_core::DurableForkSourceAdmission::Quiescent,
+            inherited_instructions: meerkat_core::ForkInstructionPolicy::default(),
+            declared_instructions: meerkat_core::ForkInstructionPolicy::default(),
+        };
+        let forked = service
+            .fork_durable_session(&source_id, None, None, Some(target))
+            .await
+            .expect("the fork commits a child");
+        assert_eq!(
+            forked.message_count, 2,
+            "the child's prefix is the source's one turn: its image and the answer"
+        );
+
+        let childs = service
+            .blob_store_of_session_id(&forked.session_id)
+            .await
+            .expect("the child has a store");
+        assert!(
+            childs
+                .exists(&blob_id)
+                .await
+                .expect("read the child's store"),
+            "the child's store must hold the image the child's prefix refers to"
+        );
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&blob_id)
+                .await
+                .expect("read the mob's own store"),
+            "a child seated in the mob kept apart reads that mob's own store"
+        );
+        assert!(
+            blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "the fork takes nothing out of the source's store"
+        );
+    }
+
+    /// A second payload the fork preflight accepts as a PNG.
+    const FORK_PNG_OF_THE_REPLACEMENT: &str = "iVBORw0KGgoA";
+
+    /// A fork with a replacement out of a mob the service's store keeps
+    /// apart: the prefix's image is read and verified in the source's
+    /// store, the replacement's inline image is stored by the preflight, and
+    /// the child, a session of no member, holds both in the service's own
+    /// store. The source's store keeps the prefix's image.
+    #[tokio::test]
+    async fn a_replacing_fork_out_of_a_mob_kept_apart_holds_both_images_in_the_childs_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        );
+        let (source_id, of_the_prefix) = run_one_png_turn(
+            &service,
+            runtime_store.as_ref(),
+            with_a_build_state(create_request_of_a_mob_member(MobRoutingBlobStore::APART)),
+        )
+        .await;
+        committed_content_turn(&service, runtime_store.as_ref(), &source_id, "follow up").await;
+        let of_the_replacement =
+            meerkat_core::blob::content_blob_id("image/png", FORK_PNG_OF_THE_REPLACEMENT);
+
+        let forked = service
+            .fork_session_replace(
+                &source_id,
+                SessionForkReplaceRequest {
+                    message_index: 2,
+                    replacement: meerkat_core::TranscriptReplacement::Message {
+                        message: Message::User(UserMessage::with_blocks(vec![
+                            ContentBlock::Image {
+                                media_type: "image/png".to_string(),
+                                data: ImageData::Inline {
+                                    data: FORK_PNG_OF_THE_REPLACEMENT.to_string(),
+                                },
+                            },
+                        ])),
+                    },
+                    running_behavior: TranscriptEditRunningBehavior::Reject,
+                    tool_access_policy: None,
+                    inherited_instructions: None,
+                },
+            )
+            .await
+            .expect("the fork with a replacement commits a child");
+
+        let childs = service
+            .blob_store_of_session_id(&forked.session_id)
+            .await
+            .expect("the child has a store");
+        for (blob_id, what) in [
+            (&of_the_prefix, "the prefix's image"),
+            (&of_the_replacement, "the replacement's image"),
+        ] {
+            assert!(
+                childs
+                    .exists(blob_id)
+                    .await
+                    .expect("read the child's store"),
+                "the child's store must hold {what}"
+            );
+            assert!(
+                blobs
+                    .own
+                    .exists(blob_id)
+                    .await
+                    .expect("read the service's store"),
+                "a child that is no member's reads the service's own store: {what}"
+            );
+        }
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&of_the_prefix)
+                .await
+                .expect("read the mob's own store"),
+            "the fork takes nothing out of the source's store"
+        );
+    }
+
+    /// A member rewind's preflight reads and verifies the prefix's images in
+    /// the store of the member's own mob: a member of a mob the service's
+    /// store keeps apart, whose turn carried an image, can be rewound, and
+    /// the preflight writes nothing to the service's own store.
+    #[tokio::test]
+    async fn a_member_rewind_preflight_reads_the_prefixs_image_in_its_mobs_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        );
+        let mut req =
+            with_a_build_state(create_request_of_a_mob_member(MobRoutingBlobStore::APART));
+        let build = req.build.as_mut().expect("the request carries a build");
+        let member_binding = build
+            .mob_member_binding
+            .clone()
+            .expect("the build carries the member binding");
+        let session = build
+            .resume_session
+            .as_mut()
+            .expect("the build resumes a session");
+        let mut metadata = session
+            .session_metadata()
+            .expect("the session holds metadata");
+        metadata.comms_name = Some(
+            member_binding
+                .comms_name()
+                .expect("a valid mob identity")
+                .to_string(),
+        );
+        session
+            .set_session_metadata(metadata)
+            .expect("the comms name is stamped");
+        let (source_id, blob_id) = run_one_png_turn(&service, runtime_store.as_ref(), req).await;
+
+        let evidence = service
+            .preflight_member_rewind_fork(&meerkat_core::service::MemberRewindForkRequest {
+                source_session_id: source_id,
+                message_count: 2,
+                planned_child_session_id: SessionId::new(),
+                member_binding,
+                source: meerkat_core::service::MemberRewindSource::Current,
+            })
+            .await
+            .expect("the preflight reads the prefix's image in the member's mob's own store");
+        assert_eq!(evidence.prefix_message_count, 2);
+        assert!(
+            !blobs
+                .own
+                .exists(&blob_id)
+                .await
+                .expect("read the service's store"),
+            "the preflight writes nothing to the service's own store"
+        );
+    }
+
+    /// A create whose session id the service generates gives the runtime
+    /// machine the session's own blob store, as a create of a known id
+    /// does: the machine answers the store of the member's mob for the new
+    /// id, so the driver of a registration made for it keeps its inputs'
+    /// images where the session's agent reads them.
+    #[tokio::test]
+    async fn a_generated_id_create_gives_the_machine_the_sessions_own_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let machines_own: Arc<dyn BlobStore> = blobs.clone();
+        let machine = Arc::new(
+            MeerkatMachine::persistent(Arc::clone(&runtime_store), machines_own)
+                .expect("construct the runtime machine"),
+        );
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        )
+        .with_canonical_runtime_adapter(Arc::clone(&machine));
+        let mut req = create_request("seed", InitialTurnPolicy::Defer);
+        req.build = Some(SessionBuildOptions {
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: MobRoutingBlobStore::APART.to_string(),
+                role: "worker".to_string(),
+                member: "member-1".to_string(),
+            }),
+            ..Default::default()
+        });
+        let created = service
+            .create_session(req)
+            .await
+            .expect("create_session should succeed");
+
+        // Told apart by what each store holds: this image is in the mob's
+        // own store and in no other.
+        let marker = blobs
+            .of_the_mob_apart
+            .put_image("image/png", FORK_PNG)
+            .await
+            .expect("the marker is stored");
+        let answered = machine
+            .peer_attachment_blob_store_of(&created.session_id)
+            .expect("the machine has a store for the session");
+        assert!(
+            answered
+                .exists(&marker.blob_id)
+                .await
+                .expect("read the answered store"),
+            "the machine must answer the store of the session's mob for a generated id"
         );
     }
 

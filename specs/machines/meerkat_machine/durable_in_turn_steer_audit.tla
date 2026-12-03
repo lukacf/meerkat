@@ -29,7 +29,7 @@
 \* the state as the input_is_prompt flag and nowhere else that tells two
 \* content kinds apart (a peer message's admission plan reads the kind too,
 \* but only for an admission that offers an earlier input, and this audit's
-\* offers none), and nothing that changes state reads that flag, so the two
+\* offers none), and no action this audit takes reads that flag, so the two
 \* runs of a pair together reach every state one run over the five kinds
 \* reaches. The runner checks those premises on the generated model and on
 \* this module before it runs TLC, and fails when one stops holding.

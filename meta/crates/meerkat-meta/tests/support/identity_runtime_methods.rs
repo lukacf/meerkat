@@ -23,6 +23,7 @@
 pub const IDENTITY_RUNTIME_METHODS: &[&str] = &[
     "meta/send",
     "meta/send_status",
+    "meta/input_facts",
     "meta/interact",
     "meta/dispatch",
     "meta/recover_delivery",

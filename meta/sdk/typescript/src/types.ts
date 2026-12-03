@@ -3687,6 +3687,69 @@ export function parseSendStatusResult(raw: unknown): SendStatusResult {
   };
 }
 
+/**
+ * One fact of an input, as `meta/input_facts` reports it: its `state` and,
+ * for a state that carries one, the time `at` (RFC 3339). A fact the answer
+ * does not carry reads `not_known`. Tolerate other states: the vocabulary
+ * may grow, and a state this SDK does not know is kept as sent. `raw` is the
+ * whole wire object.
+ */
+export interface InputFact {
+  readonly state: string;
+  readonly at: string | null;
+  readonly raw: Record<string, unknown>;
+}
+
+/**
+ * The facts of one input that its sender may know. `notice.state` is `none`
+ * (the input is no urgent operator notice), `waiting` (the member has not
+ * been told of the notice), `told` (first at `notice.at`: the turn that
+ * shows the notice completed, or the member acknowledged it inside that
+ * turn) or `not_known`. A turn that is showing the notice now reads
+ * `waiting` until it completes or the member acknowledges.
+ * `acknowledged.state` is `not_acknowledged`, `acknowledged`
+ * (by the member, at `acknowledged.at`) or `not_known`. `not_known` is what
+ * a read answers whose facts the runtime withheld. `raw` is the whole wire
+ * object, with any member this SDK does not know.
+ */
+export interface InputFacts {
+  readonly notice: InputFact;
+  readonly acknowledged: InputFact;
+  readonly raw: Record<string, unknown>;
+}
+
+/** Typed result of `inputFacts`: `facts` is `null` when the session holds no such input. */
+export interface InputFactsResult {
+  readonly facts: InputFacts | null;
+}
+
+export function parseInputFact(raw: unknown): InputFact {
+  if (typeof raw !== "object" || raw === null) {
+    return { state: "not_known", at: null, raw: {} };
+  }
+  const d = raw as Record<string, unknown>;
+  return {
+    state: typeof d.state === "string" ? d.state : "not_known",
+    at: typeof d.at === "string" ? d.at : null,
+    raw: { ...d },
+  };
+}
+
+export function parseInputFactsResult(raw: unknown): InputFactsResult {
+  const facts = asRecord(raw).facts;
+  if (typeof facts !== "object" || facts === null) {
+    return { facts: null };
+  }
+  const d = facts as Record<string, unknown>;
+  return {
+    facts: {
+      notice: parseInputFact(d.notice),
+      acknowledged: parseInputFact(d.acknowledged),
+      raw: { ...d },
+    },
+  };
+}
+
 /** Typed result from identity-first `dispatch()`. */
 export interface DispatchResult {
   readonly fencingToken: number;

@@ -268,6 +268,7 @@ import {
   parseSendResult,
   parseKeyedSendResult,
   parseSendStatusResult,
+  parseInputFactsResult,
   parseDispatchResult,
   parseScopedDispatchResult,
   parseScopedRecovery,
@@ -370,6 +371,7 @@ import {
   type SendResult,
   type KeyedSendResult,
   type SendStatusResult,
+  type InputFactsResult,
   type RegisteredSpec,
   type DispatchResult,
   type DeliveryScope,
@@ -2524,6 +2526,8 @@ export class MetaRuntime {
       idempotencyKey?: undefined;
       /** An unkeyed send queues: `"queue"` is the default; a steer needs a key. */
       handlingMode?: "queue";
+      /** An urgent notice is a keyed send's. */
+      notice?: undefined;
     },
   ): Promise<SendResult>;
   /**
@@ -2547,6 +2551,17 @@ export class MetaRuntime {
    * gateway that does not advertise the `keyed_send_handling_mode` feature
    * capability would ignore the mode and queue, so a keyed steer is refused
    * there with {@link CapabilityUnavailableError} before anything is sent.
+   *
+   * `notice: "urgent"` makes a keyed send the operator's urgent notice: the
+   * member's next turn takes it before every other queued input and names
+   * it, and {@link inputFacts} reads whether the member was told of it and
+   * whether the member acknowledged it. A notice needs a key and never
+   * steers; both are refused before any call. The gateway refuses a notice
+   * for an identity that is externally bound or placed on another host,
+   * and commits nothing. A gateway that does not advertise
+   * `meta/input_facts` would ignore the notice and send ordinary work, so
+   * the notice is refused there with {@link CapabilityUnavailableError}
+   * before anything is sent.
    */
   async send(
     identity: string,
@@ -2556,6 +2571,7 @@ export class MetaRuntime {
       handlingMode?: "queue" | "steer";
       trackTurn?: false;
       expectedSpecDigest?: undefined;
+      notice?: "urgent";
     },
   ): Promise<KeyedSendResult>;
   async send(
@@ -2566,8 +2582,19 @@ export class MetaRuntime {
       expectedSpecDigest?: string;
       idempotencyKey?: string;
       handlingMode?: "queue" | "steer";
+      notice?: string;
     } = {},
   ): Promise<SendResult | KeyedSendResult> {
+    if (options.notice !== undefined) {
+      if (options.idempotencyKey === undefined) {
+        throw new TypeError("notice needs idempotencyKey: an urgent notice is a keyed send");
+      }
+      if (options.handlingMode === "steer") {
+        throw new TypeError(
+          'notice does not combine with handlingMode "steer": an urgent notice is delivered at the member\'s next turn',
+        );
+      }
+    }
     if (
       options.idempotencyKey !== undefined &&
       (options.trackTurn || options.expectedSpecDigest !== undefined)
@@ -2590,10 +2617,16 @@ export class MetaRuntime {
       params.content = content.map(contentBlockToDict);
     }
     if (options.idempotencyKey !== undefined) {
-      await this.requireKeyedSend(options.handlingMode === "steer");
+      await this.requireKeyedSend(
+        options.handlingMode === "steer",
+        options.notice !== undefined,
+      );
       params.idempotency_key = options.idempotencyKey;
       if (options.handlingMode !== undefined) {
         params.handling_mode = options.handlingMode;
+      }
+      if (options.notice !== undefined) {
+        params.notice = options.notice;
       }
       return parseKeyedSendResult(await this._rpc("meta/send", params));
     }
@@ -2609,9 +2642,11 @@ export class MetaRuntime {
    * gateway ignores `idempotency_key` and would send unkeyed. Keyed sends ship
    * with `meta/send_status`, so its advertisement is the gate. A keyed steer
    * also needs the `keyed_send_handling_mode` feature capability: a gateway
-   * without it ignores the mode and queues.
+   * without it ignores the mode and queues. A keyed notice needs
+   * `meta/input_facts`, which ships with it: a gateway without it ignores
+   * the notice and sends ordinary work.
    */
-  private async requireKeyedSend(steer = false): Promise<void> {
+  private async requireKeyedSend(steer = false, notice = false): Promise<void> {
     const raw = await this._rpc("meta/capabilities");
     const methods =
       typeof raw === "object" && raw !== null
@@ -2623,6 +2658,14 @@ export class MetaRuntime {
         "",
         "meta/send",
         { requires: "meta/send_status" },
+      );
+    }
+    if (notice && !methods.includes("meta/input_facts")) {
+      throw new CapabilityUnavailableError(
+        "this gateway does not serve urgent notices: it would ignore notice and send ordinary work",
+        "",
+        "meta/send",
+        { requires: "meta/input_facts" },
       );
     }
     if (steer) {
@@ -2653,6 +2696,30 @@ export class MetaRuntime {
   ): Promise<SendStatusResult> {
     return parseSendStatusResult(
       await this._rpc("meta/send_status", {
+        identity,
+        session_id: sessionId,
+        input_id: inputId,
+      }),
+    );
+  }
+
+  /**
+   * The facts of an input in a session `identity` has had
+   * (`meta/input_facts`): whether it is an urgent operator notice and
+   * whether the member was told of it, and whether the member
+   * acknowledged it. Name the input as for {@link sendStatus}: a keyed
+   * send's `admitted` status carries its `sessionId` and `inputId`.
+   * Resolves `facts: null` when the session holds no such input. It is
+   * refused exactly as {@link sendStatus} is. A fact reads `not_known` when
+   * the runtime withheld it from the read.
+   */
+  async inputFacts(
+    identity: string,
+    sessionId: string,
+    inputId: string,
+  ): Promise<InputFactsResult> {
+    return parseInputFactsResult(
+      await this._rpc("meta/input_facts", {
         identity,
         session_id: sessionId,
         input_id: inputId,
@@ -4484,6 +4551,9 @@ export class MobHandle {
 
   /** The state of an input a keyed send admitted, in this handle's mob: `MetaRuntime.sendStatus`. */
   readonly sendStatus = this._forward("sendStatus");
+
+  /** The facts of an input, in this handle's mob: `MetaRuntime.inputFacts`. */
+  readonly inputFacts = this._forward("inputFacts");
 
   /** Dispatch typed input to an identity, in this handle's mob: `MetaRuntime.dispatch`. */
   readonly dispatch = this._forward("dispatch");

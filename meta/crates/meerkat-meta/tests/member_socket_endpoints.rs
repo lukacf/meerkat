@@ -22,6 +22,13 @@
 //! * a single member on a fixed address keeps its peer id and address across
 //!   a restart (the twin the refusal must not disturb).
 //!
+//! A member's `peer_info` answer also holds its mob's wake contact, the four
+//! `wake_contact_*` values: the mob's own identity on a listener of the
+//! mob's. The mob of these rows names no address for that listener in its
+//! definition, so each start of the gateway binds a port the kernel picks.
+//! Across a restart a row compares everything of the answer but that one
+//! address (`assert_kept_across_a_restart`).
+//!
 //! Every gateway is the shipped binary driven over its stdin protocol, with
 //! `demo_llm` (no network, no credential).
 //!
@@ -755,6 +762,62 @@ fn assert_no_route_was_taken(gateway: &Gateway) {
     );
 }
 
+/// The one value of a socket member's `meta/cross_mob/peer_info` answer that
+/// a restart of the gateway does not keep in these rows: the address of the
+/// mob's wake contact. The mob's definition names no address for the
+/// listener the contact is served on
+/// (`[backend.external.supervisor_bridge] bind_address`), so each start
+/// binds a loopback port the kernel picks.
+const WAKE_CONTACT_ADDRESS: &str = "wake_contact_address";
+/// The values of the wake contact a restart keeps: the mob's own name, peer
+/// id and key.
+const WAKE_CONTACT_KEPT: [&str; 3] = [
+    "wake_contact_name",
+    "wake_contact_peer_id",
+    "wake_contact_pubkey_b64",
+];
+
+/// `info`, a socket member's `peer_info` answer, without the address of its
+/// mob's wake contact. The contact must be there whole: its three kept
+/// values, and its address as a TCP address on loopback at a port of the
+/// gateway's start.
+fn apart_from_the_wake_contact_address(info: &Value) -> Value {
+    let mut kept = info.clone();
+    let address = kept
+        .as_object_mut()
+        .and_then(|answer| answer.remove(WAKE_CONTACT_ADDRESS));
+    let port = address
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|text| text.strip_prefix("tcp://127.0.0.1:"))
+        .and_then(|port| port.parse::<u16>().ok());
+    assert!(
+        port.is_some_and(|port| port != 0),
+        "a member with a socket endpoint is answered its mob's wake contact at a loopback TCP \
+         address: {info}"
+    );
+    for key in WAKE_CONTACT_KEPT {
+        assert!(
+            info[key].is_string(),
+            "the four values of the wake contact come together ({key}): {info}"
+        );
+    }
+    kept
+}
+
+/// `after`, a member's `peer_info` answer from a gateway started again on
+/// the same state, is `before` in every value a restart keeps: the member's
+/// own key, peer id and address, and the name, peer id and key of its mob's
+/// wake contact. The contact's address is read in each answer and the two
+/// are not compared ([`WAKE_CONTACT_ADDRESS`]).
+fn assert_kept_across_a_restart(before: &Value, after: &Value, what: &str) {
+    assert_eq!(
+        apart_from_the_wake_contact_address(after),
+        apart_from_the_wake_contact_address(before),
+        "{what}"
+    );
+}
+
 /// The one member listed `state` among exactly the two members a roster of
 /// two declares.
 fn the_one(members: &[(String, String)], state: &str) -> String {
@@ -811,10 +874,10 @@ fn a_second_socket_member_on_a_fixed_port_is_refused_cleanly_and_the_first_survi
             restarted.members(),
             [("alice".to_string(), "active".to_string())]
         );
-        assert_eq!(
-            restarted.peer_info("alice"),
-            alice,
-            "the first member keeps its key, peer id and address across the restart"
+        assert_kept_across_a_restart(
+            &alice,
+            &restarted.peer_info("alice"),
+            "the first member keeps its key, peer id and address across the restart",
         );
         restarted.shutdown_and_reap();
         Ok(())
@@ -966,10 +1029,10 @@ fn at_a_restart_the_member_with_the_recorded_endpoint_holds_the_place() {
                 members.len() == 2 && listed(&holder, "active") && listed(&refused, "broken")
             },
         )?;
-        assert_eq!(
-            gateway.peer_info(&holder),
-            holder_info,
-            "the restored member keeps its key, peer id and address"
+        assert_kept_across_a_restart(
+            &holder_info,
+            &gateway.peer_info(&holder),
+            "the restored member keeps its key, peer id and address",
         );
         // Core fails the restore of a member that was never built before its
         // session is created, with its own reason; whatever the reason says, it
@@ -1007,7 +1070,11 @@ fn one_member_keeps_its_endpoint(address: &str, taken: Taken) -> Result<(), Port
         restarted.members(),
         [("alice".to_string(), "active".to_string())]
     );
-    assert_eq!(restarted.peer_info("alice"), alice);
+    assert_kept_across_a_restart(
+        &alice,
+        &restarted.peer_info("alice"),
+        "the member keeps its key, peer id and address across the restart",
+    );
     assert_eq!(
         std::fs::read(state.path().join(".rkat/identity/identity.key")).expect("the key"),
         key,

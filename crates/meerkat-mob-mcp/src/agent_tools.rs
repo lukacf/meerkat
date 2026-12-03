@@ -1378,7 +1378,7 @@ impl AgentMobToolSurface {
     ///
     /// - `InheritParent`: snapshot parent's visible tools, apply overlays
     /// - `Minimal`: only comms tools (send, send_message, reply_to_peer,
-    ///   send_request, send_response, peers)
+    ///   send_request, send_response, peers, acknowledge_arrival)
     /// - `Profile`: resolve the profile from inline/realm source; the
     ///   profile decides what the child mounts, and the parent's visible
     ///   tools (with any overlays) cap what it may dispatch, so a
@@ -1443,6 +1443,7 @@ impl AgentMobToolSurface {
                     "send_request",
                     "send_response",
                     "peers",
+                    "acknowledge_arrival",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -4527,7 +4528,8 @@ fn build_tool_defs_with_profile_support(
              - {\"mode\":\"inherit_parent\"} -- default. Helper gets your tools. Add \
                allow_overlay/deny_overlay arrays to narrow the set.\n\
              - {\"mode\":\"minimal\"} -- comms tools only (send, send_message, \
-               reply_to_peer, send_request, send_response, peers). Lightweight helper.\n\
+               reply_to_peer, send_request, send_response, peers, acknowledge_arrival). \
+               Lightweight helper.\n\
              - {\"mode\":\"profile\",\"source\":{\"type\":\"realm_profile\",\"name\":\"my-profile\"}} \
                -- use a saved realm profile for model + tool config.\n\
              - {\"mode\":\"profile\",\"source\":{\"type\":\"inline\",\"model\":\"claude-sonnet-4-6\",\
@@ -16593,6 +16595,7 @@ mod tests {
             "send_request",
             "send_response",
             "peers",
+            "acknowledge_arrival",
             "read_file",
             "write_file",
             "bash",
@@ -16737,8 +16740,8 @@ mod tests {
         );
         assert_eq!(
             names.len(),
-            10,
-            "should inherit all 9 parent tools and the handover tool"
+            11,
+            "should inherit all 10 parent tools and the handover tool"
         );
         assert!(names.contains("send"));
         assert!(names.contains("read_file"));
@@ -16758,7 +16761,7 @@ mod tests {
             inherited_names_the_factory_mounted(&names),
             [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
         );
-        assert_eq!(names.len(), 9, "hidden parent tools must not be inherited");
+        assert_eq!(names.len(), 10, "hidden parent tools must not be inherited");
         assert!(names.contains("read_file"));
         assert!(!names.contains("bash"));
     }
@@ -16796,7 +16799,7 @@ mod tests {
             inherited_names_the_factory_mounted(&names),
             [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
         );
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
         assert!(!names.contains("bash"));
         assert!(!names.contains("write_file"));
         assert!(names.contains("read_file"));
@@ -16837,19 +16840,22 @@ mod tests {
         let tooling = meerkat_mob::SpawnTooling::Minimal;
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7, "{names:?}");
         assert!(names.contains("send"));
         assert!(names.contains("send_message"));
         assert!(names.contains("reply_to_peer"));
         assert!(names.contains("send_request"));
         assert!(names.contains("send_response"));
         assert!(names.contains("peers"));
+        // A minimal helper can acknowledge an arrival it was shown: the
+        // acknowledgement is a comms tool like the others.
+        assert!(names.contains("acknowledge_arrival"));
         assert!(!names.contains("bash"));
         assert!(!names.contains("read_file"));
     }
 
     /// What the Minimal list means for the handover tool: a Minimal child's
-    /// inherited names are the six comms names and no other, so they do not
+    /// inherited names are the seven comms names and no other, so they do not
     /// hold the handover tool's name, although its parent sees that tool and
     /// a child that inherits everything takes its name. A list of names is a
     /// choice of what the child is offered; this row holds that choice, so
@@ -16879,6 +16885,7 @@ mod tests {
         assert_eq!(
             sorted,
             [
+                "acknowledge_arrival",
                 "peers",
                 "reply_to_peer",
                 "send",
@@ -16886,7 +16893,7 @@ mod tests {
                 "send_request",
                 "send_response"
             ],
-            "a Minimal child's inherited names are the six comms names"
+            "a Minimal child's inherited names are the seven comms names"
         );
         assert!(!names.contains(handover));
     }
@@ -16939,8 +16946,8 @@ mod tests {
         );
         assert_eq!(
             names.len(),
-            10,
-            "capped at all 9 parent tools and the handover tool"
+            11,
+            "capped at all 10 parent tools and the handover tool"
         );
         assert!(names.contains("send"));
         assert!(names.contains("bash"));
@@ -17331,5 +17338,508 @@ mod tests {
         assert_eq!(recorded.owner_session, lead_session);
         let handle = state.handle_for(&mob_id).await.expect("the caller's mob");
         assert_eq!(handle.seat_now(recorded).await, SeatNow::Current);
+    }
+
+    /// No tool an agent can call makes another member's prompt an urgent
+    /// operator notice. Only a host makes one, through its typed host entry
+    /// with the operator's mark, and no argument of a tool carries that mark.
+    /// Every tool that ends as a prompt for another member is called with its
+    /// normal arguments plus `notice` and `operator_notice` set to `urgent`.
+    /// A tool that does not define them either ignores them (`delegate`,
+    /// `mob_spawn_member`, `council`) or refuses the call (`fork_off`, the
+    /// public member send, keyed and unkeyed). An accepted call leaves no
+    /// input that reads as a notice in any member's session, and a refused
+    /// call adds no input and commits nothing under its key. A member the mob
+    /// does not hold is answered exactly the same with and without the two
+    /// arguments. No agent tool declares an argument named after a notice.
+    ///
+    /// Nothing delivers the host's keyed sends here, so the host's own notice
+    /// to the same member only commits. The test therefore rests on two facts
+    /// it can read: the receiving member's session holds a real admitted
+    /// input, and so does the session of the member the agent spawned with a
+    /// first message, and neither reads as a notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn no_agent_tool_makes_another_members_prompt_an_operator_notice() {
+        /// Every input `session` holds, as its runtime reads them.
+        async fn held_inputs(
+            runtime: &meerkat_runtime::MeerkatMachine,
+            session: &SessionId,
+        ) -> Vec<meerkat_runtime::input_state::StoredInputState> {
+            runtime
+                .session_input_states(session)
+                .await
+                .expect("the member's session reads its inputs")
+                .report
+        }
+
+        fn assert_no_notice(rows: &[meerkat_runtime::input_state::StoredInputState], whose: &str) {
+            for row in rows {
+                assert_eq!(
+                    row.state.operator_notice, None,
+                    "{whose}: input {} reads as an operator notice",
+                    row.state.input_id
+                );
+            }
+        }
+
+        /// How many inputs the members of every mob `state` hosts hold, in
+        /// the sessions its runtime reads, after checking that none of them
+        /// reads as an operator notice.
+        async fn inputs_checked_across_mobs(
+            state: &MobMcpState,
+            runtime: &meerkat_runtime::MeerkatMachine,
+            when: &str,
+        ) -> usize {
+            let mut checked = 0;
+            for (mob_id, _) in state.mob_list().await.expect("list the hosted mobs") {
+                let Ok(members) = state.mob_list_members(&mob_id).await else {
+                    continue;
+                };
+                for member in members {
+                    let Ok(Some(session)) = state
+                        .mob_resolve_bridge_session_id(&mob_id, &member.agent_identity)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let Ok(read) = runtime.session_input_states(&session).await else {
+                        continue;
+                    };
+                    assert_no_notice(
+                        &read.report,
+                        &format!("{when}: {mob_id}/{}", member.agent_identity),
+                    );
+                    checked += read.report.len();
+                }
+            }
+            checked
+        }
+
+        /// Whether an agent tool answered that it does not define an argument
+        /// of the call.
+        fn refused_an_unknown_argument(
+            answer: &Result<
+                Result<meerkat_core::ToolDispatchOutcome, ToolError>,
+                tokio::time::error::Elapsed,
+            >,
+        ) -> bool {
+            matches!(
+                answer,
+                Ok(Err(ToolError::InvalidArguments { reason, .. }))
+                    if reason.contains("unknown field")
+            )
+        }
+
+        const MOB: &str = "notice-mark-mob";
+        const RECEIVER: &str = "notice-receiver";
+        const AGENT: &str = "notice-agent";
+        const ABSENT: &str = "notice-nobody";
+
+        // The two arguments an agent could try to mark a send with.
+        let marked = |mut args: serde_json::Value| {
+            args["notice"] = json!("urgent");
+            args["operator_notice"] = json!("urgent");
+            args
+        };
+
+        // The owner's state over an in-memory runtime, with its keyed sends
+        // bound and nothing delivering them.
+        let service = Arc::new(crate::LocalSessionService::new());
+        let runtime = Arc::clone(&service.runtime_adapter);
+        let state = MobMcpState::from_acquired_runtime_adapter(
+            service,
+            Some(Arc::clone(&runtime)),
+            meerkat_mob::MobControlPrincipal::Owner,
+        )
+        .into_shared();
+        state
+            .bind_continuations(
+                meerkat_runtime::RuntimeDeliveryInbox::new(Arc::new(
+                    meerkat_runtime::InMemoryRuntimeStore::new(),
+                )),
+                &meerkat::ContinuationHostBindings::default(),
+            )
+            .expect("bind the state's keyed sends");
+        crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": MOB,
+                    "profiles": {
+                        "worker": {
+                            "model": "gpt-5.4",
+                            "external_addressable": true,
+                            "runtime_mode": "turn_driven",
+                            "tools": { "comms": true }
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("create the mob");
+        for member in [RECEIVER, AGENT] {
+            crate::public_mcp::handle_public_tools_call(
+                &state,
+                "meerkat_mob_spawn",
+                &json!({
+                    "mob_id": MOB,
+                    "profile": "worker",
+                    "agent_identity": member,
+                    "runtime_mode": "turn_driven"
+                }),
+            )
+            .await
+            .expect("the host spawns the member");
+        }
+        let mob_id = MobId::from(MOB);
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let receiver = AgentIdentity::from(RECEIVER);
+        let receiver_session = handle
+            .resolve_bridge_session_id(&receiver)
+            .await
+            .expect("the receiving member's session");
+
+        // A plain send through the public tool is delivered: the receiving
+        // member's session holds a real input, and it is no notice.
+        let plain = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &json!({ "mob_id": MOB, "agent_identity": RECEIVER, "content": "ordinary words" }),
+        )
+        .await
+        .expect("a plain send is delivered");
+        let admitted = plain["admission"]["input_id"]
+            .as_str()
+            .expect("the send answers the input the member's runtime admitted")
+            .to_string();
+        assert_eq!(
+            plain["admission"]["session_id"],
+            json!(receiver_session.to_string()),
+            "{plain}"
+        );
+        let before = held_inputs(&runtime, &receiver_session).await;
+        assert!(
+            before
+                .iter()
+                .any(|row| row.state.input_id.to_string() == admitted),
+            "the receiving member's session holds the admitted input {admitted}"
+        );
+        assert_no_notice(&before, "the receiving member after a plain send");
+
+        // The public member send refuses arguments it does not define,
+        // unkeyed and keyed: the receiving session gains no input and
+        // nothing is committed under the key. A member the mob does not hold
+        // is refused with exactly the same answer, so the two arguments say
+        // nothing about a member.
+        let send = |member: &str, key: Option<&str>| {
+            let mut args =
+                json!({ "mob_id": MOB, "agent_identity": member, "content": "marked words" });
+            if let Some(key) = key {
+                args["idempotency_key"] = json!(key);
+            }
+            args
+        };
+        let refused_unkeyed = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(RECEIVER, None)),
+        )
+        .await
+        .expect_err("the public send refuses arguments it does not define");
+        assert!(
+            format!("{refused_unkeyed:?}").contains("unknown field"),
+            "{refused_unkeyed:?}"
+        );
+        let refused_keyed = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(RECEIVER, Some("marked-key"))),
+        )
+        .await
+        .expect_err("the keyed public send refuses arguments it does not define");
+        assert!(
+            format!("{refused_keyed:?}").contains("unknown field"),
+            "{refused_keyed:?}"
+        );
+        let refused_absent = crate::public_mcp::handle_public_tools_call(
+            &state,
+            "meerkat_mob_member_send",
+            &marked(send(ABSENT, None)),
+        )
+        .await
+        .expect_err("the public send refuses the same arguments for any member");
+        assert_eq!(
+            (
+                refused_absent.code,
+                &refused_absent.message,
+                &refused_absent.data
+            ),
+            (
+                refused_unkeyed.code,
+                &refused_unkeyed.message,
+                &refused_unkeyed.data
+            ),
+            "the refusal is the same for a member the mob does not hold"
+        );
+        assert_eq!(
+            held_inputs(&runtime, &receiver_session).await.len(),
+            before.len(),
+            "a refused send adds no input to the receiving member's session"
+        );
+        assert_eq!(
+            state
+                .continuation_service()
+                .expect("bound")
+                .continuation_status(
+                    &meerkat::ContinuationOwner::Member {
+                        mob_id: mob_id.to_string(),
+                        identity: RECEIVER.to_string(),
+                    },
+                    &meerkat::ContinuationKey::new(format!(
+                        "{}marked-key",
+                        crate::MEMBER_SEND_CONTINUATION_KEY_PREFIX
+                    ))
+                    .expect("key"),
+                )
+                .await
+                .expect("status"),
+            meerkat::ContinuationStatus::NotCommitted,
+            "nothing is committed under the refused send's key"
+        );
+
+        // The agent: a member of the mob with its mob tools, able to create
+        // mobs and to manage this one.
+        let tools =
+            member_mob_tools(&state, &handle, AGENT, create_and_manage_authority(&handle)).await;
+        for tool in tools.tools().iter() {
+            let declared: Vec<String> = tool.input_schema["properties"]
+                .as_object()
+                .map(|properties| properties.keys().cloned().collect())
+                .unwrap_or_default();
+            assert!(
+                declared.iter().all(|name| !name.contains("notice")),
+                "{} declares an argument named after a notice: {declared:?}",
+                tool.name.as_str()
+            );
+        }
+        let call = |id: &'static str, tool: &'static str, args: serde_json::Value| {
+            let tools = Arc::clone(&tools);
+            async move {
+                let raw =
+                    serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+                tokio::time::timeout(
+                    std::time::Duration::from_mins(1),
+                    tools.dispatch(ToolCallView {
+                        id,
+                        name: tool,
+                        args: &raw,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // `council` ignores the two arguments: a participant the mob does
+        // not hold is answered exactly as without them.
+        let council = |council_id: &str, member: &str| {
+            json!({
+                "council_id": council_id,
+                "topic": "What were you asked so far?",
+                "participants": [{ "mob_id": MOB, "member_id": member, "role": "witness" }],
+                "max_rounds": 1,
+                "timeout_seconds": 20,
+            })
+        };
+        let absent_plain = call(
+            "council-absent",
+            "council",
+            council("notice-absent-council", ABSENT),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect_err("a participant the mob does not hold is refused");
+        let absent_marked = call(
+            "council-absent",
+            "council",
+            marked(council("notice-absent-council", ABSENT)),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect_err("a participant the mob does not hold is refused with the two arguments");
+        assert_eq!(
+            absent_marked, absent_plain,
+            "the two arguments open no other answer for a member the mob does not hold"
+        );
+
+        // `fork_off` refuses arguments it does not define, before anything
+        // is spawned; the same call without them is not refused for its
+        // arguments.
+        let fork = call(
+            "fork-marked",
+            "fork_off",
+            marked(json!({ "member_id": "marked-fork", "task": "anything" })),
+        )
+        .await;
+        assert!(
+            refused_an_unknown_argument(&fork),
+            "fork_off refuses the two arguments: {fork:?}"
+        );
+        assert!(
+            handle
+                .get_member(&AgentIdentity::from("marked-fork"))
+                .await
+                .expect("roster read")
+                .is_none(),
+            "the refused fork_off spawned no member"
+        );
+        let fork_plain = call(
+            "fork-plain",
+            "fork_off",
+            json!({ "member_id": "plain-fork", "task": "anything" }),
+        )
+        .await;
+        assert!(
+            !refused_an_unknown_argument(&fork_plain),
+            "fork_off without the two arguments is not refused for them: {fork_plain:?}"
+        );
+
+        // `mob_spawn_member` ignores the two arguments: the member is
+        // spawned, its session holds its first message as an input, and
+        // that input is no notice.
+        call(
+            "spawn-marked",
+            "mob_spawn_member",
+            marked(json!({
+                "mob_id": MOB,
+                "profile": "worker",
+                "member_id": "marked-spawn",
+                "initial_message": "an agent's first words"
+            })),
+        )
+        .await
+        .expect("answered within a minute")
+        .expect("mob_spawn_member ignores arguments it does not define and spawns the member");
+        let spawned_session = handle
+            .resolve_bridge_session_id(&AgentIdentity::from("marked-spawn"))
+            .await
+            .expect("the spawned member's session");
+        let spawned_rows = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let rows = held_inputs(&runtime, &spawned_session).await;
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the spawned member's session holds its first message as an input");
+        assert_no_notice(&spawned_rows, "the member the agent spawned");
+
+        // `council` over the receiving member ignores the two arguments,
+        // whatever becomes of the council here.
+        let convened = call(
+            "council-marked",
+            "council",
+            marked(council("notice-marked-council", RECEIVER)),
+        )
+        .await;
+        assert!(
+            !refused_an_unknown_argument(&convened),
+            "council does not refuse the two arguments: {convened:?}"
+        );
+
+        // After every call of the agent: the receiving member still holds
+        // its admitted input, and no member of any mob this host serves
+        // holds an input that reads as a notice.
+        let after = held_inputs(&runtime, &receiver_session).await;
+        assert!(
+            after
+                .iter()
+                .any(|row| row.state.input_id.to_string() == admitted),
+            "the receiving member's session still holds the admitted input {admitted}"
+        );
+        assert_no_notice(&after, "the receiving member after the agent's calls");
+        assert!(
+            inputs_checked_across_mobs(&state, &runtime, "after the agent's calls").await > 0,
+            "the check across the hosted mobs read real inputs"
+        );
+
+        // `delegate` ignores the two arguments too. It runs to its answer on
+        // a session service that runs its helper's turn; whatever the helper
+        // and every other member there hold is no notice.
+        let delegate_service = Arc::new(RealCommsSessionSvc::new());
+        let delegating = Arc::new(
+            MobMcpState::new(
+                delegate_service.clone(),
+                meerkat_mob::MobControlPrincipal::Owner,
+            )
+            .expect("construct runtime authority"),
+        );
+        let delegating_runtime = delegating
+            .runtime_adapter
+            .clone()
+            .expect("the state serves its members over a runtime");
+        let parent_name = "parent/caller/marked-helper".to_string();
+        let parent_comms = delegate_service.register_external_comms(&parent_name).await;
+        let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
+        let delegate_surface = AgentMobToolSurface::new_with_effective_authority(
+            Arc::clone(&delegating),
+            None,
+            Arc::new(std::sync::RwLock::new(create_only_authority())),
+            "claude-sonnet-4-5".to_string(),
+            SessionId::new(),
+            Some(parent_name),
+            Some(parent_peer_id),
+            Some(parent_comms as Arc<dyn CoreCommsRuntime>),
+            parent_snapshot_context_for_tools(Vec::new()).await,
+        );
+        let delegate_args = serde_json::value::RawValue::from_string(
+            marked(json!({
+                "member_id": "marked-helper",
+                "task": "report back",
+                "result_label": "delegate_result",
+                "max_text_bytes": 4096
+            }))
+            .to_string(),
+        )
+        .expect("raw args");
+        let delegated = tokio::time::timeout(
+            std::time::Duration::from_mins(2),
+            delegate_surface.dispatch(ToolCallView {
+                id: "delegate-marked",
+                name: "delegate",
+                args: &delegate_args,
+            }),
+        )
+        .await
+        .expect("the delegate answers")
+        .expect("delegate ignores arguments it does not define and runs its helper");
+        let delegated: serde_json::Value =
+            serde_json::from_str(&delegated.result.text_content()).expect("delegate JSON");
+        assert!(delegated["mob_id"].is_string(), "{delegated}");
+        inputs_checked_across_mobs(&delegating, &delegating_runtime, "after the delegate").await;
+
+        // The host's own notice to the same receiving member, through the
+        // typed host entry with the operator's mark, commits where the
+        // marked public send committed nothing. Nothing delivers it here.
+        let notice = state
+            .mob_member_send_keyed_notice_as_host(
+                &mob_id,
+                receiver.clone(),
+                ContentInput::from("stop the rollout"),
+                meerkat_runtime::OperatorNoticeMark::Urgent,
+                "host-notice-key",
+            )
+            .await
+            .expect("the host's notice to the receiving member commits");
+        assert_eq!(
+            notice.status,
+            meerkat_contracts::WireContinuationStatus::Pending,
+            "nothing delivers it here"
+        );
     }
 }

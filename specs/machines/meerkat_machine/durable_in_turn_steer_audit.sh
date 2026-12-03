@@ -26,12 +26,18 @@
 # 2. The late admission's two guards on the kind are the ones this script
 #    names, which hold for every content kind alike.
 # 3. The audit's late admission offers no earlier input and is not silent.
-# 4. Nothing in the generated model that changes state reads the flag's
-#    value, and the audit module does not name the flag. (A generated verdict
-#    classifier, an action that changes no state but the step count, may read
-#    it: this audit takes none, and the script fails if it names one.)
-# So a state differs by the late input's kind only in the flag, which no
-# step reads, and an admission one kind may make every kind may make: a
+# 4. Nothing this audit can evaluate reads the flag's value, and the audit
+#    module does not name the flag. TLC evaluates a definition of the
+#    generated model only when the audit module or the derived config names
+#    it, or a definition so reached names it: the audit's Next takes its own
+#    list of actions, not the model's Next. Definitions outside that set do
+#    read the flag (the stop verdict classifiers, which change no state but
+#    the step count, and the urgent operator notice admissions, which this
+#    audit does not take); the script lists them and fails by name if one
+#    comes into the set.
+# So a state this audit reaches differs by the late input's kind only in the
+# flag, which no step of this audit reads, and an admission one kind may
+# make every kind may make: a
 # behaviour that admits the late input again under another kind reaches,
 # apart from the flag, the states of a behaviour that admitted it under the
 # last kind every time, and each run of a pair holds every such state for
@@ -180,15 +186,18 @@ fi
 #    a peer message's Supersede plan.
 # 2. Its guards on the kind hold for every content kind alike.
 # 3. The audit's late admission offers no earlier input and is not silent.
-# 4. The generated model never reads input_is_prompt's values: it appears only
-#    in its own updates, Init, the variable lists and the DOMAIN sizes of the
-#    state constraints; the audit module names it in comments only. Verdict
-#    classifiers are the one exception: an action
-#    whose only primed updates keep its phase and count the step (such as the
-#    ClassifyStopInputDisposition arms) changes no state, so a kind it reads
-#    cannot reach a state another kind's run misses, and this audit takes
-#    none of them. Their bodies are left out of the scan; naming one fails
-#    the run.
+# 4. Nothing this audit can evaluate reads input_is_prompt's values. TLC
+#    evaluates a definition of the generated model only when the audit module
+#    or the derived config names it, or a definition so reached names it: the
+#    audit's Next takes its own list of actions, not the model's Next. In
+#    those definitions the flag appears only in its own updates, Init, the
+#    variable lists and the DOMAIN sizes of the state constraints; the audit
+#    module names it in comments only. A definition outside that set cannot
+#    change a state this audit reaches (the ClassifyStopInputDisposition
+#    arms, verdict classifiers that change no state but the step count, and
+#    the AdmitUrgentOperatorNotice arms read the flag and are outside it), so
+#    one that reads the flag is left out of the scan; one inside the set that
+#    reads it fails the run by name.
 model="${spec_dir}/model.tla"
 audit_module="${spec_dir}/durable_in_turn_steer_audit.tla"
 # usage: admission_kind_lines; the lines of the late admission's body that
@@ -213,42 +222,80 @@ flag_and_execution_kind_updates="$(printf '%s\n' \
 content_kind_guards="$(printf '%s\n' \
   '    /\ (IF ((IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep"))))) /\ (turn_append_shape # "Untyped")) THEN TRUE ELSE ((input_kind # "Prompt") /\ (input_kind # "PeerMessage") /\ (input_kind # "PeerRequest") /\ (input_kind # "ExternalEvent") /\ (input_kind # "FlowStep") /\ (turn_append_shape = "Untyped")))' \
   '    /\ ((requested_lane = Some("Steer")) /\ (input_kind # "PeerResponseProgress") /\ (input_kind # "PeerResponseTerminal") /\ (continuation_kind = "Ordinary") /\ (IF (silent_intent_match = FALSE) THEN TRUE ELSE (input_kind = "PeerRequest")))')"
-# usage: require_flag_unread <what no longer stands>; fails unless nothing in
-# the generated model that changes state reads input_is_prompt.
+# usage: require_flag_unread <what no longer stands>; fails unless nothing
+# this audit can evaluate reads input_is_prompt.
 require_flag_unread() {
   local consequence="$1"
-  local scan_model="${work_dir}/model-without-verdicts.tla"
-  MODEL="${model}" OUT="${scan_model}" AUDIT="${audit_module}" python3 - <<'PY'
+  local scan_model="${work_dir}/model-as-this-audit-reads-it.tla"
+  MODEL="${model}" OUT="${scan_model}" AUDIT="${audit_module}" CONFIG="${audit_cfg}" CONSEQUENCE="${consequence}" python3 - <<'PY'
 import os, re
 text = open(os.environ["MODEL"]).read()
 audit = open(os.environ["AUDIT"]).read()
+config = open(os.environ["CONFIG"]).read()
+word = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Every top-level definition starts a block, one-line definitions included.
 blocks = re.split(r"(?m)^(?=[A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))? ==)", text)
-kept, verdicts = [], []
-for block in blocks:
-    lines = block.split("\n")
-    head = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\([^)]*\) ==", lines[0])
-    guard = [m.group(1) for m in (re.fullmatch(r'    /\\ phase = "([A-Za-z]+)"', l) for l in lines) if m]
-    primed = [l for l in lines if "' = " in l]
-    verdict_only = (
-        head is not None
-        and "input_is_prompt" in block
-        and len(guard) == 1
-        and sorted(primed) == sorted([
-            f'    /\\ phase\' = "{guard[0]}"',
-            "    /\\ model_step_count' = model_step_count + 1",
-        ])
-        and re.search(r"(?m)^    /\\ UnchangedFrame_[0-9a-f]+$", block) is not None
-    )
-    if not verdict_only:
+bodies = {}
+for block in blocks[1:]:
+    name = word.match(block).group(0)
+    if name in bodies:
+        raise SystemExit(f"error: the generated model defines {name} twice; what this audit can evaluate cannot be read from it")
+    for line in block.split("\n")[1:]:
+        # Any other line at the margin would be a definition the split above does not see.
+        if line[:1] not in ("", " ") and not re.match(r"THEOREM |RECURSIVE |VARIABLES |\\\*|====", line):
+            raise SystemExit(f"error: the generated model has a top-level line this scan cannot place under a definition: {line[:80]}")
+    bodies[name] = block
+
+def named(text):
+    # TLC evaluates no THEOREM, so a THEOREM names nothing for this audit.
+    text = "\n".join(line for line in text.split("\n") if not line.startswith("THEOREM "))
+    return [w for w in word.findall(text) if w in bodies]
+
+def reads_flag(block):
+    # The rules of the scan below, by definition.
+    for line in block.split("\n"):
+        if "input_is_prompt" not in line:
+            continue
+        if "input_is_prompt[" in line or re.search(r"Map(?!Set\(|Remove\()[A-Za-z]*\(input_is_prompt,", line):
+            return True
+        if re.match(r"UnchangedFrame_|VARIABLES |vars == |[A-Za-z]+StateConstraint == ", line):
+            continue
+        if re.match(r" +/\\ input_is_prompt' = ", line) or line == "    /\\ input_is_prompt = [x \\in {} |-> None]":
+            continue
+        return True
+    return False
+
+# What this audit can evaluate: every definition the audit module or the
+# derived config names, and every definition one of those names.
+named_by = {}
+todo = [(w, "the audit module") for w in named(audit)] + [(w, "the audit config") for w in named(config)]
+while todo:
+    name, source = todo.pop()
+    if name not in named_by:
+        named_by[name] = source
+        todo.extend((w, name) for w in named(bodies[name]) if w not in named_by)
+kept, left_out = [blocks[0]], []
+for name, block in bodies.items():
+    if not reads_flag(block):
         kept.append(block)
-        continue
-    name = head.group(1)
-    if re.search(r"\b" + re.escape(name) + r"\b", audit):
-        raise SystemExit(f"error: this audit takes {name}, which reads input_is_prompt")
-    verdicts.append(name)
+    elif name not in named_by:
+        left_out.append(name)
+    else:
+        path, source = [name], named_by[name]
+        while source in named_by:
+            path.append(source)
+            source = named_by[source]
+        raise SystemExit(
+            f"error: this audit can evaluate {name}, which reads input_is_prompt ({', named by '.join(path)}, named by {source}); "
+            + os.environ["CONSEQUENCE"]
+        )
 open(os.environ["OUT"], "w").write("".join(kept))
-print(f"input_is_prompt premise: {len(verdicts)} verdict-only actions read the flag, none taken by this audit")
+print(
+    f"input_is_prompt premise: this audit can evaluate {len(named_by)} of the generated model's {len(bodies)} definitions "
+    f"and none of them reads the flag; {len(left_out)} definitions that read it are outside them and left out of the scan:"
+)
+for name in left_out:
+    print(f"  left out of the scan: {name}")
 PY
   if grep -v -E '^[[:space:]]*\\\*' "${audit_module}" | grep -q -F 'input_is_prompt'; then
     echo "error: the audit module now names input_is_prompt outside a comment; ${consequence}" >&2
@@ -265,7 +312,7 @@ PY
   map_reads="$(grep -o -E 'Map[A-Za-z]*\(input_is_prompt,' "${scan_model}" | grep -v -E '^Map(Set|Remove)\(' || true)"
   if [[ -n "${flag_reads}" || -n "${map_reads}" ]] || grep -q -F 'input_is_prompt[' "${scan_model}"; then
     printf '%s\n' "${flag_reads}" "${map_reads}" >&2
-    echo "error: the generated model now reads input_is_prompt; ${consequence}" >&2
+    echo "error: the generated model reads input_is_prompt where this audit can evaluate it; ${consequence}" >&2
     exit 1
   fi
 }

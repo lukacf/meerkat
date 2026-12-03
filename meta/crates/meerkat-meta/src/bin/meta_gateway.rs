@@ -5950,6 +5950,243 @@ command = "files-server"
         Ok(())
     }
 
+    /// The announcement settings join the resume key through the
+    /// configuration's text form, so the key holds a setting only while that
+    /// form shows the setting's whole value. This row holds that member by
+    /// member. Every member of the configuration, and of the three parts it
+    /// nests, is named here once without a rest pattern, so a member added
+    /// to any of them stops this row from compiling until it is named and
+    /// given a changed value below. A change of each member alone then has
+    /// to change the key, and no two changes may share a key: a member whose
+    /// text form hides or shortens its value fails here. The declarations
+    /// are the one member left out: of them only a sidecar's path joins the
+    /// key, which the row above holds.
+    #[test]
+    fn every_member_of_the_mob_announcement_settings_changes_the_resume_key() -> anyhow::Result<()>
+    {
+        use meerkat_meta::mob_announcements::AnnouncementConfig;
+        use meerkat_meta::mob_announcements::sources::{AudienceGrant, UnhandledPolicy};
+        use meerkat_meta::mob_announcements::tools::MemberLimits;
+        use meerkat_meta::mob_announcements::types::{ChildMemberLimits, MobId, SealingPolicy};
+
+        let base = AnnouncementConfig::default();
+        let AnnouncementConfig {
+            policy:
+                SealingPolicy {
+                    max_count,
+                    max_bytes,
+                    max_delay_ms,
+                    min_wake_interval_ms,
+                },
+            retention_ms,
+            settle_check_min_ms,
+            settle_check_max_ms,
+            member_limits:
+                MemberLimits {
+                    announcements_per_minute,
+                    announcement_bytes_per_minute,
+                    subscriptions,
+                    topics_per_subscription,
+                },
+            peer_request_window_ms,
+            child_limits:
+                ChildMemberLimits {
+                    subscriptions: child_subscriptions,
+                    per_mob,
+                },
+            member_tools_in_child_mobs,
+            on_unhandled,
+            renotify_after_ms,
+            health_audience,
+            handled_unverified_threshold,
+            declarations: _,
+        } = base.clone();
+        assert_eq!(
+            (on_unhandled, health_audience.len()),
+            (UnhandledPolicy::Report, 0),
+            "the defaults the changed values below differ from"
+        );
+        let policy = |policy: SealingPolicy| AnnouncementConfig {
+            policy,
+            ..base.clone()
+        };
+        let member_limits = |member_limits: MemberLimits| AnnouncementConfig {
+            member_limits,
+            ..base.clone()
+        };
+        let child_limits = |child_limits: ChildMemberLimits| AnnouncementConfig {
+            child_limits,
+            ..base.clone()
+        };
+        let audience = AudienceGrant::Role {
+            mob_id: MobId::new("resume-key-row").map_err(|error| anyhow!("{error:?}"))?,
+            role: "worker".to_string(),
+        };
+        let changed: Vec<(&str, AnnouncementConfig)> = vec![
+            (
+                "batch.max_count",
+                policy(SealingPolicy {
+                    max_count: max_count + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.max_bytes",
+                policy(SealingPolicy {
+                    max_bytes: max_bytes + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.max_delay_ms",
+                policy(SealingPolicy {
+                    max_delay_ms: max_delay_ms + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "batch.min_wake_interval_ms",
+                policy(SealingPolicy {
+                    min_wake_interval_ms: min_wake_interval_ms + 1,
+                    ..base.policy
+                }),
+            ),
+            (
+                "retention_ms",
+                AnnouncementConfig {
+                    retention_ms: retention_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "settle_check_min_ms",
+                AnnouncementConfig {
+                    settle_check_min_ms: settle_check_min_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "settle_check_max_ms",
+                AnnouncementConfig {
+                    settle_check_max_ms: settle_check_max_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "member_limits.announcements_per_minute",
+                member_limits(MemberLimits {
+                    announcements_per_minute: announcements_per_minute + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.announcement_bytes_per_minute",
+                member_limits(MemberLimits {
+                    announcement_bytes_per_minute: announcement_bytes_per_minute + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.subscriptions",
+                member_limits(MemberLimits {
+                    subscriptions: subscriptions + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "member_limits.topics_per_subscription",
+                member_limits(MemberLimits {
+                    topics_per_subscription: topics_per_subscription + 1,
+                    ..base.member_limits
+                }),
+            ),
+            (
+                "peer_request_window_ms",
+                AnnouncementConfig {
+                    peer_request_window_ms: peer_request_window_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "child_member_limits.subscriptions",
+                child_limits(ChildMemberLimits {
+                    subscriptions: child_subscriptions + 1,
+                    ..base.child_limits
+                }),
+            ),
+            (
+                "child_member_limits.per_mob",
+                child_limits(ChildMemberLimits {
+                    per_mob: per_mob + 1,
+                    ..base.child_limits
+                }),
+            ),
+            (
+                "member_tools_in_child_mobs",
+                AnnouncementConfig {
+                    member_tools_in_child_mobs: !member_tools_in_child_mobs,
+                    ..base.clone()
+                },
+            ),
+            (
+                "on_unhandled",
+                AnnouncementConfig {
+                    on_unhandled: UnhandledPolicy::Hold,
+                    ..base.clone()
+                },
+            ),
+            (
+                "renotify_after_ms",
+                AnnouncementConfig {
+                    renotify_after_ms: renotify_after_ms + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "health_audience",
+                AnnouncementConfig {
+                    health_audience: vec![audience],
+                    ..base.clone()
+                },
+            ),
+            (
+                "handled_unverified_threshold",
+                AnnouncementConfig {
+                    handled_unverified_threshold: handled_unverified_threshold + 1,
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        let key = "launch-fingerprint".to_string();
+        let keyed = |config: &AnnouncementConfig| {
+            resume_key_with_mob_announcements(key.clone(), Some(config))
+        };
+        let unchanged = keyed(&base);
+        let keys: Vec<(&str, String)> = changed
+            .iter()
+            .map(|(member, config)| (*member, keyed(config)))
+            .collect();
+        let kept: Vec<&str> = keys
+            .iter()
+            .filter(|(_, changed_key)| *changed_key == unchanged)
+            .map(|(member, _)| *member)
+            .collect();
+        assert_eq!(
+            kept,
+            Vec::<&str>::new(),
+            "a change of each of these members alone left the resume key as it was"
+        );
+        let distinct: std::collections::BTreeSet<&String> =
+            keys.iter().map(|(_, changed_key)| changed_key).collect();
+        assert_eq!(
+            distinct.len(),
+            keys.len(),
+            "two changed members share a resume key: {keys:?}"
+        );
+        Ok(())
+    }
+
     /// The identity substrate joins the resume key only where a launch turns
     /// it off: a launch that leaves it on, named or not, keeps the key.
     #[test]

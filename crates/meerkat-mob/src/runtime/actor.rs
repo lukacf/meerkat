@@ -4753,7 +4753,7 @@ fn unsupported_turn_metadata_fields(
         fields.push("system_prompts");
     }
     if !allow_transient_turn_context && metadata.transient_turn_context.is_some() {
-        fields.push("transient_turn_context");
+        fields.push(super::handle::TRANSIENT_TURN_CONTEXT_FIELD);
     }
     // Request-only context is never serialized: a remote or peer-only lane
     // would drop it on the wire, and the autonomous inbox carries no turn
@@ -4939,7 +4939,8 @@ fn validate_member_turn_carriers(
     Err(MobError::UnsupportedForMode {
         mode: entry.runtime_mode,
         reason: format!(
-            "turn metadata fields are not representable on this member delivery path: {}",
+            "{}{}",
+            super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
             unsupported.join(", ")
         ),
     })

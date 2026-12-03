@@ -1383,7 +1383,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "schedule_lifecycle",
                 "ScheduleLifecycleMachine",
                 "crates/meerkat-schedule/src/lifecycle.rs",
-                "Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, revision, and planning cursor rules",
+                "Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules",
                 CoverageClaims::none()
                     .transitions(&[
                         "CreateSchedule",
@@ -1395,6 +1395,26 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "SyncTargetSnapshotPaused",
                         "DeleteActive",
                         "DeletePaused",
+                        "RecordSpentActive",
+                        "RecordSpentPaused",
+                        "RecordSpentActiveEnded",
+                        "RecordSpentPausedEnded",
+                        "RecordSpentDeleted",
+                        "ExpireActive",
+                        "ExpirePaused",
+                        "ExpireActiveNoExpiry",
+                        "ExpirePausedNoExpiry",
+                        "ExpireActiveBeforeExpiry",
+                        "ExpirePausedBeforeExpiry",
+                        "ExpireActiveEnded",
+                        "ExpirePausedEnded",
+                        "ExpireDeleted",
+                        "SetExpiryActive",
+                        "SetExpiryPaused",
+                        "ChooseOverdueActive",
+                        "ChooseOverduePaused",
+                        "RecordExpiryToldActive",
+                        "RecordExpiryToldPaused",
                     ])
                     .effects(&["SupersedePendingOccurrences"]),
             )],
@@ -1421,6 +1441,55 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ])
                         .effects(&["SupersedePendingOccurrences"])
                         .invariants(&["revision_is_positive"]),
+                ),
+                scenario(
+                    "schedule_spent_end",
+                    "an active or paused schedule whose trigger can yield no further due time and whose occurrences are all terminal records its end as spent beside its phase, a schedule that has already ended or is deleted is left as it is, a revise or a delete clears the end, the reason and the time of an end are set together, and a deleted schedule is not ended",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "RecordSpentActive",
+                            "RecordSpentPaused",
+                            "RecordSpentActiveEnded",
+                            "RecordSpentPausedEnded",
+                            "RecordSpentDeleted",
+                        ])
+                        .invariants(&[
+                            "ended_reason_and_time_are_set_together",
+                            "deleted_is_not_ended",
+                        ]),
+                ),
+                scenario(
+                    "schedule_expiry_end",
+                    "an active or paused schedule whose expiry has passed records its end as expired beside its phase at a time at or after the expiry, a report before the expiry or for a schedule with no expiry changes nothing, a schedule that has already ended or is deleted is left as it is, and a create or a revise sets the expiry",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ExpireActive",
+                            "ExpirePaused",
+                            "ExpireActiveNoExpiry",
+                            "ExpirePausedNoExpiry",
+                            "ExpireActiveBeforeExpiry",
+                            "ExpirePausedBeforeExpiry",
+                            "ExpireActiveEnded",
+                            "ExpirePausedEnded",
+                            "ExpireDeleted",
+                            "SetExpiryActive",
+                            "SetExpiryPaused",
+                        ])
+                        .invariants(&["expired_only_at_or_after_its_expiry"]),
+                ),
+                scenario(
+                    "schedule_overdue_choice",
+                    "a caller's choice of which overdue occurrences fire, each or the newest only, is set by its own input and refused when it names the newest only beside a misfire policy that does not catch up; a create fires each and a revise gives the choice up with the catch-up window",
+                    CoverageClaims::none()
+                        .transitions(&["ChooseOverdueActive", "ChooseOverduePaused"])
+                        .invariants(&["latest_only_only_under_catch_up_within"]),
+                ),
+                scenario(
+                    "schedule_expiry_told",
+                    "a schedule that ended as expired records once that its host was told, at or after the end, and whatever clears the end clears the record",
+                    CoverageClaims::none()
+                        .transitions(&["RecordExpiryToldActive", "RecordExpiryToldPaused"])
+                        .invariants(&["expiry_told_only_after_expiry"]),
                 ),
             ],
         ),
@@ -1577,6 +1646,41 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "LeaseExpired",
                             "LeaseRenewed",
                         ]),
+                ),
+                scenario(
+                    "occurrence_latest_wins_supersession",
+                    "on a schedule that fires only the newest of several overdue occurrences, a never-claimed pending occurrence ends superseded by a later occurrence of the same schedule and revision that is due too, and names it; it records its own revision as the one it ended under, and only an occurrence planned with the choice ends this way",
+                    CoverageClaims::none()
+                        .transitions(&["SupersedeByLaterDueFromPending"])
+                        .invariants(&[
+                            "superseded_by_occurrence_only_when_superseded",
+                            "superseded_by_occurrence_ends_under_its_own_revision",
+                            "superseded_by_occurrence_only_under_latest_only",
+                        ]),
+                ),
+                scenario(
+                    "occurrence_latest_only_plan_facts",
+                    "a planned occurrence takes the newest-only choice only beside a misfire policy that catches up, and a count of the due times it stands for only under that choice, never a count of zero; on its first claim, before the dispatch starts, the count is raised to what its wake replaces and never falls, and a count with no claim is refused",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "PlanStandsForFromPending",
+                            "RecordReplacedDueTimesFromClaimed",
+                        ])
+                        .invariants(&[
+                            "latest_only_only_under_catch_up_within",
+                            "missed_due_times_only_under_latest_only",
+                            "missed_due_times_is_never_zero",
+                        ]),
+                ),
+                scenario(
+                    "occurrence_condition_verdict",
+                    "a claimed occurrence whose dispatch has not started takes its host's verdict on the schedule's condition: met leaves it claimed, not met ends it skipped with no failure class and never fires it",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ConditionMetFromClaimed",
+                            "ConditionNotMetSkipsFromClaimed",
+                        ])
+                        .invariants(&["condition_not_met_only_when_skipped"]),
                 ),
             ],
         ),

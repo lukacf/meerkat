@@ -6,16 +6,16 @@ use chrono::{DateTime, LocalResult, TimeZone, Utc};
 use meerkat_schedule::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, AdmissionEvidence, AuthorizedOccurrenceWrite, AuthorizedScheduleWrite,
-    ClaimDueRequest, ClaimDueResult, DeliveryReceipt, Occurrence, OccurrenceDueAction,
-    OccurrenceFilter, OccurrenceId, OccurrenceLifecycleError, OccurrenceLifecycleInput,
-    OccurrenceLifecycleMutator, OccurrenceTransitionCommit, PendingSupersession,
-    RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest, RenewOccurrenceLeaseResult,
-    RenewScheduleExecutorLeaseOutcome, RenewScheduleExecutorLeaseRequest, RuntimeDeliveryOutcome,
-    Schedule, ScheduleExecutorLease, ScheduleExecutorLeaseObservation, ScheduleFilter,
-    ScheduleMutationCommit, SchedulePhase, ScheduleRefillBatch, ScheduleRefillCandidate,
-    ScheduleStore, ScheduleStoreActionTime, ScheduleStoreError, ScheduleStoreKind,
-    ScheduleStoreRowFault, ScheduleStoreRowFaultKind, ScheduleStoreWakeMode,
-    ScheduleTransitionCommit, apply_supersession_feedback,
+    ClaimDueRequest, ClaimDueResult, DeliveryReceipt, NewestDueIndex, Occurrence,
+    OccurrenceDueAction, OccurrenceFilter, OccurrenceId, OccurrenceLifecycleError,
+    OccurrenceLifecycleInput, OccurrenceLifecycleMutator, OccurrenceTransitionCommit,
+    PendingSupersession, RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest,
+    RenewOccurrenceLeaseResult, RenewScheduleExecutorLeaseOutcome,
+    RenewScheduleExecutorLeaseRequest, RuntimeDeliveryOutcome, Schedule, ScheduleExecutorLease,
+    ScheduleExecutorLeaseObservation, ScheduleFilter, ScheduleMutationCommit, SchedulePhase,
+    ScheduleRefillBatch, ScheduleRefillCandidate, ScheduleStore, ScheduleStoreActionTime,
+    ScheduleStoreError, ScheduleStoreKind, ScheduleStoreRowFault, ScheduleStoreRowFaultKind,
+    ScheduleStoreWakeMode, ScheduleTransitionCommit, apply_supersession_feedback,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
@@ -722,6 +722,9 @@ struct ClaimCandidateRow {
     schedule_id: String,
     occurrence_json: Vec<u8>,
     schedule_json: Vec<u8>,
+    /// The schedule's refill time as the candidate page read it, before
+    /// any write of the scan.
+    schedule_refill_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,6 +798,66 @@ WHERE schedule_id = ?1
   AND schedule_revision = ?2
 ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC";
 
+/// Latest wins among overdue occurrences: the newest pending occurrence of
+/// one schedule revision that is due. The claim scan pages; this read does
+/// not, so an occurrence beyond the scan's page is still the newest.
+const NEWEST_DUE_PENDING_OCCURRENCE_SQL: &str = r"
+SELECT occurrence_json
+FROM schedule_occurrences
+WHERE schedule_id = ?1
+  AND phase = 'pending'
+  AND schedule_revision = ?2
+  AND due_at_ms <= ?3
+ORDER BY due_at_ms DESC, occurrence_ordinal DESC, occurrence_id DESC
+LIMIT 1";
+
+/// Latest wins among overdue occurrences: the pending occurrences of one
+/// schedule revision that are due before a given occurrence, oldest first.
+/// The first claim of that occurrence ends the never-claimed ones for it
+/// (`meerkat_schedule::older_never_claimed`).
+const PENDING_OCCURRENCES_DUE_BEFORE_SQL: &str = r"
+SELECT occurrence_json
+FROM schedule_occurrences
+WHERE schedule_id = ?1
+  AND phase = 'pending'
+  AND schedule_revision = ?2
+  AND due_at_ms < ?3
+ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC";
+
+/// Latest wins among overdue occurrences: the due time of the newest
+/// occurrence of one schedule revision, due before a given occurrence,
+/// that was claimed: its phase is one only a claim leads to. It bounds
+/// what a first claim reads to count what its wake replaces. An occurrence
+/// ends for a later one only while it was never claimed, and the first
+/// claim of an occurrence ends every older never-claimed one for it, so no
+/// chain of names passes a claimed occurrence: every occurrence that ended
+/// for the given one, directly or through a chain, is due after this one.
+/// The read takes the phase and due time columns only (the schedule index
+/// orders them by due time); it decodes no occurrence.
+const NEWEST_CLAIMED_DUE_BEFORE_SQL: &str = r"
+SELECT due_at_ms
+FROM schedule_occurrences
+WHERE schedule_id = ?1
+  AND schedule_revision = ?2
+  AND due_at_ms < ?3
+  AND phase IN ('claimed', 'dispatching', 'awaiting_completion', 'completed', 'delivery_failed')
+ORDER BY due_at_ms DESC
+LIMIT 1";
+
+/// Latest wins among overdue occurrences: the occurrences of one schedule
+/// revision that ended superseded, due before a given occurrence and after
+/// the newest one claimed before it (`NEWEST_CLAIMED_DUE_BEFORE_SQL`). The
+/// ones that ended for the given occurrence, by name, are what its wake
+/// replaces (`meerkat_schedule::replaced_due_times`).
+const SUPERSEDED_OCCURRENCES_DUE_BETWEEN_SQL: &str = r"
+SELECT occurrence_json
+FROM schedule_occurrences
+WHERE schedule_id = ?1
+  AND phase = 'superseded'
+  AND schedule_revision = ?2
+  AND due_at_ms < ?3
+  AND due_at_ms > ?4";
+
 const CLAIM_CANDIDATE_PAGE_START_SQL: &str = r"
 SELECT
   o.occurrence_id,
@@ -804,7 +867,8 @@ SELECT
   o.action_at_ms,
   o.due_at_ms,
   o.schedule_revision,
-  o.occurrence_ordinal
+  o.occurrence_ordinal,
+  s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -824,7 +888,8 @@ SELECT
   o.action_at_ms,
   o.due_at_ms,
   o.schedule_revision,
-  o.occurrence_ordinal
+  o.occurrence_ordinal,
+  s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -851,7 +916,8 @@ SELECT
   o.action_at_ms,
   o.due_at_ms,
   o.schedule_revision,
-  o.occurrence_ordinal
+  o.occurrence_ordinal,
+  s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -1563,7 +1629,18 @@ impl SqliteScheduleStore {
                 let next_scan_cursor = candidates.last().map(|row| row.cursor.clone());
                 let mut occurrences = Vec::new();
                 let mut row_faults = Vec::new();
+                // Latest wins among overdue occurrences: what this scan
+                // observes as the newest claim-eligible occurrence of each
+                // schedule revision, read once per revision, and which
+                // schedules' planning was owed when the scan began (their
+                // refill time, as the candidate page read it before any
+                // write of the scan, had come).
+                let mut newest_due = NewestDueIndex::default();
+                let mut newest_due_read = std::collections::BTreeMap::new();
                 for candidate in candidates {
+                    let planning_owed = candidate
+                        .schedule_refill_at_ms
+                        .is_some_and(|refill_at_ms| refill_at_ms <= store_now_ms);
                     let occurrence_id = candidate.cursor.occurrence_id;
                     let schedule_id = candidate.schedule_id;
                     // Per-row tolerance: one poisoned row is reported and the
@@ -1584,6 +1661,9 @@ impl SqliteScheduleStore {
                     if schedule.phase != SchedulePhase::Active {
                         continue;
                     }
+                    if planning_owed {
+                        newest_due.observe_planning_owed(&schedule.schedule_id);
+                    }
                     let occurrence: Occurrence =
                         match serde_json::from_slice(&candidate.occurrence_json) {
                             Ok(occurrence) => occurrence,
@@ -1602,7 +1682,14 @@ impl SqliteScheduleStore {
 
                 let mut transition_writes = Vec::new();
                 let mut claimed_count = 0usize;
+                // Latest wins: occurrences a first claim of this scan ended
+                // for the claimed one. The scan's own copy of such a row is
+                // older than what the transaction holds, so it is passed over.
+                let mut ended_at_a_claim = std::collections::BTreeSet::new();
                 for occurrence in occurrences {
+                    if ended_at_a_claim.contains(&occurrence.occurrence_id) {
+                        continue;
+                    }
                     // What the row's receipt history proves about its earlier
                     // attempts' admission, read before the expiry below
                     // records its own receipt. A receipt row that does not
@@ -1649,14 +1736,88 @@ impl SqliteScheduleStore {
                             }
                         }
                         Some(OccurrenceDueAction::ClaimEligible) => {
+                            // Latest only, and the schedule's planning is
+                            // owed: the newest passed due time may not be
+                            // planned yet, so nothing of the schedule is
+                            // claimed or ended by this scan. The scan after
+                            // its refill takes it up.
+                            if newest_due.holds_for_planning(&occurrence) {
+                                continue;
+                            }
+                            // A later occurrence of the same schedule revision
+                            // is due too: the occurrence authority ends this
+                            // one for it where the schedule catches up for the
+                            // latest only. It is not a claim, so the scan's
+                            // limit does not count it.
+                            if occurrence.overdue().is_latest_only() {
+                                match observe_newest_due_in_txn(
+                                    &tx,
+                                    &occurrence,
+                                    store_now_utc,
+                                    store_now_ms,
+                                    &mut newest_due,
+                                    &mut newest_due_read,
+                                )? {
+                                    Ok(()) => {}
+                                    Err(fault) => {
+                                        row_faults.push(fault);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(later) = newest_due.later_due_for(&occurrence) {
+                                match resolve_due_terminal_in_txn(
+                                    &tx,
+                                    &occurrence,
+                                    occurrence
+                                        .clone()
+                                        .supersede_for_later_due(&later, store_now_utc),
+                                    "latest wins",
+                                )? {
+                                    Ok(write) => transition_writes.push(write),
+                                    Err(fault) => row_faults.push(fault),
+                                }
+                                continue;
+                            }
                             if claimed_count >= limit {
                                 continue;
                             }
+                            // The first claim of an occurrence under latest
+                            // only ends every older never-claimed occurrence
+                            // of its revision that is still claim eligible:
+                            // this scan's order is not the due order and it
+                            // reads in pages, so an older one can be met
+                            // after the newest. Then the claim states every
+                            // due time its wake replaces, read inside this
+                            // transaction. An older row that does not
+                            // decode, or cannot be ended, leaves the number
+                            // unknown: the newest is not claimed by this scan.
+                            match end_older_for_first_claim_in_txn(
+                                &tx,
+                                &occurrence,
+                                store_now_utc,
+                                &mut transition_writes,
+                                &mut ended_at_a_claim,
+                            )? {
+                                Ok(()) => {}
+                                Err(fault) => {
+                                    row_faults.push(fault);
+                                    continue;
+                                }
+                            }
+                            let replaced = match read_replaced_due_times_in_txn(&tx, &occurrence)? {
+                                Ok(replaced) => replaced,
+                                Err(fault) => {
+                                    row_faults.push(fault);
+                                    continue;
+                                }
+                            };
                             let write = claim_occurrence_for_sqlite(
                                 occurrence,
                                 &request,
                                 store_now_utc,
                                 admission_evidence,
+                                replaced,
                             )?
                             .into_authorized_write();
                             write_occurrence_in_txn(&tx, write.occurrence())?;
@@ -1697,6 +1858,8 @@ impl SqliteScheduleStore {
                                 &request,
                                 store_now_utc,
                                 admission_evidence,
+                                // A reclaim is no first claim: the count stays.
+                                None,
                             ) {
                                 Ok(claimed_occurrence) => claimed_occurrence,
                                 Err(error) => {
@@ -2304,6 +2467,47 @@ impl ScheduleStore for SqliteScheduleStore {
         .await
         .map_err(into_schedule_store_error)
     }
+
+    async fn skip_occurrence_for_condition_if_current(
+        &self,
+        occurrence_id: &OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<Uuid>,
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
+        let occurrence_id = occurrence_id.clone();
+        self.with_conn(move |conn| {
+            let tx = begin_immediate_transaction(conn)?;
+            let Some(current) = read_occurrence_in_txn(&tx, &occurrence_id)? else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if current.attempt_count != expected_attempt
+                || current.claim_token() != expected_claim_token
+            {
+                tx.commit()?;
+                return Ok(None);
+            }
+
+            let write = current
+                .skip_for_condition(detail, at_utc)
+                .map_err(|error: OccurrenceLifecycleError| StoreError::Internal(error.to_string()))?
+                .into_authorized_write();
+            let updated = write.occurrence();
+            let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
+                StoreError::Internal(
+                    "generated occurrence authority did not produce a receipt".to_string(),
+                )
+            })?;
+            write_occurrence_in_txn(&tx, updated)?;
+            write_receipt_in_txn(&tx, &canonical_receipt)?;
+            tx.commit()?;
+            Ok(Some(write.into_transition_commit_after_store_commit()))
+        })
+        .await
+        .map_err(into_schedule_store_error)
+    }
 }
 
 fn reject_standalone_supersession_write(write: &AuthorizedScheduleWrite) -> Result<(), StoreError> {
@@ -2723,6 +2927,7 @@ fn claim_candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimCa
         schedule_id: row.get(1)?,
         occurrence_json: row.get::<_, JsonColumnBytes>(2)?.into_bytes(),
         schedule_json: row.get::<_, JsonColumnBytes>(3)?.into_bytes(),
+        schedule_refill_at_ms: row.get(8)?,
     })
 }
 
@@ -2907,6 +3112,95 @@ fn read_claim_candidate_page_through(
     collect_claim_candidates(rows)
 }
 
+/// Latest wins among overdue occurrences: read, once per schedule revision
+/// in a scan, the newest pending occurrence that is due, and note it when the
+/// occurrence authority classifies it claim eligible. When that newest row
+/// does not decode, or its receipt history does not, nothing is known about
+/// the revision's newest for this scan: every row of the revision that asks
+/// gets the typed fault (`Ok(Err(fault))`) and is neither claimed nor ended,
+/// so no older occurrence fires in place of a newest that could not be read.
+fn observe_newest_due_in_txn(
+    tx: &rusqlite::Transaction<'_>,
+    occurrence: &Occurrence,
+    store_now_utc: chrono::DateTime<chrono::Utc>,
+    store_now_ms: i64,
+    newest_due: &mut NewestDueIndex,
+    read: &mut std::collections::BTreeMap<
+        (String, i64),
+        Option<(ScheduleStoreRowFaultKind, String)>,
+    >,
+) -> Result<Result<(), ScheduleStoreRowFault>, StoreError> {
+    let schedule_id = occurrence.schedule_id.to_string();
+    let revision = i64::try_from(occurrence.schedule_revision.0).unwrap_or(i64::MAX);
+    let key = (schedule_id.clone(), revision);
+    if !read.contains_key(&key) {
+        let outcome = read_newest_due_in_txn(
+            tx,
+            &schedule_id,
+            revision,
+            store_now_utc,
+            store_now_ms,
+            newest_due,
+        )?;
+        read.insert(key.clone(), outcome);
+    }
+    Ok(match read.get(&key).and_then(Option::as_ref) {
+        None => Ok(()),
+        Some((kind, detail)) => Err(claim_row_fault(occurrence, *kind, detail.clone())),
+    })
+}
+
+/// The read behind [`observe_newest_due_in_txn`]: `None` when the revision's
+/// newest due pending occurrence was read (or there is none), else the kind
+/// and detail of what did not decode.
+fn read_newest_due_in_txn(
+    tx: &rusqlite::Transaction<'_>,
+    schedule_id: &str,
+    revision: i64,
+    store_now_utc: chrono::DateTime<chrono::Utc>,
+    store_now_ms: i64,
+    newest_due: &mut NewestDueIndex,
+) -> Result<Option<(ScheduleStoreRowFaultKind, String)>, StoreError> {
+    let newest = tx
+        .query_row(
+            NEWEST_DUE_PENDING_OCCURRENCE_SQL,
+            params![schedule_id, revision, store_now_ms],
+            |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+        )
+        .optional()?;
+    let Some(bytes) = newest else {
+        return Ok(None);
+    };
+    let newest: Occurrence = match serde_json::from_slice(&bytes) {
+        Ok(newest) => newest,
+        Err(error) => {
+            return Ok(Some((
+                ScheduleStoreRowFaultKind::Deserialization,
+                format!("latest wins: the revision's newest due occurrence row: {error}"),
+            )));
+        }
+    };
+    let admission_evidence = match read_admission_evidence_in_txn(tx, &newest)? {
+        Ok(admission_evidence) => admission_evidence,
+        Err(fault) => {
+            return Ok(Some((
+                fault.kind,
+                format!(
+                    "latest wins: the revision's newest due occurrence {}: {}",
+                    newest.occurrence_id, fault.detail
+                ),
+            )));
+        }
+    };
+    if matches!(
+        newest.classify_due_action(store_now_utc, admission_evidence),
+        Ok(Some(OccurrenceDueAction::ClaimEligible))
+    ) {
+        newest_due.observe_claim_eligible(&newest);
+    }
+    Ok(None)
+}
+
 /// Realize a machine-classified due misfire for one row. A machine refusal
 /// anywhere in the row's own transition chain surfaces as `Ok(Some(fault))`
 /// (nothing is written for the row); a store WRITE failure returns `Err` so
@@ -2921,10 +3215,12 @@ fn resolve_due_misfire_in_txn(
     resolve_due_terminal_in_txn(
         tx,
         occurrence,
-        OccurrenceLifecycleInput::ResolveDueMisfire {
-            detail,
-            at_utc: store_now_utc,
-        },
+        occurrence
+            .clone()
+            .apply(OccurrenceLifecycleInput::ResolveDueMisfire {
+                detail,
+                at_utc: store_now_utc,
+            }),
         "misfire",
     )
 }
@@ -2942,11 +3238,13 @@ fn resolve_reclaim_exhausted_in_txn(
     resolve_due_terminal_in_txn(
         tx,
         occurrence,
-        OccurrenceLifecycleInput::ResolveReclaimExhausted {
-            admission_evidence,
-            detail,
-            at_utc: store_now_utc,
-        },
+        occurrence
+            .clone()
+            .apply(OccurrenceLifecycleInput::ResolveReclaimExhausted {
+                admission_evidence,
+                detail,
+                at_utc: store_now_utc,
+            }),
         "reclaim exhaustion",
     )
 }
@@ -2956,10 +3254,10 @@ fn resolve_reclaim_exhausted_in_txn(
 fn resolve_due_terminal_in_txn(
     tx: &rusqlite::Transaction<'_>,
     occurrence: &Occurrence,
-    resolution: OccurrenceLifecycleInput,
+    resolved: Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError>,
     label: &str,
 ) -> Result<Result<AuthorizedOccurrenceWrite, ScheduleStoreRowFault>, StoreError> {
-    let mut mutator = match occurrence.clone().apply(resolution) {
+    let mut mutator = match resolved {
         Ok(mutator) => mutator,
         Err(error) => {
             return Ok(Err(claim_row_fault(
@@ -3114,16 +3412,160 @@ fn claim_occurrence_for_sqlite(
     request: &ClaimDueRequest,
     at_utc: DateTime<Utc>,
     admission_evidence: AdmissionEvidence,
+    replaced_due_times: Option<u64>,
 ) -> Result<OccurrenceLifecycleMutator, StoreError> {
     occurrence
-        .apply(OccurrenceLifecycleInput::Claim {
-            owner_id: request.owner_id.clone(),
+        .claim_standing_for(
+            request.owner_id.clone(),
             at_utc,
-            lease_expires_at_utc: at_utc + request.lease_duration,
-            claim_token: Uuid::now_v7(),
+            at_utc + request.lease_duration,
+            Uuid::now_v7(),
             admission_evidence,
-        })
+            replaced_due_times,
+        )
         .map_err(|error: OccurrenceLifecycleError| StoreError::Internal(error.to_string()))
+}
+
+/// Latest wins among overdue occurrences: before the first claim of
+/// `claimed`, end for it every older never-claimed occurrence of its
+/// schedule revision that the occurrence authority classifies claim
+/// eligible (`meerkat_schedule::older_never_claimed`), inside the claim's
+/// transaction. One past its window is left to the scan, which misfires
+/// it. Each end is one of the scan's writes and its id is noted, so the
+/// scan passes over its own older copy of the row. Nothing is read for an
+/// occurrence whose schedule fires each overdue one, or that was claimed
+/// before. An older row that does not decode, cannot be classified or is
+/// refused its end is the typed fault (`Ok(Err(fault))`) and the claimed
+/// row is not claimed by this scan; a store failure returns `Err`.
+fn end_older_for_first_claim_in_txn(
+    tx: &rusqlite::Transaction<'_>,
+    claimed: &Occurrence,
+    store_now_utc: DateTime<Utc>,
+    transition_writes: &mut Vec<AuthorizedOccurrenceWrite>,
+    ended_at_a_claim: &mut std::collections::BTreeSet<OccurrenceId>,
+) -> Result<Result<(), ScheduleStoreRowFault>, StoreError> {
+    if !claimed.overdue().is_latest_only() || claimed.attempt_count != 0 {
+        return Ok(Ok(()));
+    }
+    let revision = i64::try_from(claimed.schedule_revision.0).unwrap_or(i64::MAX);
+    let pending: Vec<Vec<u8>> = {
+        let mut stmt = tx.prepare(PENDING_OCCURRENCES_DUE_BEFORE_SQL)?;
+        let rows = stmt.query_map(
+            params![
+                claimed.schedule_id.to_string(),
+                revision,
+                millis(claimed.due_at_utc)
+            ],
+            |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+        )?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut decoded = Vec::with_capacity(pending.len());
+    for bytes in &pending {
+        match serde_json::from_slice::<Occurrence>(bytes) {
+            Ok(occurrence) => decoded.push(occurrence),
+            Err(error) => {
+                return Ok(Err(claim_row_fault(
+                    claimed,
+                    ScheduleStoreRowFaultKind::Deserialization,
+                    format!(
+                        "latest wins: an older pending occurrence of the revision does not read, so what this one's wake replaces is unknown: {error}"
+                    ),
+                )));
+            }
+        }
+    }
+    let later = meerkat_schedule::LaterDueOccurrence::of(claimed);
+    for stale in meerkat_schedule::older_never_claimed(claimed, decoded.iter()) {
+        match stale.classify_due_action(store_now_utc, AdmissionEvidence::None) {
+            Ok(Some(OccurrenceDueAction::ClaimEligible)) => {}
+            // Past its window, or not due: the scan's own visit of the
+            // row resolves it.
+            Ok(_) => continue,
+            Err(error) => {
+                return Ok(Err(claim_row_fault(
+                    stale,
+                    ScheduleStoreRowFaultKind::DueClassification,
+                    format!(
+                        "latest wins, before the newest is claimed: due classification: {error}"
+                    ),
+                )));
+            }
+        }
+        match resolve_due_terminal_in_txn(
+            tx,
+            stale,
+            stale.clone().supersede_for_later_due(&later, store_now_utc),
+            "latest wins",
+        )? {
+            Ok(write) => {
+                ended_at_a_claim.insert(stale.occurrence_id.clone());
+                transition_writes.push(write);
+            }
+            Err(fault) => return Ok(Err(fault)),
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Latest wins among overdue occurrences: how many due times the wake of
+/// `claimed` replaces (`meerkat_schedule::replaced_due_times`), read inside
+/// the claim's transaction from the occurrences of its schedule revision
+/// that ended superseded, were due before it and are due after the newest
+/// occurrence of the revision claimed before it. That bound keeps the read
+/// to what ended since the revision last fired: the revision's earlier
+/// occurrences are never decoded, and a claim that replaces nothing reads
+/// none. Nothing is read for an occurrence whose schedule fires each
+/// overdue one, or that was claimed before. A row that does not decode
+/// leaves the number unknown: the claimed row gets the typed fault
+/// (`Ok(Err(fault))`) and is not claimed by this scan; a store read
+/// failure returns `Err`.
+fn read_replaced_due_times_in_txn(
+    tx: &rusqlite::Transaction<'_>,
+    claimed: &Occurrence,
+) -> Result<Result<Option<u64>, ScheduleStoreRowFault>, StoreError> {
+    if !claimed.overdue().is_latest_only() || claimed.attempt_count != 0 {
+        return Ok(Ok(None));
+    }
+    let revision = i64::try_from(claimed.schedule_revision.0).unwrap_or(i64::MAX);
+    let schedule_id = claimed.schedule_id.to_string();
+    let due_ms = millis(claimed.due_at_utc);
+    let newest_claimed_before_ms: Option<i64> = tx
+        .query_row(
+            NEWEST_CLAIMED_DUE_BEFORE_SQL,
+            params![schedule_id, revision, due_ms],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut stmt = tx.prepare(SUPERSEDED_OCCURRENCES_DUE_BETWEEN_SQL)?;
+    let rows = stmt.query_map(
+        params![
+            schedule_id,
+            revision,
+            due_ms,
+            newest_claimed_before_ms.unwrap_or(i64::MIN)
+        ],
+        |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+    )?;
+    let mut ended = Vec::new();
+    for bytes in rows {
+        match serde_json::from_slice::<Occurrence>(&bytes?) {
+            Ok(occurrence) => ended.push(occurrence),
+            Err(error) => {
+                return Ok(Err(claim_row_fault(
+                    claimed,
+                    ScheduleStoreRowFaultKind::Deserialization,
+                    format!(
+                        "latest wins: an occurrence that ended before this one does not read, so what its wake replaces is unknown: {error}"
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(Ok(meerkat_schedule::replaced_due_times(
+        claimed,
+        ended.iter(),
+    )))
 }
 
 fn supersede_outstanding_occurrences_in_txn(

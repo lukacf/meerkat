@@ -5706,6 +5706,7 @@ pub fn schedule_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 "ScheduleLifecycleState",
                 &["Active", "Paused", "Deleted"],
             ),
+            NamedTypeBinding::string_enum("ScheduleEndReason", &["Spent", "Expired"]),
         ],
         vec![],
     )
@@ -5860,6 +5861,10 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "ResolveReclaimExhausted",
                     "ResolveUnprovenLateNotAdmitted",
                     "ReleaseClaimBeforeDispatch",
+                    "SupersedeByLaterDue",
+                    "PlanStandsFor",
+                    "RecordReplacedDueTimes",
+                    "ResolveCondition",
                 ],
             ),
             NamedTypeBinding::string_enum(

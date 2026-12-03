@@ -9292,13 +9292,18 @@ mod tests {
     /// request-only context. With `not_delivered_here` it records the wake
     /// it was asked for and answers that this host does not deliver it.
     /// It records each session whose standing it was asked for, and with
-    /// `ended` it states that every such session is durably gone.
+    /// `ended` it states that every such session is durably gone, with
+    /// `never_delivered_here_standing` that this host never delivers a wake
+    /// to it. With `delivery_fails` it records the wake it was asked for and
+    /// answers that the session cannot be readied now.
     #[derive(Default)]
     struct RecordingFallbackHost {
         wakes: Mutex<Vec<(SessionId, String, String, Option<String>)>>,
         not_delivered_here: bool,
         standing_asks: Mutex<Vec<SessionId>>,
         ended: bool,
+        never_delivered_here_standing: bool,
+        delivery_fails: bool,
     }
 
     impl RecordingFallbackHost {
@@ -9331,6 +9336,10 @@ mod tests {
             Ok(if self.ended {
                 WakeSessionStanding::Ended {
                     detail: "the session's archive is committed".to_string(),
+                }
+            } else if self.never_delivered_here_standing {
+                WakeSessionStanding::NeverDeliveredHere {
+                    detail: "this host never makes the session live".to_string(),
                 }
             } else {
                 WakeSessionStanding::Unclassified
@@ -9393,6 +9402,11 @@ mod tests {
                 return Ok(WakePromptDelivery::never_delivered_here(
                     "this host does not deliver to the session",
                 ));
+            }
+            if self.delivery_fails {
+                return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "the session cannot be readied now".to_string(),
+                });
             }
             Ok(WakePromptDelivery::admitted(
                 ScheduleAdmissionOutcome::Accepted,
@@ -9794,10 +9808,10 @@ mod tests {
     }
 
     /// The telling to the target is owed across a restart and made once.
-    /// A first host does not deliver the wake to the target, so the telling
-    /// stays owed; a second host over the same store, with no configuration
-    /// of its own, wakes the target once and records the telling; a third
-    /// host over the same store wakes nobody.
+    /// A first host's delivery of the wake fails, so the telling stays owed;
+    /// a second host over the same store, with no configuration of its own,
+    /// wakes the target once and records the telling; a third host over the
+    /// same store wakes nobody.
     #[tokio::test]
     async fn the_default_telling_is_owed_across_a_restart_and_made_once() {
         let store =
@@ -9807,11 +9821,11 @@ mod tests {
         let schedule_id = {
             let service = ScheduleService::new(Arc::clone(&store));
             let sessions = Arc::new(RecordingFallbackHost {
-                not_delivered_here: true,
+                delivery_fails: true,
                 ..RecordingFallbackHost::default()
             });
             let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
-            let _adapter =
+            let adapter =
                 SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
             let schedule_id = expire_the_watch(
                 &service,
@@ -9827,6 +9841,10 @@ mod tests {
             assert!(
                 !expired.expiry_told(),
                 "nothing was admitted: it stays owed"
+            );
+            assert!(
+                a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+                "a delivery that failed keeps a visit for the telling"
             );
             schedule_id
         };
@@ -10081,6 +10099,168 @@ mod tests {
         );
         let after = service.get(&schedule_id).await.expect("read the watch");
         assert!(!after.expiry_told(), "nobody was told by a tick either");
+    }
+
+    /// A session host that states, as the target's typed standing, that it
+    /// never delivers a wake to that session is not asked again and again:
+    /// no wake is asked for, the expiry stays recorded with nobody told,
+    /// and the schedule asks for no further visit.
+    #[tokio::test]
+    async fn an_expired_watch_whose_target_this_host_never_wakes_is_not_asked_for_again() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost {
+            never_delivered_here_standing: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch of a session never woken here", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert_eq!(
+            sessions.standing_asks().first(),
+            Some(&target),
+            "the target's standing is asked"
+        );
+        assert!(
+            sessions.wakes().is_empty(),
+            "no wake is asked for a session this host states it never wakes"
+        );
+        assert!(!expired.expiry_told(), "nobody was told");
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "a host that states it never wakes the session is not asked again: \
+             the schedule asks for no further visit"
+        );
+    }
+
+    /// The same where the host learns it only when asked for the wake: a
+    /// delivery that answers that this host does not deliver the wake to
+    /// the session is a statement and not a failure, so the schedule asks
+    /// for no further visit.
+    #[tokio::test]
+    async fn an_expiry_wake_this_host_does_not_deliver_is_not_asked_for_again() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(Arc::clone(&store));
+        let sessions = Arc::new(RecordingFallbackHost {
+            not_delivered_here: true,
+            ..RecordingFallbackHost::default()
+        });
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, no_mobs());
+        let target = SessionId::new();
+        let schedule_id = expire_the_watch(
+            &service,
+            &watch_for_session_arguments("watch whose wake is not delivered here", &target),
+        )
+        .await;
+
+        let expired = service.get(&schedule_id).await.expect("read the watch");
+        assert!(expired.ended().is_some(), "the watch ended");
+        assert!(
+            !sessions.wakes().is_empty(),
+            "the host was asked for the wake of the target"
+        );
+        assert!(
+            !expired.expiry_told(),
+            "nothing was admitted: nobody was told"
+        );
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&service, &store, adapter).await,
+            "a host that states it does not deliver the wake is not asked again: \
+             the schedule asks for no further visit"
+        );
+    }
+
+    /// The default telling is never a way around the schedule mandate gate.
+    /// A host that would not fire a schedule starts no turn in its target
+    /// for its expiry either: the gate is asked before anything of the
+    /// target, the target's standing is not asked, no wake is asked for,
+    /// the expiry stays recorded with nobody told, and the schedule asks
+    /// for no further visit. A schedule the same host does fire is told to
+    /// its target.
+    #[tokio::test]
+    async fn an_expired_watch_a_host_would_not_fire_wakes_nobody() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let another_agents =
+            ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-b"));
+        let host_service =
+            ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-a"));
+        let sessions = Arc::new(RecordingFallbackHost::default());
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = sessions.clone();
+        let adapter =
+            SharedScheduleTargetAdapter::new(host_service.clone(), session_host, no_mobs())
+                .with_session_agent_binding(Arc::new(FixedAgentBinding(mandate_agent("agent-a"))));
+
+        let foreign_target = SessionId::new();
+        let foreign = created_schedule_id(
+            &meerkat_schedule::handle_schedule_tools_call(
+                &another_agents,
+                "meerkat_schedule_create",
+                &watch_for_session_arguments("watch of another agent", &foreign_target),
+            )
+            .await
+            .expect("the other agent's watch is created"),
+        );
+        let own_target = SessionId::new();
+        let own = created_schedule_id(
+            &meerkat_schedule::handle_schedule_tools_call(
+                &host_service,
+                "meerkat_schedule_create",
+                &watch_for_session_arguments("watch of the host's agent", &own_target),
+            )
+            .await
+            .expect("the host's own watch is created"),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        visit(&host_service, &foreign).await;
+        visit(&host_service, &own).await;
+
+        let foreign_watch = host_service.get(&foreign).await.expect("read the watch");
+        assert!(
+            foreign_watch.ended().is_some(),
+            "the other agent's watch ended"
+        );
+        assert!(
+            !foreign_watch.expiry_told(),
+            "a schedule this host would not fire is told to nobody by it"
+        );
+        let woken: Vec<SessionId> = sessions
+            .wakes()
+            .into_iter()
+            .map(|(session, ..)| session)
+            .collect();
+        assert_eq!(
+            woken,
+            vec![own_target.clone()],
+            "only the target of the schedule this host fires is woken"
+        );
+        assert_eq!(
+            sessions.standing_asks(),
+            vec![own_target],
+            "the standing of the other schedule's target is not asked"
+        );
+        let own_watch = host_service.get(&own).await.expect("read the watch");
+        assert!(own_watch.expiry_told(), "the host's own watch is told");
+        assert!(
+            !a_visit_is_still_asked_after_the_drivers_ticks(&host_service, &store, adapter).await,
+            "neither schedule asks for a further visit"
+        );
+        assert_eq!(
+            sessions.wakes().len(),
+            1,
+            "the driver's visits wake nobody for the schedule this host would not fire"
+        );
     }
 
     #[tokio::test]

@@ -227,21 +227,23 @@ fn is_comms_tool(name: &str) -> bool {
             | "send_response"
             | "peers"
             | "acknowledge_arrival"
+            | "send_status"
     )
 }
 
 /// Mutation class of a comms-owned tool.
 ///
 /// These wrappers execute comms tools themselves, so they own the declaration
-/// for them rather than forwarding it. `peers` is a roster read.
-/// `acknowledge_arrival` delivers nothing and writes one fact of this
-/// session, its record of the arrival. Every other comms tool delivers a
-/// message to another agent, which mutates state outside this session.
-/// Classified by the same `is_comms_tool` predicate that routes dispatch, so
-/// routing and classification cannot disagree on a name.
+/// for them rather than forwarding it. `peers` is a roster read and
+/// `send_status` a read of the session's own send. `acknowledge_arrival`
+/// delivers nothing and writes one fact of this session, its record of the
+/// arrival. Every other comms tool delivers a message to another agent, which
+/// mutates state outside this session. Classified by the same
+/// `is_comms_tool` predicate that routes dispatch, so routing and
+/// classification cannot disagree on a name.
 fn comms_tool_mutation_class(name: &str) -> meerkat_core::ToolMutationClass {
     match name {
-        "peers" => meerkat_core::ToolMutationClass::ReadOnly,
+        "peers" | "send_status" => meerkat_core::ToolMutationClass::ReadOnly,
         _ => meerkat_core::ToolMutationClass::Mutating,
     }
 }
@@ -1222,6 +1224,21 @@ mod tests {
     /// owner's own checks decide.
     struct AllowAll;
     struct Allowed;
+    /// Bound work whose authorization has no verdict for the operation: what
+    /// a grant policy answers for a target none of its lineages names.
+    struct NoVerdict;
+
+    impl meerkat_core::WorkAuthorization for NoVerdict {
+        fn prepare(
+            &self,
+            _: &meerkat_core::PreparedAuthorizationBinding,
+        ) -> Result<
+            Arc<dyn meerkat_core::PreparedOperationAuthorization>,
+            meerkat_core::OperationAuthorizationError,
+        > {
+            Err(meerkat_core::OperationAuthorizationError::Unavailable)
+        }
+    }
 
     /// The governed refusal these owners give: malformed facts.
     fn is_malformed<T>(result: &Result<T, ToolError>) -> bool {
@@ -1462,6 +1479,76 @@ mod tests {
                         if message.starts_with("peer_not_found_or_not_trusted")
                 ),
                 "ungoverned dispatch reaches the handler: {result:?}"
+            );
+        }
+    }
+
+    /// A governed read of the session's own send goes through the comms
+    /// owner's own plan, which carries the owner's target for it. The fenced
+    /// dispatch therefore takes the plan as an owner's plan (it is not a
+    /// wrapper's target-less plan, so the refusal is never "malformed
+    /// facts"), and the work's authorization decides. Work that allows every
+    /// operation reaches the handler (the session has a comms runtime), which
+    /// answers for an id the session did not send; work with no verdict for
+    /// the read refuses it with its own refusal.
+    #[tokio::test]
+    async fn a_governed_send_status_plan_carries_the_comms_owners_target() {
+        let (router, trusted_peers) = test_router();
+        let runtime: Arc<dyn meerkat_core::agent::CommsRuntime> = Arc::new(
+            crate::CommsRuntime::inproc_only(&format!(
+                "governed-send-status-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .expect("a comms runtime"),
+        );
+        let dispatchers: Vec<Arc<dyn AgentToolDispatcher>> = vec![
+            Arc::new(CommsToolDispatcher::new_with_runtime(
+                Arc::clone(&router),
+                trusted_peers.clone(),
+                Arc::clone(&runtime),
+            )),
+            Arc::new(DynCommsToolDispatcher::new_with_runtime(
+                router,
+                trusted_peers,
+                runtime,
+                Arc::new(NoOpDispatcher),
+            )),
+        ];
+        for dispatcher in dispatchers {
+            let args = serde_json::value::RawValue::from_string(
+                serde_json::json!({ "envelope_id": uuid::Uuid::new_v4() }).to_string(),
+            )
+            .expect("valid args");
+            let call = ToolCallView {
+                id: "status-1",
+                name: "send_status",
+                args: &args,
+            };
+            let result = fenced(&dispatcher, call, &governed_context()).await;
+            assert!(
+                !is_malformed(&result),
+                "the owner's own plan for send_status is not a malformed plan: {result:?}"
+            );
+            let outcome = result.expect("work that allows the operation reaches the handler");
+            assert!(!outcome.result.is_error, "{:?}", outcome.result);
+
+            // Work whose authorization has no verdict for the read refuses
+            // it, and the refusal is the work's own: the plan was the
+            // owner's, so it is not "malformed facts" here either.
+            let no_verdict = ToolDispatchContext::default().with_work_authorization(Some(
+                meerkat_core::WorkAuthorizationContext::new(
+                    Arc::new(NoVerdict),
+                    meerkat_core::OperationExecutionScope::Domain,
+                ),
+            ));
+            let refused = fenced(&dispatcher, call, &no_verdict).await;
+            assert_eq!(
+                refused
+                    .as_ref()
+                    .err()
+                    .map(|error| error.to_error_payload()["error"].clone()),
+                Some(serde_json::json!("operation_authorization_unavailable")),
+                "work with no verdict for send_status refuses it as its own refusal: {refused:?}"
             );
         }
     }

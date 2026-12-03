@@ -518,6 +518,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `input_acknowledged`: `Set<String>`
 - `completion_notice_owed_through`: `u64`
 - `op_end_told_from_record`: `Set<String>`
+- `peer_send_addressees_a`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_addressees_b`: `Map<PeerCorrelationId, PeerId>`
+- `peer_send_sent_at_ms_a`: `Map<PeerCorrelationId, u64>`
+- `peer_send_sent_at_ms_b`: `Map<PeerCorrelationId, u64>`
+- `peer_send_last_states_a`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_send_last_states_b`: `Map<PeerCorrelationId, PeerSendState>`
+- `peer_sends_recording_b`: `Bool`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -995,6 +1002,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverInputAcknowledgement`(input_id: String)
 - `ClassifyCompletionNoticeOwed`
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
+- `PeerSendRecorded`(corr_id: PeerCorrelationId, addressee: PeerId, sent_at_ms: u64)
+- `PeerSendStateObserved`(corr_id: PeerCorrelationId, responder: PeerId, state: PeerSendState)
 
 ## Signals
 - `Initialize`
@@ -33922,8 +33931,194 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `InputAcknowledgeResolved`
 - To: `Destroyed`
 
+### `PeerSendRecordedRecordingAIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingAAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingARunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingARetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingAStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_a`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendRecordedRecordingBIdle`
+- From: `Idle`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Idle`
+
+### `PeerSendRecordedRecordingBAttached`
+- From: `Attached`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Attached`
+
+### `PeerSendRecordedRecordingBRunning`
+- From: `Running`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Running`
+
+### `PeerSendRecordedRecordingBRetired`
+- From: `Retired`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Retired`
+
+### `PeerSendRecordedRecordingBStopped`
+- From: `Stopped`
+- On: `PeerSendRecorded`(corr_id, addressee, sent_at_ms)
+- Guards:
+  - `session_registered`
+  - `recording_b`
+  - `not_recorded`
+- To: `Stopped`
+
+### `PeerSendStateObservedInAIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInAAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInARunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInARetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInAStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
+
+### `PeerSendStateObservedInBIdle`
+- From: `Idle`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Idle`
+
+### `PeerSendStateObservedInBAttached`
+- From: `Attached`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Attached`
+
+### `PeerSendStateObservedInBRunning`
+- From: `Running`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Running`
+
+### `PeerSendStateObservedInBRetired`
+- From: `Retired`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Retired`
+
+### `PeerSendStateObservedInBStopped`
+- From: `Stopped`
+- On: `PeerSendStateObserved`(corr_id, responder, state)
+- Guards:
+  - `session_registered`
+  - `not_recorded_in_a`
+  - `responder_is_addressee`
+  - `an_end_is_not_walked_back`
+- To: `Stopped`
+
 ## Coverage
 ### Code Anchors
+- `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration

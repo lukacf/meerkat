@@ -1107,6 +1107,28 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+    // A sender's record of its own peer sends and of what their addressees
+    // reported: appended after every variant already listed here.
+    "PeerSendRecordedRecordingAIdle",
+    "PeerSendRecordedRecordingAAttached",
+    "PeerSendRecordedRecordingARunning",
+    "PeerSendRecordedRecordingARetired",
+    "PeerSendRecordedRecordingAStopped",
+    "PeerSendRecordedRecordingBIdle",
+    "PeerSendRecordedRecordingBAttached",
+    "PeerSendRecordedRecordingBRunning",
+    "PeerSendRecordedRecordingBRetired",
+    "PeerSendRecordedRecordingBStopped",
+    "PeerSendStateObservedInAIdle",
+    "PeerSendStateObservedInAAttached",
+    "PeerSendStateObservedInARunning",
+    "PeerSendStateObservedInARetired",
+    "PeerSendStateObservedInAStopped",
+    "PeerSendStateObservedInBIdle",
+    "PeerSendStateObservedInBAttached",
+    "PeerSendStateObservedInBRunning",
+    "PeerSendStateObservedInBRetired",
+    "PeerSendStateObservedInBStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -4,7 +4,7 @@ description: "Configuration reference for Meta: module definitions, runtime opti
 icon: "gear"
 ---
 
-*Mirrored from Meerkat Meta main at [0a8447061627](https://github.com/lukacf/meerkat/commit/0a8447061627baf29171617a69c2dc294760308f) on 2026-12-02; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [dffcda2c9156](https://github.com/lukacf/meerkat/commit/dffcda2c91567d427b544f7d70e55ca1066f4e99) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 Meta is configured through Rust types passed at startup. This page documents every configuration surface.
 
@@ -1482,7 +1482,7 @@ schedule = true
 | `builtins` | `false` | Meerkat's built-in tools (task, blob, patch, datetime, web search and similar). When `workgraph` is `false` and `builtins` is `true`, the `task-workflow` skill is preloaded. |
 | `shell` | `false` | The shell tool family: `shell`, its three job tools (`shell_jobs`, `shell_job_status`, `shell_job_cancel`) and the script monitor `monitor_start`, which can notify its own member and, with event delivery, start its turns. `deny = ["monitor_start"]` keeps the family without the monitor. Never read-only: nothing classifies a command line, so `read_only = true` denies `shell` and `monitor_start` outright. |
 | `memory` | `false` | Memory and semantic-search tools. On a gateway with agent memory and a roster, a member whose profile enables them also gets the memory it is given when it is built and, with the SQLite store and `agent_memory.recorder_tool` on (the default), the `memory` recorder tool; a Rust host can decide that per profile with `UnifiedRuntimeBuilder::agent_memory_for_profile`, and a realm-referenced profile gets them only that way. It does not stop the notes added to each turn, which `agent_memory.per_turn_injection: "off"` stops for every agent of the gateway. |
-| `workgraph` | `false` | The realm-scoped `workgraph_*` tools; preloads the `workgraph-workflow` skill. The namespace grant the tools need is issued by the gateway, not the host (see [WorkGraph](#workgraph)). |
+| `workgraph` | `false` | The realm-scoped `workgraph_*` tools; preloads the `workgraph-workflow` skill. The namespace grant the tools need is issued by the gateway, not the host (see [WorkGraph](#workgraph)). While the gateway's schedule host serves the store's waits they include `workgraph_wait` (see [WorkGraph](#workgraph)). |
 | `mob` | `false` | Mob management tools (spawn, retire, wire, unwire, list). Without a host-supplied authority context the member is granted spawn authority over every profile in the definition. |
 | `schedule` | `false` | Durable schedule tools (create, list, update, pause, resume, delete). |
 | `image_generation` | `false` | Image generation tools; the profile's `image_generation_provider` names the backend. |
@@ -1532,6 +1532,22 @@ a Rust-embedder instruction; SDK hosts have nothing to issue. The tools stay
 per-profile: a member sees them only when its profile sets
 `tools.workgraph = true`, while the `meta/workgraph/*` RPCs are available
 whenever the service exists.
+
+A member whose profile holds the WorkGraph tools can also wait for a work
+item. `workgraph_wait` names the item and a deadline, and the member takes
+one turn when the item closes, or when the deadline passes while the item is
+still open. The waiter is the member that calls the tool, never an argument.
+The wake is a prompt that says which item's wait ended and how, with the
+wake's facts as its last line (the label `Work wait wake: ` and one JSON
+object), delivered to the session the member is in when the wake arrives; a
+mob the gateway holds and has not loaded is loaded for it. The tool is
+offered only while the gateway's schedule host serves the WorkGraph store's
+waits: a candidate launch, which runs no schedule host, offers none, and a
+member private to a person has no WorkGraph tools. The record of a wait, the
+wakes it owes and how an owed wake ends are Meerkat's, see
+[Waits](https://docs.rkat.ai/reference/workgraph-reference#waits); the two
+schedules a wait uses are under
+[Scheduling](/meta/concepts/scheduling#work-item-waits).
 
 ## Mob announcements
 

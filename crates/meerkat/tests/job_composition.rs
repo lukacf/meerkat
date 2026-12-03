@@ -3991,6 +3991,52 @@ mod producer_store_capacity {
 ///   each with its own id and result, the agent acts on each, and each stays
 ///   in the transcript once.
 ///
+/// - R13: an end told in a turn that failed is told again. A job the host
+///   started (no wake, as R5) ends while the agent is idle; the first request
+///   of the host's next prompt carries its notice and the provider fails that
+///   request, so the turn fails. The prompt after it is told the end again,
+///   once, in its new part; the prompt after that is not told; the end's
+///   host event was emitted once.
+/// - R14: the agent's own job ends while its turn runs, the request that
+///   carries the notice fails and the turn with it. The end was taken by no
+///   completed run, so the idle agent gets its one run with the durable
+///   record. The failed turn's commit keeps the notice its request held in
+///   the transcript, so the run's first request holds that one notice and
+///   the record, and no further notice for the end; a later prompt is not
+///   told and the record stays once.
+/// - R16: two ends told in one failed turn are each told again once.
+/// - R17: an end a completed turn took is not told again beside a later end
+///   whose turn failed.
+/// - R18: a turn cancelled while its request carried the notice takes
+///   nothing: the next prompt is told the end.
+/// - R19: a wake turn that fails gets no second wake, and the next turn's
+///   first request tells its end once, by the record or by the notice, never
+///   by both.
+/// - R20, R21: a host's job ends while the agent's turn runs, that turn's
+///   next request carries the notice, and the turn does not complete (R20:
+///   the provider fails the request; R21: the turn is cancelled). The
+///   session has no job of its own, yet the notice-only wake does not retire
+///   it: the end is carried and not taken. The next prompt is told the end
+///   once, the one after it is not, and the end's host event is emitted
+///   once.
+/// - R22, R23: the same unfinished turn, and then the registration that
+///   carried the end is gone: the host unloads the session (the canonical
+///   unregister, as a teardown of the runtime ends in) and builds it again.
+///   The carry does not reach the new registration. R22 (the request
+///   failed): the first prompt holds the failed turn's own notice, kept in
+///   the transcript by its failure commit. R23 (the turn was cancelled): the
+///   agent is told nothing until the rebuilt session's shell is first used;
+///   then its recovery pass reports the job by the ordinary notice, once.
+///   In both, the rebuilt registration emits the end's host event once more
+///   when that pass has registered the job: one before the unload, one after
+///   the rebuild.
+/// - R24, R25: as R22 and R23, but the registration goes away by the runtime
+///   loop's own teardown: the service's live session is discarded, the next
+///   run finds no session, its failure requires teardown, and the loop
+///   unregisters without asking the verdict. The telling after the rebuild
+///   is the same as in R22 (R24, the request had failed) and R23 (R25, the
+///   turn had been cancelled).
+///
 /// What the rows do not cover: a process restart (the registry's unit rows
 /// pin that a record read back after one names no starter), a monitor (its
 /// declared delivery governs it; the shell's unit row pins that it declares
@@ -4175,6 +4221,22 @@ mod job_end_wakes_starter_rows {
         /// While set, a plain-text answer (the last request of a turn) waits
         /// until this file exists: the row decides when the turn may end.
         hold_answer_until: Mutex<Option<PathBuf>>,
+        /// How many of the next requests whose new part holds a job block (a
+        /// plain notice or a durable record) are answered with a provider
+        /// error that is not retried: the turn that sent such a request
+        /// fails. The stand-in is the provider here, so this is a provider
+        /// failure, not a switch of the product.
+        fail_job_block_requests: Mutex<usize>,
+        /// While set, a request whose new part holds a job block is not
+        /// answered until this file exists: the row cancels the turn while
+        /// the request waits.
+        hold_job_block_request_until: Mutex<Option<PathBuf>>,
+        /// How many requests whose new part holds a job block are answered
+        /// before the hold above applies: a row lets a turn's first telling
+        /// through and holds a later one.
+        pass_job_block_requests_before_hold: Mutex<usize>,
+        /// The requests the stand-in failed, by index.
+        failed: Mutex<Vec<usize>>,
     }
 
     impl StandIn {
@@ -4186,7 +4248,21 @@ mod job_end_wakes_starter_rows {
                 on_job_block: Mutex::new(OnJobBlock::ReadStatus),
                 results_dir,
                 hold_answer_until: Mutex::new(None),
+                fail_job_block_requests: Mutex::new(0),
+                hold_job_block_request_until: Mutex::new(None),
+                pass_job_block_requests_before_hold: Mutex::new(0),
+                failed: Mutex::new(Vec::new()),
             }
+        }
+
+        /// The next `count` requests whose new part holds a job block fail.
+        fn fail_next_job_block_requests(&self, count: usize) {
+            *self.fail_job_block_requests.lock().expect("fail switch") = count;
+        }
+
+        /// The requests the stand-in failed, by index.
+        fn failed(&self) -> Vec<usize> {
+            self.failed.lock().expect("failed").clone()
         }
 
         fn on_job_block(&self, mode: OnJobBlock) {
@@ -4239,6 +4315,51 @@ mod job_end_wakes_starter_rows {
                 let mut requests = self.requests.lock().expect("requests");
                 requests.push(request.messages.clone());
                 requests.len() - 1
+            };
+            let holds_job_block = !job_blocks(new_part(&request.messages)).is_empty();
+            if holds_job_block {
+                let fail = {
+                    let mut left = self.fail_job_block_requests.lock().expect("fail switch");
+                    if *left > 0 {
+                        *left -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fail {
+                    self.failed.lock().expect("failed").push(index);
+                    return Box::pin(futures::stream::once(async {
+                        Err(LlmError::InvalidRequest {
+                            message: "the stand-in fails the request that carries a job's end"
+                                .to_string(),
+                        })
+                    }));
+                }
+            }
+            let hold_job_block_request = if holds_job_block {
+                let passes = {
+                    let mut left = self
+                        .pass_job_block_requests_before_hold
+                        .lock()
+                        .expect("pass before hold");
+                    if *left > 0 {
+                        *left -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if passes {
+                    None
+                } else {
+                    self.hold_job_block_request_until
+                        .lock()
+                        .expect("hold job block request")
+                        .clone()
+                }
+            } else {
+                None
             };
             let usage = LlmEvent::UsageUpdate {
                 usage: meerkat_core::TurnUsage::host_declared(
@@ -4327,6 +4448,7 @@ mod job_end_wakes_starter_rows {
             } else {
                 None
             };
+            let hold = hold.or(hold_job_block_request);
             Box::pin(
                 futures::stream::once(async move {
                     if let Some(path) = hold {
@@ -4417,7 +4539,11 @@ mod job_end_wakes_starter_rows {
         job_store: Arc<dyn meerkat::DetachedJobStore>,
         blob_store: Arc<dyn meerkat_core::BlobStore>,
         runtime_inbox: RuntimeDeliveryInbox,
+        runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
         shell: meerkat_core::config::ShellDefaults,
+        /// The host's limits on shell processes: a host started again on
+        /// the same store is started with them.
+        shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
         stand_in: Arc<StandIn>,
         /// The model every session of the row asks for.
         model: String,
@@ -4484,6 +4610,25 @@ mod job_end_wakes_starter_rows {
                 chrono::Utc::now().to_rfc3339()
             );
             let temp = tempfile::tempdir().expect("tempdir");
+            let results_dir = temp.path().join("results-used");
+            std::fs::create_dir_all(&results_dir).expect("results directory");
+            let stand_in = Arc::new(StandIn::new(results_dir));
+            Self::start(row, started, temp, stand_in, model, client, shell_limits).await
+        }
+
+        /// Starts a host on the realm directory `temp`, every session
+        /// answered by the client `client` makes of `stand_in`. A row that
+        /// stops a host and starts another on the same directory keeps the
+        /// stand-in, so its record of requests runs on.
+        async fn start(
+            row: &'static str,
+            started: Instant,
+            temp: tempfile::TempDir,
+            stand_in: Arc<StandIn>,
+            model: String,
+            client: impl FnOnce(Arc<StandIn>) -> Arc<dyn LlmClient>,
+            shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
+        ) -> Self {
             let (_manifest, persistence) = meerkat::open_realm_persistence_in(
                 temp.path(),
                 REALM,
@@ -4494,15 +4639,13 @@ mod job_end_wakes_starter_rows {
             .expect("open realm persistence");
             let job_store = persistence.job_store();
             let blob_store = persistence.blob_store();
-            let runtime_inbox = RuntimeDeliveryInbox::new(persistence.runtime_store());
+            let runtime_store = persistence.runtime_store();
+            let runtime_inbox = RuntimeDeliveryInbox::new(runtime_store.clone());
             let jobs = meerkat::DetachedJobService::new(job_store.clone());
 
-            let results_dir = temp.path().join("results-used");
-            std::fs::create_dir_all(&results_dir).expect("results directory");
-            let stand_in = Arc::new(StandIn::new(results_dir));
             let factory = AgentFactory::new(temp.path().join("sessions"))
                 .shell(true)
-                .with_shell_limits(shell_limits);
+                .with_shell_limits(shell_limits.clone());
             let mut config = Config::default();
             config.shell.program = "sh".to_string();
             config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
@@ -4521,7 +4664,9 @@ mod job_end_wakes_starter_rows {
                 job_store,
                 blob_store,
                 runtime_inbox,
+                runtime_store,
                 shell,
+                shell_limits,
                 stand_in,
                 model,
             }
@@ -4597,6 +4742,75 @@ mod job_end_wakes_starter_rows {
             ))
             .bind_canonical_async_ops(session_id.clone(), registry)
             .with_durable_job_runtime(durable)
+        }
+
+        /// How far the session's stored operation snapshot holds job ends
+        /// as taken by completed runs (its agent-applied cursor), read from
+        /// the runtime store.
+        async fn stored_taken_through(&self, session_id: &meerkat::SessionId) -> Option<u64> {
+            self.runtime_store
+                .load_ops_lifecycle(&meerkat_runtime::LogicalRuntimeId::for_session(session_id))
+                .await
+                .expect("read the stored operation snapshot")
+                .map(|snapshot| snapshot.cursors.agent_applied_cursor)
+        }
+
+        /// Stops this host as a host stop does (every runtime registration
+        /// unregistered, the session service shut down) and starts another
+        /// on the same realm directory, answered by the same stand-in.
+        async fn stopped_and_started_again(self) -> Self {
+            let Host {
+                row,
+                started,
+                temp,
+                adapter,
+                service,
+                jobs,
+                job_store,
+                blob_store,
+                runtime_inbox,
+                runtime_store,
+                shell: _,
+                shell_limits,
+                stand_in,
+                model,
+            } = self;
+            for registration in adapter.current_session_registration_witnesses().await {
+                assert!(
+                    adapter
+                        .unregister_session_registration_until_terminal_if_current(&registration)
+                        .await
+                        .expect("unregister the host's runtime registration"),
+                    "the host's current registration is torn down"
+                );
+            }
+            service
+                .try_shutdown()
+                .await
+                .expect("shut the host's session service down");
+            drop((
+                adapter,
+                service,
+                jobs,
+                job_store,
+                blob_store,
+                runtime_inbox,
+                runtime_store,
+            ));
+            println!(
+                "OBS {row} the host was stopped at +{} ms and another is started on the same store",
+                started.elapsed().as_millis()
+            );
+            Self::start(
+                row,
+                started,
+                temp,
+                stand_in,
+                model,
+                |stand_in| -> Arc<dyn LlmClient> { stand_in },
+                shell_limits,
+            )
+            .await
         }
 
         /// The live session is taken down as a host does it: its runtime
@@ -6624,6 +6838,2433 @@ mod job_end_wakes_starter_rows {
             runs, 0,
             "an attempt at the archive, or the job it ended, started a run for the archived session"
         );
+    }
+
+    /// The requests in `range` whose new part held a job block, each with
+    /// the blocks it held there.
+    fn told_in(host: &Host, range: std::ops::Range<usize>) -> Vec<(usize, Vec<JobBlock>)> {
+        range
+            .filter_map(|index| {
+                let messages = host.stand_in.request(index)?;
+                let blocks = job_blocks(new_part(&messages));
+                (!blocks.is_empty()).then_some((index, blocks))
+            })
+            .collect()
+    }
+
+    /// A job the host starts for the session through its own route (not by
+    /// the agent's call, so no wake comes of it, as R5), waited for until
+    /// its durable record is terminal: its job id.
+    async fn host_job_ended(host: &Host, agent: &Agent<'_>, command: &str, call: &str) -> String {
+        let row = host.row;
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let job_id = manager
+            .spawn_job_for_call(command, None, 30, call)
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
+        println!(
+            "OBS {row} the host started {job_id} for the session; its durable terminal {terminal:?} at +{} ms",
+            host.now()
+        );
+        assert!(
+            matches!(terminal, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+            "the host's job did not end"
+        );
+        job_id
+    }
+
+    /// How many `background_job_completed` events the session's channel
+    /// carried at or after `from_ms`.
+    fn job_end_events(agent: &Agent<'_>, from_ms: u128) -> usize {
+        agent
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| event.job.is_some() && event.at.as_millis() >= from_ms)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_host_jobs_end_told_in_a_turn_that_failed_is_told_again_in_the_next_turn() {
+        let host = Host::open("R13").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // The agent's own held job keeps the registration serving while it
+        // is idle: a session whose only business is a host's job is retired
+        // by the notice-only wake (R5), and the next prompt would meet no
+        // registration.
+        let keep = host.temp.path().join("RELEASE-KEEP");
+        let kept = agent
+            .start_job("r13_keep", &held_job(&keep, "r13-kept"))
+            .await;
+        let from = host.now();
+        let job_id = host_job_ended(&host, &agent, "printf r13-token", "r13-host-call").await;
+        let idle = host.stand_in.calls();
+        let unasked = host.requests_in_quiet_window(idle).await;
+
+        // The provider fails the request that carries the end: the turn
+        // that told it fails.
+        host.stand_in.fail_next_job_block_requests(1);
+        let failed_turn = agent.host_prompt("what is new?").await;
+        let after_failed = host.stand_in.calls();
+        let failed = host.stand_in.failed();
+        let carried = told_in(&host, idle..after_failed);
+        let unasked_after_failure = host.requests_in_quiet_window(after_failed).await;
+
+        let next_turn = agent.host_prompt("and now?").await;
+        let after_next = host.stand_in.calls();
+        let told_again = told_in(&host, after_failed..after_next);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let told_later = told_in(&host, after_next..host.stand_in.calls());
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} job {job_id}: model requests while idle after its end {unasked}; the turn whose request failed: {failed_turn}; failed requests {failed:?}; what they carried {carried:?}; model requests after the failed turn {unasked_after_failure}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the next turn {next_turn}, told {told_again:?}; the turn after it {later_turn}, told {told_later:?}; background_job_completed events {events}"
+        );
+
+        // The row is over: the held job may end.
+        std::fs::write(&keep, b"go").expect("release the held job");
+        let kept_terminal = host.durable_terminal_within(&kept, JOB_END_BOUND).await;
+        println!("OBS {row} the held job {kept} ended after the row: {kept_terminal:?}");
+
+        assert_eq!(unasked, 0, "the host's job asked the model");
+        assert_ne!(
+            failed_turn, "completed",
+            "the turn whose request failed completed"
+        );
+        assert_eq!(failed.len(), 1, "one request was failed");
+        assert_eq!(
+            carried.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            failed,
+            "the failed request is the one that carried the end"
+        );
+        assert_eq!(carried[0].1.len(), 1);
+        assert!(
+            !carried[0].1[0].persisted,
+            "a host's job has no wake record"
+        );
+        assert_eq!(
+            unasked_after_failure, 0,
+            "the end told in the failed turn started a run"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_again.len(),
+            1,
+            "the next turn was not told the end again in one request: {told_again:?}"
+        );
+        assert_eq!(
+            told_again[0].1, carried[0].1,
+            "the next turn is told the same end, once"
+        );
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(events, 1, "one host event per end");
+    }
+
+    #[tokio::test]
+    async fn an_own_jobs_end_whose_notice_turn_failed_wakes_the_idle_agent_once() {
+        let host = Host::open("R14").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // One turn: the agent starts a job, then runs a foreground command
+        // that outlasts it, so the job ends while the turn runs and the
+        // turn's next request carries the notice. The provider fails that
+        // request.
+        host.stand_in.push(
+            "r14_start",
+            "shell",
+            serde_json::json!({ "command": "sleep 1; printf r14-token", "background": true }),
+        );
+        host.stand_in.push(
+            "r14_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 4" }),
+        );
+        host.stand_in.fail_next_job_block_requests(1);
+        let from = host.now();
+        let failed_turn = agent.host_prompt(START_PROMPT).await;
+        let job_id = job_id_in(&host.stand_in.answer("r14_start").unwrap_or_default())
+            .expect("the start call's answer names no job id");
+        let after_failed = host.stand_in.calls();
+        let failed = host.stand_in.failed();
+        let carried = told_in(&host, 0..after_failed);
+        let runs_at_failure = agent.events_named("run_started", from);
+
+        // The end was taken by no completed run: the idle agent gets its one
+        // run, and nothing else happens after it.
+        let woke = host.request_after(after_failed, JOB_END_BOUND).await;
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        let after_wake = host.stand_in.calls();
+        let runs_after_wake = agent.events_named("run_started", from);
+        let wake_first = host.stand_in.request(after_failed).unwrap_or_default();
+        let wake_blocks = job_blocks(new_part(&wake_first));
+        let (wake_records, wake_notices): (Vec<JobBlock>, Vec<JobBlock>) = wake_blocks
+            .iter()
+            .cloned()
+            .partition(|block| block.persisted);
+        let told_in_wake = told_in(&host, after_failed..after_wake);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let told_later = told_in(&host, after_wake..host.stand_in.calls());
+        let last = host
+            .stand_in
+            .request(host.stand_in.calls() - 1)
+            .unwrap_or_default();
+        let records: Vec<JobBlock> = job_blocks(&last)
+            .into_iter()
+            .filter(|block| block.persisted)
+            .collect();
+        let unasked = host.requests_in_quiet_window(host.stand_in.calls()).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        println!(
+            "OBS {row} job {job_id}: the turn whose request failed: {failed_turn}; failed requests {failed:?}; what they carried {carried:?}; runs started by then {runs_at_failure}"
+        );
+        println!(
+            "OBS {row} job {job_id}: woke={woke}; runs started after the wake {runs_after_wake}; job blocks in the new part of the wake's first request {wake_blocks:?}; requests of the wake that named a job {told_in_wake:?}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the later turn {later_turn}, told {told_later:?}; durable records in the last request {records:?}; runs in all {runs}; model requests after the last turn {unasked}"
+        );
+
+        assert_ne!(
+            failed_turn, "completed",
+            "the turn whose request failed completed"
+        );
+        assert_eq!(failed.len(), 1, "one request was failed");
+        assert_eq!(
+            carried.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            failed,
+            "the failed request is the one that carried the notice"
+        );
+        assert_eq!(carried[0].1.len(), 1);
+        assert_eq!(carried[0].1[0].job_id, job_id);
+        assert!(
+            !carried[0].1[0].persisted,
+            "the running turn was given a wake's record"
+        );
+        assert_eq!(runs_at_failure, 1, "the start turn only");
+        assert!(woke, "the end no completed run took started no run");
+        assert_eq!(
+            runs_after_wake, 2,
+            "the start turn and one run for the end, no more"
+        );
+        assert_eq!(
+            wake_records.len(),
+            1,
+            "the wake's first request does not hold the durable record once: {wake_blocks:?}"
+        );
+        assert_eq!(wake_records[0].job_id, job_id);
+        assert_eq!(wake_records[0].status, JobEndStatus::Completed);
+        // The failed turn's commit kept the notice its request held; the
+        // wake adds the record and no further notice for the end.
+        assert_eq!(
+            wake_notices, carried[0].1,
+            "the notices beside the record are not exactly the ones the failed request held"
+        );
+        assert_eq!(
+            told_in_wake.len(),
+            1,
+            "the wake's run named the job in one request only: {told_in_wake:?}"
+        );
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the later turn was told the job's end again: {told_later:?}"
+        );
+        assert_eq!(
+            records.len(),
+            1,
+            "the transcript does not hold the job's durable record exactly once"
+        );
+        assert_eq!(records[0].job_id, job_id);
+        assert_eq!(
+            runs, 3,
+            "the start turn, the wake and the host's later prompt"
+        );
+        assert_eq!(unasked, 0);
+    }
+
+    #[tokio::test]
+    async fn two_ends_told_in_a_failed_turn_are_each_told_again_once() {
+        let host = Host::open("R16").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // The agent's own held job keeps the registration serving while it
+        // is idle: a session whose only business is a host's job is retired
+        // by the notice-only wake (R5), and the next prompt would meet no
+        // registration.
+        let keep = host.temp.path().join("RELEASE-KEEP");
+        let kept = agent
+            .start_job("r16_keep", &held_job(&keep, "r16-kept"))
+            .await;
+        let from = host.now();
+        let first = host_job_ended(&host, &agent, "printf r16-first", "r16-first-call").await;
+        let second = host_job_ended(&host, &agent, "printf r16-second", "r16-second-call").await;
+        let idle = host.stand_in.calls();
+
+        host.stand_in.fail_next_job_block_requests(1);
+        let failed_turn = agent.host_prompt("what is new?").await;
+        let after_failed = host.stand_in.calls();
+        let carried = told_in(&host, idle..after_failed);
+
+        let next_turn = agent.host_prompt("and now?").await;
+        let after_next = host.stand_in.calls();
+        let told_again = told_in(&host, after_failed..after_next);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let told_later = told_in(&host, after_next..host.stand_in.calls());
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn whose request failed: {failed_turn}, carried {carried:?}; the next turn {next_turn}, told {told_again:?}; the turn after it {later_turn}, told {told_later:?}; background_job_completed events {events}"
+        );
+
+        // The row is over: the held job may end.
+        std::fs::write(&keep, b"go").expect("release the held job");
+        let kept_terminal = host.durable_terminal_within(&kept, JOB_END_BOUND).await;
+        println!("OBS {row} the held job {kept} ended after the row: {kept_terminal:?}");
+
+        assert_ne!(
+            failed_turn, "completed",
+            "the turn whose request failed completed"
+        );
+        assert_eq!(carried.len(), 1, "one request carried the ends");
+        assert_eq!(carried[0].1.len(), 2, "the failed request held both ends");
+        assert_ne!(carried[0].1[0].job_id, carried[0].1[1].job_id);
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_again.len(),
+            1,
+            "the next turn was not told the ends in one request: {told_again:?}"
+        );
+        assert_eq!(
+            told_again[0].1, carried[0].1,
+            "each end is told again, once"
+        );
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "an end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(events, 2, "one host event per end");
+    }
+
+    #[tokio::test]
+    async fn an_end_a_committed_turn_took_is_not_retold_beside_a_later_end_whose_turn_failed() {
+        let host = Host::open("R17").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // The agent's own held job keeps the registration serving while it
+        // is idle: a session whose only business is a host's job is retired
+        // by the notice-only wake (R5), and the next prompt would meet no
+        // registration.
+        let keep = host.temp.path().join("RELEASE-KEEP");
+        let kept = agent
+            .start_job("r17_keep", &held_job(&keep, "r17-kept"))
+            .await;
+        let from = host.now();
+        let taken = host_job_ended(&host, &agent, "printf r17-taken", "r17-taken-call").await;
+        let idle = host.stand_in.calls();
+        // A turn that completes takes the first end.
+        let taking_turn = agent.host_prompt("what is new?").await;
+        let after_taking = host.stand_in.calls();
+        let told_taken = told_in(&host, idle..after_taking);
+
+        // A second end; the turn that tells it fails.
+        let later = host_job_ended(&host, &agent, "printf r17-later", "r17-later-call").await;
+        host.stand_in.fail_next_job_block_requests(1);
+        let failed_turn = agent.host_prompt("and now?").await;
+        let after_failed = host.stand_in.calls();
+        let carried = told_in(&host, after_taking..after_failed);
+
+        let next_turn = agent.host_prompt("once more?").await;
+        let told_next = told_in(&host, after_failed..host.stand_in.calls());
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} jobs {taken} (taken) and {later} (its turn failed): the taking turn {taking_turn}, told {told_taken:?}; the turn whose request failed: {failed_turn}, carried {carried:?}; the next turn {next_turn}, told {told_next:?}; background_job_completed events {events}"
+        );
+
+        // The row is over: the held job may end.
+        std::fs::write(&keep, b"go").expect("release the held job");
+        let kept_terminal = host.durable_terminal_within(&kept, JOB_END_BOUND).await;
+        println!("OBS {row} the held job {kept} ended after the row: {kept_terminal:?}");
+
+        assert_eq!(taking_turn, "completed");
+        assert_eq!(told_taken.len(), 1);
+        assert_eq!(told_taken[0].1.len(), 1);
+        let taken_block = told_taken[0].1[0].clone();
+        assert_ne!(
+            failed_turn, "completed",
+            "the turn whose request failed completed"
+        );
+        assert_eq!(carried.len(), 1, "one request carried the later end");
+        assert_eq!(
+            carried[0].1.len(),
+            1,
+            "the failed request told the taken end again: {carried:?}"
+        );
+        assert_ne!(carried[0].1[0].job_id, taken_block.job_id);
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_next.len(),
+            1,
+            "the next turn was not told the later end in one request: {told_next:?}"
+        );
+        assert_eq!(
+            told_next[0].1, carried[0].1,
+            "the next turn is told the later end only, once"
+        );
+        assert_eq!(events, 2, "one host event per end");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_that_carried_a_notice_does_not_take_the_end() {
+        let host = Host::open("R18").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // The agent's own held job keeps the registration serving while it
+        // is idle: a session whose only business is a host's job is retired
+        // by the notice-only wake (R5), and the next prompt would meet no
+        // registration.
+        let keep = host.temp.path().join("RELEASE-KEEP");
+        let kept = agent
+            .start_job("r18_keep", &held_job(&keep, "r18-kept"))
+            .await;
+        let from = host.now();
+        let job_id = host_job_ended(&host, &agent, "printf r18-token", "r18-host-call").await;
+        let idle = host.stand_in.calls();
+
+        // The request that carries the end is not answered: the row cancels
+        // the turn while it waits.
+        let never = host.temp.path().join("R18-NEVER-RELEASED");
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = Some(never);
+        let cancel = async {
+            let sent = host.request_after(idle, TURN_BOUND).await;
+            let interrupted = host
+                .adapter
+                .hard_cancel_current_run(&agent.session_id, "R18 cancels the carrying turn")
+                .await;
+            (sent, format!("{interrupted:?}"))
+        };
+        let (cancelled_turn, (sent, interrupted)) =
+            tokio::join!(agent.host_prompt("what is new?"), cancel);
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = None;
+        let after_cancelled = host.stand_in.calls();
+        let carried = told_in(&host, idle..after_cancelled);
+        let unasked_after_cancel = host.requests_in_quiet_window(after_cancelled).await;
+
+        let next_turn = agent.host_prompt("and now?").await;
+        let after_next = host.stand_in.calls();
+        let told_again = told_in(&host, after_cancelled..after_next);
+        let later_turn = agent.host_prompt("anything else?").await;
+        let told_later = told_in(&host, after_next..host.stand_in.calls());
+        agent.print_events(from);
+        println!(
+            "OBS {row} job {job_id}: the carrying request was sent: {sent}; the interrupt answered {interrupted}; the cancelled turn: {cancelled_turn}, carried {carried:?}; model requests after it {unasked_after_cancel}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the next turn {next_turn}, told {told_again:?}; the turn after it {later_turn}, told {told_later:?}"
+        );
+
+        // The row is over: the held job may end.
+        std::fs::write(&keep, b"go").expect("release the held job");
+        let kept_terminal = host.durable_terminal_within(&kept, JOB_END_BOUND).await;
+        println!("OBS {row} the held job {kept} ended after the row: {kept_terminal:?}");
+
+        assert!(sent, "the turn sent no request");
+        assert_ne!(cancelled_turn, "completed", "the cancelled turn completed");
+        assert_eq!(
+            carried.len(),
+            1,
+            "the cancelled turn's request carried the end"
+        );
+        assert_eq!(
+            unasked_after_cancel, 0,
+            "the end told in the cancelled turn started a run"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_again.len(),
+            1,
+            "the turn after the cancelled one was not told the end in one request: {told_again:?}"
+        );
+        assert_eq!(told_again[0].1, carried[0].1);
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_turn_that_fails_gets_no_second_wake_and_its_end_is_told_in_the_next_turn() {
+        let host = Host::open("R19").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let job_id = agent
+            .start_job("r19_start", "sleep 1; printf r19-token")
+            .await;
+        let idle = host.stand_in.calls();
+        // The wake's first request carries the durable record; the provider
+        // fails it.
+        host.stand_in.fail_next_job_block_requests(1);
+        let woke = host.request_after(idle, JOB_END_BOUND).await;
+        // Twice the quiet window: a second wake for the same end would show.
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        let after_wake = host.stand_in.calls();
+        let failed = host.stand_in.failed();
+        let carried = told_in(&host, idle..after_wake);
+        let runs_after_wake = agent.events_named("run_started", from);
+
+        let next_turn = agent.host_prompt("anything new?").await;
+        let after_next = host.stand_in.calls();
+        let next_first = host.stand_in.request(after_wake).unwrap_or_default();
+        let named_in_next_first: Vec<JobBlock> = job_blocks(&next_first)
+            .into_iter()
+            .filter(|block| block.job_id == job_id)
+            .collect();
+        let told_next = told_in(&host, after_wake..after_next);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let told_later = told_in(&host, after_next..host.stand_in.calls());
+        let unasked = host.requests_in_quiet_window(host.stand_in.calls()).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        println!(
+            "OBS {row} job {job_id}: woke={woke}; failed requests {failed:?}; what the wake's requests carried {carried:?}; runs started after the wake's window {runs_after_wake}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the next turn {next_turn}; blocks naming the job anywhere in its first request {named_in_next_first:?}; told in its new parts {told_next:?}; the later turn {later_turn}, told {told_later:?}; runs in all {runs}; model requests after the last turn {unasked}"
+        );
+
+        assert!(woke, "the job's end started no run");
+        assert_eq!(failed.len(), 1, "one request was failed");
+        assert_eq!(
+            carried.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            failed,
+            "the wake made one request, the failed one"
+        );
+        assert_eq!(carried[0].1.len(), 1);
+        assert!(
+            carried[0].1[0].persisted,
+            "the wake carried the durable record"
+        );
+        assert_eq!(
+            runs_after_wake, 2,
+            "the start turn and one wake: a wake turn that fails gets no second wake"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            named_in_next_first.len(),
+            1,
+            "the next turn's first request does not tell the end exactly once (by the record or by the notice, never both): {named_in_next_first:?}"
+        );
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(
+            runs, 4,
+            "the start turn, the wake and the host's two prompts"
+        );
+        assert_eq!(unasked, 0);
+    }
+
+    /// One turn of the agent that told a host job's end and did not
+    /// complete, as R20 to R23 make it.
+    struct UnfinishedTurn {
+        job_id: String,
+        /// The turn's outcome, as text.
+        outcome: String,
+        first_sent: bool,
+        carrying_sent: bool,
+        interrupted: Option<String>,
+        /// The stand-in's request count after the turn.
+        after: usize,
+        /// What the turn's requests carried in their new parts, by request.
+        carried: Vec<(usize, Vec<JobBlock>)>,
+    }
+
+    /// One turn of the agent runs a foreground command; meanwhile the host
+    /// starts a job for the session (no wake of its own, as R5) and the job
+    /// ends, so the turn's next request carries the notice. That turn does
+    /// not complete: the provider fails the request (`cancel` false), or the
+    /// row cancels the turn while the request waits (`cancel` true).
+    async fn unfinished_turn_that_told_a_host_jobs_end(
+        host: &Host,
+        agent: &Agent<'_>,
+        tag: &str,
+        cancel: bool,
+    ) -> UnfinishedTurn {
+        host.stand_in.push(
+            &format!("{tag}_busy"),
+            "shell",
+            serde_json::json!({ "command": "sleep 4" }),
+        );
+        if cancel {
+            let never = host.temp.path().join("NEVER-RELEASED");
+            *host
+                .stand_in
+                .hold_job_block_request_until
+                .lock()
+                .expect("hold job block request") = Some(never);
+        } else {
+            host.stand_in.fail_next_job_block_requests(1);
+        }
+        let before = host.stand_in.calls();
+        let meanwhile = async {
+            // The turn's first request is out: its foreground command runs.
+            let first_sent = host.request_after(before, TURN_BOUND).await;
+            let job_id = host_job_ended(
+                host,
+                agent,
+                &format!("printf {tag}-token"),
+                &format!("{tag}-host-call"),
+            )
+            .await;
+            // The turn's second request carries the notice.
+            let carrying_sent = host.request_after(before + 1, TURN_BOUND).await;
+            let interrupted = if cancel {
+                Some(format!(
+                    "{:?}",
+                    host.adapter
+                        .hard_cancel_current_run(
+                            &agent.session_id,
+                            "the row cancels the carrying turn"
+                        )
+                        .await
+                ))
+            } else {
+                None
+            };
+            (first_sent, job_id, carrying_sent, interrupted)
+        };
+        let (outcome, (first_sent, job_id, carrying_sent, interrupted)) =
+            tokio::join!(agent.host_prompt("wait a while"), meanwhile);
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = None;
+        let after = host.stand_in.calls();
+        let carried = told_in(host, before..after);
+        UnfinishedTurn {
+            job_id,
+            outcome,
+            first_sent,
+            carrying_sent,
+            interrupted,
+            after,
+            carried,
+        }
+    }
+
+    /// The flow of R20 and R21. One turn of the agent runs a foreground
+    /// command; meanwhile the host starts a job for the session (no wake of
+    /// its own, as R5) and the job ends, so the turn's next request carries
+    /// the notice. That turn does not complete: the provider fails the
+    /// request (`cancel` false), or the row cancels the turn while the
+    /// request waits (`cancel` true). No completed run took the end, and the
+    /// session has no job of its own. The notice-only wake that follows must
+    /// not retire the registration: its operation state holds the end as
+    /// carried and not taken, and an unregister would delete that state, so
+    /// a session built again would be told only by what its transcript or
+    /// its shell's recovery pass happen to hold. The registration keeps
+    /// serving, and the next turn is told the end by the carry, once.
+    async fn end_told_in_an_unfinished_turn_keeps_the_registration(
+        row: &'static str,
+        cancel: bool,
+    ) {
+        let host = Host::open(row).await;
+        let agent = host.agent().await;
+        let tag = row.to_lowercase();
+        let from = host.now();
+        let UnfinishedTurn {
+            job_id,
+            outcome: unfinished_turn,
+            first_sent,
+            carrying_sent,
+            interrupted,
+            after: after_unfinished,
+            carried,
+        } = unfinished_turn_that_told_a_host_jobs_end(&host, &agent, &tag, cancel).await;
+        let failed = host.stand_in.failed();
+
+        // The notice-only wake has had its time: twice the quiet window.
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        let unasked_idle = host.stand_in.calls() - after_unfinished;
+        let channel_ended = agent.events_named(CHANNEL_ENDED, from);
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+
+        let next_turn = agent.host_prompt("what is new?").await;
+        let after_next = host.stand_in.calls();
+        let told_next = told_in(&host, after_unfinished..after_next);
+        let later_turn = agent.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_next..after_later);
+        let unasked = host.requests_in_quiet_window(after_later).await;
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} job {job_id}: the turn's first request was sent: {first_sent}; its carrying request was sent: {carrying_sent}; the interrupt answered {interrupted:?}; the unfinished turn: {unfinished_turn}; failed requests {failed:?}; what the turn's requests carried {carried:?}"
+        );
+        println!(
+            "OBS {row} job {job_id}: while idle after the turn: model requests {unasked_idle}; the event channel ended {channel_ended} time(s); the session still has a registration: {registered}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the next turn {next_turn}, told {told_next:?}; the turn after it {later_turn}, told {told_later:?}; model requests after it {unasked}; background_job_completed events {events}"
+        );
+
+        assert!(first_sent && carrying_sent, "the turn sent no two requests");
+        assert_ne!(
+            unfinished_turn, "completed",
+            "the turn that was to fail or be cancelled completed"
+        );
+        assert_eq!(carried.len(), 1, "one request of the turn carried the end");
+        assert_eq!(carried[0].1.len(), 1);
+        assert!(
+            !carried[0].1[0].persisted,
+            "a host's job has no wake record"
+        );
+        assert_eq!(unasked_idle, 0, "the end started a run of its own");
+        assert_eq!(
+            channel_ended, 0,
+            "the registration that holds an end no completed run took was retired"
+        );
+        assert!(
+            registered,
+            "the session that holds an end no completed run took has no registration"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_next.len(),
+            1,
+            "the next turn was not told the end in one request: {told_next:?}"
+        );
+        assert_eq!(
+            told_next[0].1, carried[0].1,
+            "the next turn is told the same end, once"
+        );
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(events, 1, "one host event per end");
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_failed_turn_keeps_the_idle_session_loaded_and_is_told_in_the_next_turn()
+     {
+        end_told_in_an_unfinished_turn_keeps_the_registration("R20", false).await;
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_cancelled_turn_keeps_the_idle_session_loaded_and_is_told_in_the_next_turn()
+     {
+        end_told_in_an_unfinished_turn_keeps_the_registration("R21", true).await;
+    }
+
+    /// How the registration that carried the end goes away in R22 to R25.
+    #[derive(Clone, Copy)]
+    enum Unload {
+        /// The host unloads the session itself.
+        HostTakesDown,
+        /// A run fails in a way that requires the runtime to tear the session
+        /// down: the loop itself begins the unregister, and asks no verdict.
+        RunRequiresTeardown,
+    }
+
+    /// The flow of R22 to R25: what tells the agent of an end once the
+    /// registration that carried it is gone. The unfinished turn is the one
+    /// of R20 and R21. Then the registration goes away by the canonical
+    /// unregister, which deletes its operation state, the carry with it:
+    /// the host unloads the session itself (R22, R23), or a run fails in a
+    /// way that requires teardown and the runtime loop unregisters (R24,
+    /// R25). The host builds the stored session again, and nothing of the
+    /// carry reaches the new registration. What tells the agent is what the
+    /// session had before the carry existed: the failed turn's own notice,
+    /// where its failure committed it to the transcript (`cancel` false),
+    /// and the shell's recovery pass, which finds the job in the durable job
+    /// store when the rebuilt session's shell is first used and reports its
+    /// end by the ordinary notice (as R3). The rebuilt registration emits
+    /// no second host event: the event was emitted before the unload, and
+    /// the job's durable record holds that.
+    async fn end_told_in_an_unfinished_turn_then_unloaded(
+        row: &'static str,
+        cancel: bool,
+        unload: Unload,
+    ) {
+        let host = Host::open(row).await;
+        let agent = host.agent().await;
+        let tag = row.to_lowercase();
+        let from = host.now();
+        let UnfinishedTurn {
+            job_id,
+            outcome: unfinished_turn,
+            first_sent,
+            carrying_sent,
+            interrupted,
+            after: after_unfinished,
+            carried,
+        } = unfinished_turn_that_told_a_host_jobs_end(&host, &agent, &tag, cancel).await;
+        let events_before = job_end_events(&agent, from);
+
+        // The registration that carried the end goes away.
+        match unload {
+            Unload::HostTakesDown => host.take_down(&agent.session_id).await,
+            Unload::RunRequiresTeardown => {
+                // The service's live session is discarded under the
+                // registration, so the next run of the session finds no
+                // session to apply to: its executor answers that the session
+                // is unavailable, a failure that requires teardown, and the
+                // runtime loop begins the unregister itself. The host
+                // unregisters nothing here. Which run comes first is not the
+                // row's to choose: the loop's own resume for the idle
+                // completion wake, or the prompt the row sends. The row
+                // requires what the host sees in any order: the
+                // registration is there right after the discard; the prompt
+                // ends as the teardown (its own run found no session: the
+                // executor asked for the teardown; or it was admitted and
+                // another run's teardown ended it; or it was refused because
+                // the registration was already destroyed); the model is
+                // asked nothing; and the registration is gone. In the first
+                // two forms the printed outcome names the teardown. In the
+                // third the row sees only that the registration was there
+                // after the discard and is destroyed when the prompt
+                // arrives: that a run's teardown took it, and not the
+                // discard itself a moment later, is read from the code and
+                // not asserted here.
+                let discarded = host.service.discard_live_session(&agent.session_id).await;
+                let discarded_at = host.now();
+                let registered_after_discard =
+                    host.adapter.contains_session(&agent.session_id).await;
+                let torn_down_turn = agent.host_prompt("are you there?").await;
+                let deadline = Instant::now() + TAKE_DOWN_BOUND;
+                while host.adapter.contains_session(&agent.session_id).await
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(SAMPLE).await;
+                }
+                let gone = !host.adapter.contains_session(&agent.session_id).await;
+                let gone_at = host.now();
+                let asked = host.stand_in.calls() - after_unfinished;
+                println!(
+                    "OBS {row} the live session was discarded at +{discarded_at} ms: {discarded:?}; the registration was still there after it: {registered_after_discard}; the prompt after the discard: {torn_down_turn}; model requests since the unfinished turn {asked}; the registration is gone: {gone}, seen at +{gone_at} ms"
+                );
+                assert!(
+                    registered_after_discard,
+                    "discarding the live session took the registration away at once"
+                );
+                let own_run_found_no_session = torn_down_turn.starts_with(
+                    "other outcome: AbandonedWithError { reason: \"executor requested SessionUnavailable teardown",
+                );
+                let ended_by_the_teardown =
+                    torn_down_turn.starts_with("other outcome: RuntimeTerminated");
+                let refused_by_a_destroyed_registration = torn_down_turn
+                    .starts_with("REFUSED at admission: NotReady { state: Destroyed }");
+                assert!(
+                    own_run_found_no_session
+                        || ended_by_the_teardown
+                        || refused_by_a_destroyed_registration,
+                    "the prompt after the discard did not end as the teardown of a session with no live state: {torn_down_turn}"
+                );
+                assert_eq!(
+                    asked, 0,
+                    "the model was asked after the live session was discarded"
+                );
+                assert!(
+                    gone,
+                    "the registration whose live session was discarded stayed in place"
+                );
+            }
+        }
+        // The host builds the stored session again.
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let rebuilt_from = host.now();
+        let recovered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .map(|registry| {
+                let feed = registry.completion_feed_handle();
+                let batch = meerkat_core::completion_feed::CompletionFeed::list_since(&*feed, 0);
+                (
+                    registry.completion_cursor_snapshot().agent_applied_cursor,
+                    batch.entries.len(),
+                )
+            });
+
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, after_unfinished..after_first);
+        let second_turn = rebuilt.host_prompt("anything else?").await;
+        let after_second = host.stand_in.calls();
+        let told_second = told_in(&host, after_first..after_second);
+        // The host events the rebuilt session emitted before its shell was
+        // used, read after a moment for the channel.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let events_before_shell = job_end_events(&rebuilt, rebuilt_from);
+        // A turn in which the rebuilt session's shell is used: its recovery
+        // pass has run by then at the latest (R3).
+        host.stand_in.push(
+            &format!("{tag}_status"),
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_second..after_shell);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let events_after_shell = job_end_events(&rebuilt, rebuilt_from);
+        let status_answer = host.stand_in.answer(&format!("{tag}_status"));
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        println!(
+            "OBS {row} job {job_id}: the turn's first request was sent: {first_sent}; its carrying request was sent: {carrying_sent}; the interrupt answered {interrupted:?}; the unfinished turn: {unfinished_turn}; what the turn's requests carried {carried:?}; background_job_completed events before the unload {events_before}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the rebuilt registration's operation state (agent-applied cursor, feed entries): {recovered:?}; the first prompt {first_turn}, told {told_first:?}; the second prompt {second_turn}, told {told_second:?}"
+        );
+        println!(
+            "OBS {row} job {job_id}: the turn that uses the shell {shell_turn}, the status answer {}, told {told_shell:?}; the turn after it {last_turn}, told {told_last:?}; model requests after it {unasked}; background_job_completed events after the rebuild: before the shell's first use {events_before_shell}, after it {events_after_shell}, in all {events_after}",
+            clip(status_answer.as_deref().unwrap_or("NO ANSWER"))
+        );
+
+        assert!(first_sent && carrying_sent, "the turn sent no two requests");
+        assert_ne!(
+            unfinished_turn, "completed",
+            "the turn that was to fail or be cancelled completed"
+        );
+        assert_eq!(carried.len(), 1, "one request of the turn carried the end");
+        assert_eq!(carried[0].1.len(), 1);
+        assert_eq!(events_before, 1, "the end's host event before the unload");
+        assert_eq!(
+            recovered,
+            Some((0, 0)),
+            "the rebuilt registration holds operation state of the one that was unloaded"
+        );
+        assert_eq!(first_turn, "completed");
+        assert_eq!(second_turn, "completed");
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        if cancel {
+            // Nothing kept the cancelled turn's notice, and the carry went
+            // with the registration: the agent is told nothing until the
+            // rebuilt session's shell is used.
+            assert!(
+                told_first.is_empty() && told_second.is_empty(),
+                "a turn before the shell's first use was told the end: {told_first:?} {told_second:?}"
+            );
+            assert_eq!(
+                told_shell.len(),
+                1,
+                "the turn that uses the shell was not told the end in one request: {told_shell:?}"
+            );
+            assert_eq!(told_shell[0].1.len(), 1);
+            assert!(
+                !told_shell[0].1[0].persisted,
+                "the recovery pass reports by the ordinary notice"
+            );
+            assert_eq!(told_shell[0].1[0].status, JobEndStatus::Completed);
+        } else {
+            // The failed turn's commit kept the notice its request held: the
+            // first prompt's first request holds exactly that notice, once.
+            assert_eq!(
+                told_first.len(),
+                1,
+                "the first prompt was not told the end in one request: {told_first:?}"
+            );
+            assert_eq!(
+                told_first[0].1, carried[0].1,
+                "the first prompt holds the failed turn's own notice"
+            );
+            assert!(
+                told_second.is_empty() && told_shell.is_empty(),
+                "a later turn was told the end again: {told_second:?} {told_shell:?}"
+            );
+        }
+        assert!(
+            told_last.is_empty(),
+            "the turn after the shell's use was told the end again: {told_last:?}"
+        );
+        assert_eq!(unasked, 0);
+        // The end's host event was emitted before the unload and the job's
+        // durable record says so: the rebuilt session tells the agent the
+        // end, which no completed run took, and emits no second event,
+        // neither before nor at its shell's first use.
+        assert_eq!(
+            (events_before_shell, events_after_shell, events_after),
+            (0, 0, 0),
+            "the rebuilt session emitted a host event for an end whose event was emitted before the unload"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_failed_turn_is_told_by_that_turns_notice_after_the_session_is_unloaded_and_rebuilt()
+     {
+        end_told_in_an_unfinished_turn_then_unloaded("R22", false, Unload::HostTakesDown).await;
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_shells_first_use_after_the_session_is_unloaded_and_rebuilt()
+     {
+        end_told_in_an_unfinished_turn_then_unloaded("R23", true, Unload::HostTakesDown).await;
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_failed_turn_is_told_by_that_turns_notice_after_a_run_that_requires_teardown()
+     {
+        end_told_in_an_unfinished_turn_then_unloaded("R24", false, Unload::RunRequiresTeardown)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_shells_first_use_after_a_run_that_requires_teardown()
+     {
+        end_told_in_an_unfinished_turn_then_unloaded("R25", true, Unload::RunRequiresTeardown)
+            .await;
+    }
+
+    /// Every job block of each request in `range`, by request: the whole
+    /// request, not only its new part.
+    fn job_blocks_in_whole(
+        host: &Host,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(usize, Vec<JobBlock>)> {
+        range
+            .map(|index| {
+                (
+                    index,
+                    job_blocks(&host.stand_in.request(index).unwrap_or_default()),
+                )
+            })
+            .collect()
+    }
+
+    /// The flow of R26 and R30. Two ends overlap on the live path, the later
+    /// one new. A turn that did not complete told the first: the row
+    /// cancelled it (`cancel` true: the carry holds the end, and nothing
+    /// keeps its notice in the transcript), or its request failed (`cancel`
+    /// false: the failure's commit also keeps the notice in the transcript).
+    /// The second job ends while the session is idle. The next turn's first
+    /// request holds each end once, under its own job: the first again, with
+    /// no second host event and no second notice beside a kept one, and the
+    /// second for the first time, with its event. That completed turn takes
+    /// both, and the turn after it is told neither.
+    async fn a_later_end_beside_an_end_an_unfinished_turn_told(row: &'static str, cancel: bool) {
+        let host = Host::open(row).await;
+        let agent = host.agent().await;
+        let tag = row.to_lowercase();
+        let from = host.now();
+        let UnfinishedTurn {
+            job_id: first,
+            outcome: unfinished_turn,
+            after: after_unfinished,
+            carried,
+            ..
+        } = unfinished_turn_that_told_a_host_jobs_end(&host, &agent, &tag, cancel).await;
+        let events_after_first = job_end_events(&agent, from);
+
+        // The second job ends while the session is idle and the first end
+        // is carried, taken by no completed run.
+        let second = host_job_ended(
+            &host,
+            &agent,
+            &format!("printf {tag}-second"),
+            &format!("{tag}-second-call"),
+        )
+        .await;
+        let unasked_idle = host.requests_in_quiet_window(after_unfinished).await;
+        let registered = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .is_some();
+
+        let next_turn = agent.host_prompt("what is new?").await;
+        let after_next = host.stand_in.calls();
+        let told_next = told_in(&host, after_unfinished..after_next);
+        let whole_next = job_blocks_in_whole(&host, after_unfinished..after_next);
+        let later_turn = agent.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_next..after_later);
+        let unasked = host.requests_in_quiet_window(after_later).await;
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} jobs {first} and {second}: the unfinished turn: {unfinished_turn}, carried {carried:?}; host events after it {events_after_first}; while idle with the second end: model requests {unasked_idle}, the session still has a registration: {registered}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the next turn {next_turn}, told {told_next:?}; every job block of its requests {whole_next:?}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn after it {later_turn}, told {told_later:?}; model requests after it {unasked}; background_job_completed events {events}"
+        );
+
+        assert_ne!(
+            unfinished_turn, "completed",
+            "the turn that was to fail or be cancelled completed"
+        );
+        assert_eq!(
+            carried.len(),
+            1,
+            "one request of the unfinished turn carried an end"
+        );
+        assert_eq!(
+            carried[0].1.len(),
+            1,
+            "the unfinished turn was told one end"
+        );
+        assert_eq!(events_after_first, 1, "the first end's host event");
+        assert_eq!(unasked_idle, 0, "an end started a run of its own");
+        assert!(
+            registered,
+            "the session lost its registration while an end was carried"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told_next.len(),
+            1,
+            "the next turn was not told the ends in one request: {told_next:?}"
+        );
+        let blocks = &told_next[0].1;
+        assert_eq!(
+            blocks.len(),
+            2,
+            "the next turn's request does not hold each end once: {blocks:?}"
+        );
+        assert!(
+            blocks.contains(&carried[0].1[0]),
+            "the end the unfinished turn was told is not told again as it was: {blocks:?}"
+        );
+        let later_end: Vec<&JobBlock> = blocks
+            .iter()
+            .filter(|block| **block != carried[0].1[0])
+            .collect();
+        assert_eq!(later_end.len(), 1, "the later end is told once: {blocks:?}");
+        assert_ne!(
+            later_end[0].job_id, carried[0].1[0].job_id,
+            "the later end took the earlier end's identity"
+        );
+        assert_eq!(later_end[0].status, JobEndStatus::Completed);
+        assert!(
+            later_end[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(&format!("{tag}-second"))),
+            "the later end does not carry its own result: {later_end:?}"
+        );
+        // The whole request, not only its new part: no notice for either
+        // end sits earlier in the transcript beside the one told now.
+        let first_request = &whole_next[0].1;
+        for told in blocks {
+            assert_eq!(
+                first_request
+                    .iter()
+                    .filter(|block| block.job_id == told.job_id)
+                    .count(),
+                1,
+                "the next turn's first request does not hold the end {} once: {first_request:?}",
+                told.job_id
+            );
+        }
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "an end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(events, 2, "one host event per end");
+    }
+
+    #[tokio::test]
+    async fn a_later_end_is_told_beside_the_end_a_cancelled_turn_told_and_each_is_taken_once() {
+        a_later_end_beside_an_end_an_unfinished_turn_told("R26", true).await;
+    }
+
+    #[tokio::test]
+    async fn a_later_end_is_told_beside_the_end_a_failed_turn_told_and_neither_is_told_twice() {
+        a_later_end_beside_an_end_an_unfinished_turn_told("R30", false).await;
+    }
+
+    /// R27. Two ends overlap inside one turn that does not complete. The
+    /// turn runs two foreground commands; a host's job ends during each. The
+    /// request after the first command tells the first end and is answered;
+    /// the request after the second tells the second end only (the first is
+    /// told once within the run), is held, and the row cancels the turn
+    /// there. The run carried both and took neither. The next turn is told
+    /// each of them once, under its own job, with no further host event; it
+    /// takes both, and the turn after it is told neither.
+    #[tokio::test]
+    async fn two_ends_a_cancelled_turn_told_in_two_requests_are_each_told_again_once() {
+        let host = Host::open("R27").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.push(
+            "r27_busy_one",
+            "shell",
+            serde_json::json!({ "command": "sleep 3" }),
+        );
+        host.stand_in.push(
+            "r27_busy_two",
+            "shell",
+            serde_json::json!({ "command": "sleep 3" }),
+        );
+        let never = host.temp.path().join("NEVER-RELEASED");
+        *host
+            .stand_in
+            .pass_job_block_requests_before_hold
+            .lock()
+            .expect("pass before hold") = 1;
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = Some(never);
+        let from = host.now();
+        let before = host.stand_in.calls();
+        let meanwhile = async {
+            // The first command runs; the first job ends during it.
+            let first_sent = host.request_after(before, TURN_BOUND).await;
+            let first = host_job_ended(&host, &agent, "printf r27-first", "r27-first-call").await;
+            // The second request tells the first end and starts the second
+            // command; the second job ends during it.
+            let second_sent = host.request_after(before + 1, TURN_BOUND).await;
+            let second =
+                host_job_ended(&host, &agent, "printf r27-second", "r27-second-call").await;
+            // The third request tells the second end and is held.
+            let third_sent = host.request_after(before + 2, TURN_BOUND).await;
+            let interrupted = format!(
+                "{:?}",
+                host.adapter
+                    .hard_cancel_current_run(&agent.session_id, "R27 cancels the carrying turn")
+                    .await
+            );
+            (
+                first_sent && second_sent && third_sent,
+                first,
+                second,
+                interrupted,
+            )
+        };
+        let (cancelled_turn, (sent, first, second, interrupted)) =
+            tokio::join!(agent.host_prompt("wait twice"), meanwhile);
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = None;
+        let after_cancelled = host.stand_in.calls();
+        let carried = told_in(&host, before..after_cancelled);
+        let events_after_cancelled = job_end_events(&agent, from);
+        let unasked_idle = host.requests_in_quiet_window(after_cancelled).await;
+
+        let next_turn = agent.host_prompt("what is new?").await;
+        let after_next = host.stand_in.calls();
+        let told_next = told_in(&host, after_cancelled..after_next);
+        let whole_next = job_blocks_in_whole(&host, after_cancelled..after_next);
+        let later_turn = agent.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_next..after_later);
+        let unasked = host.requests_in_quiet_window(after_later).await;
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn's three requests were sent: {sent}; the interrupt answered {interrupted}; the cancelled turn: {cancelled_turn}, carried {carried:?}; host events after it {events_after_cancelled}; model requests while idle {unasked_idle}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the next turn {next_turn}, told {told_next:?}; every job block of its requests {whole_next:?}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn after it {later_turn}, told {told_later:?}; model requests after it {unasked}; background_job_completed events {events}"
+        );
+
+        assert!(sent, "the turn sent no three requests");
+        assert_ne!(cancelled_turn, "completed", "the cancelled turn completed");
+        assert_eq!(
+            carried.len(),
+            2,
+            "two requests of the cancelled turn told an end: {carried:?}"
+        );
+        assert_eq!(
+            carried[0].1.len(),
+            1,
+            "the second request told the first end"
+        );
+        assert_eq!(
+            carried[1].1.len(),
+            1,
+            "the third request told the second end only: the first is told once within the run"
+        );
+        assert_ne!(carried[0].1[0].job_id, carried[1].1[0].job_id);
+        assert_eq!(events_after_cancelled, 2, "one host event per end");
+        assert_eq!(unasked_idle, 0, "an end started a run of its own");
+        assert_eq!(next_turn, "completed");
+        // Each end appears once in the next turn's first request, whole:
+        // the model is told each of them once in that turn.
+        let first_request = &whole_next[0].1;
+        for told in [&carried[0].1[0], &carried[1].1[0]] {
+            assert_eq!(
+                first_request
+                    .iter()
+                    .filter(|block| block.job_id == told.job_id)
+                    .count(),
+                1,
+                "the next turn's first request does not hold the end {} once: {first_request:?}",
+                told.job_id
+            );
+        }
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "an end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(events, 2, "telling an end again emits no second host event");
+    }
+
+    /// R28. Two ends overlap and are carried across an unload. A cancelled
+    /// turn told the first; the second job ends while the session is idle;
+    /// then the host unloads the session and builds it again. The carry does
+    /// not reach the new registration (R23), so neither end is told until
+    /// the rebuilt session's shell is used. Then its recovery pass reports
+    /// both, each under its own job, once; the turn after is told neither.
+    #[tokio::test]
+    async fn two_ends_carried_across_an_unload_are_each_told_once_at_the_shells_first_use() {
+        let host = Host::open("R28").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let UnfinishedTurn {
+            job_id: first,
+            outcome: cancelled_turn,
+            after: after_cancelled,
+            carried,
+            ..
+        } = unfinished_turn_that_told_a_host_jobs_end(&host, &agent, "r28", true).await;
+        let second = host_job_ended(&host, &agent, "printf r28-second", "r28-second-call").await;
+        let unasked_idle = host.requests_in_quiet_window(after_cancelled).await;
+
+        host.take_down(&agent.session_id).await;
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let rebuilt_from = host.now();
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, after_cancelled..after_first);
+        host.stand_in.push(
+            "r28_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": second }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the second job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_first..after_shell);
+        let whole_shell = job_blocks_in_whole(&host, after_first..after_shell);
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        println!(
+            "OBS {row} jobs {first} and {second}: the cancelled turn: {cancelled_turn}, carried {carried:?}; model requests while idle {unasked_idle}; after the rebuild the first prompt {first_turn}, told {told_first:?}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn that uses the shell {shell_turn}, told {told_shell:?}; every job block of its requests {whole_shell:?}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn after it {last_turn}, told {told_last:?}; model requests after it {unasked}; background_job_completed events after the rebuild {events_after}"
+        );
+
+        assert_ne!(cancelled_turn, "completed", "the cancelled turn completed");
+        assert_eq!(
+            carried.len(),
+            1,
+            "one request of the cancelled turn carried an end"
+        );
+        assert_eq!(unasked_idle, 0, "an end started a run of its own");
+        assert_eq!(first_turn, "completed");
+        assert!(
+            told_first.is_empty(),
+            "a turn before the shell's first use was told an end: {told_first:?}"
+        );
+        assert_eq!(shell_turn, "completed");
+        let told: Vec<&JobBlock> = told_shell
+            .iter()
+            .flat_map(|(_, blocks)| blocks.iter())
+            .collect();
+        assert_eq!(
+            told.len(),
+            2,
+            "the turn that uses the shell was not told each end once: {told_shell:?}"
+        );
+        assert_ne!(
+            told[0].job_id, told[1].job_id,
+            "one end took the other's identity"
+        );
+        let mut results: Vec<&str> = told
+            .iter()
+            .filter_map(|block| block.detail.as_deref())
+            .collect();
+        results.sort_unstable();
+        assert_eq!(
+            results.len(),
+            2,
+            "an end is told without its result: {told:?}"
+        );
+        assert!(
+            results[0].contains("r28-second") && results[1].contains("r28-token"),
+            "the two ends do not carry their own results: {results:?}"
+        );
+        assert_eq!(last_turn, "completed");
+        assert!(
+            told_last.is_empty(),
+            "an end the turn that used the shell took was told again: {told_last:?}"
+        );
+        assert_eq!(unasked, 0);
+        // The first end's host event was emitted before the unload, in the
+        // cancelled turn; the second job ended while the session was idle,
+        // so no request had held it and no event had been emitted for it.
+        // After the rebuild there is one event, and it is the second end's.
+        let second_end = told
+            .iter()
+            .find(|block| {
+                block
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("r28-second"))
+            })
+            .map(|block| block.job_id.clone());
+        let emitted_after: Vec<String> = rebuilt
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| event.at.as_millis() >= rebuilt_from)
+            .filter_map(|event| event.job.as_ref().map(|(job_id, _)| job_id.clone()))
+            .collect();
+        assert_eq!(
+            events_after, 1,
+            "the rebuilt session did not emit exactly the one event that was still owed: {emitted_after:?}"
+        );
+        assert_eq!(
+            emitted_after.first().cloned(),
+            second_end,
+            "the event after the rebuild is not the end's whose event was never emitted"
+        );
+    }
+
+    /// R29. An end that a completed turn took, and then an unload. A host's
+    /// job ends while the agent's turn runs; the turn's next request tells
+    /// it and the turn completes: the end is settled. The host unloads the
+    /// session and builds it again. The registration built next tells the
+    /// agent nothing of the settled end, neither before nor at the first use
+    /// of its shell, and emits no host event for it: the job's durable
+    /// record holds that a completed run took the end, so the shell's
+    /// recovery pass does not register it again. `shell_job_status` still
+    /// answers the job from its record.
+    #[tokio::test]
+    async fn an_end_a_completed_turn_took_and_the_registration_built_after_an_unload() {
+        let host = Host::open("R29").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        host.stand_in.push(
+            "r29_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 3" }),
+        );
+        let from = host.now();
+        let before = host.stand_in.calls();
+        let meanwhile = async {
+            let first_sent = host.request_after(before, TURN_BOUND).await;
+            let job_id = host_job_ended(&host, &agent, "printf r29-token", "r29-host-call").await;
+            (first_sent, job_id)
+        };
+        let (settling_turn, (first_sent, job_id)) =
+            tokio::join!(agent.host_prompt("wait a while"), meanwhile);
+        let after_settled = host.stand_in.calls();
+        let told_settling = told_in(&host, before..after_settled);
+        let events_before = job_end_events(&agent, from);
+        let follow_up = agent.host_prompt("anything else?").await;
+        let after_follow_up = host.stand_in.calls();
+        let told_follow_up = told_in(&host, after_settled..after_follow_up);
+
+        host.take_down(&agent.session_id).await;
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let rebuilt_from = host.now();
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, after_follow_up..after_first);
+        host.stand_in.push(
+            "r29_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_first..after_shell);
+        let status_answer = host.stand_in.answer("r29_status").unwrap_or_default();
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        println!(
+            "OBS {row} job {job_id}: the turn's first request was sent: {first_sent}; the settling turn {settling_turn}, told {told_settling:?}; host events {events_before}; the turn after it {follow_up}, told {told_follow_up:?}; the status answer after the rebuild {}",
+            clip(&status_answer)
+        );
+        println!(
+            "OBS {row} job {job_id}: after the unload and the rebuild: the first prompt {first_turn}, told {told_first:?}; the turn that uses the shell {shell_turn}, told {told_shell:?}; the turn after it {last_turn}, told {told_last:?}; model requests after it {unasked}; background_job_completed events after the rebuild {events_after}"
+        );
+
+        assert!(first_sent, "the turn sent no request");
+        assert_eq!(
+            settling_turn, "completed",
+            "the turn that told the end did not complete"
+        );
+        assert_eq!(
+            told_settling.len(),
+            1,
+            "one request of the turn told the end"
+        );
+        assert_eq!(events_before, 1, "the end's host event");
+        assert_eq!(follow_up, "completed");
+        assert!(
+            told_follow_up.is_empty(),
+            "the end a completed turn took was told again: {told_follow_up:?}"
+        );
+        assert_eq!(first_turn, "completed");
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        assert_eq!(unasked, 0);
+        assert!(
+            told_first.is_empty() && told_shell.is_empty() && told_last.is_empty(),
+            "the registration built after the unload told the agent an end that a completed turn had taken: first {told_first:?}, shell {told_shell:?}, last {told_last:?}"
+        );
+        assert_eq!(
+            events_after, 0,
+            "the rebuilt session emitted a host event for a settled end"
+        );
+        assert!(
+            status_answer.contains("completed") && status_answer.contains("r29-token"),
+            "the job's status is not answered from its record after the rebuild: {status_answer}"
+        );
+    }
+
+    /// R32. An end whose host event was never emitted. A host's job ends
+    /// while the session is idle, so no turn's boundary places it in a
+    /// request and no event is emitted for it. The host unloads the session
+    /// and builds it again. The job's durable record holds that the event
+    /// is still owed: the rebuilt session emits it once, in the turn that
+    /// first uses its shell, tells the agent the end once there, and a
+    /// later turn is told nothing and emits nothing.
+    #[tokio::test]
+    async fn an_end_whose_event_was_never_emitted_gets_its_one_event_after_the_session_is_rebuilt()
+    {
+        let host = Host::open("R32").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let idle = host.stand_in.calls();
+        let job_id = host_job_ended(&host, &agent, "printf r32-token", "r32-host-call").await;
+        let unasked_idle = host.requests_in_quiet_window(idle).await;
+        let events_before = job_end_events(&agent, from);
+
+        host.take_down(&agent.session_id).await;
+        let rebuilt = host.rebuild(&agent.session_id).await;
+        let rebuilt_from = host.now();
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, idle..after_first);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let events_before_shell = job_end_events(&rebuilt, rebuilt_from);
+        host.stand_in.push(
+            "r32_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_first..after_shell);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let events_after_shell = job_end_events(&rebuilt, rebuilt_from);
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        println!(
+            "OBS {row} job {job_id}: model requests while idle after its end {unasked_idle}; host events before the unload {events_before}"
+        );
+        println!(
+            "OBS {row} job {job_id}: after the unload and the rebuild: the first prompt {first_turn}, told {told_first:?}, host events by then {events_before_shell}; the turn that uses the shell {shell_turn}, told {told_shell:?}, host events by then {events_after_shell}; the turn after it {last_turn}, told {told_last:?}; model requests after it {unasked}; host events after the rebuild in all {events_after}"
+        );
+
+        assert_eq!(unasked_idle, 0, "the host's job asked the model");
+        assert_eq!(
+            events_before, 0,
+            "a host event was emitted for an end no request had held"
+        );
+        assert_eq!(first_turn, "completed");
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        assert!(
+            told_first.is_empty(),
+            "a turn before the shell's first use was told the end: {told_first:?}"
+        );
+        assert_eq!(
+            told_shell.len(),
+            1,
+            "the turn that uses the shell was not told the end in one request: {told_shell:?}"
+        );
+        assert_eq!(told_shell[0].1.len(), 1);
+        assert_eq!(told_shell[0].1[0].status, JobEndStatus::Completed);
+        assert!(
+            told_last.is_empty(),
+            "the turn after the shell's use was told the end again: {told_last:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(
+            (events_before_shell, events_after_shell, events_after),
+            (0, 1, 1),
+            "the end whose event was never emitted did not get exactly one event at the shell's first use"
+        );
+    }
+
+    /// The members of the job machine's stored state as 0.9.19 wrote them: a
+    /// copy of the member names of its jobs store's `PersistedMachineState`
+    /// (the jobs crate's SQLite store source at the tag v0.9.19, lines 124 to
+    /// 157), sorted. The jobs crate's own row holds the same copy.
+    const RELEASED_JOB_MACHINE_STATE_MEMBERS: &[&str] = &[
+        "attempt_count",
+        "cancel_requested",
+        "checkpoint_ref",
+        "current_attempt_id",
+        "current_fence",
+        "current_worker_id",
+        "delivery_sequence",
+        "heartbeat_at_ms",
+        "job_id",
+        "lease_expired",
+        "lease_expires_at_ms",
+        "lifecycle_phase",
+        "notification_applied",
+        "notification_delivery_ids",
+        "notification_id_by_key",
+        "notification_idempotency_keys",
+        "notification_ids",
+        "notification_sequences",
+        "progress_cursor",
+        "restart_class",
+        "retry_due_at_ms",
+        "runner_handle",
+        "terminal_delivery_applied",
+        "terminal_delivery_sequence",
+        "terminal_kind",
+    ];
+
+    /// The realm's jobs database under the row's directory.
+    fn jobs_database(host: &Host) -> PathBuf {
+        fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read a directory of the row") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    find(&path, found);
+                } else if path.file_name().is_some_and(|name| name == "jobs.sqlite3") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        find(host.temp.path(), &mut found);
+        assert_eq!(
+            found.len(),
+            1,
+            "one jobs database under the row's directory: {found:?}"
+        );
+        found.remove(0)
+    }
+
+    /// Puts the stored document of the running job `job_id` into the form
+    /// 0.9.19 wrote: its machine state loses the two end facts and holds
+    /// exactly the released members. Answers false, and writes nothing,
+    /// while the job's record is not in the running phase.
+    fn rewrite_running_job_in_the_released_form(database: &Path, job_id: &str) -> bool {
+        let connection =
+            meerkat_sqlite::Connection::open(database).expect("open the jobs database");
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .expect("wait for the store's own writes");
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("begin the rewrite");
+        let stored: Vec<u8> = connection
+            .query_row(
+                "SELECT job_json FROM detached_jobs WHERE job_id = ?1",
+                [job_id],
+                |row| row.get(0),
+            )
+            .expect("the job's stored document");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&stored).expect("the stored document is JSON");
+        let state = document["job"]["machine_state"]
+            .as_object_mut()
+            .expect("the document holds the machine state");
+        if state["lifecycle_phase"] != "running" {
+            connection
+                .execute_batch("ROLLBACK")
+                .expect("leave the record as it is");
+            return false;
+        }
+        assert!(
+            state.remove("end_host_event").is_some(),
+            "this release writes the host event fact"
+        );
+        assert!(
+            state.remove("end_taken_by_completed_run").is_some(),
+            "this release writes the take fact"
+        );
+        let mut members: Vec<&str> = state.keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(
+            members, RELEASED_JOB_MACHINE_STATE_MEMBERS,
+            "without the two end facts the machine state is not the released form"
+        );
+        let rewritten = serde_json::to_vec(&document).expect("encode the document");
+        let changed = connection
+            .execute(
+                "UPDATE detached_jobs SET job_json = ?1 WHERE job_id = ?2",
+                (&rewritten, job_id),
+            )
+            .expect("write the released form");
+        assert_eq!(changed, 1, "one job row is rewritten");
+        connection
+            .execute_batch("COMMIT")
+            .expect("commit the rewrite");
+        true
+    }
+
+    /// R34. A job that a release without the end facts claimed, ended by
+    /// this one. The host starts a job for the session; while it runs, its
+    /// stored record is put into the form 0.9.19 wrote (the machine state
+    /// without `end_host_event` and `end_taken_by_completed_run`), which is
+    /// the record of a job that release claimed and left running. The job
+    /// then ends here. Its end was committed by this release, so it cannot
+    /// have been emitted before: the next turn is told the end once and the
+    /// end's one host event is emitted there; a later turn is told nothing
+    /// and nothing more is emitted.
+    #[tokio::test]
+    async fn a_job_claimed_in_the_released_form_and_ended_here_is_told_once_with_one_event() {
+        let host = Host::open("R34").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        // The agent's own held job keeps the registration serving while it
+        // is idle, as in R13.
+        let keep = host.temp.path().join("RELEASE-KEEP");
+        let kept = agent
+            .start_job("r34_keep", &held_job(&keep, "r34-kept"))
+            .await;
+        let from = host.now();
+        let idle = host.stand_in.calls();
+
+        let release = host.temp.path().join("RELEASE-R34");
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let job_id = manager
+            .spawn_job_for_call(&held_job(&release, "r34-token"), None, 30, "r34-host-call")
+            .await
+            .expect("the host starts a background job for the session")
+            .to_string();
+        let database = jobs_database(&host);
+        let deadline = Instant::now() + JOB_END_BOUND;
+        let mut rewritten = false;
+        while !rewritten && Instant::now() < deadline {
+            rewritten = rewrite_running_job_in_the_released_form(&database, &job_id);
+            if !rewritten {
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+        assert!(
+            rewritten,
+            "the job's record did not reach the running phase"
+        );
+        let (while_running, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} job {job_id}: its record was put into the released form while it ran at +{} ms: {while_running}",
+            host.now()
+        );
+
+        std::fs::write(&release, b"go").expect("release the job");
+        let terminal = host.durable_terminal_within(&job_id, JOB_END_BOUND).await;
+        println!(
+            "OBS {row} job {job_id}: its durable terminal {terminal:?} at +{} ms",
+            host.now()
+        );
+        assert!(
+            matches!(terminal, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+            "the job did not end"
+        );
+        let unasked_idle = host.requests_in_quiet_window(idle).await;
+        let events_idle = job_end_events(&agent, from);
+
+        let next_turn = agent.host_prompt("what is new?").await;
+        let after_next = host.stand_in.calls();
+        let told = told_in(&host, idle..after_next);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let events_next = job_end_events(&agent, from);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_next..after_later);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        println!(
+            "OBS {row} job {job_id}: model requests while idle after its end {unasked_idle}, host events by then {events_idle}; the next turn {next_turn}, told {told:?}, host events by then {events_next}; the turn after it {later_turn}, told {told_later:?}; host events in all {events}"
+        );
+
+        // The row is over: the held job may end.
+        std::fs::write(&keep, b"go").expect("release the held job");
+        let kept_terminal = host.durable_terminal_within(&kept, JOB_END_BOUND).await;
+        println!("OBS {row} the held job {kept} ended after the row: {kept_terminal:?}");
+
+        assert_eq!(unasked_idle, 0, "the host's job asked the model");
+        assert_eq!(
+            events_idle, 0,
+            "a host event was emitted for an end no request had held"
+        );
+        assert_eq!(next_turn, "completed");
+        assert_eq!(
+            told.len(),
+            1,
+            "the next turn was not told the end in one request: {told:?}"
+        );
+        assert_eq!(told[0].1.len(), 1);
+        assert_eq!(told[0].1[0].status, JobEndStatus::Completed);
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+        assert_eq!(
+            (events_next, events),
+            (1, 1),
+            "an end committed by this release did not get exactly one host event in the turn that told it"
+        );
+    }
+
+    /// The flow of R35 and R36: a job-end turn that is cut off, and the host
+    /// started again, as after a kill of the host in that turn.
+    ///
+    /// The agent starts a job of its own and goes idle; the job's end gives
+    /// it its job-end turn, whose first request holds the job's durable
+    /// record. That turn does not complete. With `after_a_committed_round`
+    /// the stand-in answers the first request with a call, so the round
+    /// commits and the record with it, and the row cancels the turn while its
+    /// second request waits. Without it the row cancels the turn while its
+    /// first request waits. The host is then stopped and another started on
+    /// the same store: the registration that told the end is gone, and no
+    /// completed turn took the end. The session's next turn uses its shell,
+    /// which finds the job again.
+    ///
+    /// The end is owed to that turn, once. Its request names the job's end
+    /// by one block: where the transcript kept the durable record, by the
+    /// record and by no notice beside it. The end's host event was emitted
+    /// by the cut turn and is not emitted again. A later turn is told
+    /// nothing.
+    async fn job_end_turn_cut_off_then_the_host_started_again(
+        row: &'static str,
+        after_a_committed_round: bool,
+    ) {
+        let host = Host::open(row).await;
+        let agent = host.agent().await;
+        let session_id = agent.session_id.clone();
+        let from = host.now();
+        let job_id = agent
+            .start_job("cut_start", "sleep 1; printf cut-token")
+            .await;
+        let idle = host.stand_in.calls();
+
+        let never = host.temp.path().join("NEVER-RELEASED");
+        let cut_at = if after_a_committed_round {
+            // The first request is answered with a call (the stand-in reads
+            // the job's status); the turn's closing answer waits.
+            *host.stand_in.hold_answer_until.lock().expect("hold answer") = Some(never);
+            idle + 1
+        } else {
+            // The first request, which carries the record, waits.
+            *host
+                .stand_in
+                .hold_job_block_request_until
+                .lock()
+                .expect("hold job block request") = Some(never);
+            idle
+        };
+        let waiting = host.request_after(cut_at, JOB_END_BOUND).await;
+        let interrupted = format!(
+            "{:?}",
+            host.adapter
+                .hard_cancel_current_run(&session_id, "the row cuts the job-end turn off")
+                .await
+        );
+        *host.stand_in.hold_answer_until.lock().expect("hold answer") = None;
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = None;
+        let after_cut = host.stand_in.calls();
+        let unasked_after_cut = host.requests_in_quiet_window(after_cut).await;
+        let carried = told_in(&host, idle..after_cut);
+        let last_of_the_cut_turn = host
+            .stand_in
+            .request(after_cut.saturating_sub(1))
+            .unwrap_or_default();
+        let held_by_the_cut_turn = job_blocks(&last_of_the_cut_turn);
+        agent.print_events(from);
+        let events_before = job_end_events(&agent, from);
+        println!(
+            "OBS {row} job {job_id}: the job-end turn's request {cut_at} was waiting: {waiting}; the interrupt answered {interrupted}; its requests carried {carried:?}; its last request held {held_by_the_cut_turn:?}; model requests after it {unasked_after_cut}; host events before the stop {events_before}"
+        );
+        drop(agent);
+
+        let host = host.stopped_and_started_again().await;
+        let rebuilt = host.rebuild(&session_id).await;
+        let rebuilt_from = host.now();
+        let before_shell = host.stand_in.calls();
+        host.stand_in.push(
+            "cut_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": job_id }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, before_shell..after_shell);
+        let whole_shell = job_blocks(
+            &host
+                .stand_in
+                .request(after_shell.saturating_sub(1))
+                .unwrap_or_default(),
+        );
+        let later_turn = rebuilt.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_shell..after_later);
+        let whole_later = job_blocks(
+            &host
+                .stand_in
+                .request(after_later.saturating_sub(1))
+                .unwrap_or_default(),
+        );
+        let unasked = host.requests_in_quiet_window(after_later).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        println!(
+            "OBS {row} job {job_id} on the host started again: the turn that uses the shell {shell_turn}, told in its new parts {told_shell:?}, its last request held {whole_shell:?}; the turn after it {later_turn}, told {told_later:?}, its last request held {whole_later:?}; model requests after it {unasked}; host events {events_after}"
+        );
+
+        assert!(
+            waiting,
+            "the job-end turn did not reach the request to cut at"
+        );
+        assert_eq!(
+            carried.len(),
+            1,
+            "the job-end turn told the end in one request: {carried:?}"
+        );
+        assert_eq!(carried[0].1.len(), 1);
+        assert!(
+            carried[0].1[0].persisted,
+            "the job-end turn carried the durable record"
+        );
+        assert_eq!(carried[0].1[0].job_id, job_id);
+        assert_eq!(
+            unasked_after_cut, 0,
+            "the cut job-end turn was followed by another run"
+        );
+        assert_eq!(
+            events_before, 1,
+            "the cut turn emitted the end's host event once"
+        );
+        if after_a_committed_round {
+            assert_eq!(
+                held_by_the_cut_turn.len(),
+                1,
+                "the committed round holds the record: {held_by_the_cut_turn:?}"
+            );
+        }
+
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(
+            whole_shell.len(),
+            1,
+            "the request of the turn the end is owed to does not name it by exactly one block: {whole_shell:?}"
+        );
+        if after_a_committed_round {
+            assert!(
+                whole_shell[0].persisted && whole_shell[0].job_id == job_id,
+                "the one block is not the durable record the transcript kept: {whole_shell:?}"
+            );
+            assert!(
+                told_shell.is_empty(),
+                "a notice was added beside the durable record the transcript kept: {told_shell:?}"
+            );
+        }
+        assert_eq!(later_turn, "completed");
+        assert!(
+            told_later.is_empty(),
+            "the end a completed turn took was told again: {told_later:?}"
+        );
+        assert!(
+            whole_later.len() <= 1,
+            "a later request names the end by more than one block: {whole_later:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(
+            events_after, 0,
+            "the end's host event was emitted a second time on the host started again"
+        );
+    }
+
+    /// R35. The job-end turn is cut off after a committed round, then the
+    /// host is started again: the transcript keeps the durable record, and
+    /// the turn the end is owed to gets no notice beside it.
+    #[tokio::test]
+    async fn an_end_whose_job_end_turn_was_cut_off_after_a_committed_round_is_told_by_its_record_alone_after_the_host_is_started_again()
+     {
+        job_end_turn_cut_off_then_the_host_started_again("R35", true).await;
+    }
+
+    /// R36. The job-end turn is cut off before any round committed, then the
+    /// host is started again: the turn the end is owed to is told it by one
+    /// block.
+    #[tokio::test]
+    async fn an_end_whose_job_end_turn_was_cut_off_before_a_round_is_told_once_after_the_host_is_started_again()
+     {
+        job_end_turn_cut_off_then_the_host_started_again("R36", false).await;
+    }
+
+    /// R31. Two of the agent's own jobs overlap on the carried path. One
+    /// turn starts both and runs a foreground command; the first job ends
+    /// while the turn runs, the turn's next request carries its notice, and
+    /// the provider fails that request: the first end is carried, taken by
+    /// no completed run. The idle agent is given its job-end turn for it,
+    /// and the row holds that turn's first request, which carries the first
+    /// job's durable record. While that delivery is pending the second job
+    /// ends. The pending delivery is not displaced: the first job's record
+    /// is told under its own id with its own result, the second job's end is
+    /// told under its own id with its own result, each once, each with one
+    /// host event, and a later turn is told neither again.
+    #[tokio::test]
+    async fn a_second_own_job_that_ends_while_the_first_ends_job_end_turn_is_pending_displaces_nothing()
+     {
+        let host = Host::open("R31").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let release = host.temp.path().join("RELEASE-SECOND");
+        let pending = host.temp.path().join("PENDING-DELIVERY");
+        host.stand_in.push(
+            "r31_first",
+            "shell",
+            serde_json::json!({ "command": "sleep 1; printf r31-first", "background": true }),
+        );
+        host.stand_in.push(
+            "r31_second",
+            "shell",
+            serde_json::json!({ "command": held_job(&release, "r31-second"), "background": true }),
+        );
+        host.stand_in.push(
+            "r31_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 4" }),
+        );
+        // The provider fails the request that carries the first end; the
+        // next request that carries a job block (the job-end turn's first)
+        // waits for the row.
+        host.stand_in.fail_next_job_block_requests(1);
+        *host
+            .stand_in
+            .hold_job_block_request_until
+            .lock()
+            .expect("hold job block request") = Some(pending.clone());
+        let from = host.now();
+        let failed_turn = agent.host_prompt(START_PROMPT).await;
+        let job_of = |call_id: &str| {
+            job_id_in(&host.stand_in.answer(call_id).unwrap_or_default())
+                .expect("the start call's answer names no job id")
+        };
+        let (first, second) = (job_of("r31_first"), job_of("r31_second"));
+        let after_failed = host.stand_in.calls();
+        let failed = host.stand_in.failed();
+        let carried = told_in(&host, 0..after_failed);
+        let events_at_failure = job_end_events(&agent, from);
+
+        // The first end's delivery is pending: the job-end turn's first
+        // request is held. The second job ends meanwhile.
+        let woke = host.request_after(after_failed, JOB_END_BOUND).await;
+        let pending_request = host.stand_in.request(after_failed).unwrap_or_default();
+        let pending_blocks = job_blocks(new_part(&pending_request));
+        std::fs::write(&release, b"go").expect("release the second job");
+        let second_end = host.durable_terminal_within(&second, JOB_END_BOUND).await;
+        // The second end is in the registry before the pending request is
+        // answered.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let requests_while_pending = host.stand_in.calls() - after_failed;
+        std::fs::write(&pending, b"go").expect("answer the pending request");
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        let after_wake = host.stand_in.calls();
+        let unasked_after_wake = host.requests_in_quiet_window(after_wake).await;
+        let runs_after_wake = agent.events_named("run_started", from);
+        let told_after_failure = told_in(&host, after_failed..after_wake);
+        let events_after_wake = job_end_events(&agent, from);
+
+        let later_turn = agent.host_prompt("anything else?").await;
+        let after_later = host.stand_in.calls();
+        let told_later = told_in(&host, after_wake..after_later);
+        let last_turn = agent.host_prompt("and now?").await;
+        let told_last = told_in(&host, after_later..host.stand_in.calls());
+        let last = host
+            .stand_in
+            .request(host.stand_in.calls() - 1)
+            .unwrap_or_default();
+        let kept = job_blocks(&last);
+        let unasked = host.requests_in_quiet_window(host.stand_in.calls()).await;
+        agent.print_events(from);
+        let events = job_end_events(&agent, from);
+        let runs = agent.events_named("run_started", from);
+        println!(
+            "OBS {row} jobs {first} and {second}: the turn whose request failed: {failed_turn}; failed requests {failed:?}; what they carried {carried:?}; host events by then {events_at_failure}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: woke={woke}; the pending request's job blocks {pending_blocks:?}; the second job's durable terminal {second_end:?}; requests while the delivery was pending {requests_while_pending}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: after the pending request was answered: requests that named a job {told_after_failure:?}; runs started so far {runs_after_wake}; host events so far {events_after_wake}; model requests in the quiet window after {unasked_after_wake}"
+        );
+        println!(
+            "OBS {row} jobs {first} and {second}: the later turn {later_turn}, told {told_later:?}; the last turn {last_turn}, told {told_last:?}; job blocks in the last request {kept:?}; runs in all {runs}; host events in all {events}; model requests after the last turn {unasked}"
+        );
+
+        assert_ne!(
+            failed_turn, "completed",
+            "the turn whose request failed completed"
+        );
+        assert_eq!(failed.len(), 1, "one request was failed");
+        assert_eq!(
+            carried.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            failed,
+            "the failed request is the one that carried the first end"
+        );
+        assert_eq!(carried[0].1.len(), 1, "the failed turn was told one end");
+        assert_eq!(carried[0].1[0].job_id, first);
+        assert_eq!(events_at_failure, 1, "the first end's host event");
+        assert!(woke, "the end no completed run took started no run");
+        assert!(
+            matches!(
+                second_end,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the second job did not end while the delivery was pending"
+        );
+        assert_eq!(
+            requests_while_pending, 1,
+            "the pending delivery was not pending while the second job ended"
+        );
+        // a, b: the pending delivery holds the first job's record, under its
+        // own id and with its own result, and the second end changed nothing
+        // of it.
+        let pending_records: Vec<&JobBlock> = pending_blocks
+            .iter()
+            .filter(|block| block.persisted)
+            .collect();
+        assert_eq!(
+            pending_records.len(),
+            1,
+            "the pending delivery does not hold one durable record: {pending_blocks:?}"
+        );
+        assert_eq!(pending_records[0].job_id, first);
+        assert_eq!(pending_records[0].status, JobEndStatus::Completed);
+        assert!(
+            pending_records[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("r31-first")),
+            "the first job's record does not carry its own result: {pending_records:?}"
+        );
+        // c: in the transcript after everything, each end is there once. The
+        // first: its record once, and beside it only the notice the failed
+        // turn's commit kept (the stated limit of R14). The second: one
+        // block, under its own id, with its own result.
+        let of = |job_id: &str| -> Vec<&JobBlock> {
+            kept.iter().filter(|block| block.job_id == job_id).collect()
+        };
+        let first_kept = of(&first);
+        assert_eq!(
+            first_kept.iter().filter(|block| block.persisted).count(),
+            1,
+            "the transcript does not hold the first job's record once: {first_kept:?}"
+        );
+        assert_eq!(
+            first_kept
+                .iter()
+                .filter(|block| !block.persisted)
+                .map(|block| (**block).clone())
+                .collect::<Vec<_>>(),
+            carried[0].1,
+            "the notices beside the first job's record are not exactly the ones the failed request held"
+        );
+        let second_kept = of(&second);
+        assert_eq!(
+            second_kept.len(),
+            1,
+            "the transcript does not hold the second job's end once: {second_kept:?}"
+        );
+        assert_eq!(second_kept[0].status, JobEndStatus::Completed);
+        assert!(
+            second_kept[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("r31-second")),
+            "the second job's end does not carry its own result: {second_kept:?}"
+        );
+        assert_eq!(
+            kept.len(),
+            first_kept.len() + second_kept.len(),
+            "the transcript holds a job block of neither job: {kept:?}"
+        );
+        assert_eq!(events, 2, "one host event per end");
+        // The second end was told in the job-end turn that was running when
+        // it arrived (as R6): it starts no run of its own.
+        assert_eq!(
+            runs_after_wake, 2,
+            "the start turn and one job-end turn, no more"
+        );
+        assert_eq!(
+            runs, 4,
+            "the start turn, the job-end turn and the host's two later prompts"
+        );
+        // d: nothing is left to tell.
+        assert_eq!(unasked_after_wake, 0);
+        assert_eq!(later_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        assert!(
+            told_later.is_empty() && told_last.is_empty(),
+            "an end a completed turn took was told again: {told_later:?}, {told_last:?}"
+        );
+        assert_eq!(unasked, 0);
+    }
+
+    /// R33. A host is stopped and another is started on the same store. Three
+    /// ends stand behind it. One a completed turn took (and that turn's
+    /// commit wrote the take to the store). One was told in a turn whose
+    /// request failed: its host event was emitted, and no completed run took
+    /// it. One came while the session was idle: no request held it and no
+    /// event was emitted for it. The session built on the new host emits
+    /// one event, for the third end only; it tells the agent the second end
+    /// (by the failed turn's own notice) and the third, each once, and
+    /// nothing of the first; a later turn is told nothing.
+    #[tokio::test]
+    async fn each_end_is_emitted_once_and_a_settled_end_is_told_no_more_after_the_host_is_started_again()
+     {
+        let host = Host::open("R33").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let session_id = agent.session_id.clone();
+        let from = host.now();
+
+        // The settled end: told in a turn that completes.
+        host.stand_in.push(
+            "r33_busy",
+            "shell",
+            serde_json::json!({ "command": "sleep 3" }),
+        );
+        let before = host.stand_in.calls();
+        let meanwhile = async {
+            let first_sent = host.request_after(before, TURN_BOUND).await;
+            let job_id =
+                host_job_ended(&host, &agent, "printf r33-settled", "r33-settled-call").await;
+            (first_sent, job_id)
+        };
+        let (settling_turn, (first_sent, settled)) =
+            tokio::join!(agent.host_prompt("wait a while"), meanwhile);
+        let after_settled = host.stand_in.calls();
+        let told_settling = told_in(&host, before..after_settled);
+        let stored_taken = host.stored_taken_through(&session_id).await;
+
+        // The unsettled end: told in a turn whose request fails.
+        let UnfinishedTurn {
+            job_id: unsettled,
+            outcome: unfinished_turn,
+            after: after_unfinished,
+            carried,
+            ..
+        } = unfinished_turn_that_told_a_host_jobs_end(&host, &agent, "r33", false).await;
+
+        // The end whose event is still owed: its job ends while the session
+        // is idle.
+        let owed = host_job_ended(&host, &agent, "printf r33-owed", "r33-owed-call").await;
+        let unasked_idle = host.requests_in_quiet_window(after_unfinished).await;
+        let events_before = job_end_events(&agent, from);
+        drop(agent);
+
+        let host = host.stopped_and_started_again().await;
+        let rebuilt = host.rebuild(&session_id).await;
+        let rebuilt_from = host.now();
+        let first_turn = rebuilt.host_prompt("what is new?").await;
+        let after_first = host.stand_in.calls();
+        let told_first = told_in(&host, after_unfinished..after_first);
+        host.stand_in.push(
+            "r33_status",
+            "shell_job_status",
+            serde_json::json!({ "job_id": owed }),
+        );
+        let shell_turn = rebuilt.host_prompt("read the job's status").await;
+        let after_shell = host.stand_in.calls();
+        let told_shell = told_in(&host, after_first..after_shell);
+        let last_turn = rebuilt.host_prompt("and after that?").await;
+        let after_last = host.stand_in.calls();
+        let told_last = told_in(&host, after_shell..after_last);
+        let unasked = host.requests_in_quiet_window(after_last).await;
+        rebuilt.print_events(rebuilt_from);
+        let events_after = job_end_events(&rebuilt, rebuilt_from);
+        let emitted_after: Vec<String> = rebuilt
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| event.at.as_millis() >= rebuilt_from)
+            .filter_map(|event| event.job.as_ref().map(|(job_id, _)| job_id.clone()))
+            .collect();
+        println!(
+            "OBS {row} jobs {settled} (settled), {unsettled} (unsettled), {owed} (event owed): the turn's first request was sent: {first_sent}; the settling turn {settling_turn}, told {told_settling:?}; the stored snapshot holds ends as taken through {stored_taken:?}; the turn whose request failed: {unfinished_turn}, carried {carried:?}; model requests while idle {unasked_idle}; host events before the stop {events_before}"
+        );
+        println!(
+            "OBS {row} on the host started again: the first prompt {first_turn}, told {told_first:?}; the turn that uses the shell {shell_turn}, told {told_shell:?}; the turn after it {last_turn}, told {told_last:?}; model requests after it {unasked}; host events {events_after}: {emitted_after:?}"
+        );
+
+        assert!(first_sent, "the settling turn sent no request");
+        assert_eq!(
+            settling_turn, "completed",
+            "the turn that told the first end did not complete"
+        );
+        assert_eq!(
+            told_settling.len(),
+            1,
+            "one request of the settling turn told the end"
+        );
+        assert_eq!(told_settling[0].1.len(), 1);
+        let settled_end = told_settling[0].1[0].clone();
+        assert!(
+            stored_taken.is_some_and(|through| through >= 1),
+            "the completed turn's commit did not write the end it took to the store: {stored_taken:?}"
+        );
+        assert_ne!(
+            unfinished_turn, "completed",
+            "the turn whose request was to fail completed"
+        );
+        assert_eq!(
+            carried.len(),
+            1,
+            "one request of the failed turn carried an end"
+        );
+        assert_eq!(
+            carried[0].1.len(),
+            1,
+            "the failed turn was told the settled end again: {carried:?}"
+        );
+        let unsettled_end = carried[0].1[0].clone();
+        assert_ne!(unsettled_end.job_id, settled_end.job_id);
+        assert_eq!(unasked_idle, 0, "an end started a run of its own");
+        assert_eq!(
+            events_before, 2,
+            "the two ends a request held each had their host event before the stop"
+        );
+
+        assert_eq!(first_turn, "completed");
+        assert_eq!(shell_turn, "completed");
+        assert_eq!(last_turn, "completed");
+        let told_after: Vec<&JobBlock> = told_first
+            .iter()
+            .chain(told_shell.iter())
+            .flat_map(|(_, blocks)| blocks.iter())
+            .collect();
+        assert!(
+            told_after
+                .iter()
+                .all(|block| block.job_id != settled_end.job_id),
+            "the host started again told the agent an end a completed turn had taken: {told_after:?}"
+        );
+        assert_eq!(
+            told_after
+                .iter()
+                .filter(|block| ***block == unsettled_end)
+                .count(),
+            1,
+            "the end no completed run took was not told once on the host started again: {told_after:?}"
+        );
+        let owed_ends: Vec<&&JobBlock> = told_after
+            .iter()
+            .filter(|block| {
+                block
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("r33-owed"))
+            })
+            .collect();
+        assert_eq!(
+            owed_ends.len(),
+            1,
+            "the end that came while the session was idle was not told once: {told_after:?}"
+        );
+        assert_eq!(
+            told_after.len(),
+            2,
+            "the host started again told something else: {told_after:?}"
+        );
+        assert!(
+            told_last.is_empty(),
+            "an end a completed turn took was told again: {told_last:?}"
+        );
+        assert_eq!(unasked, 0);
+        assert_eq!(
+            emitted_after,
+            vec![owed_ends[0].job_id.clone()],
+            "the host started again did not emit exactly the one event that was still owed"
+        );
+        assert_eq!(events_after, 1);
     }
 
     /// The live row: R1's rig with a provider's model in the stand-in's

@@ -1870,24 +1870,64 @@ impl MeerkatMachine {
         lease: &mut super::MachineServiceTurnCommitLease,
         session: meerkat_core::lifecycle::core_executor::BoundSessionCommit,
     ) -> Result<Option<crate::store::PreparedRuntimeSessionCommitResult>, RuntimeDriverError> {
-        let still_current = {
+        // The session's operation registry and cursor projection, read with
+        // the binding check: the registry whose machine holds which run's
+        // requests carry job ends no completed run has taken.
+        let completion_carry = {
             let sessions = self.sessions.read().await;
-            sessions.get(&lease.session_id).is_some_and(|entry| {
-                Arc::ptr_eq(&entry.driver, &lease.driver)
-                    && entry.generated_service_turn_binding_open(&lease.session_id)
-            })
+            sessions
+                .get(&lease.session_id)
+                .filter(|entry| {
+                    Arc::ptr_eq(&entry.driver, &lease.driver)
+                        && entry.generated_service_turn_binding_open(&lease.session_id)
+                })
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.ops_lifecycle),
+                        Arc::clone(&entry.cursor_state),
+                    )
+                })
         };
-        if !still_current {
+        let Some((ops_lifecycle, cursor_state)) = completion_carry else {
             return Err(RuntimeDriverError::NotReady {
                 state: RuntimeState::Destroyed,
             });
-        }
-        let receipt_result = {
+        };
+        let (receipt_result, completed_run) = {
             let mut driver = lease.driver.lock().await;
-            machine_commit_service_turn_terminal_receipt(&mut driver, session).await
+            let completed_run =
+                super::driver::service_turn_terminal_is_a_completed_run(&driver, &lease.run_id);
+            (
+                machine_commit_service_turn_terminal_receipt(&mut driver, session).await,
+                completed_run,
+            )
         };
         match receipt_result {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                // A direct service turn is committed here, not by the
+                // runtime loop: when it commits as a completed run, the job
+                // ends its boundaries placed in a request are taken now,
+                // under the commit's lease, before another turn of the
+                // session can start. A hard-failure terminal committed here
+                // is a failed run and takes nothing. A refusal takes nothing
+                // either: the ends are then told again, never lost.
+                if completed_run
+                    && let Err(error) = meerkat_core::ops_lifecycle::take_carried_completions(
+                        ops_lifecycle.as_ref(),
+                        &lease.run_id,
+                        Some(cursor_state.as_ref()),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %lease.session_id,
+                        run_id = %lease.run_id,
+                        %error,
+                        "the job ends a completed service turn carried were not taken; the next run is told them again"
+                    );
+                }
+                Ok(result)
+            }
             Err(error) => Err(self
                 .classify_session_driver_rejection(&lease.session_id, error)
                 .await),

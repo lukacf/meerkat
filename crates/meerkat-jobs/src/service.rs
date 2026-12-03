@@ -1157,6 +1157,112 @@ impl DetachedJobService {
         }
     }
 
+    /// Claims the host event of an ended job: the record is written as
+    /// "emitted" before the caller emits, so the event is emitted at most
+    /// once for the job, whichever registration of its session asks.
+    pub async fn claim_end_host_event(
+        &self,
+        job_id: &JobId,
+    ) -> Result<crate::JobEndHostEventClaim, DetachedJobError> {
+        let mut conflicts = 0usize;
+        loop {
+            let claim = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let answered = std::sync::Arc::clone(&claim);
+            let outcome = self
+                .apply(
+                    job_id,
+                    dsl::DetachedJobInput::RecordEndHostEventEmitted,
+                    move |_job, effects| {
+                        let mut answers = effects.iter().filter_map(|effect| match effect {
+                            dsl::DetachedJobEffect::EndHostEventRecorded => {
+                                Some(crate::JobEndHostEventClaim::RecordedNow)
+                            }
+                            dsl::DetachedJobEffect::EndHostEventRecordedBefore => {
+                                Some(crate::JobEndHostEventClaim::RecordedBefore)
+                            }
+                            dsl::DetachedJobEffect::EndHostEventUntracked => {
+                                Some(crate::JobEndHostEventClaim::Untracked)
+                            }
+                            _ => None,
+                        });
+                        let (Some(answer), None) = (answers.next(), answers.next()) else {
+                            return Err(DetachedJobError::Store(
+                                "machine did not answer the end host event claim exactly once"
+                                    .into(),
+                            ));
+                        };
+                        *answered
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+                        Ok(())
+                    },
+                )
+                .await;
+            match outcome {
+                Ok(_) => {
+                    let answer = *claim
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    return answer.ok_or_else(|| {
+                        DetachedJobError::Store(
+                            "the end host event claim was committed without an answer".into(),
+                        )
+                    });
+                }
+                Err(DetachedJobError::StaleRevision { .. })
+                    if conflicts < DELIVERY_ACK_CONFLICT_BUDGET =>
+                {
+                    conflicts = conflicts.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Records that a run of the owning agent that completed took the
+    /// job's end. A registration of the session built later tells the end
+    /// to no run.
+    pub async fn record_end_taken_by_completed_run(
+        &self,
+        job_id: &JobId,
+    ) -> Result<(), DetachedJobError> {
+        let mut conflicts = 0usize;
+        loop {
+            let outcome = self
+                .apply(
+                    job_id,
+                    dsl::DetachedJobInput::RecordEndTakenByCompletedRun,
+                    |_job, effects| {
+                        let recorded = effects
+                            .iter()
+                            .filter(|effect| {
+                                matches!(
+                                    effect,
+                                    dsl::DetachedJobEffect::EndTakenByCompletedRunRecorded
+                                )
+                            })
+                            .count();
+                        if recorded != 1 {
+                            return Err(DetachedJobError::Store(
+                                "machine did not record the taken end exactly once".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            match outcome {
+                Ok(_) => return Ok(()),
+                Err(DetachedJobError::StaleRevision { .. })
+                    if conflicts < DELIVERY_ACK_CONFLICT_BUDGET =>
+                {
+                    conflicts = conflicts.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     async fn apply_terminal(
         &self,
         current: StoredJob,

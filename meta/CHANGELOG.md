@@ -829,6 +829,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   making is put in, and each release is made once. The answers of a destroy
   whose request waits are unchanged, and so is what a request that is
   dropped before the releases begin leaves.
+- **A callback job whose worker is lost after its cancel was requested ends cancelled.** When the SDK gateway observed that the worker of a callback job was lost, in its reconcile pass or at the end of the attempt's lease, it took the job on from the loss whatever had been requested: a job that may run again was scheduled and a new attempt started with the cancel request cleared, and any other was recorded as lost. A cancel request stands until the job ends: such a job now ends cancelled, by that request, before the loss is classified or a retry is considered, and the reconcile pass goes on to the attempts after it.
 
 ### Security
 

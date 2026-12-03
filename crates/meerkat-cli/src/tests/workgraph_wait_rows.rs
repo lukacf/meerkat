@@ -830,7 +830,7 @@ async fn the_schedule_tools_of_a_run_do_not_list_a_waits_timer_and_the_wait_read
     let wait = a_wait_in(
         &workgraph,
         serde_json::json!({ "kind": "session", "session_id": waiter.to_string() }),
-        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_hours(1),
     )
     .await;
     assert_eq!(

@@ -727,10 +727,11 @@ comms = true
 
 /// The lane of the host's other mobs resolves no mob for a fire with a wake
 /// of a form no lane delivers. A prompt that brings a system prompt of its
-/// own, for a member of another mob the host serves and has not loaded, is
-/// the wrapped host's: the mob set is asked for no resolve, which is what
-/// loads a mob. A plain prompt for the same member is a lane's, and that
-/// fire resolves the mob.
+/// own, for a member of another mob the host serves and has not loaded (a
+/// target only an occurrence stored before a schedule's create refused it
+/// can hold), is the wrapped host's: the mob set is asked for no resolve,
+/// which is what loads a mob. A plain prompt for the same member is a
+/// lane's, and that fire resolves the mob.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
     let (_first_dir, first) = host_lane_runtime("wake-host-first").await;
@@ -756,46 +757,51 @@ async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
             role: "general".to_string(),
             member: "digest-owner".to_string(),
         });
-    let mut occurrences = Vec::new();
-    for system_prompt in [Some("a system prompt of its own".to_string()), None] {
-        let schedule = schedule_service
-            .create(CreateScheduleRequest {
-                name: None,
-                description: None,
-                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
-                    start_at_utc: chrono::Utc::now(),
-                    every_seconds: 60,
-                    end_at_utc: None,
-                }),
-                target: TargetBinding::identity(meerkat::IdentityTargetBinding::resumable(
-                    member_of_the_second_mob.clone(),
-                    meerkat::ScheduledSessionAction::Prompt {
-                        prompt: meerkat_core::ContentInput::Text(WAKE_LANE_PROMPT.to_string()),
-                        system_prompt,
-                        render_metadata: None,
-                        skill_refs: Vec::new(),
-                        additional_instructions: Vec::new(),
-                    },
-                )),
-                misfire_policy: meerkat::MisfirePolicy::Skip,
-                overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
-                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
-                labels: BTreeMap::new(),
-                planning_horizon_days: Some(1),
-                planning_horizon_occurrences: Some(1),
-            })
-            .await
-            .expect("schedule create");
-        occurrences.push(
-            schedule_service
-                .list_occurrences(&schedule.schedule_id)
-                .await
-                .expect("list occurrences")
-                .into_iter()
-                .next()
-                .expect("the create planned an occurrence"),
-        );
-    }
+    // A schedule's create refuses a member's identity target whose prompt
+    // brings a system prompt of its own, so such a target is held only by
+    // an occurrence stored before that refusal. The row makes that
+    // occurrence from a planned one: the same occurrence with the stored
+    // form of the target.
+    let target = |system_prompt: Option<String>| {
+        TargetBinding::identity(meerkat::IdentityTargetBinding::resumable(
+            member_of_the_second_mob.clone(),
+            meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text(WAKE_LANE_PROMPT.to_string()),
+                system_prompt,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        ))
+    };
+    let schedule = schedule_service
+        .create(CreateScheduleRequest {
+            name: None,
+            description: None,
+            trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                start_at_utc: chrono::Utc::now(),
+                every_seconds: 60,
+                end_at_utc: None,
+            }),
+            target: target(None),
+            misfire_policy: meerkat::MisfirePolicy::Skip,
+            overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+            missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        })
+        .await
+        .expect("schedule create");
+    let plain = schedule_service
+        .list_occurrences(&schedule.schedule_id)
+        .await
+        .expect("list occurrences")
+        .into_iter()
+        .next()
+        .expect("the create planned an occurrence");
+    let mut with_a_system_prompt = plain.clone();
+    with_a_system_prompt.target_snapshot = target(Some("a system prompt of its own".to_string()));
     let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
         schedule_service,
         Arc::new(NoSessionDeliveries),
@@ -804,11 +810,10 @@ async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
 
     // What the fire's delivery answers is the wrapped host's and the
     // session host's; the row reads only what the mob set was asked.
-    let with_a_system_prompt = &occurrences[0];
     let _ = meerkat::ScheduleTargetDelivery::deliver_occurrence(
         &adapter,
-        with_a_system_prompt,
-        &meerkat::ScheduleDeliveryIdentity::for_occurrence(with_a_system_prompt),
+        &with_a_system_prompt,
+        &meerkat::ScheduleDeliveryIdentity::for_occurrence(&with_a_system_prompt),
     )
     .await;
     assert_eq!(
@@ -817,11 +822,10 @@ async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
         "a fire no lane delivers resolves no mob"
     );
 
-    let plain = &occurrences[1];
     let _ = meerkat::ScheduleTargetDelivery::deliver_occurrence(
         &adapter,
-        plain,
-        &meerkat::ScheduleDeliveryIdentity::for_occurrence(plain),
+        &plain,
+        &meerkat::ScheduleDeliveryIdentity::for_occurrence(&plain),
     )
     .await;
     let resolved = resolver.resolved_for_in_tests();

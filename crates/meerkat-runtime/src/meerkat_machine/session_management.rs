@@ -671,14 +671,16 @@ struct MachineManagedPostStopExecutor {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl meerkat_core::lifecycle::CoreExecutor for MachineManagedPostStopExecutor {
+    // The loop speaks to this decorator; the executor inside it is the one
+    // that reads which dispatch an apply is. The body is the bare call: the
+    // effect-authority audit reads a pure forward as one tail call.
+    #[allow(clippy::semicolon_if_nothing_returned)]
     fn state_first_dispatch(
         &mut self,
         run_id: &meerkat_core::lifecycle::RunId,
         first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
     ) {
-        // The loop speaks to this decorator; the executor inside it is the
-        // one that reads which dispatch an apply is.
-        self.inner.state_first_dispatch(run_id, first_dispatch);
+        self.inner.state_first_dispatch(run_id, first_dispatch)
     }
 
     fn supports_work_authorization(&self) -> bool {

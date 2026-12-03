@@ -2844,6 +2844,24 @@ async fn resolve_seeded_member_runtime_restoration(
     agent_identity: &AgentIdentity,
     composition_binding: &super::composition::MobCompositionBinding,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_seeded_member_runtime_restoration_body(
+            authority,
+            agent_identity,
+            composition_binding,
+        )
+    })
+    .await
+}
+
+/// [`resolve_seeded_member_runtime_restoration`]'s body, built in a frame of its own.
+async fn resolve_seeded_member_runtime_restoration_body(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    agent_identity: &AgentIdentity,
+    composition_binding: &super::composition::MobCompositionBinding,
+) -> Result<(), MobError> {
     let dsl_identity = mob_dsl::AgentIdentity::from_domain(agent_identity);
     let attempt = open_member_wake_attempt(authority.state(), &dsl_identity)?;
     let transition = apply_seeded_mob_signal_transition(
@@ -2905,6 +2923,21 @@ async fn resolve_restored_member_bound(
 /// fails and its rollback archives the session.
 #[cfg(feature = "runtime-adapter")]
 async fn resolve_member_seat_session_created(
+    commit: &mut MemberRestoreCommit<'_>,
+    entry: &RosterEntry,
+    session_id: &SessionId,
+) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        resolve_member_seat_session_created_body(commit, entry, session_id)
+    })
+    .await
+}
+
+/// [`resolve_member_seat_session_created`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn resolve_member_seat_session_created_body(
     commit: &mut MemberRestoreCommit<'_>,
     entry: &RosterEntry,
     session_id: &SessionId,
@@ -9674,6 +9707,14 @@ impl MobBuilder {
     /// startup task.
     #[cfg(feature = "runtime-adapter")]
     pub async fn resume(self) -> Result<MobHandle, MobError> {
+        // The body is built in a frame of its own: a caller holds this
+        // function's arguments and a pointer, not the body's whole future.
+        meerkat_runtime::stack_relief::box_in_own_frame(|| self.resume_body()).await
+    }
+
+    /// [`Self::resume`]'s body, built in a frame of its own.
+    #[cfg(feature = "runtime-adapter")]
+    async fn resume_body(self) -> Result<MobHandle, MobError> {
         #[cfg(test)]
         self.bind_member_comms_identity_root_for_test();
         let MobBuilder {
@@ -10462,7 +10503,7 @@ impl MobBuilder {
                     recovered_direct_member_adoption_pending,
                     deferred_orchestrator_resume_notifications,
                     boot_plan_outcome,
-                ) = Self::reconcile_resume(
+                ) = meerkat_runtime::stack_relief::box_in_own_frame(|| Self::reconcile_resume(
                     &definition,
                     repaired_epoch_events,
                     &mut roster,
@@ -10486,7 +10527,7 @@ impl MobBuilder {
                     resume_restore_concurrency,
                     &wiring.member_residency,
                     wiring.incarnation,
-                )
+                ))
                 .await?;
                 // T3 (ADJ-P4-1): re-derive cross-host route-install obligations
                 // from the recovered durable graph facts. RECORD only — the
@@ -11432,27 +11473,33 @@ impl MobBuilder {
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
         };
-        restore_resumed_members(
-            &restore_context,
-            restore_set,
-            restore_concurrency,
-            &mut MemberRestoreCommit {
-                authority: &mut *dsl_authority,
-                roster: RestoreRoster::Building(&mut *roster),
-                per_spawn_external_tools_seed: RestoreOverlays::Building(
-                    &mut *per_spawn_external_tools_seed,
-                ),
-                restored_overlays: &mut restored_overlays,
-                tool_handle,
-                composition_binding,
-            },
-            &mut MemberSuccessorSearch {
-                listed_sessions: &listed_sessions,
-                member_bound_sessions: &member_bound_sessions,
-                index: &mut successor_index,
-                recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
-            },
-        )
+        // The restore pass is built in a frame of its own; what it writes
+        // through is named first, so the pass borrows values this frame owns.
+        let mut restore_commit = MemberRestoreCommit {
+            authority: &mut *dsl_authority,
+            roster: RestoreRoster::Building(&mut *roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Building(
+                &mut *per_spawn_external_tools_seed,
+            ),
+            restored_overlays: &mut restored_overlays,
+            tool_handle,
+            composition_binding,
+        };
+        let mut successor_search = MemberSuccessorSearch {
+            listed_sessions: &listed_sessions,
+            member_bound_sessions: &member_bound_sessions,
+            index: &mut successor_index,
+            recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
+        };
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            restore_resumed_members(
+                &restore_context,
+                restore_set,
+                restore_concurrency,
+                &mut restore_commit,
+                &mut successor_search,
+            )
+        })
         .await?;
         // `on_demand_verified`: one read-only durable verdict for each member
         // the plan leaves Dormant, before the mob reports ready. A member whose
@@ -14286,6 +14333,24 @@ pub(super) async fn restore_resumed_member(
     restored_overlays: &BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
     retained: Option<&super::fork_build::RetainedMemberOverlay>,
 ) -> Result<MemberRestorePlan, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        restore_resumed_member_body(ctx, candidate, base, fork_rule, restored_overlays, retained)
+    })
+    .await
+}
+
+/// [`restore_resumed_member`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn restore_resumed_member_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    candidate: &ResumeRestoreCandidate,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    fork_rule: super::fork_build::ForkOverlayRule,
+    restored_overlays: &BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
+    retained: Option<&super::fork_build::RetainedMemberOverlay>,
+) -> Result<MemberRestorePlan, MobError> {
     let entry = &candidate.entry;
     let definition = ctx.definition;
     let session_service = ctx.session_service;
@@ -14448,12 +14513,14 @@ pub(super) async fn restore_resumed_member(
     {
         match tokio::time::timeout(
             ctx.host_build_preparation_bound,
-            Box::pin(super::member_build_preparer::compose_store_owned_seat(
-                preparer.as_ref(),
-                ctx.host_read_handle.clone(),
-                &mut restore_request,
-                seat_session_unborn,
-            )),
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                super::member_build_preparer::compose_store_owned_seat(
+                    preparer.as_ref(),
+                    ctx.host_read_handle.clone(),
+                    &mut restore_request,
+                    seat_session_unborn,
+                )
+            }),
         )
         .await
         {
@@ -14910,6 +14977,31 @@ pub(super) async fn provision_durable_member_restore(
     authorized_resume: super::session_service::AuthorizedSessionResume,
     base: &crate::machines::mob_machine::MobMachineAuthority,
 ) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_durable_member_restore_body(
+            ctx,
+            entry,
+            seated,
+            bridge_session_id,
+            authorized_resume,
+            base,
+        )
+    })
+    .await
+}
+
+/// [`provision_durable_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_durable_member_restore_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    authorized_resume: super::session_service::AuthorizedSessionResume,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+) -> Result<MemberRestoreProvision, MobError> {
     const PROFILE_CONTEXT: &str = RESUME_EXISTING_MEMBER_PROFILE_AUTHORITY;
     let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
@@ -15295,6 +15387,24 @@ async fn provision_fresh_member_restore(
     base: &crate::machines::mob_machine::MobMachineAuthority,
     session: FreshRestoreSession,
 ) -> Result<MemberRestoreProvision, MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        provision_fresh_member_restore_body(ctx, entry, seated, bridge_session_id, base, session)
+    })
+    .await
+}
+
+/// [`provision_fresh_member_restore`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn provision_fresh_member_restore_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    session: FreshRestoreSession,
+) -> Result<MemberRestoreProvision, MobError> {
     const PROFILE_CONTEXT: &str = RESUME_RECREATE_MEMBER_PROFILE_AUTHORITY;
     let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
@@ -15621,6 +15731,23 @@ pub(super) async fn apply_member_restore_plan(
     entry: &RosterEntry,
     plan: MemberRestorePlan,
 ) -> Result<(), MobError> {
+    // The body is built in a frame of its own: a caller holds this
+    // function's arguments and a pointer, not the body's whole future.
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_plan_body(ctx, commit, successors, entry, plan)
+    })
+    .await
+}
+
+/// [`apply_member_restore_plan`]'s body, built in a frame of its own.
+#[cfg(feature = "runtime-adapter")]
+async fn apply_member_restore_plan_body(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    commit: &mut MemberRestoreCommit<'_>,
+    successors: &mut MemberSuccessorSearch<'_>,
+    entry: &RosterEntry,
+    plan: MemberRestorePlan,
+) -> Result<(), MobError> {
     let (seating, outcome) = match plan {
         // The member's live actor serves its bound session: nothing is
         // provisioned, and the attempt that authorized this materialization
@@ -15677,14 +15804,16 @@ pub(super) async fn apply_member_restore_plan(
             bridge_session_id,
             seated,
         } => {
-            let restored = Box::pin(restore_member_on_successor(
-                ctx,
-                commit,
-                successors,
-                entry,
-                bridge_session_id,
-                *seated,
-            ))
+            let restored = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                restore_member_on_successor(
+                    ctx,
+                    commit,
+                    successors,
+                    entry,
+                    bridge_session_id,
+                    *seated,
+                )
+            })
             .await?;
             let Some(provision) = restored else {
                 return Ok(());
@@ -15692,7 +15821,10 @@ pub(super) async fn apply_member_restore_plan(
             provision
         }
     };
-    apply_member_restore_provision(commit, entry, provision).await
+    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        apply_member_restore_provision(commit, entry, provision)
+    })
+    .await
 }
 
 /// The successor search of a member whose bound session is absent, in the
@@ -16128,10 +16260,12 @@ async fn apply_member_restore_provision(
                 )?;
                 for effect in transition.effects().iter().cloned() {
                     if let Some(effect) = super::composition::MobSeamEffect::routed(effect) {
-                        super::composition::dispatch_routed_effect(
-                            commit.composition_binding,
-                            effect,
-                        )
+                        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                            super::composition::dispatch_routed_effect(
+                                commit.composition_binding,
+                                effect,
+                            )
+                        })
                         .await
                         .map_err(super::composition::dispatch_refusal_to_mob_error)?;
                     }

@@ -1938,14 +1938,19 @@ fn a_member_restores_turn_takes_no_roster_or_overlay_guard_around_a_routed_dispa
             "`{forms}` dispatches a routed effect"
         );
     }
-    // (the function, whether it dispatches a routed effect itself)
+    // (the function, whether it dispatches a routed effect itself). A
+    // function whose body is built in a frame of its own is named by the
+    // function that holds the body.
     for (signature, dispatches) in [
-        ("async fn resolve_seeded_member_runtime_restoration(", true),
-        ("async fn resolve_member_seat_session_created(", true),
+        (
+            "async fn resolve_seeded_member_runtime_restoration_body(",
+            true,
+        ),
+        ("async fn resolve_member_seat_session_created_body(", true),
         ("async fn apply_member_restore_provision(", true),
         ("async fn resolve_restored_member_bound(", false),
         ("async fn restore_member_on_successor(", false),
-        ("pub(super) async fn apply_member_restore_plan(", false),
+        ("async fn apply_member_restore_plan_body(", false),
     ] {
         let body = function_body(&builder, signature)
             .map(|body| &builder[body])
@@ -3724,11 +3729,18 @@ fn every_live_actor_reuse_path_calls_the_shared_binding_check() {
             "fn spawn_explicit_resume_member_observation(",
             true,
         ),
-        ("builder.rs", None, "async fn restore_resumed_member(", true),
+        // The two restore functions below are named by the functions that
+        // hold their bodies (each is built in a frame of its own).
         (
             "builder.rs",
             None,
-            "async fn provision_durable_member_restore(",
+            "async fn restore_resumed_member_body(",
+            true,
+        ),
+        (
+            "builder.rs",
+            None,
+            "async fn provision_durable_member_restore_body(",
             true,
         ),
         (

@@ -1562,7 +1562,9 @@ impl OccurrenceDispatcher {
                 self.lease_duration,
                 async move {
                     let wait = Box::pin(crate::tokio::time::sleep(wait));
-                    matches!(future::select(wait, driver_stopped).await, Either::Right(_))
+                    // The stop is read first: a driver that was dropped by
+                    // the time the wait ran out is asked for nothing more.
+                    matches!(future::select(driver_stopped, wait).await, Either::Left(_))
                 },
             )
             .await;
@@ -11055,7 +11057,8 @@ mod tests {
     /// claim lease, until the occurrence has used up the claims it has past
     /// its misfire deadline. With `first_driver_ends_after_the_deferral` the
     /// driver that met the first deferral ends at once, as a process that
-    /// dies there, and a second driver ticks from then on.
+    /// dies there, and a second driver ticks once the occurrence's misfire
+    /// window has closed.
     async fn deferred_until_the_late_claims_run_out(
         name: &str,
         overdue: Duration,
@@ -11082,7 +11085,26 @@ mod tests {
         let mut driver = new_driver();
         driver.tick_once().await?;
         if first_driver_ends_after_the_deferral {
-            driver.release_executor_lease().await?;
+            // The driver ends before anything else runs: its executor lease
+            // is taken out and the driver dropped with no await in between.
+            let executor_lease = driver
+                .executor_lease
+                .try_lock()
+                .ok()
+                .and_then(|mut held| held.take());
+            drop(driver);
+            if let Some(executor_lease) = executor_lease {
+                store.release_executor_lease(executor_lease).await?;
+            }
+            // The second driver's first claim is a late one.
+            let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
+            let window_closes = deferred
+                .misfire_policy
+                .misfire_deadline_utc(deferred.due_at_utc)
+                .expect("a skip policy has a misfire deadline");
+            while store.get_store_time_utc().await? <= window_closes {
+                sleep(FACT_POLL).await;
+            }
             driver = new_driver();
         }
         let (misfired, _ticks) = tick_until_phase(
@@ -11101,8 +11123,9 @@ mod tests {
     /// question. Asking a deferring target again inside the window takes
     /// none of them: an occurrence asked again through a 3 s window gets as
     /// many late questions as one that was never asked again, whose driver
-    /// ended at the first deferral (there the claim lapses with its lease
-    /// and the late question is asked, as it always was).
+    /// ended at the first deferral and whose next driver came after the
+    /// window (there the claim lapses with its lease and the late question
+    /// is asked, as it always was).
     #[tokio::test]
     async fn asking_again_inside_the_window_leaves_the_late_claims_as_they_were()
     -> Result<(), ScheduleDomainError> {
@@ -11117,7 +11140,7 @@ mod tests {
             ),
             deferred_until_the_late_claims_run_out(
                 "late-and-never-asked-again",
-                Duration::seconds(29),
+                Duration::seconds(27),
                 true
             ),
         )?;
@@ -11220,8 +11243,10 @@ mod tests {
         let completed_at = completed
             .completed_at_utc
             .expect("a completed occurrence records its completion time");
+        // The bound leaves room for a loaded host and is far below the first
+        // schedule's claim lease (60 s).
         assert!(
-            completed_at - completed.due_at_utc <= Duration::seconds(1),
+            completed_at - completed.due_at_utc <= Duration::seconds(5),
             "the second schedule's occurrence is claimed and delivered at its due time: it \
              completed {} ms after it",
             (completed_at - completed.due_at_utc).num_milliseconds()
@@ -11291,11 +11316,13 @@ mod tests {
             "the deferred delivery has its task"
         );
         service.delete(&schedule.schedule_id).await?;
+        // Asked before the delete or not, nothing is asked after it.
+        let asks_when_the_claim_was_lost = delivery.fresh_asks().len();
 
         wait_for_no_redrive(&driver.dispatcher.redrives).await;
         assert_eq!(
             delivery.fresh_asks().len(),
-            1,
+            asks_when_the_claim_was_lost,
             "the target was asked nothing after the claim was lost"
         );
         let superseded = only_occurrence(&service, &schedule.schedule_id).await?;

@@ -61,7 +61,8 @@ use crate::access::{
     ACTION_MOB_MEMORY_READ, ACTION_MOB_OBSERVE, ACTION_OPERATOR_MEMORY_READ,
     ACTION_OPERATOR_MEMORY_READ_ANY, ACTION_RUNTIME_ADMIN, ACTION_SCHEDULE_MANAGE,
     ACTION_WORKGRAPH_MANAGE, ACTION_WORKGRAPH_VIEW, AccessController, AccessResource, AccessView,
-    AgentResourceAttributes, LiveAccessView, PrivateOwnerRecordReader,
+    AgentResourceAttributes, LiveAccessView, PrivateOwnerRecordReader, RecordedSeating,
+    RosterRecordMember,
 };
 // The test modules build access rules and groups through `use super::*`.
 #[cfg(test)]
@@ -3031,7 +3032,10 @@ async fn console_mob_hosting_rpc(
     // family is told whether the caller is an administrator of the access
     // configuration (a caller no member of any mob is kept from) and
     // whether `meta/mobs/get` would answer it the mob's entry. Nothing of
-    // the mob's roster is read for the decision.
+    // the mob's roster is read for that decision. A caller who is no
+    // administrator is also given the standing of the members its rules
+    // show it by the roster's own record: the family reads that record and
+    // asks this door to judge it.
     if request.method == crate::rpc::mob_hosting::MOBS_STANDING {
         let standing_caller = crate::rpc::mob_hosting::StandingCaller {
             administrator: caller.is_admin(),
@@ -3042,11 +3046,16 @@ async fn console_mob_hosting_rpc(
             )
             .is_none(),
         };
+        let shown = ConsoleMembersShown {
+            caller,
+            launch_mob: launch_mob.as_ref(),
+        };
         return match crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
             resolver,
             crate::rpc::mob_addressing::MobRefusalDoor::Callers,
             &request.params,
             standing_caller,
+            &shown,
         )
         .await
         {
@@ -3066,6 +3075,248 @@ async fn console_mob_hosting_rpc(
         Ok(result) => response_value(response_id, Some(result), None),
         Err(error) => response_value(response_id, None, Some(error)),
     }
+}
+
+/// The members of a mob one caller of this console is shown by the roster's
+/// own record, for the family's read of those members' standing
+/// ([`crate::rpc::mob_hosting::MembersShownToACaller`]).
+///
+/// The judgment is `agent.view` on each member, by the caller's view taken
+/// for the mob as the door hands it to every request of that mob, decided
+/// on the record the family read ([`members_shown_by_the_roster_record`]).
+/// It reads no mob, no spawn registry and no access cache, and it records
+/// nothing (the mob's owner comes with the record, given by the family):
+/// on the same record its answer is the same for a mob that is loaded and
+/// for one that is not, before a restart of the host and after it.
+///
+/// It is not the judgment of `meta/list_members`, which also reads what
+/// this Console holds in memory. See [`members_shown_by_the_roster_record`]
+/// for where the two differ.
+struct ConsoleMembersShown<'a> {
+    /// The caller, as the door took its request.
+    caller: &'a AccessView,
+    /// The launch mob's id as the door knows it.
+    launch_mob: Option<&'a meerkat_mob::MobId>,
+}
+
+impl crate::rpc::mob_hosting::MembersShownToACaller for ConsoleMembersShown<'_> {
+    fn members_shown(
+        &self,
+        mob_id: &meerkat_mob::MobId,
+        roster: &[crate::rpc::mob_hosting::RecordedMember],
+    ) -> Option<Vec<meerkat_mob::AgentIdentity>> {
+        // The caller's view of the mob, as the door hands it to the member
+        // list: taken for the mob when it is not the launch mob.
+        let (_, view) = crate::rpc::mob_addressing::judge_named_mob(
+            &crate::rpc::mob_addressing::NamedMob::from_query(Some(mob_id.to_string())),
+            self.launch_mob,
+            self.caller.clone(),
+        )
+        .ok()?;
+        Some(members_shown_by_the_roster_record(&view, mob_id, roster))
+    }
+}
+
+/// The members among `roster`, the members of the mob `mob_id` as its
+/// roster records them, that the caller of `view` may view, decided on that
+/// record alone ([`AccessView::views_by_the_roster_record`]).
+///
+/// Each member is its Console identity (its durable identity label, else
+/// its name on the roster), its role and the labels of its roster row
+/// without any lineage label a row can carry. Its lineage is what the
+/// record itself holds, by its seat record
+/// ([`crate::rpc::mob_hosting::SeatedBy`]) and the journal's own fields:
+///
+/// - a member the host itself, the mob's definition or a schedule seated
+///   has no lineage above itself, and its row's labels are all it carries
+///   (an identity's member is the host's, whoever asked for the identity);
+/// - a member another member of the same mob seated (its own call, or the
+///   host for its session) follows that member, when the roster still holds
+///   under that name a member on the session and at the generation the seat
+///   names: a name is never followed by itself, since a member that left
+///   frees its name for whoever is seated next. A side chat follows the
+///   source Meerkat's fork record verifies
+///   ([`crate::side_chat::verified_side_chat_source`]);
+/// - a member that a member of another mob seated follows that member by
+///   its name alone (its mob and its name, as the Console names it): that
+///   mob's record is not read here, so a rule that names the creator
+///   decides, and a rule keyed on a role, a label or another agent is
+///   decided closed for the link;
+/// - of every other member the record does not say who seated it: a seat
+///   with no record or one that proves no seater, a seat made by a member
+///   the roster no longer holds on that session at that generation (it
+///   left, or it was respawned or rotated since), a spawner that only the
+///   journal names, and a seat the host made without attesting it as its
+///   own.
+///
+/// The private owner a row carries is read as everywhere. The family gives
+/// a member of a mob beside the launch mob that has none of its own its
+/// mob's owner before it asks, as the Console's listing does
+/// (`PrivateOwners::give_mob_owner`): that record of whom each mob is
+/// private to is the one fact read beside the roster's record, and a mob
+/// it cannot tell the owner of is withheld from all but administrators.
+///
+/// What else this Console holds beside the record is not read, and a rule
+/// that only such a fact could decide is decided closed, the same for a
+/// loaded mob and for one that is not:
+///
+/// - for a member of which the record does not say who seated it, a deny
+///   keyed on another role, on another label value or on another agent
+///   applies, and an allow by its spawner does not reach it: the Console's
+///   spawn registry may name a spawner the record does not;
+/// - a label a spawn registered that the roster row does not hold is not
+///   read: for a member an agent seated, a deny keyed on a label key the
+///   row does not hold applies;
+/// - whether a generated runtime alias is its identity's current one is the
+///   identity runtime's fact: a row named by such an alias is not shown.
+///
+/// So a member the Console's member list hides by one of these facts is
+/// not among the members named here, and the two can differ the other way
+/// for a member an agent spawned: the list follows the Console's spawn
+/// registry, and this judgment follows the seat record.
+///
+/// The rows are judged in the order of their names, so a loaded roster and
+/// a stored one of the same members answer the same.
+pub(crate) fn members_shown_by_the_roster_record(
+    view: &AccessView,
+    mob_id: &meerkat_mob::MobId,
+    roster: &[crate::rpc::mob_hosting::RecordedMember],
+) -> Vec<meerkat_mob::AgentIdentity> {
+    use crate::rpc::mob_hosting::{RecordedMember, SeatedBy};
+
+    let mut rows: Vec<(String, &RecordedMember)> = roster
+        .iter()
+        .map(|row| {
+            (
+                crate::member_comms_id::runtime_alias_str(row.member.as_str()).into_owned(),
+                row,
+            )
+        })
+        .collect();
+    rows.sort_by(|(_, one), (_, other)| one.member.as_str().cmp(other.member.as_str()));
+    // A member's Console identity, by its name on the roster.
+    let identity_of: BTreeMap<&str, &str> = rows
+        .iter()
+        .map(|(alias, row)| {
+            (
+                alias.as_str(),
+                crate::member_comms_id::durable_identity_label(&row.labels)
+                    .unwrap_or(alias.as_str()),
+            )
+        })
+        .collect();
+    // The member the roster holds under a roster name, for a seat that
+    // names the member that made it.
+    let seated_now: BTreeMap<&str, &RecordedMember> = rows
+        .iter()
+        .map(|(_, row)| (row.member.as_str(), *row))
+        .collect();
+    // A side chat names its source as this roster records its fork. No
+    // running mob answers which rows are identities' members: a row is
+    // named by its label, else by its name.
+    let side_chats =
+        if crate::side_chat::any_side_chat_marker(rows.iter().map(|(_, row)| &row.labels)) {
+            crate::side_chat::side_chat_lineages(
+                &None::<&meerkat_mob::MobHandle>,
+                &rows
+                    .iter()
+                    .map(|(alias, row)| crate::side_chat::SideChatRosterRow {
+                        alias: alias.clone(),
+                        labels: &row.labels,
+                        spawned_by: row.spawned_by.as_ref(),
+                        fork_source: row.fork_source.as_ref(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            BTreeMap::new()
+        };
+    // The Console identity of the member `name` of this roster.
+    let console_identity = |name: &meerkat_mob::AgentIdentity| {
+        let alias = crate::member_comms_id::runtime_alias_str(name.as_str());
+        identity_of
+            .get(&*alias)
+            .map(|identity| (*identity).to_string())
+    };
+    let (judged, members): (Vec<&meerkat_mob::AgentIdentity>, Vec<RosterRecordMember>) = rows
+        .iter()
+        // Whether a generated runtime alias is current is not a fact of
+        // the record.
+        .filter(|(alias, _)| !crate::member_comms_id::is_reserved_generated_alias(alias))
+        .map(|(alias, row)| {
+            let mut labels = row.labels.clone();
+            crate::console_spawn::sanitize_unverified_lineage_labels(&mut labels);
+            let side_chat = side_chats.get(alias.as_str());
+            crate::side_chat::project_side_chat_lineage(&mut labels, side_chat);
+            // The member that seated this one, by its seat record. A name
+            // is never followed by itself: a member that left frees its
+            // name for whoever is seated next. A member of this mob is
+            // followed only where the roster holds, under the name the seat
+            // records, a member on the session and at the generation the
+            // seat records. A member of another mob is named by its mob and
+            // its name, as the Console names it: that mob's record is not
+            // read here, so the link is a name alone (unless a member of
+            // this roster holds that very string, which would be read in
+            // its place).
+            let spawner = match &row.seated_by {
+                SeatedBy::Member {
+                    mob_id: seated_in,
+                    member,
+                    generation,
+                    session,
+                } if seated_in == mob_id => seated_now
+                    .get(member.as_str())
+                    .filter(|seated| {
+                        seated.generation == *generation && seated.session.as_ref() == Some(session)
+                    })
+                    .and_then(|_| console_identity(member)),
+                SeatedBy::Member {
+                    mob_id: seated_in,
+                    member,
+                    ..
+                } => crate::console_member_ref::nested_member_identity(
+                    seated_in.as_str(),
+                    &crate::member_comms_id::runtime_alias_str(member.as_str()),
+                )
+                .filter(|named| {
+                    !identity_of.iter().any(|(alias, identity)| {
+                        *alias == named.as_str() || *identity == named.as_str()
+                    })
+                }),
+                SeatedBy::Nobody | SeatedBy::NotTold => None,
+            };
+            // A spawner that only the journal names is a name and no more:
+            // the record does not say that the member under that name now
+            // is the one that spawned this member, so it is not told, also
+            // where the seat says that nobody seated it.
+            let named_by_the_journal_alone = spawner.is_none() && row.spawned_by.is_some();
+            let seating = if spawner.is_some() || side_chat.is_some() {
+                RecordedSeating::ByAParent
+            } else if row.seated_by == SeatedBy::Nobody && !named_by_the_journal_alone {
+                RecordedSeating::ByNobody
+            } else {
+                RecordedSeating::NotTold
+            };
+            if let Some(spawner) = spawner {
+                labels.insert(crate::console_spawn::SPAWNED_BY_LABEL.to_string(), spawner);
+            }
+            (
+                &row.member,
+                RosterRecordMember {
+                    attributes: crate::runtime::console_member_access_attributes(
+                        alias, &row.role, &labels,
+                    ),
+                    seating,
+                },
+            )
+        })
+        .unzip();
+    judged
+        .into_iter()
+        .zip(view.views_by_the_roster_record(&members))
+        .filter(|(_, viewed)| *viewed)
+        .map(|(member, _)| member.clone())
+        .collect()
 }
 
 /// An opaque, stable digest of the caller the Console resolved for a

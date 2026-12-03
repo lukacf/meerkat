@@ -743,7 +743,7 @@ methods.
 |--------|--------|--------|
 | `meta/mobs/list` | none | `{mobs: [<entry>, ...]}`: the launch mob first, then the others by id |
 | `meta/mobs/get` | `{mob_id}` | `{mob: <entry>}` |
-| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either |
+| `meta/mobs/standing` | `{mob_id}` | `{mob_id, standing}`, and `reason`, `causes` and `counts` where they apply: whether the mob is idle, busy or not known to be either. On the Console, for a caller who is no administrator, also `members_standing` where it applies |
 | `meta/mobs/create` | `{mob_config}` | `{mob: <entry>}` |
 | `meta/mobs/lifecycle` | `{mob_id, action}`; `action` is `"stop"` or `"resume"` | `{mob: <entry>}`, and `stop_report` for a stop |
 | `meta/mobs/redefine` | `{mob_id, mob_config, expected_revision}` | `{mob: <entry>, receipt}` |
@@ -1170,14 +1170,18 @@ the mob holds:
   }
   ```
 
-  Neither the mob nor a mob below it is asked for this answer. It is the
-  same answer, byte for byte, whatever the mob holds: whether it has a
+  Neither the mob nor a mob below it is asked for this word. It is the
+  same word, with the same cause, whatever the mob holds: whether it has a
   member, whether the Console shows the caller each of its members, what
   its members are doing, and whether one of them owns a mob. Such a caller
   may be kept from a member of the mob (by a rule, or because the member is
-  private to another person) or of a mob below it, and an answer given only
+  private to another person) or of a mob below it, and a word given only
   where no member is kept would say that one exists. So this caller does
   not learn from `meta/mobs/standing` whether a loaded mob is idle.
+
+  Beside that word, such a caller reads the standing of the members its
+  rules show it by the roster's own record, in `members_standing`
+  (see [The members a caller is shown](#the-members-a-caller-is-shown)).
 
 Holding `runtime.admin` changes none of this for a loaded mob: a caller with
 the grant who is no administrator of the access configuration reads the
@@ -1193,7 +1197,7 @@ as its host.
 
 Limits:
 
-- A mob that is not loaded has no roster and no actor to ask: the host reads
+- A mob that is not loaded has no actor to ask: the host reads
   a word of its records (`dormant`, `stopped`, `loading`, `unloading`,
   `held`, `quarantined`, `changed`, `set_incomplete`). This holds for every
   mob of the host that is not loaded, a mob one of its agents created too.
@@ -1220,6 +1224,143 @@ What the tests of this release do not show:
 
 The stdio gateway answers its host: the host reads Meerkat's verdict always
 and never `members_not_visible`.
+
+#### The members a caller is shown
+
+A caller who is no administrator does not read a loaded mob's verdict, but
+it may view some of the mob's members. The Console answers such a caller,
+beside the mob's word, the standing of the members its rules show it by the
+roster's own record:
+
+```json
+{
+  "mob_id": "support-desk",
+  "standing": "unknown",
+  "causes": ["members_not_visible"],
+  "members_standing": { "standing": "idle", "members_read": 2 }
+}
+```
+
+The members are the ones the caller's rules show it by the roster's own
+record: each member's identity, role and labels as its roster row holds
+them, and who seated it as the mob's journal records it. A loaded mob and
+the store of a mob that is not loaded answer the same record, so
+`members_standing` is the same whether the mob is loaded or not, before a
+restart of the host and after it: a caller cannot tell from it that the
+host unloaded an idle mob (three limits are named below: a mob beside the
+launch mob whose owner the Console has not read since it started, a load
+or unload that lasts longer than five seconds, and a member's session that
+a restore bound again). Each member is read
+from its own session, one after another and once:
+
+| `members_standing.standing` | Meaning |
+|---|---|
+| `busy` | One of the members shown has work of its own: an entry waiting in its inbox, an input it accepted, a run in flight, a live channel, or another operation it has open. That is one fact. The answer does not say which of these it is, how many there are, or who sent a waiting entry. |
+| `idle` | Each of the members shown was read quiet in turn. They are read one after another, so this does not say that all were quiet at one instant. |
+| `unknown` | One of the members shown could not be read, and none was seen with work. `causes` says why: `sessions_not_readable` (a member has no session on this host), `member_work_unvalidated` (a fact of a member's session could not be read), `no_runtime_adapter`, or `observation_timed_out` (the reads did not finish within five seconds). With no cause, no member was read. |
+
+`members_read` is how many of the members shown were read. `causes` is
+absent when it is empty.
+
+It is read from those members and from nothing else. No other member is
+read, no mob below, and none of the mob's own work (a flow run, a roster
+change, a command waiting for admission). A member that one of the members
+shown is seating or retiring is not that member's own work. The mob's actor
+is not asked. So the answer is the same whatever the members the caller is
+not shown are doing, and whatever the mobs below hold.
+
+Which members the record shows a caller:
+
+- A member the host itself seated (a long-term agent of the roster), the
+  mob's definition seated or a schedule seated is decided by its own
+  identity, role and labels. An identity's member is the host's whoever
+  asked for the identity, and a member the host adopted as an identity is
+  the host's from then on: both are judged without lineage, so a rule keyed
+  on a spawner (a deny on a spawner's role, for one) does not reach them.
+- A member another member of the same mob spawned (`spawn_member`,
+  `spawn_many_members`, `fork_off`) follows that member, as in every agent
+  check, while the roster holds the spawner as it was then (on the same
+  session, at the same generation): a deny on the spawner keeps it from the
+  caller, and an allow on the spawner shows it. A side chat follows its
+  source. For such a member a deny keyed on a label its own row does not
+  carry also applies: a label that only its spawn call carried is not in
+  the record.
+- A member an agent of another mob seated (`mob_spawn_member` into a mob
+  the agent created, `delegate`) follows that agent by its name alone, the
+  name the Console gives it from that mob (`<mob id>/<name>`): the other
+  mob's record is not read. A rule that names the creator decides for the
+  member too; a deny keyed on a role, a label or another agent applies to
+  it, and an allow by the creator's role or labels does not reach it.
+- Of every other member the record does not say who seated it: a member the
+  host spawned with `meta/spawn_member` or `meta/spawn_helper`; a member
+  whose spawner left, or was respawned or rotated, since (a name is never
+  followed by itself: another member may hold it now); a copy whose spawner
+  only the mob's journal names, by name; and a member whose seat record
+  proves no seater.
+  Such a member is decided closed, as a member
+  whose spawn facts are not told is everywhere (see
+  [Spawn-lineage inheritance](/concepts/access-control#spawn-lineage-inheritance)):
+  a rule its own role and labels match is decided by them, a deny keyed on
+  another role, another label value or another agent applies, and an allow
+  by its spawner does not reach it.
+
+So a caller under a deny on viewing agents that is keyed on a role, a label
+or an agent reads the standing of the members the record says the host, the
+definition or a schedule seated, and of the members those spawned in the
+same mob, and of no member the host spawned with `meta/spawn_member`. A
+caller under allows only reads every member an allow matches by its own
+identity, role or labels, and the members those spawned in the same mob.
+
+Who a member is private to is read as the member list reads it. A member's
+own row says it, and a member of a mob beside the launch mob that has no
+private owner of its own takes its mob's: the person a mob is private to
+owns every member of it. A mob whose owner the Console cannot tell (its
+record of whom each mob is private to has not read the mob since the host
+started, or the mob's creation leaves it undecided) is withheld from
+everyone but an administrator. That record reads a mob when the mob is
+loaded. So after a restart of the host a mob beside the launch mob shows a
+caller who is no administrator no `members_standing` until the mob has been
+loaded once, and from then on the answer is the same whether the mob is
+loaded or not. This is the one fact beside the roster's record that the
+read takes from the Console.
+
+One more limit of "the same whether the mob is loaded or not": a member is
+followed to the member that spawned it by the session the spawner sat on.
+Where a restore of the mob bound a member's session again without a row in
+the mob's journal, the loaded mob's record and the stored one can differ on
+that link, and the answer for a member it spawned with them.
+
+This is not always the member list. `meta/list_members` also reads what the
+Console holds in memory: its spawn registry (who spawned a member with a
+spawn tool, and the labels the spawn call carried) and whether a generated
+runtime alias is current. A member the list hides by such a fact is not
+among the members read here. The two can differ the other way too for a
+member an agent spawned: the list follows the Console's spawn registry (see
+[Spawn-lineage inheritance](/concepts/access-control#spawn-lineage-inheritance)),
+and this read follows the seat record, so `members_read` can count a member
+the list does not show.
+
+What it does tell, beyond what the member list shows the same caller:
+
+- A member's waiting inbox entry counts as its work, whoever sent it. A
+  viewer of a member so learns that it has work slightly before
+  `meta/member_status` would show the run.
+- A load or an unload of the mob that lasts longer than five seconds shows
+  as an answer without `members_standing`.
+- After a restart of the host, whether a mob beside the launch mob has been
+  loaded since: the answer has `members_standing` only from then on.
+
+The answer has no `members_standing` for the host, for an administrator
+(both read the mob's verdict), for a caller the record shows no member of
+the mob, for a mob that is quarantined or held, and where the mob's record
+or the members it names could not be read within five seconds or the host
+refused the read. A read
+that meets the mob while it is being loaded or unloaded waits for that to
+end, within the same five seconds. The read of the record and the read of
+the members each have that bound, so one answer can take two of them in
+turn. Nothing is loaded for it. For a caller shown no member
+the answer is the one described above, byte for byte, whatever the mob
+holds: it gains nothing and loses nothing with the mob's load.
 
 ---
 

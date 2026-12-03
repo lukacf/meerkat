@@ -61,6 +61,20 @@ All notable changes to the Python SDK are documented here.
   `workgraph_get`, and do not repeat the write. A gateway that does not
   answer the member leaves it `None`, and an item that is read never carries
   it.
+- `MobStanding.members_standing` (`MobMembersStanding`: `standing`,
+  `causes`, `members_read`, and the property `is_idle`): the standing of the
+  members a Console caller's rules show it by the roster's own record, which
+  a caller who is no administrator reads beside the mob's word, for a mob
+  that is loaded and for one that is not, with the same answer (after a
+  restart of the host, for a mob beside the launch mob, only once the mob
+  has been loaded; the RPC reference names the limits). `busy` when
+  one of them has work of its own, `idle` when each of them was read quiet
+  in turn, `unknown` with `causes` when one could not be read. A member of
+  which the record does not say who seated it is decided closed, so a
+  caller under a deny keyed on a role, a label or an agent is not given its
+  standing. It is `None` for the host, for an administrator and for a
+  caller shown no member. A word this SDK does not list is kept as it
+  was sent and is never idle. New name: `MobMembersStanding`.
 
 - Urgent notices. `MetaRuntime.send(..., idempotency_key=..., notice="urgent")`
   makes a keyed send the operator's urgent notice: the member's next turn

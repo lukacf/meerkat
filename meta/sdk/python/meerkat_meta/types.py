@@ -4725,6 +4725,72 @@ class MobStandingComposed:
 
 
 @dataclass(frozen=True)
+class MobMembersStanding:
+    """The standing of the members of a mob that its caller's rules show it
+    by the roster's own record (:attr:`MobStanding.members_standing`): read
+    from those members' own sessions, one after another and once each, and
+    from nothing else.
+
+    ``standing`` is ``busy`` when one of them has work of its own (an entry
+    waiting in its inbox, an input it accepted, a run in flight or another
+    open operation: one fact, which the answer does not divide), ``idle``
+    when each of them was read quiet in turn, and ``unknown`` when one could
+    not be read, with ``causes`` saying why (:data:`MOB_UNKNOWN_CAUSES`);
+    ``unknown`` with no cause when none of them was read. ``idle`` does not
+    say that all were quiet at one instant. ``members_read`` is how many of
+    the members shown were read. Read :attr:`is_idle` to decide: it is true
+    for the word ``idle`` and for no other.
+
+    Nothing of any other member, of a mob those members own or of the mob's
+    own work is part of it, and it is the same whether the mob is loaded or
+    not, within the limits the RPC reference names (after a restart of the
+    host a mob beside the launch mob is read for such a caller only once it
+    has been loaded). The members are judged on the
+    roster's record alone (identity, role, the row's labels and who seated
+    the member): a member of which the record does not say who seated it is
+    decided closed, so a caller under a deny keyed on a role, a label or an
+    agent is not given its standing, and the Console's member list, which
+    also reads what the Console holds in memory, can show a member this
+    does not count or the reverse. A member's inbox entry counts as its work
+    whoever sent it, so a viewer of a member learns that it has work
+    slightly before the member's status would show the run. One answer can
+    take two five second bounds in turn."""
+
+    standing: str
+    causes: tuple[str, ...] = ()
+    members_read: int = 0
+
+    @property
+    def is_idle(self) -> bool:
+        """Whether every member shown was read quiet in turn: the word
+        ``idle``, and no other."""
+        return self.standing == "idle"
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobMembersStanding:
+        answer = _hosting_answer(data, "MobMembersStanding")
+        standing = answer.get("standing")
+        if not isinstance(standing, str):
+            raise ContractMismatchError(
+                "MobMembersStanding.standing must be a string, got "
+                f"{type(standing).__name__}: {standing!r}"
+            )
+        causes = answer.get("causes")
+        if causes is None:
+            causes = []
+        if not isinstance(causes, list) or not all(isinstance(cause, str) for cause in causes):
+            raise ContractMismatchError(
+                f"MobMembersStanding.causes must be a list of strings, got {causes!r}"
+            )
+        members_read = answer.get("members_read")
+        if isinstance(members_read, bool) or not isinstance(members_read, int) or members_read < 0:
+            raise ContractMismatchError(
+                f"MobMembersStanding.members_read must be a whole number, got {members_read!r}"
+            )
+        return cls(standing=standing, causes=tuple(causes), members_read=members_read)
+
+
+@dataclass(frozen=True)
 class MobStanding:
     """Where one mob of a host stands, as ``meta/mobs/standing`` answers it:
     Meerkat's own answer for the mob, handed on by the gateway unchanged.
@@ -4732,7 +4798,10 @@ class MobStanding:
     administrator of its access configuration. Every other caller of a
     Console reads, for a loaded mob, ``unknown`` with the one cause
     ``members_not_visible`` and no counts, whatever the mob holds and
-    whatever its members are doing or own.
+    whatever its members are doing or own; beside the mob's word such a
+    caller reads :attr:`members_standing`, the standing of the members its
+    rules show it by the roster's own record, when it is shown any, for a
+    mob that is loaded and for one that is not.
 
     ``standing`` is one of :data:`MOB_STANDINGS`; a gateway newer than this
     SDK may send another word, which is kept as its text with
@@ -4776,6 +4845,7 @@ class MobStanding:
     causes: tuple[str, ...] = ()
     counts: MobStandingCounts | None = None
     composed: MobStandingComposed | None = None
+    members_standing: MobMembersStanding | None = None
 
     @property
     def is_idle(self) -> bool:
@@ -4815,6 +4885,7 @@ class MobStanding:
             )
         counts = answer.get("counts")
         composed = answer.get("composed")
+        members_standing = answer.get("members_standing")
         return cls(
             mob_id=mob_id,
             standing=standing,
@@ -4822,6 +4893,11 @@ class MobStanding:
             causes=tuple(causes),
             counts=None if counts is None else MobStandingCounts.from_dict(counts),
             composed=None if composed is None else MobStandingComposed.from_dict(composed),
+            members_standing=(
+                None
+                if members_standing is None
+                else MobMembersStanding.from_dict(members_standing)
+            ),
         )
 
 

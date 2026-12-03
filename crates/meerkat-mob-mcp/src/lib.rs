@@ -11330,6 +11330,25 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<Option<Vec<meerkat_mob::StoredRosterMember>>, MobError> {
+        Ok(self
+            .stored_members_with_seats(mob_id)
+            .await?
+            .map(|rows| rows.into_iter().map(|seated| seated.member).collect()))
+    }
+
+    /// [`Self::stored_members`] with each member's seat record
+    /// ([`meerkat_mob::StoredSeatedMember`]): the same one open of the one
+    /// dormant store, the same rows, the same `None` and the same errors.
+    /// The seat is the record a loaded mob's handle answers for the same
+    /// member (`MobHandle::member_seat`), read from the journal the rows
+    /// come from, so a host reads who seated a member the same whether the
+    /// member's mob is loaded or not. Nothing is loaded and nothing is kept.
+    ///
+    /// Needs the console owner (`List`), as [`Self::stored_members`] does.
+    pub async fn stored_members_with_seats(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<Option<Vec<meerkat_mob::StoredSeatedMember>>, MobError> {
         self.require_console_owner(ControlScope::List)?;
         self.ensure_restored().await?;
         #[cfg(target_arch = "wasm32")]
@@ -11346,7 +11365,7 @@ impl MobMcpState {
             let Some(storage) = self.open_dormant_store_read(&path).await? else {
                 return Ok(None);
             };
-            storage.stored_roster(mob_id).await.map(Some)
+            storage.stored_roster_with_seats(mob_id).await.map(Some)
         }
     }
 

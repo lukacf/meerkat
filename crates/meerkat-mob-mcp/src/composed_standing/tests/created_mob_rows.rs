@@ -2322,3 +2322,81 @@ async fn a_mob_a_member_made_that_cannot_be_ended_keeps_the_destroy_incomplete()
     );
     destroy_all(&state).await;
 }
+
+/// WHO SEATED A MEMBER IS READ THE SAME FROM ITS MOB'S STORE AS FROM THE
+/// LOADED MOB. The planner sits in the launch's mob, seated by the host's
+/// call; with its own tool it created the mob below and seated one member
+/// in it (`mob_spawn_member`). While both mobs are loaded the row takes
+/// each member's seat from its mob's handle. After both were unloaded,
+/// `stored_members_with_seats` answers for each mob the same members, each
+/// with the seat its handle answered: the member below still names the
+/// planner, its generation and the launch's mob as its creator. Nothing is
+/// loaded for the read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_members_seat_is_the_seat_its_loaded_mob_answered() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "stored-seat", "stored-seat-helper").await;
+    let mut loaded = std::collections::BTreeMap::new();
+    for mob in [&launch, &helper] {
+        let handle = state.handle_for(mob).await.expect("the mob's handle");
+        for entry in handle.list_all_members().await {
+            let seat = handle.member_seat(&entry.agent_identity).await;
+            assert!(
+                seat.is_some(),
+                "the loaded mob reads a seat of {}",
+                entry.agent_identity
+            );
+            loaded.insert((mob.clone(), entry.agent_identity), seat);
+        }
+    }
+    println!("ROW the seats the loaded mobs answer: {loaded:?}");
+    assert_eq!(loaded.len(), 2, "one member in each mob: {loaded:?}");
+    let below = loaded
+        .iter()
+        .find(|((mob, _), _)| mob == &helper)
+        .and_then(|(_, seat)| seat.as_ref())
+        .and_then(meerkat_mob::MemberSeat::recorded)
+        .map(|recorded| {
+            (
+                recorded.parent_mob_id.clone(),
+                recorded.creator_identity.clone(),
+            )
+        });
+    assert_eq!(
+        below,
+        Some((launch.clone(), AgentIdentity::from("planner"))),
+        "the member below is seated for the planner of the launch's mob"
+    );
+
+    unload(&state, &[&launch, &helper]).await;
+    let mut stored = std::collections::BTreeMap::new();
+    for mob in [&launch, &helper] {
+        let rows = state
+            .stored_members_with_seats(mob)
+            .await
+            .expect("the read is the console owner's")
+            .expect("the stored roster of a mob that is not loaded");
+        for row in rows {
+            stored.insert((mob.clone(), row.member.agent_identity), row.seat);
+        }
+    }
+    println!("ROW the seats the stores answer: {stored:?}");
+    assert_eq!(
+        stored, loaded,
+        "each member reads the same seat from its mob's store as from its loaded mob"
+    );
+    assert!(
+        not_loaded(&state, &launch).await && not_loaded(&state, &helper).await,
+        "reading the stored seats loaded a mob"
+    );
+    assert_eq!(
+        state
+            .stored_members_with_seats(&MobId::from("stored-seat-no-such-mob"))
+            .await
+            .expect("the read is the console owner's"),
+        None
+    );
+    destroy_all(&state).await;
+}

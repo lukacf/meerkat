@@ -1109,7 +1109,32 @@ at five seconds. The stdio gateway answers its host Meerkat's verdict. A
 Console answers that verdict to an administrator of the access
 configuration; every other caller reads, for a loaded mob, `unknown` with
 the one cause `members_not_visible` and no counts, whatever the mob holds
-and whatever its members are doing or own. The call needs the gateway's `mob_standing` feature capability
+and whatever its members are doing or own. Beside the mob's word such a
+caller reads `members_standing` (`MobMembersStanding`), the standing of the
+members its rules show it by the roster's own record: `busy` when one of
+them has work of its own, `idle` (`is_idle`) when each of them was read
+quiet in turn, `unknown` with `causes` when one could not be read, and
+`members_read`, how many were read. It is read from those members' own
+sessions and from nothing else, so it is the same whatever the members the
+caller is not shown are doing, and it is the same whether the mob is loaded
+or not, with three limits: after a restart of the host a mob beside the
+launch mob shows such a caller no `members_standing` until the mob has been
+loaded once, a load or unload that lasts longer than five seconds shows as
+none, and a member's session that a restore bound again can change whether
+a member it spawned follows it. The members are judged on the
+roster's record alone: a member the host itself, the mob's definition or a
+schedule seated by its own identity, role and labels, and a member another
+member of the same mob spawned as its spawner is; a member of which the
+record does not say who seated it (one the host spawned with
+`meta/spawn_member`, for one) is decided closed, so a caller under a deny keyed
+on a role, a label or an agent is not given its standing. The member list
+also reads what the Console holds in memory, so the two can differ; see
+[The members a caller is shown](/api/rpc#the-members-a-caller-is-shown). A
+member's waiting inbox entry counts as its work whoever sent it, so a viewer
+of a member learns that it has work slightly before the member's status
+would show the run. `members_standing` is `None` for the host, for an
+administrator and for a caller shown no member; one answer can take two
+five second bounds in turn. The call needs the gateway's `mob_standing` feature capability
 (`supports_mob_standing`) beside `hosted_mobs`; an earlier gateway has
 neither the capability nor the method, and the call raises
 `CapabilityUnavailableError` without sending anything.

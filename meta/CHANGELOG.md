@@ -150,6 +150,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Urgent notices. A keyed `meta/send` and a Console send (`meta/console/send`, `POST /console/send`) take an optional `"notice": "urgent"`: the member's next turn takes the send before every other queued input and shows that it is an urgent notice from the operator. The new read `meta/input_facts` (params `identity`, `session_id`, `input_id`, as `meta/send_status`, with its checks and refusals) answers `{"facts": null}` when the session holds no such input, and otherwise whether the input is a notice (`none`, `waiting`, `told` with its time, `not_known`) and whether the member acknowledged it (`not_acknowledged`, `acknowledged` with its time, `not_known`); it is advertised in `meta/capabilities` on the stdio gateway and on the Console, where it needs the `agent.view` grant on the identity. A notice is refused, with nothing sent or recorded, for a value other than `"urgent"`, with steer handling, on a `meta/send` without `idempotency_key`, on a governed send, and for a member that is externally bound or placed on another host. A keyed `meta/send` answers that last case with `-32602` (invalid params) as it answers its other notice refusals, and not with `-32603`, the class the identity runtime's refusal of host input for such a member has everywhere else. `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/cross_mob/send`, `meta/live/send_input`, `meta/schedule/create` and `meta/schedule/update` refuse a `notice` parameter with `-32602`, and `meta/mob_announcements/announce` refuses it as it refuses every parameter it does not know; the methods that create a member with a first message, `meta/console/voice/answer_received`, `meta/delivery/send` and `meta/recover_delivery` read past it and make nothing urgent. Rust: `PublicIdentityRuntime::send_keyed_operator_notice` and `PublicIdentityRuntime::input_facts`, the result types `InputFactsResult`, `InputFacts`, `InputNoticeFact` and `InputAcknowledgedFact`, and the provided trait method `SessionBridge::deliver_host_human_operator_notice`, which refuses unless a bridge overrides it. Python: `send(..., idempotency_key=..., notice="urgent")` and `input_facts(identity, session_id, input_id)` on the runtime, the mob handle and the agent handle. TypeScript: `send(identity, content, { idempotencyKey, notice: "urgent" })` and `inputFacts(identity, sessionId, inputId)` on the runtime and the mob handle. Both SDKs refuse a notice with `CapabilityUnavailableError` on a gateway that does not advertise `meta/input_facts`, which would send it as ordinary work. Limits: a notice reads `told` once the turn that shows it has completed, or earlier when the member acknowledges it inside that turn, and `waiting` until then, a turn that is showing it included; the acknowledgement is the member's own and no gateway method makes it; a copy of an input whose facts the runtime withheld reads `not_known`, before and after an acknowledgement alike, which a row shows at the runtime's release functions and none through a gateway; an earlier release started on a store that holds an urgent Console send it must dispatch again delivers it as ordinary work.
 - An agent's `mob_member_input_cause` and `mob_member_load` (two new agent mob tools of Meerkat: what one input of a member the agent owns answers and what it replaced, and how loaded that member is) keep to the private-agent audience like `mob_member_inbox`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read and whatever else the call holds. They are mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny them, so add `mob_member_input_cause` and `mob_member_load` to that list to deny them (an earlier Meerkat release does not know the names and can refuse to build a member whose deny list holds one). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before either tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling.
+- `meta/mobs/standing` on the Console, for a caller who is no administrator:
+  beside the mob's word, the answer carries the standing of the members the
+  caller's rules show it by the roster's own record, as `members_standing`
+  (`standing`, `causes`, `members_read`). A person who views some members
+  of a mob can so read whether those members are idle, where the mob's
+  verdict is not theirs to read. Each member is read from its own session,
+  one after another and once: `busy` when one of them has work of its own,
+  `idle` when each of them was read quiet in turn (not: all quiet at one
+  instant), `unknown` with `causes` when one could not be read. It is read
+  from those members and from nothing else: no other member, no mob below,
+  none of the mob's own work, and the mob's actor is not asked, so the
+  answer is the same whatever the members the caller is not shown are
+  doing. The members are judged on the roster's record alone (identity,
+  role, the row's labels, and who seated the member as the mob's journal
+  records it), which a loaded mob and the store of a mob that is not loaded
+  answer alike: `members_standing` is the same whether the mob is loaded or
+  not, and nothing is loaded to read it. Three limits of that: after a
+  restart of the host a mob beside the launch mob shows a caller who is no
+  administrator no `members_standing` until the mob has been loaded once
+  (the Console's record of whom each mob is private to reads a mob when it
+  is loaded, and a mob whose owner it cannot tell is withheld from everyone
+  but an administrator); a load or unload of the mob that lasts longer than
+  five seconds shows as an answer without it; and where a restore bound a
+  member's session again without a row in the mob's journal, the loaded and
+  the stored record can differ on whether a member it spawned follows it.
+  Who the record shows: a member the host itself (a long-term agent,
+  whoever asked for its identity), the mob's definition or a schedule
+  seated, by its own identity, role and labels; a member another member of
+  the same mob spawned, which follows that member while the roster holds it
+  as it was then, on the same session and at the same generation (a deny on
+  the spawner keeps it out, an allow on the spawner shows it), and a side
+  chat, which follows its source. A member an agent of another mob seated
+  follows that agent by its name alone (a rule that names the agent
+  decides; one keyed on its role or labels is decided closed). Of every
+  other member the record does not say who seated it (a member the host
+  spawned with `meta/spawn_member` or `meta/spawn_helper`, a member whose
+  spawner left or was respawned or rotated since, a copy whose spawner only
+  the journal names, a seat record that proves no seater), and it is
+  decided closed: a deny keyed on another role, another label value or
+  another agent applies to it, and an allow by its spawner does not reach
+  it. So a caller under a deny on viewing agents keyed on a role, a label
+  or an agent is not given the standing of a member the host spawned with
+  `meta/spawn_member`. Who a member is private to is read as the member
+  list reads it: a member of a mob beside the launch mob with no private
+  owner of its own takes its mob's. This is not always the member list,
+  which also reads what the Console holds in memory: a member the list
+  hides by its spawn registry or by a generated runtime alias that is not
+  current is not read here, and for a member an agent spawned the list
+  follows that registry where this read follows the seat record, so
+  `members_read` can count a member the list does not show. One thing the
+  answer does tell beside the limits above: a member's waiting inbox entry
+  counts as its work whoever sent it, so a viewer of a member learns that
+  it has work slightly before `meta/member_status` would show the run. The
+  read of
+  the record and the read of the members each have the five second bound of
+  a standing's answer, so one answer can take two in turn. The host, an
+  administrator and a caller shown no member are not given it. Python:
+  `MobStanding.members_standing` (`MobMembersStanding`). TypeScript:
+  `MobStanding.membersStanding` (`MobMembersStanding`). See
+  [The members a caller is shown](docs/api/rpc.mdx#the-members-a-caller-is-shown).
 
 - A reason for a deferred identity: `mob_stopped`. The released
   non-exhaustive enum `meerkat_meta::identity_first::DeferredIdentityReason`

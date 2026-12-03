@@ -7,8 +7,9 @@
 //! before the passes, and that equals a read after them: only the actor's
 //! own step changes them, and the actor is inside the observation for the
 //! whole scan. The released path (the busy counts, the native work read,
-//! the idle close's decision) reads none of this evidence: an idle close
-//! closes exactly as it did.
+//! the idle close's decision) reads none of this evidence but one fact:
+//! the idle close and the last-owner close count the work guard's open
+//! guards with their runs, from the counter itself.
 //!
 //! ONE ATTEMPT, in this order:
 //!

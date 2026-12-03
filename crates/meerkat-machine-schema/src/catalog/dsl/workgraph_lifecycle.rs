@@ -106,6 +106,29 @@ impl<T: Into<String>> From<T> for WorkAdmissionDigestRef {
     }
 }
 
+/// The name of the audience a work item is confidential to. The machine
+/// keeps the name and nothing of who belongs to it: membership is a fact of
+/// the host, given to a reader's service value, never read from the item.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct WorkAudienceRef(pub String);
+
+impl<T: Into<String>> From<T> for WorkAudienceRef {
+    fn from(value: T) -> Self {
+        Self(value.into())
+    }
+}
+
 #[derive(
     Debug,
     Clone,
@@ -617,6 +640,11 @@ machine! {
             reviewer_confirmation_owner_keys: Set<WorkOwnerKey>,
             failed_child_join_policy: Enum<FailedChildJoinPolicy>,
             cancelled_child_join_policy: Enum<CancelledChildJoinPolicy>,
+            // The named audience the item is confidential to; none when the
+            // item has no audience of its own. Appended last. An item with
+            // none reads its parents': that rule is the reader's, over the
+            // graph, and reads this field of each item it walks.
+            audience: Option<WorkAudienceRef>,
         }
 
         init(Absent) {
@@ -643,6 +671,7 @@ machine! {
             reviewer_confirmation_owner_keys = EmptySet,
             failed_child_join_policy = FailedChildJoinPolicy::RequireSuccess,
             cancelled_child_join_policy = CancelledChildJoinPolicy::RequireSuccess,
+            audience = None,
         }
 
         terminal [Completed, Cancelled, Failed]
@@ -851,6 +880,12 @@ machine! {
             // WorkItemReadinessClassified.ready, failing closed. Each transition
             // self-loops in its phase (classification never mutates state).
             ClassifyReadiness { now_utc_ms: u64, child_join_satisfied: bool },
+            // The item's audience is set or cleared by a writer the host
+            // authorized. Declared after every input 0.9.19 published. The
+            // machine binds the revision the writer read; who may set which
+            // audience is the host's grant, checked by the owner before this
+            // input is made.
+            SetAudience { expected_revision: u64, audience: Option<WorkAudienceRef> },
         }
 
         effect WorkGraphLifecycleEffect {
@@ -2605,6 +2640,78 @@ machine! {
             to Absent
             emit UnpairedAdmissionIdentityRejected
         }
+
+        // Declared after every transition 0.9.19 published, so the generated
+        // TransitionId ordinals of every released transition stay unchanged.
+        // The item's audience is set or cleared, in every phase an item can
+        // stand in: an item that is done can still be made confidential.
+        // The revision moves, so a writer that read an earlier item is
+        // refused, and nothing else of the item changes.
+        transition SetAudienceOpen {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::Open && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to Open
+            emit Updated
+        }
+
+        transition SetAudienceInProgress {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::InProgress && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to InProgress
+            emit Updated
+        }
+
+        transition SetAudienceBlocked {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::Blocked && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to Blocked
+            emit Updated
+        }
+
+        transition SetAudienceCompleted {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::Completed && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to Completed
+            emit Updated
+        }
+
+        transition SetAudienceCancelled {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::Cancelled && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to Cancelled
+            emit Updated
+        }
+
+        transition SetAudienceFailed {
+            on input SetAudience { expected_revision, audience }
+            guard { self.lifecycle_phase == Phase::Failed && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+                self.audience = audience;
+            }
+            to Failed
+            emit Updated
+        }
     }
 }
 
@@ -2685,6 +2792,9 @@ struct WorkGraphLifecycleMachineStateWire {
     failed_child_join_policy: FailedChildJoinPolicy,
     #[serde(default)]
     cancelled_child_join_policy: CancelledChildJoinPolicy,
+    // Appended last. A row written before audiences existed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience: Option<WorkAudienceRef>,
 }
 
 impl From<&WorkGraphLifecycleMachineState> for WorkGraphLifecycleMachineStateWire {
@@ -2714,6 +2824,7 @@ impl From<&WorkGraphLifecycleMachineState> for WorkGraphLifecycleMachineStateWir
             reviewer_confirmation_owner_keys: state.reviewer_confirmation_owner_keys.clone(),
             failed_child_join_policy: state.failed_child_join_policy,
             cancelled_child_join_policy: state.cancelled_child_join_policy,
+            audience: state.audience.clone(),
         }
     }
 }
@@ -2745,6 +2856,7 @@ impl From<WorkGraphLifecycleMachineStateWire> for WorkGraphLifecycleMachineState
             reviewer_confirmation_owner_keys: wire.reviewer_confirmation_owner_keys,
             failed_child_join_policy: wire.failed_child_join_policy,
             cancelled_child_join_policy: wire.cancelled_child_join_policy,
+            audience: wire.audience,
         }
     }
 }

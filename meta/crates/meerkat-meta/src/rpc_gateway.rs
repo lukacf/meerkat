@@ -4152,10 +4152,11 @@ default_binding = "local"
     /// monitor manager of its own, built from the shell configuration alone:
     /// it holds no secret slot and cannot know what a session is granted. A
     /// recorded monitor whose stored specification names a secret slot is
-    /// therefore not the gateway's to run or to end: the start's recovery
-    /// claims no attempt for it, its script does not run, and its record is
-    /// left exactly as stored (no end, no attention state, nothing in the
-    /// runtime inbox), for the session's own tools.
+    /// therefore not the gateway's to run, nor, while its session stands, to
+    /// end: the start's recovery claims no attempt for it, its script does
+    /// not run, and its record is left exactly as stored (no end, no
+    /// attention state, nothing in the runtime inbox), for the session's own
+    /// tools.
     #[tokio::test]
     async fn a_gateway_start_leaves_a_monitor_recorded_under_a_secret_slot_as_it_is()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

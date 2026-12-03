@@ -2441,8 +2441,14 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
     ) {
         return;
     }
-    // A hang guard for each answer, inside the retirement's own budget.
-    let answer_bound = Duration::from_secs(20);
+    // A hang guard for each answer: it bounds a row whose mob never
+    // answers, and says nothing of how fast a mob answers. The row does not
+    // have to fit Core's bound for a retirement's caller (thirty seconds):
+    // whether the retirement is still held is read from the retirement's
+    // own watch below, not from whether its caller still waits. Beside the
+    // rest of the library's rows, on a host with fewer free processors than
+    // runnable threads, these answers have taken longer than that bound.
+    let answer_bound = Duration::from_mins(2);
     let dir = tempfile::tempdir().expect("state dir");
     let host = Host::new();
     let adapter = Arc::new(Mutex::new(None));
@@ -2472,14 +2478,38 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
     // while the test still holds it.
     adapter.test_set_unregister_caller_wait_grace(Duration::from_mins(2));
     let (entered, release) = adapter.test_hold_next_unregister_saga();
+    // The member the retirement is asked of: the watch below is its own.
+    let asked_of = child
+        .get_member(&AgentIdentity::from(CHILD_WORKERS[0]))
+        .await
+        .expect("roster read")
+        .expect("worker-a is seated")
+        .generation;
+    // The retire's answer and how long after the ask it came, taken where
+    // the retire returns.
     let retiring = {
         let child = child.clone();
-        tokio::spawn(async move { child.retire(AgentIdentity::from(CHILD_WORKERS[0])).await })
+        tokio::spawn(async move {
+            let asked_at = std::time::Instant::now();
+            let answer = child.retire(AgentIdentity::from(CHILD_WORKERS[0])).await;
+            (answer, asked_at.elapsed())
+        })
     };
-    tokio::time::timeout(Duration::from_secs(10), entered)
+    tokio::time::timeout(answer_bound, entered)
         .await
         .expect("worker-a's unregister saga reached the hold")
         .expect("the saga hold reports its entry");
+    // The retirement is the mob's own from its durable start: its caller
+    // may be answered that it is in progress, and it goes on.
+    let mut retirement = child
+        .retirement_settlement(&AgentIdentity::from(CHILD_WORKERS[0]))
+        .expect("the mob publishes worker-a's retirement");
+    assert!(
+        retirement.generation() == asked_of,
+        "the retirement the mob publishes is of the member the retire was asked of: {:?} and \
+         {asked_of:?}",
+        retirement.generation()
+    );
 
     // Unrelated ingress succeeds: admitted, and its turn completes.
     let sibling = tokio::time::timeout(
@@ -2560,18 +2590,44 @@ async fn ingress_is_answered_while_a_member_cleanup_is_held() {
         "worker-a's cleanup is still held: its registration stands"
     );
     assert!(
-        !retiring.is_finished(),
-        "worker-a's retirement is still waiting on its held cleanup"
+        !retirement.current().is_settled(),
+        "worker-a's retirement is still waiting on its held cleanup: {:?}",
+        retirement.current()
     );
 
     let _ = release.send(());
-    let retired = tokio::time::timeout(answer_bound, retiring)
+    let ended = tokio::time::timeout(answer_bound, retirement.settled())
         .await
-        .expect("the retirement completes once its cleanup is released")
-        .expect("the retirement task");
+        .expect("the retirement ends once its cleanup is released");
     assert!(
-        retired.is_ok(),
-        "worker-a's retirement completes once its cleanup is released: {retired:?}"
+        matches!(ended, Some(meerkat_mob::RetirementSettlement::Retired)),
+        "worker-a's retirement completes once its cleanup is released: {ended:?}"
+    );
+    // Its caller was answered that it completed, or, where the answers
+    // above outlasted Core's bound for a retirement's caller, that it was
+    // in progress: that answer is taken only when it came that long after
+    // the ask. The bound is meerkat-mob's `MEMBER_RETIRE_TOTAL_TIMEOUT`
+    // (`runtime/provisioner.rs`), thirty seconds in the build this binary
+    // links; the constant is private to that crate, so its value is
+    // written here.
+    let callers_bound = Duration::from_secs(30);
+    let (retired, answered_after) = tokio::time::timeout(answer_bound, retiring)
+        .await
+        .expect("the retirement's caller is answered")
+        .expect("the retirement task");
+    println!(
+        "ROW: worker-a's retire answered its caller {retired:?} {:.1} s after the ask",
+        answered_after.as_secs_f64()
+    );
+    let in_progress = matches!(
+        retired,
+        Err(meerkat_mob::MobError::MemberRetirementInProgress { .. }
+            | meerkat_mob::MobError::RetirementInProgress { .. })
+    );
+    assert!(
+        retired.is_ok() || (in_progress && answered_after >= callers_bound),
+        "worker-a's retirement answers its caller: {retired:?} {:.1} s after the ask",
+        answered_after.as_secs_f64()
     );
     tokio::time::timeout(answer_bound, async {
         while adapter

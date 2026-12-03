@@ -75,10 +75,12 @@ pub use json_column::JsonColumnBytes;
 #[doc(hidden)]
 pub use ledger::arm_preflight_probe_for_test;
 pub use ledger::{
-    LedgerReport, MaintenanceBridgeReport, MaintenancePrepareFn, MaintenancePrepareReport,
-    MaintenanceRecordRefusal, Migration, SchemaDomain, SchemaObject, SchemaObjectKind,
-    SchemaPredecessor, apply_domain_migrations, bridge_unledgered_domain, domain_version,
-    preflight_domain_version, preflight_schema_eligibility, verify_released_schema_fingerprint,
+    LazySchemaSteps, LedgerReport, MaintenanceBridgeReport, MaintenancePrepareFn,
+    MaintenancePrepareReport, MaintenanceRecordRefusal, Migration, SchemaDomain, SchemaObject,
+    SchemaObjectKind, SchemaPredecessor, apply_domain_migrations, apply_lazy_domain_migrations,
+    bridge_unledgered_domain, bridge_unledgered_lazy_domain, domain_version,
+    preflight_domain_version, preflight_lazy_domain_version, preflight_schema_eligibility,
+    raise_lazy_domain, raise_lazy_domain_in, verify_released_schema_fingerprint,
     verify_released_schema_structure,
 };
 pub use lock_profile::{
@@ -88,7 +90,7 @@ pub use lock_profile::{
 };
 pub use profile::{
     ConnectionProfile, DatabaseFileIdentity, JournalPolicy, OpenOptions, SHARED_BUSY_TIMEOUT,
-    WriteContact, begin_immediate, open, open_with, validate_database_file,
+    WriteContact, begin_immediate, open, open_with, open_with_lazy_steps, validate_database_file,
 };
 /// The connection type [`open`] returns, so callers can name it without
 /// taking their own direct `rusqlite` dependency.

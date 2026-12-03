@@ -471,6 +471,126 @@ pub async fn handle_unscoped_workgraph_tools_call(
     handle_workgraph_tools_call(service, name, arguments).await
 }
 
+/// A WorkGraph tool call that was refused, with what the refusal says of
+/// its caller beside the error: the same members a successful answer
+/// carries for that caller.
+///
+/// [`handle_unscoped_workgraph_tools_call`] answers the error alone.
+/// [`answer_unscoped_workgraph_tools_call`] answers this, so that a refusal
+/// tells its caller what an answer would have told it. A member is a typed
+/// value: a caller tells two refusals with the same code apart by it and
+/// never by the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkGraphToolRefusal {
+    /// The error, as [`handle_unscoped_workgraph_tools_call`] answers it.
+    pub error: WorkGraphToolError,
+    /// Present when the host could not read the caller's audience
+    /// membership: the caller's view may be incomplete, so an id it asked
+    /// for and was refused as unknown may name an item it would be given.
+    /// It depends on the caller alone: it is on every refusal made for
+    /// such a caller, whatever was asked and whatever the store holds.
+    pub audience_membership: Option<crate::WorkAudienceMembershipMarker>,
+}
+
+impl WorkGraphToolRefusal {
+    pub(crate) fn of(service: &WorkGraphService, error: WorkGraphToolError) -> Self {
+        Self {
+            error,
+            audience_membership: membership_marker_of(service),
+        }
+    }
+}
+
+/// What every answer and every refusal made for `service`'s caller says of
+/// the caller's audience membership: the marker when the host could not
+/// read it, nothing for every other caller.
+fn membership_marker_of(service: &WorkGraphService) -> Option<crate::WorkAudienceMembershipMarker> {
+    service
+        .audience_membership_unreadable()
+        .then_some(crate::WorkAudienceMembershipMarker::Unreadable)
+}
+
+/// The end of a refusal's text for a caller whose audience membership
+/// could not be read; nothing for every other caller.
+struct CallerClause(Option<crate::WorkAudienceMembershipMarker>);
+
+impl std::fmt::Display for CallerClause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(crate::WorkAudienceMembershipMarker::Unreadable) => write!(
+                f,
+                "; {}: unreadable (your audience membership could not be read, so your view may be incomplete)",
+                crate::WORK_AUDIENCE_MEMBERSHIP_MEMBER
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkGraphToolRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (code {}){}",
+            self.error.message,
+            self.error.code,
+            CallerClause(self.audience_membership)
+        )
+    }
+}
+
+/// Put on an answer what every answer made for `service`'s caller says of
+/// the caller. The tool entry does it for its own answers; a tool surface
+/// that answers a call without the entry does it with this.
+pub(crate) fn say_of_the_caller(service: &WorkGraphService, answer: &mut Value) {
+    if let Some(marker) = membership_marker_of(service)
+        && let Some(members) = answer.as_object_mut()
+    {
+        members.insert(
+            crate::WORK_AUDIENCE_MEMBERSHIP_MEMBER.to_string(),
+            json!(marker),
+        );
+    }
+}
+
+/// The text of a refusal a tool surface makes from a service error without
+/// the tool entry: the error's own text, ended as the entry's refusals end
+/// for `service`'s caller.
+pub(crate) fn refusal_text_for_caller(
+    service: &WorkGraphService,
+    error: &WorkGraphError,
+) -> String {
+    format!("{error}{}", CallerClause(membership_marker_of(service)))
+}
+
+/// [`handle_unscoped_workgraph_tools_call`], answering a refusal with what
+/// it says of its caller ([`WorkGraphToolRefusal`]). The answer of a call
+/// that is not refused is the same value.
+pub async fn answer_unscoped_workgraph_tools_call(
+    service: &WorkGraphService,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, WorkGraphToolRefusal> {
+    handle_unscoped_workgraph_tools_call(service, name, arguments)
+        .await
+        .map_err(|error| WorkGraphToolRefusal::of(service, error))
+}
+
+/// [`run_workgraph_tools_call`], answering a refusal as
+/// [`answer_unscoped_workgraph_tools_call`] does.
+pub(crate) async fn answer_workgraph_tools_call(
+    service: &WorkGraphService,
+    name: &str,
+    arguments: &Value,
+    unnamed: MutationAnswer,
+    links: &LinkScope,
+) -> Result<Value, WorkGraphToolRefusal> {
+    run_workgraph_tools_call(service, name, arguments, unnamed, links)
+        .await
+        .map_err(|error| WorkGraphToolRefusal::of(service, error))
+}
+
 /// One WorkGraph tool call as a host serves it directly (the MCP server's
 /// `tools/call`): a write that names no answer answers the whole item, as
 /// it did before a write could answer a receipt.
@@ -499,6 +619,24 @@ pub(crate) async fn handle_workgraph_tools_call(
 /// tools. A hosted tool answers its own result: neither `unnamed` nor
 /// `links` reaches it, and it reads no `answer` argument.
 pub(crate) async fn run_workgraph_tools_call(
+    service: &WorkGraphService,
+    name: &str,
+    arguments: &Value,
+    unnamed: MutationAnswer,
+    links: &LinkScope,
+) -> Result<Value, WorkGraphToolError> {
+    let mut answer = workgraph_tools_answer(service, name, arguments, unnamed, links).await?;
+    // A caller whose audience membership the host could not read is given
+    // the items that have no audience and nothing of any other. Every
+    // answer made for it says so, whether or not anything was withheld:
+    // the member depends on the outage, never on what the store holds.
+    say_of_the_caller(service, &mut answer);
+    Ok(answer)
+}
+
+/// The answer of [`run_workgraph_tools_call`], before it says of its caller
+/// what every answer says.
+async fn workgraph_tools_answer(
     service: &WorkGraphService,
     name: &str,
     arguments: &Value,
@@ -2627,6 +2765,48 @@ mod tests {
             self.inner.kind()
         }
 
+        // What the bundled store says about audiences is the bundled
+        // store's too: a store that wraps another forwards it.
+        fn keeps_audiences(&self) -> bool {
+            self.inner.keeps_audiences()
+        }
+
+        fn reads_items_with_their_targets_at_once(&self) -> bool {
+            self.inner.reads_items_with_their_targets_at_once()
+        }
+
+        async fn opt_into_named_audiences(&self) -> Result<(), WorkGraphError> {
+            self.inner.opt_into_named_audiences().await
+        }
+
+        async fn audience_history(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<crate::WorkGraphAudienceHistory, WorkGraphError> {
+            self.inner.audience_history(realm_id, namespace).await
+        }
+
+        async fn reader_is_given_item(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            id: &crate::WorkItemId,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<bool, WorkGraphError> {
+            self.inner
+                .reader_is_given_item(realm_id, namespace, id, reader)
+                .await
+        }
+
+        async fn latest_event_seq_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<Option<i64>, WorkGraphError> {
+            self.inner.latest_event_seq_for_reader(filter, reader).await
+        }
+
         async fn get_store_time_utc(
             &self,
         ) -> Result<chrono::DateTime<chrono::Utc>, WorkGraphError> {
@@ -2884,6 +3064,11 @@ mod tests {
     /// same update asked whole answers the item with the target it keeps
     /// from its own write, and reads none either. An update that names a
     /// target answers from its own write as well, whichever answer it gives.
+    /// That is so for a reader of every audience and, once the realm and
+    /// namespace has held an audience, for a reader an audience could hide
+    /// something from: its update was admitted on the item it was given and
+    /// is bound to that revision, and its answer is of its own write. The
+    /// row prints both counts.
     #[tokio::test]
     async fn an_update_that_keeps_the_target_and_answers_a_receipt_reads_no_targets() {
         for (store, service, probe, _dir) in probed_stores() {
@@ -2969,6 +3154,70 @@ mod tests {
                 probe.reads(),
                 0,
                 "{store}: an update that names a target answers from its own write"
+            );
+
+            // The count is the same once the realm and namespace has held
+            // an audience: the host opts the store in and writes an item
+            // with an audience there. The item gets its target back.
+            let finance = crate::WorkAudience::new("finance").expect("an audience name");
+            let host = service.clone().with_audience_grant(
+                crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+            );
+            host.store()
+                .opt_into_named_audiences()
+                .await
+                .expect("the host's opt-in");
+            host.create_with_audience(
+                crate::CreateWorkItemRequest {
+                    title: "an item with an audience".to_string(),
+                    ..Default::default()
+                },
+                finance,
+            )
+            .await
+            .expect("an item with an audience");
+            let set_again = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": cleared["item"]["revision"],
+                    "finish_by": { "op": "set", "value": FINISH_BY },
+                }),
+            )
+            .await;
+            let mut revision = set_again["receipt"]["revision"].clone();
+            let mut counts = Vec::new();
+            for (reader, asked_by) in [
+                ("a reader of every audience", &host),
+                ("a reader an audience could hide something from", &service),
+            ] {
+                probe.forget();
+                let whole = agent_call(
+                    asked_by,
+                    "workgraph_update",
+                    json!({
+                        "id": id,
+                        "expected_revision": revision,
+                        "title": format!("asked whole by {reader}"),
+                        "answer": "full",
+                    }),
+                )
+                .await;
+                assert_eq!(whole["item"]["finish_by"], FINISH_BY, "{store}: {whole}");
+                revision = whole["item"]["revision"].clone();
+                counts.push(probe.reads());
+            }
+            println!(
+                "{store}: an update asked whole reads the targets: a reader of every audience \
+                 {}, a reader an audience could hide something from {} (its realm and namespace \
+                 has held an audience)",
+                counts[0], counts[1]
+            );
+            assert_eq!(
+                counts,
+                [0, 0],
+                "{store}: an update asked whole answers from its own write for both readers"
             );
         }
     }

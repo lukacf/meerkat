@@ -12115,6 +12115,14 @@ impl MobBuilder {
             // Recover the actor-local idempotency index from durable public events
             // before spawning any runtime-owned tasks. Private remote-turn custody
             // is then overlaid below from the validated recovery material.
+            //
+            // Whether this start recovered remote turn rows: read here,
+            // before the two recovered values are handed on.
+            let start_recovered_remote_turns =
+                super::remote_turn_reconciler::start_recovered_remote_turns(
+                    &recovered_remote_intent_runs,
+                    &recovered_private_remote_turns,
+                );
             let durable_events = match boot_replay {
                 Some(replayed) => replayed,
                 None => events.replay_all().await?,
@@ -12907,8 +12915,14 @@ impl MobBuilder {
                         intent_reconciler_tickets,
                         recovered_remote_intent_runs,
                         remote_turn_event_seed,
-                        // Taken here, before the loop is handed to its task.
-                        actor.work_guards.take("remote_turn_intent_reconciler"),
+                        // The loop's first-scan guard, taken here, before
+                        // the loop is handed to its task, and only by a
+                        // start that recovered remote turn rows: the mob
+                        // is not closed idle before the first scan has
+                        // read them. A create, and a resume whose stores
+                        // held no such row, hold none.
+                        start_recovered_remote_turns
+                            .then(|| actor.work_guards.take("remote_turn_intent_reconciler")),
                         Arc::clone(&actor.idle_marks),
                     );
                 actor.spawn_service("remote_turn_intent_reconciler_loop", async move {

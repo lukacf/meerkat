@@ -140,9 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `rt.mobs.standing(mobId)` resolves `MobStanding` (`supportsMobStanding`,
   `parseMobStanding`, and the same vocabularies). See
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
-- An agent's `mob_member_input_cause` and `mob_member_load` (two new agent mob tools of Meerkat: what one input of a member the agent owns answers and what it replaced, and how loaded that member is) keep to the private-agent audience like `mob_member_inbox`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read and whatever else the call holds. They are mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny them, so add `mob_member_input_cause` and `mob_member_load` to that list to deny them (an earlier Meerkat release does not know the names and can refuse to build a member whose deny list holds one). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before either tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling.
 
 - Urgent notices. A keyed `meta/send` and a Console send (`meta/console/send`, `POST /console/send`) take an optional `"notice": "urgent"`: the member's next turn takes the send before every other queued input and shows that it is an urgent notice from the operator. The new read `meta/input_facts` (params `identity`, `session_id`, `input_id`, as `meta/send_status`, with its checks and refusals) answers `{"facts": null}` when the session holds no such input, and otherwise whether the input is a notice (`none`, `waiting`, `told` with its time, `not_known`) and whether the member acknowledged it (`not_acknowledged`, `acknowledged` with its time, `not_known`); it is advertised in `meta/capabilities` on the stdio gateway and on the Console, where it needs the `agent.view` grant on the identity. A notice is refused, with nothing sent or recorded, for a value other than `"urgent"`, with steer handling, on a `meta/send` without `idempotency_key`, on a governed send, and for a member that is externally bound or placed on another host. A keyed `meta/send` answers that last case with `-32602` (invalid params) as it answers its other notice refusals, and not with `-32603`, the class the identity runtime's refusal of host input for such a member has everywhere else. `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/cross_mob/send`, `meta/live/send_input`, `meta/schedule/create` and `meta/schedule/update` refuse a `notice` parameter with `-32602`, and `meta/mob_announcements/announce` refuses it as it refuses every parameter it does not know; the methods that create a member with a first message, `meta/console/voice/answer_received`, `meta/delivery/send` and `meta/recover_delivery` read past it and make nothing urgent. Rust: `PublicIdentityRuntime::send_keyed_operator_notice` and `PublicIdentityRuntime::input_facts`, the result types `InputFactsResult`, `InputFacts`, `InputNoticeFact` and `InputAcknowledgedFact`, and the provided trait method `SessionBridge::deliver_host_human_operator_notice`, which refuses unless a bridge overrides it. Python: `send(..., idempotency_key=..., notice="urgent")` and `input_facts(identity, session_id, input_id)` on the runtime, the mob handle and the agent handle. TypeScript: `send(identity, content, { idempotencyKey, notice: "urgent" })` and `inputFacts(identity, sessionId, inputId)` on the runtime and the mob handle. Both SDKs refuse a notice with `CapabilityUnavailableError` on a gateway that does not advertise `meta/input_facts`, which would send it as ordinary work. Limits: a notice reads `told` once the turn that shows it has completed, or earlier when the member acknowledges it inside that turn, and `waiting` until then, a turn that is showing it included; the acknowledgement is the member's own and no gateway method makes it; a copy of an input whose facts the runtime withheld reads `not_known`, before and after an acknowledgement alike, which a row shows at the runtime's release functions and none through a gateway; an earlier release started on a store that holds an urgent Console send it must dispatch again delivers it as ordinary work.
+- An agent's `mob_member_input_cause` and `mob_member_load` (two new agent mob tools of Meerkat: what one input of a member the agent owns answers and what it replaced, and how loaded that member is) keep to the private-agent audience like `mob_member_inbox`: an agent private to a person the calling agent does not act for is answered as an agent that does not exist, before anything is read and whatever else the call holds. They are mounted wherever a profile has `tools.mob` on: a profile's existing `tools.deny` of the earlier mob tool names does not deny them, so add `mob_member_input_cause` and `mob_member_load` to that list to deny them (an earlier Meerkat release does not know the names and can refuse to build a member whose deny list holds one). A member named in Meta's reserved internal spelling (`rt:*`, `mk--*`) is refused as an invalid argument before either tool runs and before the audience is asked, so the refusal is the same whatever the mob holds under that spelling.
 
 ### Changed
 
@@ -801,6 +801,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   candidate's identity bootstrap over a stored roster of two members; the
   first also shows the authoritative launch that follows lifting the mob
   and journaling one resume.
+- A delivery a gateway holds back for a mob member is tried again when an
+  input its runtime had accepted ends without a run. `meta_gateway`, and an
+  `rpc_gateway` whose host composes no operation review that routes consent
+  to an approval owner, were told nothing at such an end (a queued input
+  cancelled, superseded or coalesced, a stop, a retirement with no run in
+  flight). A delivery waiting for an address no session served yet, or one
+  the runtime was not ready to admit, then waited for the next unrelated
+  run, attachment or commit, and on an idle host nothing bounded that wait.
+  The delivery owner now hears those ends on every gateway and asks again
+  for what it holds back at each of them; a delivery that still cannot be
+  admitted stays where it is. No request, answer or SDK type changes.
+- The Console acceptance fixture (the example `console_acceptance_fixture`)
+  runs on the runtime the shipped gateways build
+  (`gateway_composition::gateway_tokio_runtime`), with their worker stacks
+  and worker count. It ran on Tokio's default runtime, whose smaller worker
+  stacks no shipped gateway has, and a development build of it could
+  overflow one when a restart restored a member. The shipped gateways are
+  unchanged.
 
 ### Security
 

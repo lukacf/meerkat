@@ -1398,6 +1398,32 @@ impl HostedStores {
         }
     }
 
+    /// Find afresh every store whose first load ended without an outcome:
+    /// its caller was dropped in the middle of it, or it panicked. Such a
+    /// load is resolved as failed and its store is dormant again, as a
+    /// census pass that lists it leaves it ([`Self::list`]). No other
+    /// record is touched: a store a load quarantined keeps its quarantine,
+    /// and a load that still runs is left to run. Answers how many stores
+    /// are dormant again. Nothing here bounds how often a store is found
+    /// afresh: a load that panics inside its caller (a state without its
+    /// self-reference) unwinds that call, and each later call that owes
+    /// the start loads finds the store afresh and loads it again.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn find_abandoned_loads_afresh(&mut self) -> usize {
+        let abandoned: Vec<(PathBuf, MobId)> = self
+            .stores()
+            .filter(|store| store.phase() == Phase::Loading && store.attempt.upgrade().is_none())
+            .filter_map(|store| store.path.clone().map(|path| (path, store.mob_id.clone())))
+            .collect();
+        let mut dormant_again = 0;
+        for (path, mob_id) in &abandoned {
+            if self.list(path, mob_id) {
+                dormant_again += 1;
+            }
+        }
+        dormant_again
+    }
+
     /// A census pass listed the store file at `path`, whose name encodes
     /// `mob_id`. `true` when the store is dormant after it: a store the set
     /// did not know, a dormant one, or a quarantined one a new pass finds

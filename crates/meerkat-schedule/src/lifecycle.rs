@@ -1268,6 +1268,19 @@ impl Occurrence {
         occurrence_ordinal: OccurrenceOrdinal,
         due_at_utc: DateTime<Utc>,
     ) -> Result<Self, OccurrenceLifecycleError> {
+        Self::planned_standing_for(schedule, occurrence_ordinal, due_at_utc, None)
+    }
+
+    /// Plan an occurrence that stands for `missed_due_times` due times of
+    /// the schedule that were never planned. The occurrence authority admits
+    /// the count with the plan and refuses it where the schedule does not
+    /// catch up for the latest only.
+    pub fn planned_standing_for(
+        schedule: &Schedule,
+        occurrence_ordinal: OccurrenceOrdinal,
+        due_at_utc: DateTime<Utc>,
+        missed_due_times: Option<u64>,
+    ) -> Result<Self, OccurrenceLifecycleError> {
         let target_snapshot = schedule.target.clone();
         let input = OccurrenceLifecycleInput::PlanOccurrence {
             occurrence_id: crate::types::OccurrenceId::new(),
@@ -1285,6 +1298,26 @@ impl Occurrence {
         let mut dsl_auth = occ_dsl::OccurrenceLifecycleMachineAuthority::new();
         occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
             .map_err(|e| map_occurrence_error(&mut dsl_auth, e))?;
+        // What the plan stands for under the schedule's overdue choice
+        // goes to the occurrence authority by the plan's companion input,
+        // on the same authority, before the occurrence exists anywhere:
+        // one hold, and the plan's own write. The released plan input
+        // says nothing of either fact. The choice is the schedule
+        // authority's own record, read from the schedule's machine state
+        // and handed on as it is; the occurrence authority admits or
+        // refuses it and the count. A schedule that fires each overdue
+        // occurrence and states no count has nothing to state.
+        let overdue_latest_only = schedule.machine_state.overdue_latest_only;
+        if overdue_latest_only || missed_due_times.is_some() {
+            occ_dsl::OccurrenceLifecycleMachineMutator::apply(
+                &mut dsl_auth,
+                occ_dsl::OccurrenceLifecycleInput::PlanStandsFor {
+                    overdue_latest_only,
+                    missed_due_times,
+                },
+            )
+            .map_err(|e| map_occurrence_error(&mut dsl_auth, e))?;
+        }
         occurrence_from_planned_state(dsl_auth.state(), schedule, target_snapshot, Utc::now())
     }
 
@@ -1293,7 +1326,18 @@ impl Occurrence {
         occurrence_ordinal: OccurrenceOrdinal,
         due_at_utc: DateTime<Utc>,
     ) -> Result<AuthorizedOccurrenceWrite, OccurrenceLifecycleError> {
-        let occurrence = Self::planned_from_schedule(schedule, occurrence_ordinal, due_at_utc)?;
+        Self::planned_write_standing_for(schedule, occurrence_ordinal, due_at_utc, None)
+    }
+
+    /// The write of [`Occurrence::planned_standing_for`].
+    pub fn planned_write_standing_for(
+        schedule: &Schedule,
+        occurrence_ordinal: OccurrenceOrdinal,
+        due_at_utc: DateTime<Utc>,
+        missed_due_times: Option<u64>,
+    ) -> Result<AuthorizedOccurrenceWrite, OccurrenceLifecycleError> {
+        let occurrence =
+            Self::planned_standing_for(schedule, occurrence_ordinal, due_at_utc, missed_due_times)?;
         Ok(AuthorizedOccurrenceWrite {
             precondition: OccurrenceWritePrecondition::absent(occurrence.occurrence_id.clone()),
             occurrence,
@@ -1310,33 +1354,219 @@ impl Occurrence {
     /// created_at_utc) are preserved verbatim; the DSL is sole authority over
     /// phase, claim fields, timestamps, attempt_count, and failure data.
     pub fn apply(
-        mut self,
+        self,
         input: OccurrenceLifecycleInput,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        // Convert the domain input to the DSL input.
+        let dsl_input = convert_occurrence_input(&input)?;
+        self.apply_authority_input(dsl_input, Some(&input))
+    }
+
+    /// Claim this occurrence as [`OccurrenceLifecycleInput::Claim`] does and
+    /// state, with the claim, how many due times its wake replaces
+    /// (`replaced_due_times`, [`crate::store::replaced_due_times`]): the
+    /// due times before it that were never planned, each occurrence that
+    /// ended for it, and what each of those stood for. The number goes to the
+    /// occurrence authority by the claim's companion input, applied right
+    /// after the claim on the same authority, and both are one write. The
+    /// authority admits the number only on the first claim of an
+    /// occurrence, before its dispatch starts, so no number exists without
+    /// its claim, and a refused number refuses the claim with it. It
+    /// admits the number for an occurrence
+    /// whose schedule fires the newest only, and from then on
+    /// [`Self::missed_due_times`] answers it; it refuses zero, a number
+    /// below what the occurrence already stands for, a number on an
+    /// occurrence that was claimed before, and a number where the schedule
+    /// fires each overdue occurrence. With `None` this is the released claim.
+    pub fn claim_standing_for(
+        self,
+        owner_id: String,
+        at_utc: DateTime<Utc>,
+        lease_expires_at_utc: DateTime<Utc>,
+        claim_token: Uuid,
+        admission_evidence: AdmissionEvidence,
+        replaced_due_times: Option<u64>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        let input = OccurrenceLifecycleInput::Claim {
+            owner_id,
+            at_utc,
+            lease_expires_at_utc,
+            claim_token,
+            admission_evidence,
+        };
+        // The claim first, then its count: the occurrence authority admits
+        // the count only on the first claim, so the two cannot come apart.
+        let mut dsl_inputs = vec![convert_occurrence_input(&input)?];
+        if let Some(replaced_due_times) = replaced_due_times {
+            dsl_inputs.push(occ_dsl::OccurrenceLifecycleInput::RecordReplacedDueTimes {
+                replaced_due_times,
+            });
+        }
+        self.apply_authority_inputs(dsl_inputs, Some(&input))
+    }
+
+    /// Latest wins among overdue occurrences: offer this occurrence a later
+    /// due one of its schedule. A store's claim scan observed that `later`
+    /// is due and still pending and states its id, its schedule, its
+    /// revision and its due time. The occurrence authority decides: only an
+    /// occurrence whose misfire policy catches up for the latest only, that
+    /// was never claimed and is still pending, ends superseded, and only
+    /// for an occurrence of its own schedule and revision that is due later
+    /// than it. Any other occurrence refuses the offer.
+    pub fn supersede_for_later_due(
+        self,
+        later: &crate::store::LaterDueOccurrence,
+        at_utc: DateTime<Utc>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        let dsl_input = occ_dsl::OccurrenceLifecycleInput::SupersedeByLaterDue {
+            later_occurrence_id: occ_dsl::OccurrenceId(later.occurrence_id.0.to_string()),
+            later_schedule_id: occ_dsl::ScheduleId(later.schedule_id.0.to_string()),
+            later_schedule_revision: later.schedule_revision.0,
+            later_due_at_utc_ms: occurrence_datetime_to_millis(
+                later.due_at_utc,
+                "later_due_at_utc",
+            )?,
+            at_utc_ms: occurrence_datetime_to_millis(at_utc, "at_utc")?,
+        };
+        self.apply_authority_input(dsl_input, None)
+    }
+
+    /// The later due occurrence that replaced this one, where its schedule
+    /// catches up for the latest only: the occurrence authority's own
+    /// record, read from the occurrence's machine state.
+    #[must_use]
+    pub fn superseded_by_occurrence(&self) -> Option<crate::types::OccurrenceId> {
+        superseding_occurrence_from_dsl(&self.machine_state)
+            .ok()
+            .flatten()
+    }
+
+    /// Which overdue occurrences of this occurrence's schedule fire, as
+    /// the schedule's definition said when the occurrence was planned:
+    /// each one, or the newest only. Read from the occurrence's machine
+    /// state; its misfire policy says nothing of it.
+    #[must_use]
+    pub fn overdue(&self) -> crate::types::OverdueCatchUp {
+        crate::types::OverdueCatchUp::of_latest_only(self.machine_state.overdue_latest_only)
+    }
+
+    /// How many due times of the schedule this occurrence stands for. Under
+    /// latest only the planner resumes after an outage at the newest due
+    /// time that has passed; the occurrence it plans for that due time is
+    /// planned with the count of the due times between the planner's cursor
+    /// and it, which are never planned. When the occurrence is claimed for
+    /// the first time the count is raised to every due time its wake
+    /// replaces: those, each occurrence that ended for it
+    /// ([`Self::superseded_by_occurrence`]), and what each of those stood
+    /// for ([`Self::claim_standing_for`]). An occurrence that ended for a
+    /// later one keeps the count it was planned with. Absent when it stands
+    /// for none. Read from the occurrence's machine state.
+    #[must_use]
+    pub fn missed_due_times(&self) -> Option<u64> {
+        self.machine_state.missed_due_times
+    }
+
+    /// Hand the occurrence authority the host's verdict on the condition
+    /// this occurrence's schedule names: whether the condition is met, as
+    /// the host checked it for this delivery. The host reports; the
+    /// authority decides. It takes a verdict only for an occurrence that
+    /// is claimed and whose dispatch has not started: met leaves the
+    /// occurrence claimed and changes nothing, so its claimer goes on to
+    /// the dispatch; not met ends it skipped, with a skip receipt and no
+    /// failure class, and [`Self::condition_not_met`] answers true from
+    /// then on. `detail` is the receipt's text for a skip. A pending
+    /// occurrence, one whose dispatch started and an ended one refuse the
+    /// verdict.
+    pub fn resolve_condition(
+        self,
+        met: bool,
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        let dsl_input = occ_dsl::OccurrenceLifecycleInput::ResolveCondition {
+            met,
+            detail,
+            at_utc_ms: occurrence_datetime_to_millis(at_utc, "at_utc")?,
+        };
+        self.apply_authority_input(dsl_input, None)
+    }
+
+    /// End this claimed occurrence because the condition its schedule
+    /// names is not met: the not-met verdict ([`Self::resolve_condition`])
+    /// and the skip receipt it owes, as one mutator for one write. A store
+    /// commits it with the receipt the occurrence then holds
+    /// ([`crate::ScheduleStore::skip_occurrence_for_condition_if_current`]).
+    pub fn skip_for_condition(
+        self,
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        let mut mutator = self.resolve_condition(false, detail, at_utc)?;
+        let skipped = mutator.occurrence().clone();
+        let receipt = skipped.delivery_receipt_from_authority(None)?;
+        let receipt_mutator = skipped.apply(OccurrenceLifecycleInput::RecordReceipt {
+            runtime_outcome: receipt.runtime_outcome.clone(),
+            receipt,
+        })?;
+        mutator.absorb_followup(receipt_mutator)?;
+        Ok(mutator)
+    }
+
+    /// Whether this occurrence was skipped because the condition its
+    /// schedule names was not met when the host checked it
+    /// ([`Self::resolve_condition`]). Such an occurrence is `Skipped` and
+    /// carries no failure class: nothing failed. Read from the occurrence's
+    /// machine state.
+    #[must_use]
+    pub fn condition_not_met(&self) -> bool {
+        self.machine_state.condition_not_met
+    }
+
+    /// Run one input of the occurrence authority over this occurrence's
+    /// stored machine state. `input` is the public input the machine input
+    /// was made from, or none for an input only this crate forms.
+    fn apply_authority_input(
+        self,
+        dsl_input: occ_dsl::OccurrenceLifecycleInput,
+        input: Option<&OccurrenceLifecycleInput>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        self.apply_authority_inputs(vec![dsl_input], input)
+    }
+
+    /// Run the inputs of one caller act, in order, under one hold of the
+    /// occurrence authority: one recovery of the stored machine state, one
+    /// state written back, one write precondition, and the effects of all
+    /// of them together. A refused input refuses the whole act and nothing
+    /// is written, so no stored occurrence and no effect shows the state
+    /// between two of them. `input` is the public input the act was made
+    /// from, or none for an act only this crate forms.
+    fn apply_authority_inputs(
+        mut self,
+        dsl_inputs: Vec<occ_dsl::OccurrenceLifecycleInput>,
+        input: Option<&OccurrenceLifecycleInput>,
     ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
         let write_precondition = OccurrenceWritePrecondition::matches(&self)?;
         // 1. Recover generated DSL state after validating compatibility fields.
         let dsl_state = occurrence_machine_state_for_authority(&self)?;
 
-        // 2. Convert domain input → DSL input
-        let dsl_input = convert_occurrence_input(&input)?;
-
         // 3. Run DSL dispatch
         let mut dsl_auth =
             occ_dsl::OccurrenceLifecycleMachineAuthority::recover_from_state(dsl_state)
                 .map_err(|source| OccurrenceLifecycleError::AuthorityRecoveryRejected { source })?;
-        let transition =
-            occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
-                .map_err(|e| map_occurrence_error(&mut dsl_auth, e))?;
+        let mut effects = Vec::new();
+        for dsl_input in dsl_inputs {
+            let transition =
+                occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
+                    .map_err(|e| map_occurrence_error(&mut dsl_auth, e))?;
+            // 5. Map effects, absorbed only once every input of the act
+            // was admitted.
+            for effect in transition.effects() {
+                effects.push(map_occurrence_effect(effect)?);
+            }
+        }
 
         // 4. Write DSL state → occurrence
-        write_back_occurrence(dsl_auth.state(), &mut self, &input)?;
-
-        // 5. Map effects
-        let effects = transition
-            .effects()
-            .iter()
-            .map(map_occurrence_effect)
-            .collect::<Result<Vec<_>, _>>()?;
+        write_back_occurrence(dsl_auth.state(), &mut self, input)?;
         let supersession_acks = effects
             .iter()
             .filter_map(|effect| {
@@ -1562,6 +1792,19 @@ fn occurrence_from_planned_state(
         )?,
         superseded_by_revision: dsl.superseded_by_revision.map(ScheduleRevision),
     })
+}
+
+/// The later due occurrence the machine recorded as what replaced this one.
+fn superseding_occurrence_from_dsl(
+    dsl: &occ_dsl::OccurrenceLifecycleMachineState,
+) -> Result<Option<crate::types::OccurrenceId>, OccurrenceLifecycleError> {
+    dsl.superseded_by_occurrence
+        .as_ref()
+        .map(|occurrence_id| crate::types::OccurrenceId::parse(&occurrence_id.0))
+        .transpose()
+        .map_err(|error| OccurrenceLifecycleError::ProjectionMismatch {
+            reason: format!("superseded_by_occurrence does not read as an occurrence id: {error}"),
+        })
 }
 
 /// Convert domain input to DSL input.
@@ -1888,7 +2131,7 @@ fn late_completion_resolution_class_from_dsl(
 fn write_back_occurrence(
     dsl: &occ_dsl::OccurrenceLifecycleMachineState,
     occ: &mut Occurrence,
-    input: &OccurrenceLifecycleInput,
+    input: Option<&OccurrenceLifecycleInput>,
 ) -> Result<(), OccurrenceLifecycleError> {
     occ.occurrence_id = occurrence_id_from_dsl(&dsl.occurrence_id)?;
     occ.schedule_id = occurrence_schedule_id_from_dsl(&dsl.schedule_id)?;
@@ -1927,7 +2170,16 @@ fn write_back_occurrence(
 
     // Superseded revision (DSL u64 → ScheduleRevision)
     occ.superseded_by_revision = dsl.superseded_by_revision.map(ScheduleRevision);
+    // A record that does not read as an occurrence id is refused here, so
+    // the accessor over the machine state never hides one.
+    superseding_occurrence_from_dsl(dsl)?;
     occ.machine_state = dsl.clone();
+
+    // An input only this crate forms (the supersession for a later due
+    // occurrence) projects nothing beyond the machine's own fields.
+    let Some(input) = input else {
+        return Ok(());
+    };
 
     match input {
         OccurrenceLifecycleInput::PlanOccurrence {
@@ -2471,6 +2723,98 @@ fn completion_supersession_verdict_from_effects(
 // ===========================================================================
 
 impl Schedule {
+    /// Create a schedule from the released create request and the members
+    /// of its definition that request does not hold
+    /// ([`crate::types::ScheduleDefinitionOptions`]): its expiry
+    /// ([`Self::expires_at_utc`]) and which overdue occurrences fire
+    /// ([`Self::overdue`]). The schedule authority admits them with the
+    /// definition. With the default options this is the create of the
+    /// request alone.
+    pub fn create_with_options(
+        request: CreateScheduleRequest,
+        options: &crate::types::ScheduleDefinitionOptions,
+    ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+        create_schedule_via_dsl(request, options)
+    }
+
+    /// Update a schedule from the released update request and, in the same
+    /// write, the members of its definition that request does not hold
+    /// ([`crate::types::ScheduleDefinitionOptions`]). A change of the
+    /// expiry or of the overdue choice is a redefinition: it bumps the
+    /// revision as a change of the trigger does, so pending occurrences
+    /// are superseded and planned again under the new definition. With the
+    /// default options this is the update of the request alone.
+    pub fn update_with_options(
+        mut schedule: Schedule,
+        request: UpdateScheduleRequest,
+        at_utc: DateTime<Utc>,
+        options: &crate::types::ScheduleDefinitionOptions,
+    ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+        let write_precondition = ScheduleWritePrecondition::matches(&schedule)?;
+        let (revision_bumped, effects) = apply_update(&mut schedule, request, at_utc, options)?;
+        Ok(schedule_lifecycle_mutator(
+            schedule,
+            effects,
+            revision_bumped,
+            write_precondition,
+        ))
+    }
+
+    /// Report that the schedule's expiry has passed at `at_utc`. The
+    /// schedule authority compares the time with the expiry it holds: an
+    /// Active or a Paused schedule that has not ended and whose expiry is
+    /// at or before `at_utc` ends as expired ([`Self::ended`]) and keeps its
+    /// phase. A schedule with no expiry, one whose expiry is later, one
+    /// that has already ended and a Deleted one are left as they are.
+    pub fn expire(
+        mut schedule: Schedule,
+        at_utc: DateTime<Utc>,
+    ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+        let write_precondition = ScheduleWritePrecondition::matches(&schedule)?;
+        let dsl_input = sched_dsl::ScheduleLifecycleInput::Expire {
+            at_utc_ms: schedule_datetime_to_millis(at_utc, "at_utc")?,
+        };
+        let (transition, dsl_state) = run_schedule_dsl(&schedule, dsl_input)?;
+        let changed = dsl_state != schedule.machine_state;
+        write_back_schedule(&dsl_state, &mut schedule)?;
+        let effects = map_schedule_effects(&transition)?;
+        if changed {
+            schedule.config.updated_at_utc = at_utc;
+        }
+        Ok(schedule_lifecycle_mutator(
+            schedule,
+            effects,
+            false,
+            write_precondition,
+        ))
+    }
+
+    /// Record that the schedule's host was told of its expiry at `at_utc`.
+    /// The schedule authority takes the record once, for a schedule that
+    /// ended as expired, at a time at or after that end, and
+    /// [`Self::expiry_told`] answers true from then on. It refuses the
+    /// record for a schedule that has not ended, one that ended as spent,
+    /// one already told of and a Deleted one.
+    pub fn record_expiry_told(
+        mut schedule: Schedule,
+        at_utc: DateTime<Utc>,
+    ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+        let write_precondition = ScheduleWritePrecondition::matches(&schedule)?;
+        let dsl_input = sched_dsl::ScheduleLifecycleInput::RecordExpiryTold {
+            at_utc_ms: schedule_datetime_to_millis(at_utc, "at_utc")?,
+        };
+        let (transition, dsl_state) = run_schedule_dsl(&schedule, dsl_input)?;
+        write_back_schedule(&dsl_state, &mut schedule)?;
+        let effects = map_schedule_effects(&transition)?;
+        schedule.config.updated_at_utc = at_utc;
+        Ok(schedule_lifecycle_mutator(
+            schedule,
+            effects,
+            false,
+            write_precondition,
+        ))
+    }
+
     /// Apply a lifecycle input. `Create` constructs a fresh schedule (self is
     /// ignored); all other inputs recover generated machine state from the
     /// schedule's persisted authority snapshot after validating compatibility
@@ -2481,7 +2825,10 @@ impl Schedule {
     ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
         match input {
             // Create is special: constructs a fresh schedule, no prior state to project
-            ScheduleLifecycleInput::Create(request) => create_schedule_via_dsl(request),
+            ScheduleLifecycleInput::Create(request) => create_schedule_via_dsl(
+                request,
+                &crate::types::ScheduleDefinitionOptions::default(),
+            ),
 
             // Update mixes config changes (name, labels, horizons) with
             // revision-affecting changes (trigger, target, policies). The DSL
@@ -2489,7 +2836,12 @@ impl Schedule {
             ScheduleLifecycleInput::Update { request, at_utc } => {
                 let mut schedule = schedule.ok_or(ScheduleLifecycleError::MissingSchedule)?;
                 let write_precondition = ScheduleWritePrecondition::matches(&schedule)?;
-                let (revision_bumped, effects) = apply_update(&mut schedule, request, at_utc)?;
+                let (revision_bumped, effects) = apply_update(
+                    &mut schedule,
+                    request,
+                    at_utc,
+                    &crate::types::ScheduleDefinitionOptions::default(),
+                )?;
                 Ok(schedule_lifecycle_mutator(
                     schedule,
                     effects,
@@ -2681,11 +3033,53 @@ impl Schedule {
             }
         }
     }
+
+    /// The schedule's trigger can yield no further due time and every
+    /// occurrence of its current revision is terminal: an Active or a
+    /// Paused schedule that has not ended is ended as spent
+    /// ([`Schedule::ended`]) and keeps its phase. A schedule that has
+    /// already ended keeps the end it has, and a Deleted one is left as it
+    /// is.
+    pub fn record_spent(
+        mut schedule: Schedule,
+        at_utc: DateTime<Utc>,
+    ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+        let write_precondition = ScheduleWritePrecondition::matches(&schedule)?;
+        let dsl_input = sched_dsl::ScheduleLifecycleInput::RecordSpent {
+            at_utc_ms: schedule_datetime_to_millis(at_utc, "at_utc")?,
+        };
+        let (transition, dsl_state) = run_schedule_dsl(&schedule, dsl_input)?;
+        // An input that had nothing to do leaves the machine's state as it
+        // was, and the schedule with it, its update time included.
+        let changed = dsl_state != schedule.machine_state;
+        write_back_schedule(&dsl_state, &mut schedule)?;
+        let effects = map_schedule_effects(&transition)?;
+        if changed {
+            schedule.config.updated_at_utc = at_utc;
+        }
+        Ok(schedule_lifecycle_mutator(
+            schedule,
+            effects,
+            false,
+            write_precondition,
+        ))
+    }
 }
 
 fn create_schedule_via_dsl(
     request: CreateScheduleRequest,
+    options: &crate::types::ScheduleDefinitionOptions,
 ) -> Result<ScheduleLifecycleMutator, ScheduleLifecycleError> {
+    // A schedule that does not exist yet has no expiry to keep or clear:
+    // only a stated expiry is told to the authority.
+    let stated_expiry = match options.expiry {
+        crate::types::ScheduleExpiryChange::Set(expires_at_utc) => StatedExpiry::At(
+            schedule_datetime_to_millis(expires_at_utc, "expires_at_utc")?,
+        ),
+        crate::types::ScheduleExpiryChange::Keep | crate::types::ScheduleExpiryChange::Clear => {
+            StatedExpiry::Unstated
+        }
+    };
     let schedule_id = ScheduleId::new();
     let trigger = request.trigger;
     let target = request.target;
@@ -2705,9 +3099,26 @@ fn create_schedule_via_dsl(
         planning_horizon_days: planning_horizon_days.map(u64::from),
         planning_horizon_occurrences: planning_horizon_occurrences.map(u64::from),
     };
+    // One hold of the schedule authority for the whole create: the
+    // released Create, then what the create states beyond it (the expiry,
+    // a named overdue choice) by the companion inputs, on the same
+    // authority. The schedule is formed and written only after all of
+    // them, with their effects together, so nothing stores or announces
+    // a schedule without the expiry or the choice it was created with,
+    // and a refused companion refuses the create.
     let mut dsl_auth = sched_dsl::ScheduleLifecycleMachineAuthority::new();
-    let transition = sched_dsl::ScheduleLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
-        .map_err(|source| ScheduleLifecycleError::TransitionRejected { source })?;
+    let mut dsl_inputs = vec![dsl_input];
+    dsl_inputs.extend(schedule_definition_companions(
+        stated_expiry,
+        options.overdue,
+    ));
+    let mut effects = Vec::new();
+    for dsl_input in dsl_inputs {
+        let transition =
+            sched_dsl::ScheduleLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
+                .map_err(|source| ScheduleLifecycleError::TransitionRejected { source })?;
+        effects.extend(map_schedule_effects(&transition)?);
+    }
     let dsl_state = dsl_auth.state().clone();
     verify_schedule_snapshot_keys(&dsl_state, &trigger, &target)?;
 
@@ -2736,8 +3147,23 @@ fn create_schedule_via_dsl(
             deleted_at_utc: None,
             commissioning_agent: None,
         },
+        // Not lifecycle state: like the name and the labels, the references
+        // are a fact of the definition the write states, held on the
+        // schedule and read from it when a wake is delivered.
+        read_at_wake: options.read_at_wake.clone().unwrap_or_default(),
+        // A schedule that does not exist yet has no condition to keep or
+        // clear: only a named one is held.
+        condition: match &options.condition {
+            crate::condition::ScheduleConditionChange::Set(name) => Some(name.clone()),
+            crate::condition::ScheduleConditionChange::Keep
+            | crate::condition::ScheduleConditionChange::Clear => None,
+        },
+        successor: match &options.successor {
+            crate::succession::ScheduleSuccessorChange::Set(successor) => Some(successor.clone()),
+            crate::succession::ScheduleSuccessorChange::Keep
+            | crate::succession::ScheduleSuccessorChange::Clear => None,
+        },
     };
-    let effects = map_schedule_effects(&transition)?;
     let write_precondition = ScheduleWritePrecondition::absent(schedule.schedule_id.clone());
     Ok(schedule_lifecycle_mutator(
         schedule,
@@ -2753,6 +3179,7 @@ fn apply_update(
     schedule: &mut Schedule,
     request: UpdateScheduleRequest,
     at_utc: DateTime<Utc>,
+    options: &crate::types::ScheduleDefinitionOptions,
 ) -> Result<(bool, Vec<ScheduleLifecycleEffect>), ScheduleLifecycleError> {
     if let Some(expected_revision) = &request.expected_revision
         && *expected_revision != schedule.revision
@@ -2790,11 +3217,37 @@ fn apply_update(
         .planning_horizon_occurrences
         .unwrap_or(schedule.config.planning_horizon_occurrences);
 
+    // The expiry in the machine's own unit, so that setting the expiry a
+    // schedule already has is no change.
+    let next_expires_at_utc_ms = match options.expiry {
+        crate::types::ScheduleExpiryChange::Keep => schedule.machine_state.expires_at_utc_ms,
+        crate::types::ScheduleExpiryChange::Set(expires_at_utc) => Some(
+            schedule_datetime_to_millis(expires_at_utc, "expires_at_utc")?,
+        ),
+        crate::types::ScheduleExpiryChange::Clear => None,
+    };
+
+    // The overdue choice as the update names it, or absent. This shell
+    // hands a named one to the schedule authority as it came and decides
+    // nothing of it: the authority sets a named choice, keeps the
+    // schedule's own when none is named, gives it up when the policy it is
+    // given does not catch up, and refuses the newest only beside such a
+    // policy.
+    let named_overdue_latest_only = options
+        .overdue
+        .map(crate::types::OverdueCatchUp::is_latest_only);
+
     let revision_affecting_change = next_trigger != schedule.trigger
         || next_target != schedule.target
         || next_misfire_policy != schedule.misfire_policy
         || next_overlap_policy != schedule.overlap_policy
-        || next_missing_target_policy != schedule.missing_target_policy;
+        || next_missing_target_policy != schedule.missing_target_policy
+        || next_expires_at_utc_ms != schedule.machine_state.expires_at_utc_ms
+        // A named choice that differs from the one the schedule has is a
+        // redefinition. One the authority gives up comes with a change of
+        // the policy, which is a redefinition already.
+        || named_overdue_latest_only
+            .is_some_and(|named| named != schedule.machine_state.overdue_latest_only);
 
     let planning_config_changed = next_planning_horizon_days
         != schedule.config.planning_horizon_days
@@ -2812,7 +3265,22 @@ fn apply_update(
             planning_horizon_occurrences: u64::from(next_planning_horizon_occurrences),
             at_utc_ms: schedule_datetime_to_millis(at_utc, "at_utc")?,
         };
-        let (transition, dsl_state) = run_schedule_dsl(schedule, dsl_input)?;
+        // One hold of the schedule authority for the whole update: the
+        // released Revise, then what the update states beyond it by the
+        // companion inputs. An expiry the update leaves alone is not
+        // told: the Revise keeps it. The schedule is written back only
+        // after all of them and their effects are returned together.
+        let stated_expiry = match (options.expiry, next_expires_at_utc_ms) {
+            (crate::types::ScheduleExpiryChange::Keep, _) => StatedExpiry::Unstated,
+            (_, Some(expires_at_utc_ms)) => StatedExpiry::At(expires_at_utc_ms),
+            (_, None) => StatedExpiry::Removed,
+        };
+        let mut dsl_inputs = vec![dsl_input];
+        dsl_inputs.extend(schedule_definition_companions(
+            stated_expiry,
+            options.overdue,
+        ));
+        let (transitions, dsl_state) = run_schedule_dsl_act(schedule, dsl_inputs)?;
         verify_schedule_snapshot_keys(&dsl_state, &next_trigger, &next_target)?;
         write_back_schedule(&dsl_state, schedule)?;
         schedule.trigger = next_trigger;
@@ -2821,8 +3289,12 @@ fn apply_update(
         schedule.overlap_policy = next_overlap_policy;
         schedule.missing_target_policy = next_missing_target_policy;
         schedule.touch();
-        apply_non_machine_schedule_config(schedule, request);
-        return Ok((true, map_schedule_effects(&transition)?));
+        apply_non_machine_schedule_config(schedule, request, options);
+        let mut effects = Vec::new();
+        for transition in &transitions {
+            effects.extend(map_schedule_effects(transition)?);
+        }
+        return Ok((true, effects));
     }
 
     let effects = if planning_config_changed {
@@ -2837,11 +3309,15 @@ fn apply_update(
         Vec::new()
     };
     schedule.touch();
-    apply_non_machine_schedule_config(schedule, request);
+    apply_non_machine_schedule_config(schedule, request, options);
     Ok((false, effects))
 }
 
-fn apply_non_machine_schedule_config(schedule: &mut Schedule, request: UpdateScheduleRequest) {
+fn apply_non_machine_schedule_config(
+    schedule: &mut Schedule,
+    request: UpdateScheduleRequest,
+    options: &crate::types::ScheduleDefinitionOptions,
+) {
     if let Some(name) = request.name {
         schedule.config.name = Some(name);
     }
@@ -2850,6 +3326,30 @@ fn apply_non_machine_schedule_config(schedule: &mut Schedule, request: UpdateSch
     }
     if let Some(labels) = request.labels {
         schedule.config.labels = labels;
+    }
+    // A named list replaces the schedule's references; a write that names
+    // none keeps them. The wake reads them from the schedule as it is when
+    // it is delivered, so this is no redefinition.
+    if let Some(read_at_wake) = &options.read_at_wake {
+        schedule.read_at_wake = read_at_wake.clone();
+    }
+    // The condition is read from the schedule when an occurrence is
+    // delivered, like the references: a change of it is no redefinition.
+    match &options.condition {
+        crate::condition::ScheduleConditionChange::Keep => {}
+        crate::condition::ScheduleConditionChange::Set(name) => {
+            schedule.condition = Some(name.clone());
+        }
+        crate::condition::ScheduleConditionChange::Clear => schedule.condition = None,
+    }
+    // The successor is a name the schedule's definition holds: naming it
+    // is no redefinition.
+    match &options.successor {
+        crate::succession::ScheduleSuccessorChange::Keep => {}
+        crate::succession::ScheduleSuccessorChange::Set(successor) => {
+            schedule.successor = Some(successor.clone());
+        }
+        crate::succession::ScheduleSuccessorChange::Clear => schedule.successor = None,
     }
 }
 
@@ -2950,6 +3450,72 @@ fn run_schedule_dsl(
     let transition = sched_dsl::ScheduleLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
         .map_err(|source| ScheduleLifecycleError::TransitionRejected { source })?;
     Ok((transition, dsl_auth.state().clone()))
+}
+
+/// What a create or an update states about the schedule's expiry beyond
+/// the released Create and Revise.
+#[derive(Debug, Clone, Copy)]
+enum StatedExpiry {
+    /// Nothing is stated: the authority keeps what it holds.
+    Unstated,
+    /// The expiry is removed.
+    Removed,
+    /// The expiry is set or moved to this time, in milliseconds.
+    At(u64),
+}
+
+/// The inputs that carry what a create or an update states beyond the
+/// released Create and Revise, in the order they are applied after it:
+/// the expiry (set, removed, or not stated at all) and a named overdue
+/// choice. They are formed here and decided by the schedule authority.
+fn schedule_definition_companions(
+    stated_expiry: StatedExpiry,
+    named_overdue: Option<crate::types::OverdueCatchUp>,
+) -> Vec<sched_dsl::ScheduleLifecycleInput> {
+    let mut companions = Vec::with_capacity(2);
+    match stated_expiry {
+        StatedExpiry::Unstated => {}
+        StatedExpiry::Removed => companions.push(sched_dsl::ScheduleLifecycleInput::SetExpiry {
+            expires_at_utc_ms: None,
+        }),
+        StatedExpiry::At(expires_at_utc_ms) => {
+            companions.push(sched_dsl::ScheduleLifecycleInput::SetExpiry {
+                expires_at_utc_ms: Some(expires_at_utc_ms),
+            });
+        }
+    }
+    if let Some(overdue) = named_overdue {
+        companions.push(sched_dsl::ScheduleLifecycleInput::ChooseOverdue {
+            latest_only: overdue.is_latest_only(),
+        });
+    }
+    companions
+}
+
+/// Recover generated schedule state once and apply the inputs of one
+/// caller act in order, under that one hold: the transitions of all of
+/// them and the state after the last. A refused input refuses the act.
+fn run_schedule_dsl_act(
+    schedule: &Schedule,
+    dsl_inputs: Vec<sched_dsl::ScheduleLifecycleInput>,
+) -> Result<
+    (
+        Vec<sched_dsl::ScheduleLifecycleMachineTransition>,
+        sched_dsl::ScheduleLifecycleMachineState,
+    ),
+    ScheduleLifecycleError,
+> {
+    let dsl_state = schedule_machine_state_for_authority(schedule)?;
+    let mut dsl_auth = sched_dsl::ScheduleLifecycleMachineAuthority::recover_from_state(dsl_state)
+        .map_err(|source| ScheduleLifecycleError::TransitionRejected { source })?;
+    let mut transitions = Vec::with_capacity(dsl_inputs.len());
+    for dsl_input in dsl_inputs {
+        transitions.push(
+            sched_dsl::ScheduleLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
+                .map_err(|source| ScheduleLifecycleError::TransitionRejected { source })?,
+        );
+    }
+    Ok((transitions, dsl_auth.state().clone()))
 }
 
 /// Recover generated schedule state after checking display projections.
@@ -3527,6 +4093,536 @@ mod tests {
     use chrono::Duration;
     use meerkat_core::ContentInput;
     use std::collections::BTreeMap;
+
+    /// Which overdue occurrences fire is the schedule authority's fact: the
+    /// shell hands the authority the choice as its caller named it and reads
+    /// the authority's state back whole. No source file of this crate
+    /// assigns the member of the machine state itself. (The update that
+    /// names no choice and moves to a policy that does not catch up is the
+    /// case this guards: the authority gives the choice up, not the shell.)
+    #[test]
+    fn no_shell_code_assigns_the_overdue_choice_the_schedule_authority_holds() {
+        let assignment = ["machine_state.", "overdue_latest_only", " ="].concat();
+        let comparison = format!("{assignment}=");
+        for (name, source) in [
+            ("lifecycle.rs", include_str!("lifecycle.rs")),
+            ("types.rs", include_str!("types.rs")),
+            ("service.rs", include_str!("service.rs")),
+            ("store.rs", include_str!("store.rs")),
+            ("tools.rs", include_str!("tools.rs")),
+            ("driver.rs", include_str!("driver.rs")),
+        ] {
+            let writes: Vec<&str> = source
+                .lines()
+                .filter(|line| line.contains(&assignment) && !line.contains(&comparison))
+                .collect();
+            assert!(
+                writes.is_empty(),
+                "{name} assigns the machine-held overdue choice: {writes:?}"
+            );
+        }
+
+        // And the shell's update of a schedule that fires the newest only,
+        // naming no choice: the choice the schedule reads afterwards is what
+        // the authority decided for the policy it was given.
+        let latest_only = crate::types::ScheduleDefinitionOptions::default()
+            .with_overdue(crate::types::OverdueCatchUp::LatestOnly);
+        let catch_up = |window_seconds| MisfirePolicy::CatchUpWithin { window_seconds };
+        let schedule = |policy: MisfirePolicy| {
+            let request = CreateScheduleRequest {
+                name: Some("overdue-choice".into()),
+                description: None,
+                trigger: TriggerSpec::Once {
+                    due_at_utc: Utc::now() + Duration::minutes(1),
+                },
+                target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                    session_id: meerkat_core::SessionId::new(),
+                    action: ScheduledSessionAction::Prompt {
+                        prompt: ContentInput::from("scheduled hello"),
+                        system_prompt: None,
+                        render_metadata: None,
+                        skill_refs: Vec::new(),
+                        additional_instructions: Vec::new(),
+                    },
+                }),
+                misfire_policy: policy,
+                overlap_policy: OverlapPolicy::SkipIfRunning,
+                missing_target_policy: MissingTargetPolicy::MarkMisfired,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            };
+            Schedule::create_with_options(request, &latest_only)
+                .expect("the authority admits the newest only beside a catch-up policy")
+                .into_schedule()
+        };
+        let update = |policy: MisfirePolicy| {
+            Schedule::update_with_options(
+                schedule(catch_up(60)),
+                UpdateScheduleRequest {
+                    misfire_policy: Some(policy),
+                    ..UpdateScheduleRequest::default()
+                },
+                Utc::now(),
+                &crate::types::ScheduleDefinitionOptions::default(),
+            )
+            .expect("the update is admitted")
+            .into_schedule()
+        };
+        assert_eq!(
+            update(catch_up(120)).overdue(),
+            crate::types::OverdueCatchUp::LatestOnly,
+            "kept beside a policy that catches up"
+        );
+        assert_eq!(
+            update(MisfirePolicy::Skip).overdue(),
+            crate::types::OverdueCatchUp::Each,
+            "given up by the authority with the window"
+        );
+    }
+
+    /// The telling of an expiry is the schedule authority's record: it is
+    /// refused for a schedule that has not ended, taken once for one that
+    /// expired, says nothing and keeps the end, and is stored only once it
+    /// is set, so a schedule that was not told of is stored as before.
+    #[test]
+    fn the_schedule_authority_records_the_telling_of_an_expiry_once() {
+        let now_utc = Utc::now();
+        let schedule = Schedule::create_with_options(
+            one_act_request(MisfirePolicy::Skip),
+            &crate::types::ScheduleDefinitionOptions::default().with_expiry(
+                crate::types::ScheduleExpiryChange::Set(now_utc - Duration::seconds(10)),
+            ),
+        )
+        .expect("the authority admits the create with its expiry")
+        .into_schedule();
+        assert!(
+            Schedule::record_expiry_told(schedule.clone(), now_utc).is_err(),
+            "a schedule that has not ended owes no telling"
+        );
+
+        let expired = Schedule::expire(schedule, now_utc)
+            .expect("the authority ends the schedule as expired")
+            .into_schedule();
+        assert!(expired.ended().is_some());
+        assert!(!expired.expiry_told(), "the end itself tells nobody");
+        let stored = serde_json::to_value(&expired).expect("the schedule serializes");
+        assert_eq!(
+            stored["machine_state"].get("expiry_told"),
+            None,
+            "a schedule that was not told of is stored without the member"
+        );
+
+        let told = Schedule::record_expiry_told(expired.clone(), now_utc)
+            .expect("the authority records the telling");
+        assert!(told.effects().is_empty(), "the record announces nothing");
+        let told = told.into_schedule();
+        assert!(told.expiry_told());
+        assert_eq!(told.ended(), expired.ended(), "the end is kept");
+        assert!(
+            Schedule::record_expiry_told(told.clone(), now_utc).is_err(),
+            "the telling is recorded once"
+        );
+
+        let stored = serde_json::to_value(&told).expect("the schedule serializes");
+        assert_eq!(stored["machine_state"]["expiry_told"], true);
+        let read: Schedule = serde_json::from_value(stored).expect("the stored schedule reads");
+        assert!(read.expiry_told());
+    }
+
+    fn one_act_request(misfire_policy: MisfirePolicy) -> CreateScheduleRequest {
+        CreateScheduleRequest {
+            name: Some("one-act".into()),
+            description: None,
+            trigger: TriggerSpec::Once {
+                due_at_utc: Utc::now() + Duration::minutes(1),
+            },
+            target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: meerkat_core::SessionId::new(),
+                action: ScheduledSessionAction::Prompt {
+                    prompt: ContentInput::from("scheduled hello"),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            }),
+            misfire_policy,
+            overlap_policy: OverlapPolicy::SkipIfRunning,
+            missing_target_policy: MissingTargetPolicy::MarkMisfired,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    /// A create or an update is one act. The released machine input and what
+    /// the act states beyond it (the expiry, a named overdue choice) are
+    /// applied under one hold of the schedule authority, and the act yields
+    /// one write whose schedule holds all of it, with the released input's
+    /// effects and no other: nothing can store or announce the schedule
+    /// between them, because there is nothing between them. A companion the
+    /// authority refuses refuses the whole act.
+    #[test]
+    fn a_schedule_act_and_its_companions_are_one_hold_and_one_write() {
+        let expires_at_utc = DateTime::<Utc>::from_timestamp_millis(
+            (Utc::now() + Duration::days(2)).timestamp_millis(),
+        )
+        .expect("a time in range");
+        let catch_up = || MisfirePolicy::CatchUpWithin { window_seconds: 60 };
+        let stated = crate::types::ScheduleDefinitionOptions::default()
+            .with_expiry(crate::types::ScheduleExpiryChange::Set(expires_at_utc))
+            .with_overdue(crate::types::OverdueCatchUp::LatestOnly);
+        let nothing_stated = crate::types::ScheduleDefinitionOptions::default();
+
+        // A create that states both: one mutator, and the schedule it would
+        // write holds both. Its effects and its revision are those of the
+        // released create alone.
+        let created = Schedule::create_with_options(one_act_request(catch_up()), &stated)
+            .expect("the authority admits the create and its companions");
+        let plain = Schedule::create_with_options(one_act_request(catch_up()), &nothing_stated)
+            .expect("the authority admits the released create");
+        assert_eq!(created.schedule().expires_at_utc(), Some(expires_at_utc));
+        assert_eq!(
+            created.schedule().overdue(),
+            crate::types::OverdueCatchUp::LatestOnly
+        );
+        assert_eq!(
+            created.effects(),
+            plain.effects(),
+            "the companions announce nothing of their own"
+        );
+        assert_eq!(created.schedule().revision, plain.schedule().revision);
+        assert_eq!(plain.schedule().expires_at_utc(), None);
+        assert_eq!(
+            plain.schedule().overdue(),
+            crate::types::OverdueCatchUp::Each
+        );
+
+        // A companion the authority refuses refuses the create: no mutator,
+        // so nothing to write.
+        assert!(
+            Schedule::create_with_options(one_act_request(MisfirePolicy::Skip), &stated).is_err(),
+            "the newest only beside skip refuses the whole create"
+        );
+
+        // An update that states both: one revise and its companions. One
+        // mutator, one revision step, the revise's two effects and no other.
+        let schedule = plain.into_schedule();
+        let at_utc = Utc::now();
+        let updated = Schedule::update_with_options(
+            schedule.clone(),
+            UpdateScheduleRequest::default(),
+            at_utc,
+            &stated,
+        )
+        .expect("the authority admits the update and its companions");
+        assert_eq!(updated.schedule().expires_at_utc(), Some(expires_at_utc));
+        assert_eq!(
+            updated.schedule().overdue(),
+            crate::types::OverdueCatchUp::LatestOnly
+        );
+        assert_eq!(
+            updated.schedule().revision,
+            ScheduleRevision(schedule.revision.0 + 1),
+            "the revise bumps the revision once and the companions do not"
+        );
+        let count = |wanted: fn(&ScheduleLifecycleEffect) -> bool| {
+            updated
+                .effects()
+                .iter()
+                .filter(|effect| wanted(effect))
+                .count()
+        };
+        assert_eq!(
+            count(|effect| matches!(effect, ScheduleLifecycleEffect::EmitScheduleNotice { .. })),
+            1
+        );
+        assert_eq!(
+            count(|effect| matches!(
+                effect,
+                ScheduleLifecycleEffect::SupersedePendingOccurrences { .. }
+            )),
+            1
+        );
+        assert_eq!(updated.effects().len(), 2);
+
+        // An update whose companion the authority refuses changes nothing:
+        // the revise that came before it in the act is not written either.
+        let refused = Schedule::update_with_options(
+            schedule,
+            UpdateScheduleRequest {
+                misfire_policy: Some(MisfirePolicy::Skip),
+                ..UpdateScheduleRequest::default()
+            },
+            at_utc,
+            &crate::types::ScheduleDefinitionOptions::default()
+                .with_overdue(crate::types::OverdueCatchUp::LatestOnly),
+        );
+        assert!(
+            refused.is_err(),
+            "the newest only beside skip refuses the whole update"
+        );
+    }
+
+    /// A plan and what it stands for, and a claim and the count of what its
+    /// wake replaces, are each one act under one hold of the occurrence
+    /// authority. The planned occurrence holds the choice and the count from
+    /// the start. The claim yields one write whose occurrence is claimed and
+    /// holds the count, with the claim's effects and no other. A claim the
+    /// authority refuses records no count, and a count it refuses makes no
+    /// claim: either way there is no write.
+    #[test]
+    fn an_occurrence_act_and_its_companion_are_one_hold_and_one_write() {
+        let latest_only = crate::types::ScheduleDefinitionOptions::default()
+            .with_overdue(crate::types::OverdueCatchUp::LatestOnly);
+        let schedule = Schedule::create_with_options(
+            one_act_request(MisfirePolicy::CatchUpWithin { window_seconds: 60 }),
+            &latest_only,
+        )
+        .expect("the authority admits the newest only beside a catch-up policy")
+        .into_schedule();
+        let due_at_utc = Utc::now() - Duration::seconds(5);
+        let occurrence = Occurrence::planned_standing_for(
+            &schedule,
+            crate::OccurrenceOrdinal(0),
+            due_at_utc,
+            Some(2),
+        )
+        .expect("the authority admits the plan and what it stands for");
+        assert_eq!(occurrence.phase, crate::OccurrencePhase::Pending);
+        assert_eq!(
+            occurrence.overdue(),
+            crate::types::OverdueCatchUp::LatestOnly
+        );
+        assert_eq!(occurrence.missed_due_times(), Some(2));
+
+        // A plan of a schedule that fires each refuses a count, plan and all.
+        let each = Schedule::create_with_options(
+            one_act_request(MisfirePolicy::CatchUpWithin { window_seconds: 60 }),
+            &crate::types::ScheduleDefinitionOptions::default(),
+        )
+        .expect("the authority admits the released create")
+        .into_schedule();
+        assert!(
+            Occurrence::planned_standing_for(
+                &each,
+                crate::OccurrenceOrdinal(0),
+                due_at_utc,
+                Some(2)
+            )
+            .is_err(),
+            "a count without the choice refuses the plan"
+        );
+
+        let claim = |at_utc: DateTime<Utc>, replaced_due_times: Option<u64>| {
+            occurrence.clone().claim_standing_for(
+                "one-act-owner".into(),
+                at_utc,
+                at_utc + Duration::seconds(30),
+                Uuid::now_v7(),
+                AdmissionEvidence::None,
+                replaced_due_times,
+            )
+        };
+        let now_utc = Utc::now();
+
+        // The claim with its count: one mutator, claimed, the count raised.
+        let claimed =
+            claim(now_utc, Some(5)).expect("the authority admits the claim and its count");
+        assert_eq!(claimed.occurrence().phase, crate::OccurrencePhase::Claimed);
+        assert_eq!(claimed.occurrence().attempt_count, 1);
+        assert_eq!(claimed.occurrence().missed_due_times(), Some(5));
+        let released = claim(now_utc, None).expect("the authority admits the released claim");
+        assert_eq!(released.occurrence().missed_due_times(), Some(2));
+        assert_eq!(
+            claimed.effects(),
+            released.effects(),
+            "the count announces nothing of its own"
+        );
+
+        // Past the catch-up window the claim is refused: the count that
+        // comes after it in the act is never applied.
+        assert!(
+            claim(due_at_utc + Duration::seconds(120), Some(5)).is_err(),
+            "a refused claim records no count"
+        );
+        // A count the authority refuses (zero, or below what the occurrence
+        // stands for) makes no claim.
+        for refused_count in [0, 1] {
+            assert!(
+                claim(now_utc, Some(refused_count)).is_err(),
+                "a refused count of {refused_count} makes no claim"
+            );
+        }
+        // An occurrence that was claimed before takes no count.
+        let reclaimed = claimed.occurrence().clone().claim_standing_for(
+            "one-act-owner".into(),
+            now_utc,
+            now_utc + Duration::seconds(30),
+            Uuid::now_v7(),
+            AdmissionEvidence::None,
+            Some(6),
+        );
+        assert!(reclaimed.is_err(), "a claimed occurrence takes no count");
+    }
+
+    /// The count of what a wake replaces belongs to the occurrence's first
+    /// claim: the occurrence authority admits it only on an occurrence that
+    /// is claimed for the first time and whose dispatch has not started. A
+    /// count on a pending occurrence, with no claim, is refused, and so is
+    /// one after the dispatch started; so no count exists without its claim.
+    #[test]
+    fn the_replaced_count_is_admitted_only_on_the_first_claim_before_its_dispatch() {
+        let latest_only = crate::types::ScheduleDefinitionOptions::default()
+            .with_overdue(crate::types::OverdueCatchUp::LatestOnly);
+        let schedule = Schedule::create_with_options(
+            one_act_request(MisfirePolicy::CatchUpWithin { window_seconds: 60 }),
+            &latest_only,
+        )
+        .expect("the authority admits the newest only beside a catch-up policy")
+        .into_schedule();
+        let due_at_utc = Utc::now() - Duration::seconds(5);
+        let occurrence = Occurrence::planned_standing_for(
+            &schedule,
+            crate::OccurrenceOrdinal(0),
+            due_at_utc,
+            None,
+        )
+        .expect("the authority admits the plan");
+        let count = || occ_dsl::OccurrenceLifecycleInput::RecordReplacedDueTimes {
+            replaced_due_times: 3,
+        };
+        let mut authority = occ_dsl::OccurrenceLifecycleMachineAuthority::recover_from_state(
+            occurrence.machine_state,
+        )
+        .expect("the planned state recovers");
+
+        // Pending, never claimed: the lone count is refused, nothing changed.
+        let pending = authority.state().clone();
+        assert!(
+            occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut authority, count()).is_err(),
+            "a count with no claim is refused"
+        );
+        assert_eq!(authority.state(), &pending);
+
+        // Claimed for the first time, dispatch not started: admitted.
+        let now_ms = u64::try_from(Utc::now().timestamp_millis()).expect("a time after the epoch");
+        occ_dsl::OccurrenceLifecycleMachineMutator::apply(
+            &mut authority,
+            occ_dsl::OccurrenceLifecycleInput::Claim {
+                owner_id: "count-row".to_string().into(),
+                at_utc_ms: now_ms,
+                lease_expires_at_utc_ms: now_ms + 30_000,
+                claim_token: occ_dsl::ClaimToken(Uuid::now_v7().to_string()),
+                admission_evidence: to_dsl_admission_evidence(AdmissionEvidence::None),
+            },
+        )
+        .expect("the first claim is admitted");
+        occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut authority, count())
+            .expect("the count is admitted on the first claim");
+        assert_eq!(authority.state().missed_due_times, Some(3));
+
+        // Once the dispatch has started: refused.
+        occ_dsl::OccurrenceLifecycleMachineMutator::apply(
+            &mut authority,
+            occ_dsl::OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: None,
+                at_utc_ms: now_ms,
+            },
+        )
+        .expect("the dispatch starts");
+        assert!(
+            occ_dsl::OccurrenceLifecycleMachineMutator::apply(
+                &mut authority,
+                occ_dsl::OccurrenceLifecycleInput::RecordReplacedDueTimes {
+                    replaced_due_times: 4,
+                },
+            )
+            .is_err(),
+            "a count after the dispatch started is refused"
+        );
+        assert_eq!(authority.state().missed_due_times, Some(3));
+    }
+
+    /// The host's verdict on a schedule's condition is the occurrence
+    /// authority's to act on. A claimed occurrence whose dispatch has not
+    /// started takes it: met changes nothing and announces nothing, not
+    /// met ends the occurrence skipped with a skip receipt and no failure
+    /// class, and the occurrence then says the condition was why. A pending
+    /// occurrence, one whose dispatch started and an ended one refuse
+    /// either verdict.
+    #[test]
+    fn the_conditions_verdict_is_taken_only_by_a_claimed_occurrence_before_its_dispatch() {
+        let now_utc = Utc::now();
+        let claimed = sample_claimed_occurrence();
+        assert!(!claimed.condition_not_met());
+
+        let met = claimed
+            .clone()
+            .resolve_condition(true, None, now_utc)
+            .expect("a claimed occurrence takes the verdict that its condition is met");
+        assert_eq!(
+            met.occurrence(),
+            &claimed,
+            "a condition that is met changes nothing of the occurrence"
+        );
+        assert!(met.effects().is_empty(), "a met verdict announces nothing");
+
+        let detail = "condition 'business-hours' is not met";
+        let skipped = claimed
+            .clone()
+            .resolve_condition(false, Some(detail.to_string()), now_utc)
+            .expect("a claimed occurrence takes the verdict that its condition is not met");
+        assert!(
+            skipped
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Skipped)),
+            "the skip is announced as a skip: {:?}",
+            skipped.effects()
+        );
+        let skipped = skipped.into_occurrence();
+        assert_eq!(skipped.phase, crate::OccurrencePhase::Skipped);
+        assert!(
+            skipped.condition_not_met(),
+            "the occurrence says the condition was why it was skipped"
+        );
+        assert_eq!(skipped.failure_class, None, "nothing failed");
+        assert_eq!(skipped.failure_detail.as_deref(), Some(detail));
+        assert_eq!(skipped.claimed_by, None, "the claim is given up");
+        assert_eq!(skipped.dispatched_at_utc, None, "no dispatch ever started");
+        let receipt = skipped
+            .delivery_receipt_from_authority(None)
+            .expect("the skip has its receipt");
+        assert_eq!(receipt.stage, crate::DeliveryReceiptStage::Skipped);
+        assert_eq!(receipt.failure_class, None);
+        assert_eq!(receipt.detail.as_deref(), Some(detail));
+
+        let dispatching = claimed
+            .apply(OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some("corr-1".into()),
+                at_utc: now_utc,
+            })
+            .expect("dispatch should pass generated authority")
+            .into_occurrence();
+        for (what, occurrence) in [
+            ("a pending occurrence", sample_occurrence()),
+            ("an occurrence whose dispatch started", dispatching),
+            ("a completed occurrence", sample_completed_occurrence()),
+            ("an occurrence its condition skipped", skipped),
+        ] {
+            for met in [true, false] {
+                assert!(
+                    occurrence
+                        .clone()
+                        .resolve_condition(met, None, now_utc)
+                        .is_err(),
+                    "{what} refuses the verdict met={met}"
+                );
+            }
+        }
+    }
 
     fn sample_occurrence() -> Occurrence {
         Occurrence::planned_from_schedule(
@@ -4959,7 +6055,7 @@ mod tests {
         dsl.claim_token = Some(occ_dsl::ClaimToken("not-a-uuid".into()));
         let mut projected = occurrence.clone();
         assert!(matches!(
-            write_back_occurrence(&dsl, &mut projected, &input),
+            write_back_occurrence(&dsl, &mut projected, Some(&input)),
             Err(OccurrenceLifecycleError::InvalidClaimToken { token, .. })
                 if token == "not-a-uuid"
         ));
@@ -4968,7 +6064,7 @@ mod tests {
         dsl.attempt_count = u64::from(u32::MAX) + 1;
         let mut projected = occurrence;
         assert!(matches!(
-            write_back_occurrence(&dsl, &mut projected, &input),
+            write_back_occurrence(&dsl, &mut projected, Some(&input)),
             Err(OccurrenceLifecycleError::InvalidAttemptCount { value })
                 if value == u64::from(u32::MAX) + 1
         ));
@@ -5025,6 +6121,137 @@ mod tests {
         assert_eq!(second.schedule.revision, revision_after_delete);
         assert!(second.effects.is_empty());
         assert!(!second.revision_bumped);
+        Ok(())
+    }
+
+    /// RecordSpent ends a schedule beside its phase: the schedule stays
+    /// Active at its revision and reads as ended, spent, at the time given.
+    /// Sent again it changes nothing, the update time included. The end is
+    /// stored with the machine state and loads back.
+    #[test]
+    fn record_spent_ends_the_schedule_beside_its_phase_and_only_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schedule = sample_schedule();
+        assert_eq!(schedule.ended(), None);
+        let at_utc = Utc::now() + Duration::seconds(3);
+
+        let spent = Schedule::record_spent(schedule.clone(), at_utc)?;
+        assert_eq!(
+            spent.effects,
+            vec![ScheduleLifecycleEffect::EmitScheduleNotice {
+                new_state: SchedulePhase::Active,
+                revision: schedule.revision,
+            }]
+        );
+        assert!(!spent.revision_bumped);
+        let spent = spent.schedule;
+        assert_eq!(spent.phase, SchedulePhase::Active);
+        assert_eq!(spent.revision, schedule.revision);
+        let ended = spent.ended().ok_or("a spent schedule reads as ended")?;
+        assert_eq!(ended.reason, crate::ScheduleEndReason::Spent);
+        assert_eq!(ended.at_utc.timestamp_millis(), at_utc.timestamp_millis());
+        assert_eq!(spent.config.updated_at_utc, at_utc);
+        validate_schedule_machine_projection(&spent)?;
+
+        let again = Schedule::record_spent(spent.clone(), at_utc + Duration::seconds(5))?;
+        assert!(again.effects.is_empty());
+        assert_eq!(again.schedule, spent, "the first end stays as it was");
+
+        let row = serde_json::to_value(&spent)?;
+        assert_eq!(row["machine_state"]["ended_reason"], "spent");
+        assert_eq!(
+            row["machine_state"]["ended_at_utc_ms"],
+            serde_json::json!(at_utc.timestamp_millis())
+        );
+        assert!(
+            row.get("ended").is_none(),
+            "the end is the machine's fact, not a second field of the row"
+        );
+        let loaded: Schedule = serde_json::from_value(row)?;
+        assert_eq!(loaded, spent);
+        assert_eq!(loaded.ended(), Some(ended));
+        Ok(())
+    }
+
+    /// An update that redefines a spent schedule clears its end; an update
+    /// of its name alone keeps it; a delete clears it, and a Deleted
+    /// schedule is not ended by a late report.
+    #[test]
+    fn a_redefinition_or_a_delete_clears_the_end_and_a_rename_keeps_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spent = Schedule::record_spent(sample_schedule(), Utc::now())?.schedule;
+        let ended = spent.ended().ok_or("a spent schedule reads as ended")?;
+
+        let renamed = Schedule::apply(
+            Some(spent.clone()),
+            ScheduleLifecycleInput::Update {
+                request: UpdateScheduleRequest {
+                    name: Some("renamed".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+                at_utc: Utc::now(),
+            },
+        )?
+        .schedule;
+        assert_eq!(renamed.revision, spent.revision);
+        assert_eq!(renamed.ended(), Some(ended), "a rename is no new trigger");
+
+        let redefined = Schedule::apply(
+            Some(spent.clone()),
+            ScheduleLifecycleInput::Update {
+                request: UpdateScheduleRequest {
+                    trigger: Some(TriggerSpec::Once {
+                        due_at_utc: Utc::now() + Duration::days(1),
+                    }),
+                    ..UpdateScheduleRequest::default()
+                },
+                at_utc: Utc::now(),
+            },
+        )?
+        .schedule;
+        assert_eq!(redefined.revision, ScheduleRevision(spent.revision.0 + 1));
+        assert_eq!(redefined.ended(), None);
+        validate_schedule_machine_projection(&redefined)?;
+
+        let deleted = Schedule::apply(
+            Some(spent),
+            ScheduleLifecycleInput::Delete { at_utc: Utc::now() },
+        )?
+        .schedule;
+        assert_eq!(deleted.phase, SchedulePhase::Deleted);
+        assert_eq!(deleted.ended(), None);
+        validate_schedule_machine_projection(&deleted)?;
+
+        let late = Schedule::record_spent(deleted.clone(), Utc::now())?;
+        assert!(late.effects.is_empty());
+        assert_eq!(late.schedule, deleted);
+        Ok(())
+    }
+
+    /// A schedule that has not ended is stored without the end's members,
+    /// so a state stored before them is its stored form and loads as not
+    /// ended. A stored end without its time, or with a reason this build
+    /// does not know, does not load.
+    #[test]
+    fn a_state_stored_before_the_end_members_loads_as_not_ended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let row = serde_json::to_value(sample_schedule())?;
+        let machine = row["machine_state"]
+            .as_object()
+            .ok_or("the machine state is an object")?;
+        assert!(!machine.contains_key("ended_reason"));
+        assert!(!machine.contains_key("ended_at_utc_ms"));
+        let loaded: Schedule = serde_json::from_value(row.clone())?;
+        assert_eq!(loaded.ended(), None);
+
+        let mut half = row.clone();
+        half["machine_state"]["ended_reason"] = serde_json::json!("spent");
+        assert!(serde_json::from_value::<Schedule>(half).is_err());
+
+        let mut unknown = row;
+        unknown["machine_state"]["ended_reason"] = serde_json::json!("retired");
+        unknown["machine_state"]["ended_at_utc_ms"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Schedule>(unknown).is_err());
         Ok(())
     }
 

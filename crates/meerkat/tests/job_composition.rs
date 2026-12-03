@@ -4099,9 +4099,12 @@ mod job_end_wakes_starter_rows {
     const CHANNEL_ENDED: &str = "(the event channel ended)";
     /// The prompt of every row's start turn.
     const START_PROMPT: &str = "start the job, then wait for it";
-    /// The job the chain row's stand-in starts from a job block. It outlasts
-    /// the turn that starts it, so its end finds the agent idle.
-    const CHAINED_JOB: &str = "sleep 0.4; printf chained";
+    /// The timeout of a job the chain row holds until a file exists: far
+    /// past the row's own length. The shell's default for a background job
+    /// is 30 seconds, which a slow run of the row outlasts: the held job
+    /// then ends by its timeout, and that end is read as the end the row
+    /// was waiting for.
+    const HELD_JOB_TIMEOUT_SECS: u64 = 300;
 
     type ScriptedCall = (String, &'static str, serde_json::Value);
     type JobEndStatus = meerkat_core::event::BackgroundJobTerminalStatus;
@@ -4276,6 +4279,14 @@ mod job_end_wakes_starter_rows {
             *self.on_job_block.lock().expect("on job block") = mode;
         }
 
+        /// The file the job of the stand-in's `act`-th act waits for, when
+        /// that act started a job of the chain (`StartAnotherJob`). The
+        /// chain row writes it once the run that started the job is over,
+        /// so the job's end always finds the agent idle.
+        fn chained_job_release(&self, act: usize) -> PathBuf {
+            self.results_dir.join(format!("chain-go-{act}"))
+        }
+
         /// What `UseResult` wrote for `job_id`, if it acted on that job.
         fn result_used_for(&self, job_id: &str) -> Option<String> {
             std::fs::read_to_string(self.results_dir.join(job_id)).ok()
@@ -4400,7 +4411,10 @@ mod job_end_wakes_starter_rows {
                     OnJobBlock::StartAnotherJob => (
                         call_id.clone(),
                         "shell",
-                        serde_json::json!({ "command": CHAINED_JOB, "background": true }),
+                        held_background_job(&held_job(
+                            &self.chained_job_release(acted.len()),
+                            "chained",
+                        )),
                     ),
                     OnJobBlock::UseResult => {
                         let result = block.detail.as_deref().unwrap_or_default();
@@ -5041,6 +5055,28 @@ mod job_end_wakes_starter_rows {
                 .map(|view| view.state.is_active)
         }
 
+        /// Waits until no run of the session is in flight, by two facts:
+        /// the service reads the session as not running a turn, and no run
+        /// that started at or after `from_ms` is still open (as many runs
+        /// are over, completed or failed, as started; an end recorded late
+        /// for an earlier run can only add to the runs that are over, and
+        /// the service's read covers that). `false` when `deadline` passes
+        /// first.
+        async fn no_run_in_flight_by(&self, from_ms: u128, deadline: Instant) -> bool {
+            loop {
+                let started = self.events_named("run_started", from_ms);
+                let over = self.events_named("run_completed", from_ms)
+                    + self.events_named("run_failed", from_ms);
+                if over >= started && self.is_active().await == Some(false) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+
         /// How many events named `name` arrived at or after `from_ms`.
         fn events_named(&self, name: &str, from_ms: u128) -> usize {
             self.events
@@ -5078,6 +5114,16 @@ mod job_end_wakes_starter_rows {
                 line.join(", ")
             );
         }
+    }
+
+    /// The `shell` call of a background job that a row holds until a file
+    /// exists: `command` with a timeout the row cannot outlast.
+    fn held_background_job(command: &str) -> serde_json::Value {
+        serde_json::json!({
+            "command": command,
+            "background": true,
+            "timeout_secs": HELD_JOB_TIMEOUT_SECS,
+        })
     }
 
     /// A job that waits for `release` to exist, then prints `token`.
@@ -5437,6 +5483,443 @@ mod job_end_wakes_starter_rows {
         assert_eq!(unasked, 0, "the host's job asked the model");
     }
 
+    /// An end that starts no run is still told. A background operation that
+    /// only the session's registry holds (it has no record of its own, as a
+    /// detached wait of the mob tools has none) ends while the session is
+    /// idle: no run starts, nothing asks the model, and the idle
+    /// registration retires. The session is built again for its next
+    /// prompt, and that prompt's first request tells the end.
+    #[tokio::test]
+    async fn an_end_that_starts_no_run_on_an_idle_session_is_told_at_the_next_prompt() {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationResult, OperationSpec, OpsLifecycleRegistry,
+        };
+        const NAME: &str = "u1 background operation 5d1e";
+        let host = Host::open("U1").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+
+        let registry = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .expect("the session's own operation registry");
+        let operation = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: operation.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: agent.session_id.clone(),
+                display_name: NAME.to_string(),
+                source_label: "u1".to_string(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("the operation is registered");
+        registry
+            .provisioning_succeeded(&operation)
+            .expect("the operation starts");
+        registry
+            .complete_operation(
+                &operation,
+                OperationResult {
+                    id: operation.clone(),
+                    content: "u1-result".to_string(),
+                    is_error: false,
+                    duration_ms: 0,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+        drop(registry);
+
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        println!(
+            "OBS {row} the operation ended with the session idle: runs started {runs}; model requests since {unasked}; the session still has its registration: {still_registered}"
+        );
+
+        let next = if still_registered {
+            agent
+        } else {
+            host.rebuild(&agent.session_id).await
+        };
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let first = host.stand_in.request(requests_idle).unwrap_or_default();
+        let told = job_blocks(new_part(&first));
+        // Every request of the prompt, by what its new part told: the end
+        // is news once.
+        let told_as_news: Vec<(usize, Vec<JobBlock>)> = (requests_idle..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!(
+            "OBS {row} the next prompt: job blocks in the new part of its first request {told:?}; requests whose new part told a job {told_as_news:?}"
+        );
+
+        assert_eq!(runs, 0, "the end started a run");
+        assert_eq!(unasked, 0, "the end asked the model");
+        assert_eq!(
+            told.len(),
+            1,
+            "the next prompt's first request does not tell the end once"
+        );
+        assert_eq!(told[0].status, JobEndStatus::Completed);
+        assert!(
+            !told[0].persisted,
+            "the end was given as a record to act on"
+        );
+        assert_eq!(
+            told_as_news.len(),
+            1,
+            "the end was news in more than one request of the next prompt"
+        );
+
+        // Told, the end is owed nothing more: the session retires again,
+        // is built again, and its next prompt tells no job.
+        let requests_told = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_told).await;
+        let again = if host.adapter.contains_session(&next.session_id).await {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let told_again: Vec<(usize, Vec<JobBlock>)> = (requests_told..host.stand_in.calls())
+            .filter_map(|index| Some((index, job_blocks(new_part(&host.stand_in.request(index)?)))))
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect();
+        println!(
+            "OBS {row} the prompt after that: model requests in the quiet window {quiet}; requests whose new part told a job {told_again:?}"
+        );
+        assert_eq!(quiet, 0, "the told end asked the model");
+        assert!(
+            told_again.is_empty(),
+            "the end was told again at a later prompt"
+        );
+    }
+
+    /// A shell job is never told as terminated by the unloading of its
+    /// session. Two shell jobs the host started for the session: one ends
+    /// while the session is idle, the other is still running when the idle
+    /// session is unloaded, so the unloading ends its operation while the
+    /// job runs on. A shell job's end is told from the job's own record and
+    /// its operation is no untold end of the registry, so the unloaded
+    /// registration keeps no state of either. The session is built again
+    /// and prompted while the long job runs, and again after it ended: no
+    /// request tells the running job as ended, none tells a job as
+    /// terminated, and none tells a job twice. What these prompts tell of
+    /// the two ends is printed and not judged here: without a shell call
+    /// the record tells an end at the shell's first use.
+    #[tokio::test]
+    async fn a_job_still_running_at_the_unload_is_never_told_as_terminated() {
+        let host = Host::open("U3").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+        let told_as_news = |range: std::ops::Range<usize>| -> Vec<(usize, Vec<JobBlock>)> {
+            range
+                .filter_map(|index| {
+                    Some((index, job_blocks(new_part(&host.stand_in.request(index)?))))
+                })
+                .filter(|(_, blocks)| !blocks.is_empty())
+                .collect()
+        };
+
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let running = manager
+            .spawn_job_for_call("sleep 25; printf u3-long", None, 120, "u3-long-call")
+            .await
+            .expect("the host starts the long job for the session")
+            .to_string();
+        let ended = manager
+            .spawn_job_for_call("printf u3-short", None, 30, "u3-short-call")
+            .await
+            .expect("the host starts the short job for the session")
+            .to_string();
+        let short_terminal = host.durable_terminal_within(&ended, JOB_END_BOUND).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!(
+            "OBS {row} the short job {ended}: terminal {short_terminal:?}; the long job {running}: {long_phase}, terminal {:?}; runs started {runs}; model requests since {unasked}; the session still has its registration: {still_registered}",
+            long_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.terminal_result.clone())
+        );
+        assert!(
+            matches!(
+                short_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the short job did not end"
+        );
+        assert_eq!(runs, 0, "a host's job started a run");
+        assert_eq!(unasked, 0, "a host's job asked the model");
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job is no longer running at the unload"
+        );
+        assert!(
+            !still_registered,
+            "staging: the idle session was not unloaded while the long job ran"
+        );
+
+        // The session is built again while the long job still runs.
+        let next = host.rebuild(&agent.session_id).await;
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let first_prompt = told_as_news(requests_idle..host.stand_in.calls());
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!(
+            "OBS {row} the next prompt, the long job {long_phase}: requests whose new part told a job {first_prompt:?}"
+        );
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job ended before the next prompt was judged"
+        );
+
+        // The long job ends; the prompt after it.
+        let long_terminal = host
+            .durable_terminal_within(&running, JOB_END_BOUND * 4)
+            .await;
+        let requests_after_first = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_after_first).await;
+        let again = if host.adapter.contains_session(&next.session_id).await {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let second_prompt = told_as_news(requests_after_first..host.stand_in.calls());
+        println!(
+            "OBS {row} the long job's terminal {long_terminal:?}; model requests in the quiet window {quiet}; the prompt after it: requests whose new part told a job {second_prompt:?}"
+        );
+        drop(manager);
+
+        assert!(
+            matches!(
+                long_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the long job did not end"
+        );
+        let first_blocks: Vec<&JobBlock> =
+            first_prompt.iter().flat_map(|(_, blocks)| blocks).collect();
+        let second_blocks: Vec<&JobBlock> = second_prompt
+            .iter()
+            .flat_map(|(_, blocks)| blocks)
+            .collect();
+        // A block names its job by the id of what told it (an operation's id
+        // from the registry's feed, a job's id from its record), so the
+        // blocks are counted and not matched by a job's id: while the long
+        // job runs only the short job's end can be told, and over both
+        // prompts each of the two ends at most once.
+        assert!(
+            first_blocks.len() <= 1,
+            "the next prompt told more than the one job that had ended: {first_blocks:?}"
+        );
+        assert!(
+            first_blocks.len() + second_blocks.len() <= 2,
+            "a job's end was told more than once: {first_blocks:?}, then {second_blocks:?}"
+        );
+        for block in first_blocks.iter().chain(&second_blocks) {
+            assert_eq!(
+                block.status,
+                JobEndStatus::Completed,
+                "a job that completed was told with another end: {block:?}"
+            );
+        }
+    }
+
+    /// The mixed case: an end with no record beside a shell job that runs
+    /// on. A background operation that only the session's registry holds
+    /// ends while the session is idle, and a shell job the host started for
+    /// the session is still running when the idle session is unloaded. The
+    /// registration keeps its operations for the untold end, without the
+    /// shell job's operation: the session built again is told the end with
+    /// no record at its next prompt, once, and is never told that the
+    /// running job ended or was terminated, at that prompt or at the one
+    /// after the job's real end.
+    #[tokio::test]
+    async fn an_untold_end_beside_a_running_shell_job_is_told_alone() {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationResult, OperationSpec, OpsLifecycleRegistry,
+        };
+        const NAME: &str = "u4 background operation 7c2a";
+        let host = Host::open("U4").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let requests_idle = host.stand_in.calls();
+        let from = host.now();
+        let told_as_news = |range: std::ops::Range<usize>| -> Vec<(usize, Vec<JobBlock>)> {
+            range
+                .filter_map(|index| {
+                    Some((index, job_blocks(new_part(&host.stand_in.request(index)?))))
+                })
+                .filter(|(_, blocks)| !blocks.is_empty())
+                .collect()
+        };
+
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let running = manager
+            .spawn_job_for_call("sleep 25; printf u4-long", None, 120, "u4-long-call")
+            .await
+            .expect("the host starts the long job for the session")
+            .to_string();
+        let registry = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .expect("the session's own operation registry");
+        let operation = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: operation.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: agent.session_id.clone(),
+                display_name: NAME.to_string(),
+                source_label: "u4".to_string(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("the operation is registered");
+        registry
+            .provisioning_succeeded(&operation)
+            .expect("the operation starts");
+        registry
+            .complete_operation(
+                &operation,
+                OperationResult {
+                    id: operation.clone(),
+                    content: "u4-result".to_string(),
+                    is_error: false,
+                    duration_ms: 0,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+        drop(registry);
+
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from);
+        let still_registered = host.adapter.contains_session(&agent.session_id).await;
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!(
+            "OBS {row} the operation ended with the session idle; the long job {running}: {long_phase}; runs started {runs}; model requests since {unasked}; the session still has its registration: {still_registered}"
+        );
+        assert_eq!(runs, 0, "the end started a run");
+        assert_eq!(unasked, 0, "the end asked the model");
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job is no longer running at the unload"
+        );
+        assert!(
+            !still_registered,
+            "staging: the idle session was not unloaded while the long job ran"
+        );
+
+        // The session is built again while the long job still runs.
+        let next = host.rebuild(&agent.session_id).await;
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let first_prompt = told_as_news(requests_idle..host.stand_in.calls());
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!(
+            "OBS {row} the next prompt, the long job {long_phase}: requests whose new part told a job {first_prompt:?}"
+        );
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job ended before the next prompt was judged"
+        );
+
+        // The long job ends; the prompt after it.
+        let long_terminal = host
+            .durable_terminal_within(&running, JOB_END_BOUND * 4)
+            .await;
+        let requests_after_first = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_after_first).await;
+        let again = if host.adapter.contains_session(&next.session_id).await {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let second_prompt = told_as_news(requests_after_first..host.stand_in.calls());
+        println!(
+            "OBS {row} the long job's terminal {long_terminal:?}; model requests in the quiet window {quiet}; the prompt after it: requests whose new part told a job {second_prompt:?}"
+        );
+        drop(manager);
+
+        assert!(
+            matches!(
+                long_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "the long job did not end"
+        );
+        assert_eq!(
+            first_prompt.len(),
+            1,
+            "the end with no record was not news in exactly one request of the next prompt"
+        );
+        assert_eq!(
+            first_prompt[0].0, requests_idle,
+            "the end was not told in the next prompt's first request"
+        );
+        let first_blocks = &first_prompt[0].1;
+        assert_eq!(
+            first_blocks.len(),
+            1,
+            "the next prompt told something else than the one end with no record: {first_blocks:?}"
+        );
+        // The block names the operation that ended: it is the end with no
+        // record and not the running job told as ended.
+        assert_eq!(
+            first_blocks[0].job_id,
+            operation.to_string(),
+            "the next prompt told another end than the operation's"
+        );
+        assert_eq!(first_blocks[0].status, JobEndStatus::Completed);
+        assert!(
+            !first_blocks[0].persisted,
+            "the end was given as a record to act on"
+        );
+        // At most the long job's own end, once, and not the operation's
+        // again.
+        let second_blocks: Vec<&JobBlock> = second_prompt
+            .iter()
+            .flat_map(|(_, blocks)| blocks)
+            .collect();
+        assert!(
+            second_blocks.len() <= 1,
+            "the prompt after the long job's end told more than that end: {second_blocks:?}"
+        );
+        for block in second_blocks {
+            assert_ne!(
+                block.job_id,
+                operation.to_string(),
+                "the end with no record was told again at a later prompt"
+            );
+            assert_eq!(
+                block.status,
+                JobEndStatus::Completed,
+                "the job that completed was told with another end: {block:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_job_that_ends_while_its_agents_turn_runs_starts_no_second_run() {
         let host = Host::open("R6").await;
@@ -5615,35 +6098,68 @@ mod job_end_wakes_starter_rows {
         let agent = host.agent().await;
         let release = host.temp.path().join("RELEASE");
         let held = agent
-            .start_job("r9_held", &held_job(&release, "r9-held-result"))
+            .start_job_with(
+                "r9_held",
+                held_background_job(&held_job(&release, "r9-held-result")),
+            )
             .await;
 
         // Every wake starts another job: an agent that never stops by itself.
         host.stand_in.on_job_block(OnJobBlock::StartAnotherJob);
         let from = host.now();
-        agent.start_job("r9_start", CHAINED_JOB).await;
+        let first_release = host.temp.path().join("CHAIN-FIRST-GO");
+        agent
+            .start_job_with(
+                "r9_start",
+                held_background_job(&held_job(&first_release, "chained")),
+            )
+            .await;
 
         // The chain runs until an end starts no run. Read from facts, not
-        // from a pause between runs (a loaded host makes such pauses): wait
-        // until the stand-in has started its eighth job from a job block,
-        // then for that job's own end, and only then watch the quiet window,
-        // in which a ninth job-end run would show.
+        // from the clock (a loaded host stretches every pause): a job of the
+        // chain ends only when the row lets it, and the row lets it once the
+        // run that started it is over, so its end is never told inside that
+        // run. The first job goes when the start turn is over; then, eight
+        // times: wait for the stand-in's next act, for the answer that names
+        // the job it started, for that run to be over, and let that job go.
+        // The eighth such job's end is the ninth of the chain: wait for it,
+        // and only then watch the quiet window, in which a ninth job-end
+        // run would show.
         let chain_deadline = Instant::now() + Duration::from_mins(5);
-        while host.stand_in.acted().len() < 8 && Instant::now() < chain_deadline {
-            tokio::time::sleep(SAMPLE).await;
-        }
-        let eighth_call = host.stand_in.acted().get(7).map(|act| act.call_id.clone());
         let mut eighth_job = None;
-        if let Some(call_id) = eighth_call.as_deref() {
-            while Instant::now() < chain_deadline {
-                eighth_job = host
+        if agent.no_run_in_flight_by(from, chain_deadline).await {
+            std::fs::write(&first_release, b"go").expect("let the chain's first job go");
+            for act in 0..8 {
+                while host.stand_in.acted().len() <= act && Instant::now() < chain_deadline {
+                    tokio::time::sleep(SAMPLE).await;
+                }
+                let Some(call_id) = host
                     .stand_in
-                    .answer(call_id)
-                    .and_then(|answer| job_id_in(&answer));
-                if eighth_job.is_some() {
+                    .acted()
+                    .get(act)
+                    .map(|done| done.call_id.clone())
+                else {
+                    break;
+                };
+                let mut started = None;
+                while Instant::now() < chain_deadline {
+                    started = host
+                        .stand_in
+                        .answer(&call_id)
+                        .and_then(|answer| job_id_in(&answer));
+                    if started.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(SAMPLE).await;
+                }
+                if started.is_none() || !agent.no_run_in_flight_by(from, chain_deadline).await {
                     break;
                 }
-                tokio::time::sleep(SAMPLE).await;
+                std::fs::write(host.stand_in.chained_job_release(act), b"go")
+                    .expect("let a job of the chain go");
+                if act == 7 {
+                    eighth_job = started;
+                }
             }
         }
         let eighth_ended = match eighth_job.as_deref() {
@@ -5709,6 +6225,12 @@ mod job_end_wakes_starter_rows {
             .filter_map(|act| host.stand_in.answer(&act.call_id))
             .filter_map(|answer| job_id_in(&answer))
             .collect();
+        // The jobs of the system's turn are jobs of the chain too: each
+        // waits for the row, which lets them go now that the turn is over.
+        for act in acts_before_system..host.stand_in.acted().len() {
+            std::fs::write(host.stand_in.chained_job_release(act), b"go")
+                .expect("let a job of the system's turn go");
+        }
         let mut ended_after_system = Vec::new();
         for job_id in &started_in_system_turn {
             ended_after_system.push(
@@ -5727,10 +6249,20 @@ mod job_end_wakes_starter_rows {
         // stand-in now only reads a job's status, so the row ends.
         host.stand_in.on_job_block(OnJobBlock::ReadStatus);
         let prompt_from = host.now();
+        let release_after_prompt = host.temp.path().join("AFTER-THE-PROMPT-GO");
         let job_after_prompt = agent
-            .start_job("r9_again", "sleep 0.4; printf after-the-prompt")
+            .start_job_with(
+                "r9_again",
+                held_background_job(&held_job(&release_after_prompt, "after-the-prompt")),
+            )
+            .await;
+        // The job ends when the row lets it, after the turn that started it:
+        // its end finds the agent idle and is the end of a new run.
+        let start_turn_over = agent
+            .no_run_in_flight_by(prompt_from, Instant::now() + TURN_BOUND)
             .await;
         let requests_after_prompt = host.stand_in.calls();
+        std::fs::write(&release_after_prompt, b"go").expect("let the job after the prompt go");
         let woke_again = host
             .request_after(requests_after_prompt, JOB_END_BOUND)
             .await;
@@ -5799,6 +6331,10 @@ mod job_end_wakes_starter_rows {
         assert_eq!(
             runs_after_system, 1,
             "the system's own prompt reopened the chain: a job's end after it started a run"
+        );
+        assert!(
+            start_turn_over,
+            "the turn that started the job after the prompt was not over"
         );
         assert!(
             woke_again,

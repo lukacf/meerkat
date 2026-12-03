@@ -191,6 +191,56 @@ impl std::fmt::Display for OverlapPolicy {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum ScheduleEndReason {
+    #[default]
+    #[serde(rename = "Spent")]
+    Spent,
+    #[serde(rename = "Expired")]
+    Expired,
+}
+impl ScheduleEndReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Spent => "Spent",
+            Self::Expired => "Expired",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for ScheduleEndReason {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Spent" => Ok(Self::Spent),
+            "Expired" => Ok(Self::Expired),
+            other => Err(format!("invalid ScheduleEndReason value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for ScheduleEndReason {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for ScheduleEndReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 #[derive(
     Debug,
     Clone,
@@ -358,6 +408,11 @@ pub struct State {
     pub next_occurrence_ordinal: u64,
     pub superseded_ack_ids: std::collections::BTreeSet<OccurrenceId>,
     pub paused_for_target: bool,
+    pub ended_reason: Option<ScheduleEndReason>,
+    pub ended_at_utc_ms: Option<u64>,
+    pub expires_at_utc_ms: Option<u64>,
+    pub overdue_latest_only: bool,
+    pub expiry_told: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -429,6 +484,26 @@ pub mod inputs {
     pub struct ResumeForTarget {
         pub at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordSpent {
+        pub at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Expire {
+        pub at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SetExpiry {
+        pub expires_at_utc_ms: Option<u64>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ChooseOverdue {
+        pub latest_only: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordExpiryTold {
+        pub at_utc_ms: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -444,6 +519,11 @@ pub enum Input {
     ConfirmOccurrencesSuperseded(inputs::ConfirmOccurrencesSuperseded),
     PauseForTarget(inputs::PauseForTarget),
     ResumeForTarget(inputs::ResumeForTarget),
+    RecordSpent(inputs::RecordSpent),
+    Expire(inputs::Expire),
+    SetExpiry(inputs::SetExpiry),
+    ChooseOverdue(inputs::ChooseOverdue),
+    RecordExpiryTold(inputs::RecordExpiryTold),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -459,6 +539,11 @@ impl Input {
             Self::ConfirmOccurrencesSuperseded(_) => InputKind::ConfirmOccurrencesSuperseded,
             Self::PauseForTarget(_) => InputKind::PauseForTarget,
             Self::ResumeForTarget(_) => InputKind::ResumeForTarget,
+            Self::RecordSpent(_) => InputKind::RecordSpent,
+            Self::Expire(_) => InputKind::Expire,
+            Self::SetExpiry(_) => InputKind::SetExpiry,
+            Self::ChooseOverdue(_) => InputKind::ChooseOverdue,
+            Self::RecordExpiryTold(_) => InputKind::RecordExpiryTold,
         }
     }
 }
@@ -475,6 +560,11 @@ pub enum InputKind {
     ConfirmOccurrencesSuperseded,
     PauseForTarget,
     ResumeForTarget,
+    RecordSpent,
+    Expire,
+    SetExpiry,
+    ChooseOverdue,
+    RecordExpiryTold,
 }
 
 pub mod effects {
@@ -536,6 +626,26 @@ pub enum TransitionId {
     ResumeForTargetPausedByName,
     ResumeForTargetActive,
     ResumeForTargetDeleted,
+    RecordSpentActive,
+    RecordSpentPaused,
+    RecordSpentActiveEnded,
+    RecordSpentPausedEnded,
+    RecordSpentDeleted,
+    ExpireActive,
+    ExpirePaused,
+    ExpireActiveNoExpiry,
+    ExpirePausedNoExpiry,
+    ExpireActiveBeforeExpiry,
+    ExpirePausedBeforeExpiry,
+    ExpireActiveEnded,
+    ExpirePausedEnded,
+    ExpireDeleted,
+    SetExpiryActive,
+    SetExpiryPaused,
+    ChooseOverdueActive,
+    ChooseOverduePaused,
+    RecordExpiryToldActive,
+    RecordExpiryToldPaused,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -621,5 +731,10 @@ pub fn initial_state() -> State {
         next_occurrence_ordinal: 0,
         superseded_ack_ids: Default::default(),
         paused_for_target: false,
+        ended_reason: None,
+        ended_at_utc_ms: None,
+        expires_at_utc_ms: None,
+        overdue_latest_only: false,
+        expiry_told: false,
     }
 }

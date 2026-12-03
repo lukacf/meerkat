@@ -573,11 +573,11 @@ surface, not the old live-adapter/docs-refresh snapshot:
 - Mob persistence is SQLite/WAL-backed (`MobStorage::persistent()` opens `SqliteMobStores`). In-memory storage is used for tests, WASM and `rkat mob deploy`. The previous exclusive-handle mob store has been removed.
 - Rust hosts: a mob closes admission once the last exported `MobHandle` clone drops and it is idle (`MobError::AdmissionClosed` for later spawns, work, flows, wiring and resume; stop, destroy, retirement and reads stay available), so keep a handle for as long as the mob must admit work. Since 0.9.4 an admitted Shutdown, an admitted destroy, a durability fail-stop, a lost actor and a dispatch failure close admission too (reasons `shutdown`, `destroyed`, `durability fail-stop`, `actor lost`, `dispatch failure`), and `acquire_owner` is refused after any of them; while a Shutdown drains, other requests get the retryable `MobError::ShutdownInProgress`. A destroy removes the mob's database files only after its actor ended and its observer drained; while a handle or store in the process still holds it, every surface answers the retryable `mob_destroy_incomplete` and keeps the files: drop the handles and retry.
 - Prefabs are gone. All mob creation uses `MobDefinition` only (CLI, REST, RPC, MCP, SDKs).
-- `AgentMobToolSurface` in `meerkat-mob-mcp` has fourteen base definitions:
+- `AgentMobToolSurface` in `meerkat-mob-mcp` has sixteen base definitions:
   `delegate`, `conclude_objective`, `mob_create`, `mob_destroy`,
   `mob_spawn_member`, `fork_off`, `council`, `mob_retire_member`,
-  `mob_check_member`, `mob_member_inbox`, `mob_list_members`, `mob_list`,
-  `mob_wire`, `mob_unwire`.
+  `mob_check_member`, `mob_member_inbox`, `mob_member_input_cause`,
+  `mob_member_load`, `mob_list_members`, `mob_list`, `mob_wire`, `mob_unwire`.
   `conclude_objective` accepts the final outcome for this turn's pre-addressed
   kickoff objective. `fork_off` takes a task and child identity, forks a durable
   committed transcript prefix through the resume path, and retains the child.
@@ -1662,7 +1662,7 @@ names) and `read_only`, but no `allow`; the `[tools]` config section has no
   - `AgentBuildConfig.wait_for_mcp: bool` field for programmatic surface control
 - **Scoped tool grants** (0.9.9) - a build gates built-in tool families and tool names (`grant_gated_tools` on `SessionBuildOptions`, `AgentBuildConfig` or RPC `session/create`): they are mounted hidden and refused at dispatch (`policy_denied`, code `tool_grant_required`) until a live grant opens them for a bounded window (at most 24 hours by default): `MeerkatMachine::grant_tool`, RPC `tool_grants/grant|revoke|list|audit`, Python `grant_tool`, TypeScript `grantTool`. A host can instead ask for a grant a person approves (0.9.11): RPC `tool_grants/request`, Python `request_tool_grant`, TypeScript `requestToolGrant`; a gated build's agent asks through its `request_tool_grant` tool. A gate that covers `web_search` turns the provider's native tools off. Details: `references/mcp_tools_skills_tools.md`.
 - **Composition** — most-restrictive wins (allow-lists intersect, deny-lists union, deny beats allow).
-- **Agent awareness** - a `tool_config_changed` event is emitted and a typed system notice ("Tool configuration changed: ...") is added to the conversation on any change. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
+- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
 
 Surface availability:
 

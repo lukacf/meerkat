@@ -1319,15 +1319,31 @@ pub fn test_peer_input_candidate_from_interaction(
 /// machine admission and must pass a runtime-classified prompt turn into the
 /// session layer. New prompt materialization should prefer `MeerkatMachine`
 /// input admission so the machine creates this metadata directly.
+///
+/// The prompt it stamps is an operator prompt, and the turn it describes
+/// starts with that prompt: the metadata says the turn answers an operator
+/// prompt, as a batch of admitted inputs that holds one does
+/// ([`meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]).
 pub fn runtime_stamped_prompt_turn_metadata(
     metadata: Option<RuntimeStampedTurnMetadata>,
 ) -> RuntimeStampedTurnMetadata {
+    // Metadata this helper stamped before (a create's first turn is stamped
+    // by its door and again by the runtime-backed create) carries the entry
+    // already. It is the runtime's, not the prompt's own, so it is taken off
+    // before the prompt is classified and written again after: the prompt
+    // is admitted exactly as one that was never stamped.
+    let metadata = metadata.map(|mut metadata| {
+        runtime_loop::unmark_turn_answers_operator_prompt(&mut metadata);
+        metadata
+    });
     let input = Input::Prompt(PromptInput::from_content_input(
         meerkat_core::ContentInput::Text(String::new()),
         metadata,
     ));
     let semantics = runtime_prompt_semantics_from_machine(&input);
-    runtime_loop::for_input(&input, semantics)
+    let mut stamped = runtime_loop::for_input(&input, semantics);
+    runtime_loop::mark_turn_answers_operator_prompt(&mut stamped);
+    stamped
 }
 
 #[allow(clippy::expect_used)]
@@ -1393,6 +1409,40 @@ mod runtime_prompt_metadata_tests {
             Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn)
         );
         assert!(metadata.peer_response_terminal_apply_intent.is_none());
+    }
+
+    /// The prompt this helper stamps is an operator prompt: the metadata
+    /// says the turn answers one, in one dispatch-context entry, and blocks
+    /// no tool.
+    #[test]
+    fn runtime_stamped_prompt_turn_metadata_says_the_turn_answers_an_operator_prompt() {
+        let metadata = super::runtime_stamped_prompt_turn_metadata(None);
+        let overlay = metadata
+            .turn_tool_overlay
+            .expect("the entry rides the turn's overlay");
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(overlay.dispatch_context.len(), 1);
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+        assert_eq!(overlay.allowed_tools, None, "no tool is allowed apart");
+
+        // Stamped twice, as a create's first turn is by its door and then by
+        // the runtime-backed create, it says the same once.
+        let again = super::runtime_stamped_prompt_turn_metadata(Some(
+            super::runtime_stamped_prompt_turn_metadata(None),
+        ));
+        assert_eq!(
+            again
+                .turn_tool_overlay
+                .expect("the entry's overlay")
+                .dispatch_context
+                .len(),
+            1
+        );
     }
 }
 

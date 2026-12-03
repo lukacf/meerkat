@@ -104,13 +104,34 @@ fn build_state(
     config: &Config,
     max_tokens: Option<u32>,
 ) -> AppState {
+    build_state_with_client(
+        store,
+        runtime_store,
+        store_path,
+        project_root,
+        config,
+        max_tokens,
+        Arc::new(RequestBoundTestClient),
+    )
+}
+
+/// `build_state` with the model every session of the state is given.
+fn build_state_with_client(
+    store: Arc<dyn SessionStore>,
+    runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    store_path: &std::path::Path,
+    project_root: &std::path::Path,
+    config: &Config,
+    max_tokens: Option<u32>,
+    client: Arc<dyn LlmClient>,
+) -> AppState {
     let factory = AgentFactory::new(store_path.to_path_buf())
         .builtins(true)
         .shell(true)
         .project_root(project_root.to_path_buf());
     let provider_registry = factory.provider_runtime_registry();
     let mut builder = FactoryAgentBuilder::new(factory, config.clone());
-    builder.default_llm_client = Some(Arc::new(RequestBoundTestClient));
+    builder.default_llm_client = Some(Arc::clone(&client));
     let persistence = PersistenceBundle::new_with_subsystem_stores(
         store,
         runtime_store,
@@ -176,7 +197,7 @@ fn build_state(
         project_root: Some(project_root.to_path_buf()),
         context_root: None,
         user_config_root: None,
-        llm_client_override: Some(Arc::new(RequestBoundTestClient)),
+        llm_client_override: Some(client),
         config_store,
         event_tx,
         session_service,
@@ -291,6 +312,19 @@ impl Scaffold {
             &self.project_root,
             &self.config,
             Some(max_tokens),
+        )
+    }
+
+    /// State whose sessions are answered by `client`.
+    fn state_with_client(&self, client: Arc<dyn LlmClient>) -> AppState {
+        build_state_with_client(
+            self.store.clone(),
+            self.runtime_store.clone(),
+            &self.store_path,
+            &self.project_root,
+            &self.config,
+            None,
+            client,
         )
     }
 }
@@ -619,5 +653,191 @@ async fn resume_after_archive_fails() {
     assert!(
         status == StatusCode::NOT_FOUND || status == StatusCode::INTERNAL_SERVER_ERROR,
         "expected error status after archive, got {status}"
+    );
+}
+
+/// A model that calls `no_action` on the next request after it is armed and
+/// answers every other request in prose. It keeps the tools each request
+/// offered and the text of each tool result it was sent.
+#[derive(Default)]
+struct DeclaringClient {
+    declare: std::sync::Mutex<Option<&'static str>>,
+    offered: std::sync::Mutex<Vec<Vec<String>>>,
+    tool_results: std::sync::Mutex<Vec<String>>,
+}
+
+const DECLARING_CLIENT_PROSE: &str = "The build is green.";
+
+impl DeclaringClient {
+    fn declare_next(&self, reason: &'static str) {
+        *self.declare.lock().expect("declare lock") = Some(reason);
+    }
+
+    fn offered(&self) -> Vec<Vec<String>> {
+        self.offered.lock().expect("offered lock").clone()
+    }
+
+    fn tool_results(&self) -> Vec<String> {
+        self.tool_results.lock().expect("tool results lock").clone()
+    }
+}
+
+#[async_trait]
+impl LlmClient for DeclaringClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+        self.offered.lock().expect("offered lock").push(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+        );
+        if let Some(meerkat_core::Message::ToolResults { results, .. }) = request.messages.last() {
+            self.tool_results
+                .lock()
+                .expect("tool results lock")
+                .extend(results.iter().map(meerkat_core::ToolResult::text_content));
+        }
+        let declared = self.declare.lock().expect("declare lock").take();
+        let (event, stop_reason) = match declared {
+            Some(reason) => (
+                LlmEvent::ToolCallComplete {
+                    id: "call_no_action".to_string(),
+                    name: "no_action".to_string(),
+                    args: json!({ "reason": reason }),
+                    meta: None,
+                },
+                meerkat_core::StopReason::ToolUse,
+            ),
+            None => (
+                LlmEvent::TextDelta {
+                    delta: DECLARING_CLIENT_PROSE.to_string(),
+                    meta: None,
+                },
+                meerkat_core::StopReason::EndTurn,
+            ),
+        };
+        let provider =
+            meerkat_models::infer_provider(&request.model).unwrap_or(meerkat_core::Provider::Other);
+        Box::pin(stream::iter(vec![
+            Ok(event),
+            Ok(LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    provider,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            }),
+            Ok(LlmEvent::Done {
+                outcome: LlmDoneOutcome::success(stop_reason),
+            }),
+        ]))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Other
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// GET /sessions/{id}/no_action_record, return (status, response_json).
+async fn read_no_action_record(state: AppState, session_id: &str) -> (StatusCode, Value) {
+    let app = router(state);
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/sessions/{session_id}/no_action_record"))
+        .body(Body::empty())
+        .expect("build request");
+    let response = timeout(Duration::from_secs(30), app.oneshot(request))
+        .await
+        .expect("record read timed out")
+        .expect("record request");
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read record body")
+        .to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// A caller's prompt is answered. On the first turn of `POST /sessions` and
+/// on a later `POST /sessions/{id}/messages`, a model that declares
+/// `no_action` is refused with the typed word and asked again, so the
+/// answer's text is its prose and the session keeps no record. The tool
+/// stays among the tools every request is offered.
+#[tokio::test]
+async fn a_callers_prompt_is_answered_and_does_not_end_by_a_declaration_of_no_action() {
+    let s = Scaffold::new();
+    let client = Arc::new(DeclaringClient::default());
+    let state = s.state_with_client(client.clone());
+
+    client.declare_next("nothing_to_do");
+    let (sid, created) = create_session(
+        state.clone(),
+        json!({ "prompt": "What is the state of the build?", "max_tokens": 128 }),
+    )
+    .await;
+    assert_eq!(
+        created["text"], DECLARING_CLIENT_PROSE,
+        "the create's first turn answers the caller in prose: {created}"
+    );
+
+    client.declare_next("already_done");
+    let (status, resumed) = resume_session(
+        state.clone(),
+        &sid,
+        json!({ "prompt": "And the nightly check?", "session_id": sid }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        resumed["text"], DECLARING_CLIENT_PROSE,
+        "a later turn answers the caller in prose: {resumed}"
+    );
+
+    let offered = client.offered();
+    assert_eq!(
+        offered.len(),
+        4,
+        "each turn asks the model twice: the refused declaration and the answer"
+    );
+    for tools in &offered {
+        assert!(
+            tools.iter().any(|tool| tool == "no_action"),
+            "the tool list does not change: {tools:?}"
+        );
+    }
+    let results = client.tool_results();
+    assert_eq!(
+        results.len(),
+        2,
+        "each declaring call is answered: {results:?}"
+    );
+    for result in &results {
+        // A result that is not JSON reads as null and fails the next line.
+        let refusal: Value = serde_json::from_str(result).unwrap_or(Value::Null);
+        assert_eq!(refusal["declared"], "no_action", "{result}");
+        assert_eq!(refusal["recorded"], false, "{refusal}");
+        assert_eq!(refusal["refusal"], "answers_operator_prompt", "{refusal}");
+    }
+
+    let (status, record) = read_no_action_record(state, &sid).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert!(
+        record["record"].is_null(),
+        "a refused declaration leaves nothing on record: {record}"
     );
 }

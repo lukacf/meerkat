@@ -624,6 +624,81 @@ async fn a_run_that_owes_a_structured_answer_refuses_the_declaration_and_goes_on
     assert_refused(result_of(&results, "call-na"), "output_form_required");
 }
 
+/// A turn that answers a prompt a person or a caller sent cannot end by
+/// declaring no action. The runtime that starts the turn says so in the
+/// turn's overlay; the declaration is then refused, typed, the turn goes on,
+/// and the run ends with the model's prose and without a declaration. The
+/// same agent's next turn, started without the entry, may end by one.
+#[tokio::test]
+async fn a_turn_that_answers_an_operator_prompt_refuses_the_declaration_and_goes_on() {
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![(
+            "call-na",
+            NO_ACTION_TOOL_NAME,
+            r#"{"reason":"nothing_to_do"}"#,
+        )]),
+        Step::Answer("the build is green"),
+        Step::Tools(vec![(
+            "call-wake",
+            NO_ACTION_TOOL_NAME,
+            r#"{"reason":"nothing_to_do"}"#,
+        )]),
+    ]);
+    let tools = RecordingTools::new(declaring_tools(), None);
+    let mut agent: TestAgent = AgentBuilder::new()
+        .resume_session(fresh_session())
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
+        ))
+        .with_runtime_execution_kind_for_test(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        )
+        .build_standalone(Arc::clone(&client), Arc::clone(&tools), Arc::new(NoopStore))
+        .await;
+    agent
+        .set_turn_tool_overlay(Some(crate::service::TurnToolOverlay {
+            dispatch_context: std::collections::BTreeMap::from([(
+                crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                serde_json::json!(true),
+            )]),
+            ..Default::default()
+        }))
+        .expect("the turn's overlay is set");
+    let result = agent
+        .run("What is the state of the build?".into())
+        .await
+        .expect("the run completes with the model's answer");
+
+    assert_eq!(
+        client.calls(),
+        2,
+        "the declaring request and the one after the refusal"
+    );
+    assert_eq!(result.text, "the build is green", "the caller is answered");
+    assert_eq!(
+        recorded(agent.session()),
+        None,
+        "the run did not end as declared"
+    );
+    let results = tool_results(agent.session());
+    assert_refused(result_of(&results, "call-na"), "answers_operator_prompt");
+
+    // The entry lives with the turn's overlay and is cleared with it: a
+    // turn a wake starts, which carries none, ends by the declaration.
+    agent
+        .set_turn_tool_overlay(None)
+        .expect("the turn's overlay is cleared");
+    agent
+        .run("A nightly check woke you.".into())
+        .await
+        .expect("the woken run completes");
+    assert_eq!(client.calls(), 3, "the declaring request ends the turn");
+    assert!(
+        recorded(agent.session()).is_some(),
+        "the woken run ended as declared"
+    );
+}
+
 /// A call the host dispatches itself runs in no round of a turn: a
 /// declaration there has no turn to end. The call is answered with the typed
 /// refusal, as a tool result and not as a failure of the dispatch, and

@@ -7,6 +7,12 @@
 //! only that run's record is printed. Each row runs a real turn, so the
 //! record it reads is the one the runtime stored. Everything lives in the
 //! test's temporary directory.
+//!
+//! A turn that answers a prompt somebody sent cannot end by a declaration,
+//! so the declaring turns here are woken ones: a line on the standard input
+//! of a live `rkat run --resume --stdin lines` is an external event, and the
+//! turn it starts may declare. A declaration on the prompt of `rkat run`
+//! itself is refused, and the last row pins that.
 
 #![cfg(feature = "session-store")]
 #![allow(
@@ -16,13 +22,18 @@
     clippy::panic
 )]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 const REALM: &str = "no-action-record";
 const MODEL: &str = "scripted-no-action";
+/// How long a row waits for a live run to reach a state it is waiting for.
+/// The wait ends as soon as the state is reached; the bound only stops a
+/// row whose run never gets there.
+const LIVE_RUN_WAIT: Duration = Duration::from_secs(300);
 
 fn rkat_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_rkat") {
@@ -44,6 +55,8 @@ struct Script {
     declare: Option<String>,
     /// How many requests the model was asked.
     requests: usize,
+    /// The body of the request the model was asked last.
+    last_request: String,
 }
 
 /// A scripted OpenAI-compatible chat-completions server on loopback.
@@ -56,9 +69,10 @@ fn sse_chunk(value: &serde_json::Value) -> String {
     format!("data: {value}\n\n")
 }
 
-fn scripted_body(script: &Mutex<Script>) -> String {
+fn scripted_body(script: &Mutex<Script>, request: &[u8]) -> String {
     let mut script = script.lock().unwrap();
     script.requests += 1;
+    script.last_request = String::from_utf8_lossy(request).into_owned();
     let mut body = String::new();
     if let Some(reason) = script.declare.take() {
         let arguments = serde_json::json!({ "reason": reason }).to_string();
@@ -116,7 +130,7 @@ fn serve_connection(mut socket: std::net::TcpStream, script: &Mutex<Script>) {
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
         }
     }
-    let body = scripted_body(script);
+    let body = scripted_body(script, &buffer[header_end..]);
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
@@ -182,6 +196,70 @@ auth_profile = "scripted"
     fn requests(&self) -> usize {
         self.script.lock().unwrap().requests
     }
+
+    fn last_request(&self) -> String {
+        self.script.lock().unwrap().last_request.clone()
+    }
+}
+
+/// A live `rkat run --resume --stdin lines` process. Dropping it ends the
+/// process, so a row that fails leaves none behind.
+struct LiveRun {
+    child: Child,
+    /// The lines the process wrote to its standard error, as they arrive.
+    stderr: mpsc::Receiver<String>,
+    /// The lines read so far, for a failure's message.
+    seen: Vec<String>,
+}
+
+impl LiveRun {
+    /// Waits until the process has written a line that holds `marker` to its
+    /// standard error.
+    fn wait_for_stderr_line(&mut self, marker: &str) {
+        let deadline = Instant::now() + LIVE_RUN_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.stderr.recv_timeout(left) {
+                Ok(line) => {
+                    let found = line.contains(marker);
+                    self.seen.push(line);
+                    if found {
+                        return;
+                    }
+                }
+                Err(error) => panic!(
+                    "the live run never wrote {marker:?} ({error}); its standard error:\n{}",
+                    self.seen.join("\n")
+                ),
+            }
+        }
+    }
+
+    /// Writes one line to the process's standard input and leaves it open.
+    fn send_line(&mut self, line: &str) {
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .expect("the live run's standard input is a pipe");
+        writeln!(stdin, "{line}").expect("write a line to the live run");
+        stdin.flush().expect("flush the live run's standard input");
+    }
+
+    /// What the process wrote to its standard error so far.
+    fn stderr_so_far(&mut self) -> String {
+        while let Ok(line) = self.stderr.try_recv() {
+            self.seen.push(line);
+        }
+        self.seen.join("\n")
+    }
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 struct Fixture {
@@ -193,6 +271,14 @@ struct Fixture {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The session a printed run document names.
+fn session_of(document: &serde_json::Value) -> String {
+    document["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the run document names its session: {document}"))
+        .to_owned()
 }
 
 impl Fixture {
@@ -216,8 +302,8 @@ impl Fixture {
     }
 
     /// `rkat --realm REALM <args>` in the project, with no provider key and
-    /// no user state of the host in reach.
-    fn rkat(&self, args: &[&str]) -> Output {
+    /// no user state of the host in reach; not yet started.
+    fn rkat_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rkat_binary());
         for name in [
             "RKAT_ANTHROPIC_API_KEY",
@@ -241,30 +327,42 @@ impl Fixture {
             .env("XDG_DATA_HOME", self.home.join("data"))
             .env("XDG_STATE_HOME", self.home.join("state"))
             .args(["--realm", REALM])
-            .args(args)
+            .args(args);
+        command
+    }
+
+    /// Runs `rkat --realm REALM <args>` to its end, with nothing on its
+    /// standard input.
+    fn rkat(&self, args: &[&str]) -> Output {
+        self.rkat_command(args)
             .stdin(Stdio::null())
             .output()
             .expect("run rkat")
     }
 
-    /// One `rkat run` with the default tool preset. With `declared`, the
-    /// model answers the run's one request by calling `no_action` with that
-    /// reason. Answers the new session's id.
-    fn run_once(&self, declared: Option<&str>) -> String {
+    /// One prompt through `rkat run`, to its end: a new session with the
+    /// default tool preset, or with `resume` a further prompt of that
+    /// session. With `declared`, the model answers its next request by
+    /// calling `no_action` with that reason, and every later request in
+    /// prose. Answers the printed run document and how many requests the run
+    /// asked the model.
+    fn prompt_run(
+        &self,
+        resume: Option<&str>,
+        declared: Option<&str>,
+    ) -> (serde_json::Value, usize) {
         if let Some(reason) = declared {
             self.model.declare_next(reason);
         }
         let asked_before = self.model.requests();
-        let output = self.rkat(&[
-            "run",
-            "--output",
-            "json",
-            "-m",
-            MODEL,
-            "--provider",
-            "self-hosted",
-            "Look at what woke you.",
-        ]);
+        let resume_flag = resume.map(|session| format!("--resume={session}"));
+        let mut args = vec!["run", "--output", "json"];
+        match resume_flag.as_deref() {
+            Some(flag) => args.push(flag),
+            None => args.extend_from_slice(&["-m", MODEL, "--provider", "self-hosted"]),
+        }
+        args.push("What is the state of the build?");
+        let output = self.rkat(&args);
         assert!(
             output.status.success(),
             "rkat run failed: status={} stdout:\n{}\nstderr:\n{}",
@@ -272,20 +370,100 @@ impl Fixture {
             text(&output.stdout),
             text(&output.stderr),
         );
-        assert_eq!(
-            self.model.requests(),
-            asked_before + 1,
-            "the run asks the model once: a declaration ends the turn"
-        );
         let stdout = text(&output.stdout);
         let document: serde_json::Value =
             serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
                 panic!("rkat run printed no JSON document ({error}); stdout:\n{stdout}")
             });
-        document["session_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("the run document names its session: {document}"))
-            .to_owned()
+        (document, self.model.requests() - asked_before)
+    }
+
+    /// One `rkat run` that the model answers in prose. Answers the new
+    /// session's id.
+    fn run_once(&self) -> String {
+        let (document, asked) = self.prompt_run(None, None);
+        assert_eq!(asked, 1, "a run answered in prose asks the model once");
+        session_of(&document)
+    }
+
+    /// A session whose last run was woken and ended by declaring `no_action`
+    /// with `reason`. The session is made by a run answered in prose. A live
+    /// `rkat run --resume --stdin lines` then answers its own prompt in
+    /// prose and waits for events; one line on its standard input is an
+    /// external event, and the model answers the turn it starts by
+    /// declaring. The live run is ended once the session's stored record is
+    /// that declaration. Answers the session's id.
+    fn woken_once(&self, reason: &str) -> String {
+        let session = self.run_once();
+        let asked_before = self.model.requests();
+        let resume_flag = format!("--resume={session}");
+        let mut child = self
+            .rkat_command(&[
+                "run",
+                &resume_flag,
+                "--stdin",
+                "lines",
+                "--output",
+                "json",
+                "Stand by for the nightly check.",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the live rkat run");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("the live run's standard error is a pipe");
+        let (lines, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut live = LiveRun {
+            child,
+            stderr: received,
+            seen: Vec::new(),
+        };
+
+        // The run's own prompt is answered and its turn is over before the
+        // event is sent, so the event starts a turn of its own.
+        live.wait_for_stderr_line("Keep-alive: resume turn complete");
+        assert_eq!(
+            self.model.requests(),
+            asked_before + 1,
+            "the live run's own prompt is answered in prose with one request"
+        );
+        self.model.declare_next(reason);
+        live.send_line("the nightly check finished and found nothing");
+
+        let deadline = Instant::now() + LIVE_RUN_WAIT;
+        loop {
+            let output = self.rkat(&["session", "no-action-record", &session]);
+            let printed = text(&output.stdout);
+            if output.status.success() && printed != "none\n" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the woken turn left no record: status={} stdout:\n{printed}\nstderr:\n{}\nthe live run's standard error:\n{}",
+                output.status,
+                text(&output.stderr),
+                live.stderr_so_far(),
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert_eq!(
+            self.model.requests(),
+            asked_before + 2,
+            "the woken turn asks the model once: its declaration ends it"
+        );
+        drop(live);
+        session
     }
 
     /// `rkat session no-action-record <session> <extra>`, which must succeed;
@@ -305,13 +483,13 @@ impl Fixture {
     }
 }
 
-/// The record of a run that declared no action is printed as JSON: the run's
-/// id and the reason. Asking with that run's id prints the same record, and
-/// asking with another run's id prints `none`.
+/// The record of a woken run that declared no action is printed as JSON: the
+/// run's id and the reason. Asking with that run's id prints the same record,
+/// and asking with another run's id prints `none`.
 #[test]
 fn the_record_of_a_run_that_declared_is_printed_as_json() {
     let fixture = Fixture::new();
-    let session = fixture.run_once(Some("nothing_to_do"));
+    let session = fixture.woken_once("nothing_to_do");
 
     let printed = fixture.printed_record(&session, &[]);
     let record: serde_json::Value = serde_json::from_str(&printed)
@@ -345,7 +523,7 @@ fn the_record_of_a_run_that_declared_is_printed_as_json() {
 #[test]
 fn a_session_with_nothing_on_record_prints_none() {
     let fixture = Fixture::new();
-    let session = fixture.run_once(None);
+    let session = fixture.run_once();
 
     assert_eq!(fixture.printed_record(&session, &[]), "none\n");
 }
@@ -355,7 +533,7 @@ fn a_session_with_nothing_on_record_prints_none() {
 #[test]
 fn a_run_id_that_is_not_one_is_refused() {
     let fixture = Fixture::new();
-    let session = fixture.run_once(Some("superseded"));
+    let session = fixture.woken_once("superseded");
 
     let output = fixture.rkat(&[
         "session",
@@ -385,7 +563,7 @@ fn a_session_that_does_not_exist_is_not_found() {
     let fixture = Fixture::new();
     // A session with a record in the realm, so that a read which fell back
     // to some other session would have a record to print.
-    let held = fixture.run_once(Some("nothing_to_do"));
+    let held = fixture.woken_once("nothing_to_do");
     // The held session's id with its last hex digit changed: well formed,
     // and held by no session of this realm.
     let last = held.chars().last().expect("a session id is not empty");
@@ -424,5 +602,45 @@ fn the_session_help_lists_the_subcommand() {
     assert!(
         help.contains("no-action-record"),
         "the session help names the subcommand:\n{help}"
+    );
+}
+
+/// A caller's prompt is answered. On the prompt of `rkat run`, and on a
+/// later prompt of the same session, a declaration is refused with the typed
+/// word, the model is asked again and answers in prose, the run prints that
+/// answer, and nothing is on record.
+#[test]
+fn a_callers_prompt_does_not_end_by_a_declaration() {
+    let fixture = Fixture::new();
+
+    let (first, asked) = fixture.prompt_run(None, Some("nothing_to_do"));
+    assert_eq!(
+        asked, 2,
+        "the declaration is refused and the model is asked again: {first}"
+    );
+    assert_eq!(first["text"], "done", "the run prints the prose answer");
+    let refused = fixture.model.last_request();
+    assert!(
+        refused.contains("answers_operator_prompt"),
+        "the second request holds the typed refusal: {refused}"
+    );
+    let session = session_of(&first);
+    assert_eq!(
+        fixture.printed_record(&session, &[]),
+        "none\n",
+        "a refused declaration leaves no record"
+    );
+
+    let (later, asked) = fixture.prompt_run(Some(&session), Some("already_done"));
+    assert_eq!(
+        asked, 2,
+        "a later prompt of the session refuses the declaration too: {later}"
+    );
+    assert_eq!(later["text"], "done", "the run prints the prose answer");
+    assert_eq!(session_of(&later), session, "the same session answered");
+    assert_eq!(
+        fixture.printed_record(&session, &[]),
+        "none\n",
+        "a refused declaration leaves no record"
     );
 }

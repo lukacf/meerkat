@@ -8667,17 +8667,9 @@ mod tests {
         );
     }
 
-    /// A session run through `meerkat_run` on `state`. With `declared`, the
-    /// model answers the run's first request by calling `no_action` with
-    /// that reason; without it the model answers in prose.
-    async fn session_run_once(
-        state: &MeerkatMcpState,
-        llm: &ToolCallScriptLlmClient,
-        declared: Option<&str>,
-    ) -> meerkat::SessionId {
-        if let Some(reason) = declared {
-            llm.arm_call("no_action", json!({ "reason": reason }));
-        }
+    /// A session made on `state` by a caller's run through `meerkat_run`,
+    /// which the model answers in prose.
+    async fn session_run_once(state: &MeerkatMcpState) -> meerkat::SessionId {
         let run_input: MeerkatRunInput = serde_json::from_value(json!({
             "prompt": "look at what woke you",
             "model": "claude-sonnet-4-5",
@@ -8691,6 +8683,35 @@ mod tests {
                 .await
                 .expect("meerkat_run succeeds"),
         )
+    }
+
+    /// A session on `state` that was woken once after its first run: the
+    /// wake is a prompt of the `System` origin admitted through the server's
+    /// runtime, as the server's schedule host delivers a schedule's prompt.
+    /// The model answers the wake by calling `no_action` with `reason`.
+    /// A caller's prompt cannot end that way, so the declaring run of these
+    /// rows is a wake's.
+    async fn session_woken_once(
+        state: &MeerkatMcpState,
+        llm: &ToolCallScriptLlmClient,
+        reason: &str,
+    ) -> meerkat::SessionId {
+        let session = session_run_once(state).await;
+        llm.arm_call("no_action", json!({ "reason": reason }));
+        let mut wake = meerkat_runtime::PromptInput::new("a nightly check woke you", None);
+        wake.header.source = meerkat_runtime::InputOrigin::System;
+        let (accepted, completion) = state
+            .runtime_adapter
+            .accept_input_with_completion(&session, meerkat_runtime::Input::Prompt(wake))
+            .await
+            .expect("the wake is admitted");
+        assert!(accepted.is_accepted(), "the wake is accepted: {accepted:?}");
+        completion
+            .expect("a completion handle")
+            .wait()
+            .await
+            .expect("the woken turn ends");
+        session
     }
 
     /// What `meerkat_no_action_record` answers for `arguments`.
@@ -8745,7 +8766,7 @@ mod tests {
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let llm = Arc::new(ToolCallScriptLlmClient::default());
         let state = mcp_server_over(&store, &runtime_store, &llm).await;
-        let session = session_run_once(&state, &llm, Some("nothing_to_do")).await;
+        let session = session_woken_once(&state, &llm, "nothing_to_do").await;
 
         let answer =
             no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
@@ -8784,7 +8805,7 @@ mod tests {
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let llm = Arc::new(ToolCallScriptLlmClient::default());
         let state = mcp_server_over(&store, &runtime_store, &llm).await;
-        let session = session_run_once(&state, &llm, None).await;
+        let session = session_run_once(&state).await;
 
         let answer =
             no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
@@ -8809,7 +8830,7 @@ mod tests {
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let llm = Arc::new(ToolCallScriptLlmClient::default());
         let state = mcp_server_over(&store, &runtime_store, &llm).await;
-        let session = session_run_once(&state, &llm, Some("already_done")).await;
+        let session = session_woken_once(&state, &llm, "already_done").await;
 
         let on_record =
             no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await;
@@ -8840,7 +8861,7 @@ mod tests {
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let llm = Arc::new(ToolCallScriptLlmClient::default());
         let state = mcp_server_over(&store, &runtime_store, &llm).await;
-        let session = session_run_once(&state, &llm, Some("superseded")).await;
+        let session = session_woken_once(&state, &llm, "superseded").await;
 
         let refused = Box::pin(handle_tools_call(
             &state,
@@ -8853,6 +8874,104 @@ mod tests {
         assert!(
             refused.message.contains("run_id is not a run id"),
             "the refusal names the member: {refused:?}"
+        );
+    }
+
+    /// What the model was told when it declared no action on a caller's
+    /// prompt: the one tool result it was sent, a typed refusal that names
+    /// its reason and records nothing.
+    fn assert_declaration_refused_for_a_callers_prompt(llm: &ToolCallScriptLlmClient) {
+        let results = llm.returned_tool_results();
+        assert_eq!(
+            results.len(),
+            1,
+            "the declaring call is answered and the model is asked again: {results:?}"
+        );
+        let refusal: Value = serde_json::from_str(&results[0])
+            .unwrap_or_else(|error| panic!("the refusal is JSON ({error}): {results:?}"));
+        assert_eq!(refusal["declared"], "no_action", "{refusal}");
+        assert_eq!(refusal["recorded"], false, "{refusal}");
+        assert_eq!(refusal["refusal"], "answers_operator_prompt", "{refusal}");
+        assert!(
+            refusal.get("turn").is_none(),
+            "a refused declaration ends nothing: {refusal}"
+        );
+    }
+
+    /// The FIRST turn of a session made by `meerkat_run` answers the
+    /// caller's prompt: a model that declares no action in it is refused,
+    /// typed, and asked again, so the run's text is its prose and the
+    /// session keeps no record. The tool stays among the tools every
+    /// request of the turn is offered.
+    #[tokio::test]
+    async fn test_a_callers_first_prompt_does_not_end_by_a_declaration_of_no_action() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+
+        llm.arm_call("no_action", json!({ "reason": "nothing_to_do" }));
+        let run_input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "What is the state of the build?",
+            "model": "claude-sonnet-4-5",
+            "provider": "anthropic",
+            "enable_builtins": true,
+            "enable_workgraph": false,
+        }))
+        .expect("run input");
+        let answer = unwrap_payload(
+            Box::pin(handle_meerkat_run(&state, run_input, None, None))
+                .await
+                .expect("meerkat_run succeeds"),
+        );
+
+        assert_eq!(
+            answer["content"][0]["text"], "ok",
+            "the run answers the caller in prose: {answer}"
+        );
+        assert_declaration_refused_for_a_callers_prompt(&llm);
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 2, "the declaring request and one more");
+        for offered in &requests {
+            assert!(
+                offered.contains("no_action"),
+                "the tool list does not change: {offered:?}"
+            );
+        }
+        let session = answer["session_id"].as_str().expect("the run's session");
+        assert_eq!(
+            no_action_record_answer(&state, json!({ "session_id": session })).await,
+            json!({ "record": null }),
+            "a refused declaration leaves nothing on record"
+        );
+    }
+
+    /// A LATER turn a caller starts with `meerkat_resume` answers the
+    /// caller's prompt as the first one does: a declaration of no action in
+    /// it is refused, typed, and the session keeps no record.
+    #[tokio::test]
+    async fn test_a_callers_later_prompt_does_not_end_by_a_declaration_of_no_action() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let session = session_run_once(&state).await;
+
+        llm.arm_call("no_action", json!({ "reason": "already_done" }));
+        if let Some(answer) = resume_with_client_tools(&state, &session, Vec::new()).await {
+            assert_eq!(
+                answer["content"][0]["text"], "ok",
+                "the resumed run answers the caller in prose: {answer}"
+            );
+        }
+
+        assert_declaration_refused_for_a_callers_prompt(&llm);
+        assert_eq!(
+            no_action_record_answer(&state, json!({ "session_id": session.to_string() })).await,
+            json!({ "record": null }),
+            "a refused declaration leaves nothing on record"
         );
     }
 
@@ -8892,7 +9011,7 @@ mod tests {
         let state = mcp_server_over(&store, &runtime_store, &llm).await;
         // A run on record, so that a read which fell back to some other
         // session would have a record to answer.
-        let held = session_run_once(&state, &llm, Some("nothing_to_do")).await;
+        let held = session_woken_once(&state, &llm, "nothing_to_do").await;
         let missing = meerkat::SessionId::new();
         assert_ne!(missing, held);
 

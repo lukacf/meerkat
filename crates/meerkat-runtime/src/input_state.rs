@@ -2259,6 +2259,20 @@ impl PromptReplayIdentity {
             correlation_id,
             requester,
         } = header;
+        // The host-work mark is a statement about the prompt, not part of
+        // it: the identity is that of the same prompt without the mark, so
+        // a retry that differs only in the mark is a replay, and a row
+        // admitted before the mark existed still matches its retry.
+        let unmarked;
+        let turn_metadata = if crate::runtime_loop::prompt_is_host_work(prompt) {
+            unmarked = turn_metadata.clone().map(|mut metadata| {
+                crate::runtime_loop::take_host_work_mark(&mut metadata);
+                metadata
+            });
+            &unmarked
+        } else {
+            turn_metadata
+        };
         let mut bytes = serde_json::to_vec(&(
             authority_association,
             source,
@@ -3347,6 +3361,61 @@ mod tests {
             Err(crate::RuntimeDriverError::InputIdempotencyConflict { .. }),
         ));
         PromptReplayIdentity::verify_replay(&legacy, &input, InputReplayPolicy::KeyOnly).unwrap();
+    }
+
+    /// The host-work mark is no part of a prompt's replay identity: a prompt
+    /// that carries the mark is an exact replay of the same prompt admitted
+    /// without it, and the mark hides no other difference.
+    #[test]
+    fn strict_prompt_replay_does_not_bind_the_host_work_mark() {
+        use crate::accept::InputReplayPolicy;
+        use crate::identifiers::IdempotencyKey;
+        use crate::input::PromptInput;
+        use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+        let mut prompt = PromptInput::new(
+            "a schedule fired",
+            Some(RuntimeTurnMetadata {
+                handling_mode: Some(HandlingMode::Queue),
+                ..Default::default()
+            }),
+        );
+        prompt.header.idempotency_key = Some(IdempotencyKey::new("stable-fire"));
+        let input = Input::Prompt(prompt.clone());
+        let mut state = InputState::new_accepted(input.id().clone());
+        state.prompt_replay_identity = PromptReplayIdentity::from_admission(&input, None).unwrap();
+
+        let mut marked = prompt;
+        marked.turn_metadata.as_mut().unwrap().turn_tool_overlay =
+            Some(meerkat_core::service::TurnToolOverlay {
+                dispatch_context: std::collections::BTreeMap::from([(
+                    meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                    serde_json::Value::Bool(true),
+                )]),
+                ..Default::default()
+            });
+        PromptReplayIdentity::verify_replay(
+            &state,
+            &Input::Prompt(marked.clone()),
+            InputReplayPolicy::ExactPrompt,
+        )
+        .unwrap();
+
+        let mut marked_and_changed = marked;
+        marked_and_changed
+            .turn_metadata
+            .as_mut()
+            .unwrap()
+            .system_prompts
+            .push("platform instruction".into());
+        assert!(matches!(
+            PromptReplayIdentity::verify_replay(
+                &state,
+                &Input::Prompt(marked_and_changed),
+                InputReplayPolicy::ExactPrompt,
+            ),
+            Err(crate::RuntimeDriverError::InputIdempotencyConflict { .. }),
+        ));
     }
 
     #[test]

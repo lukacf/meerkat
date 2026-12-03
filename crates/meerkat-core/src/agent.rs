@@ -6200,6 +6200,11 @@ where
     /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
     /// with the turn's overlay: set with it, cleared with it.
     pub(crate) turn_output_form_required: bool,
+    /// Whether the runtime that started the current turn said it answers a
+    /// prompt a person or a caller sent
+    /// ([`crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_answers_operator_prompt: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to

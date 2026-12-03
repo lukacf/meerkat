@@ -287,6 +287,11 @@ pub enum NoActionRefusal {
     /// The turn's authority does not record a declaration: a host's own
     /// turn-state handle that has no machine field for it.
     NotSupported,
+    /// The turn answers a prompt a person or a caller sent: whoever sent it
+    /// waits for an answer, so the turn cannot end by declaring no action.
+    /// The runtime that started the turn says so
+    /// ([`crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]).
+    AnswersOperatorPrompt,
 }
 
 impl NoActionRefusal {
@@ -298,6 +303,7 @@ impl NoActionRefusal {
             Self::OutputFormRequired => "output_form_required",
             Self::NoTurnRound => "no_turn_round",
             Self::NotSupported => "not_supported",
+            Self::AnswersOperatorPrompt => "answers_operator_prompt",
         }
     }
 
@@ -321,6 +327,11 @@ impl NoActionRefusal {
             Self::NotSupported => {
                 "not recorded: this host's turn authority does not record a declaration of no \
                  action; answer in prose instead"
+            }
+            Self::AnswersOperatorPrompt => {
+                "not recorded: this turn answers a prompt that a person or a caller sent, and \
+                 they wait for an answer, so it cannot end by declaring no action; answer the \
+                 prompt in prose"
             }
         }
     }

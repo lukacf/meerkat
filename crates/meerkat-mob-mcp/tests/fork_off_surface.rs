@@ -5043,6 +5043,175 @@ async fn the_status_tool_says_what_its_preview_is_beside_a_turn_that_declared_no
     fixture.teardown().await;
 }
 
+/// Send `spec` to `member` as host human input, through the mob's host-human
+/// submit, and wait for its exact turn to end.
+async fn drive_host_human_turn(fixture: &CouncilFixture, member: &str, spec: WorkSpec) {
+    let handle = source_handle(fixture).await;
+    let entry = handle
+        .get_member(&AgentIdentity::from(member))
+        .await
+        .expect("roster read")
+        .unwrap_or_else(|| panic!("{member} is a member"));
+    let delivery = meerkat_mob::MobDeliveryIdentity::new(
+        format!("host-human-{member}"),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .expect("stable delivery identity");
+    let turn = handle
+        .start_host_human_input_bounded(
+            entry.agent_runtime_id.clone(),
+            entry.fence_token,
+            spec,
+            HandlingMode::Queue,
+            delivery,
+            std::time::Instant::now() + Duration::from_mins(1),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("host human input for {member} is admitted: {error}"));
+    match tokio::time::timeout(Duration::from_mins(1), turn.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => panic!("the host human turn of {member} failed: {error:?}"),
+        Err(elapsed) => panic!("the host human turn of {member} timed out: {elapsed}"),
+    }
+}
+
+/// The typed refusals of a declaration of no action in `member`'s
+/// transcript: the answers of its `no_action` calls that recorded nothing.
+async fn refused_declarations(fixture: &CouncilFixture, member: &str) -> Vec<Value> {
+    let session = member_session(fixture, member).await;
+    persisted_messages(fixture.service.as_ref(), &session)
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|result| serde_json::from_str::<Value>(&result.text_content()).ok())
+        .filter(|body| body["declared"] == "no_action" && body["recorded"] == false)
+        .collect()
+}
+
+/// Host human input answers a person. The member's turn starts with a
+/// caller's prompt, so a declaration of no action in it is refused with the
+/// typed word, the member is asked again and answers, and nothing is on
+/// record as a declared end. Work the mob gives the same member in any other
+/// way keeps the declaration: the rows above and below declare on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_human_input_to_a_member_does_not_end_by_a_declaration_of_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+
+    drive_host_human_turn(
+        &fixture,
+        "worker",
+        WorkSpec::new(
+            ContentInput::Text(DECLARE_PROMPT.to_string()),
+            WorkOrigin::External,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused declaration is answered and the model is asked again, once"
+    );
+    let refusals = refused_declarations(&fixture, "worker").await;
+    assert_eq!(refusals.len(), 1, "one refused declaration: {refusals:?}");
+    assert_eq!(refusals[0]["refusal"], "answers_operator_prompt");
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await,
+        None,
+        "the run did not end as declared"
+    );
+    fixture.teardown().await;
+}
+
+/// A scheduled send is host human input no person waits on: the host says
+/// so, typed, on the work it submits, and the member's turn may then end by
+/// declaring no action, as a turn a schedule wakes may. The model is asked
+/// once and the session's record names the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_host_human_send_to_a_member_may_end_by_a_declaration_of_no_action() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+
+    drive_host_human_turn(
+        &fixture,
+        "worker",
+        WorkSpec::new(
+            ContentInput::Text(DECLARE_PROMPT.to_string()),
+            WorkOrigin::External,
+        )
+        .as_scheduled_send(),
+    )
+    .await;
+
+    assert_eq!(
+        asked_again.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a declared turn does not ask the model again"
+    );
+    assert_eq!(
+        refused_declarations(&fixture, "worker").await,
+        Vec::<Value>::new(),
+        "the declaration is not refused"
+    );
+    assert_eq!(
+        recorded_reason(&fixture, "worker").await.as_deref(),
+        Some("nothing_to_do"),
+        "the member's session records the declared end of its run"
+    );
+    fixture.teardown().await;
+}
+
+/// A scheduled send is a statement about host human input only: other work
+/// that carries it is refused before anything is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_is_not_host_human_input_cannot_state_a_scheduled_send() {
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fixture =
+        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    seed_declaring_member(&fixture, Vec::new()).await;
+
+    let handle = source_handle(&fixture).await;
+    let spec = BoundedResultSpec::new("not-host-human", 4096).expect("bounded result spec");
+    let refused = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(DECLARE_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            )
+            .as_scheduled_send(),
+            HandlingMode::Queue,
+            spec,
+        )
+        .await;
+    match refused {
+        Err(meerkat_mob::MobError::UnsupportedForMode { reason, .. }) => assert_eq!(
+            reason, "a scheduled send rides only host human input",
+            "the refusal names the fact"
+        ),
+        Err(error) => panic!("the refusal is typed: {error:?}"),
+        Ok(_) => panic!("work that is not host human input was admitted as a scheduled send"),
+    }
+    assert!(
+        log.matching(|request| request.last_user.contains(DECLARE_PROMPT))
+            .is_empty(),
+        "nothing reached the member's model"
+    );
+    fixture.teardown().await;
+}
+
 /// The run id of `member`'s next run, read from its event stream.
 async fn next_run_started(
     events: &mut (

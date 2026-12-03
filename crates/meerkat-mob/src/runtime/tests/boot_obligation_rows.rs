@@ -19,6 +19,8 @@ use meerkat_runtime::{
     RuntimeOpsLifecycleRegistry,
 };
 
+mod build_preparation_bound_rows;
+
 const ROW_STEP: Duration = Duration::from_mins(1);
 
 fn worker(index: usize) -> AgentIdentity {

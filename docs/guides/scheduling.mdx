@@ -569,6 +569,14 @@ before the expiry fire or misfire as any other), while one that ended as
 expiry passes while it is paused reads as ended only after it is resumed.
 Changing the expiry is a new revision of the schedule.
 
+Limit: a schedule whose trigger was used up before this release was installed,
+or that a host of an earlier release wrote after it was used up, carries no end
+and asks for no visit. It reads as it did in the earlier release, `phase:
+active` with no `ended`, until a write of this release that plans it (a resume,
+for one) offers it a visit; the refill of that visit, some seconds later,
+records the end. Nothing fires again in between, and a host makes no pass over
+its stored schedules at start to find such schedules.
+
 The RPC methods `schedule/create` and `schedule/update` and the REST create and
 update take `expires_at_utc` and `overdue` as optional members of the requests
 they already took, and the schedule answers show them, and `ended`, as optional

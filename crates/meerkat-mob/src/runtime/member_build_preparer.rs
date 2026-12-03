@@ -203,12 +203,14 @@ pub struct MemberBuildReport {
 
 /// Host preparation of member builds. See the module documentation.
 ///
-/// A wake, and a start's restore of a member, await each call of
-/// [`Self::prepare_member_build`] and [`Self::prepare_store_owned_seat`] for
-/// the mob's wake bound ([`crate::MobBuilder::with_member_wake_timeout`]) and
-/// then drop it: the build ends for a retry with nothing built, and the
-/// member's next wake asks again, so a preparer must be safe to drop at any
-/// await and to be asked again.
+/// A wake, a start's restore of a member and an explicit resume's rebuild of
+/// one await each call of [`Self::prepare_member_build`] and
+/// [`Self::prepare_store_owned_seat`] for the mob's wake bound
+/// ([`crate::MobBuilder::with_member_wake_timeout`]) and then drop it: the
+/// build ends for a retry with nothing built, and the member's next wake
+/// asks again, so a preparer must be safe to drop at any await and to be
+/// asked again. The spawn of a store-owned identity's member is not bounded
+/// by Core: it waits for its host's answer, and so does the spawn's caller.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait MemberBuildPreparer: Send + Sync {
@@ -478,10 +480,9 @@ pub(crate) async fn compose_store_owned_seat(
     Ok(())
 }
 
-/// The reason a member's restore ends retryable with when its host did not
+/// The reason a member's build ends for a retry with when its host did not
 /// answer `call` (the preparation of its build, or the composition of its
 /// seat) within `bound`, the mob's wake bound.
-#[cfg(feature = "runtime-adapter")]
 pub(crate) fn host_unanswered_reason(
     agent_identity: &AgentIdentity,
     call: &str,

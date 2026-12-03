@@ -474,11 +474,11 @@ async fn e2e_scenario_31_mcp_stdio_run_resume_lifecycle() {
             .call_tool(
                 "meerkat_run",
                 &json!({
-                    // A question, so the turn owes an answer in words: a run
+                    // A statement that asks only for a brief reply. The
+                    // caller's prompt still owes an answer in words: a run
                     // that completes with an empty text is a failure here,
                     // whichever way the model ended its turn.
-                    "prompt": "My codename is McpStdio31 and my color is cyan. \
-                               What is my codename? Answer in one sentence.",
+                    "prompt": "My codename is McpStdio31 and my color is cyan. Reply briefly.",
                     "model": live_smoke::smoke_model()
                 }),
             )
@@ -491,7 +491,7 @@ async fn e2e_scenario_31_mcp_stdio_run_resume_lifecycle() {
         .to_string();
     assert!(
         !run_text(&created).is_empty(),
-        "stdio run should answer the question in words, got: {created}"
+        "stdio run should answer its caller in words, got: {created}"
     );
 
     let resumed = parse_tool_payload(

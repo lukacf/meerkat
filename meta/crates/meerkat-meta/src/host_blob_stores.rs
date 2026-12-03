@@ -344,13 +344,19 @@ impl HostBlobStores {
     /// store the embedder's answers is the embedder's to keep or close.
     ///
     /// A mob that a member of the mob `mob_id` made keeps its blobs in this
-    /// store too, and it stands after the destroy until its own end, which
-    /// it is owed once its creating member's session is archived. Its
-    /// images go with the store. A session of it that stands at the destroy
-    /// holds the closed store, and stores and reads no image from then on.
-    /// A session of it built after the destroy is given a new, empty store
-    /// under the id, and what it writes there is removed when a mob is
-    /// created under the id.
+    /// store too. The mob set's destroy ends such a mob before anything of
+    /// the destroyed mob is released, so its images go with a mob that is
+    /// gone; a made mob that was found and cannot be ended keeps the
+    /// destroy incomplete, and nothing is released until it completes. A
+    /// made mob the destroy did not end stands on with its images gone: one
+    /// whose owner record or creation record could not be read at that
+    /// moment, a quarantined mob, a mob its host kept past its owner's
+    /// archive, and every made mob at a destroy the restore pass runs or of
+    /// a mob set shared without its self-reference. A session of such a mob
+    /// that stands at the destroy holds the closed store, and stores and
+    /// reads no image from then on. A session of it built after the destroy
+    /// is given a new, empty store under the id, and what it writes there
+    /// is removed when a mob is created under the id.
     pub(crate) fn forget_mob(&self, mob_id: &str) {
         let forgotten = self
             .inner

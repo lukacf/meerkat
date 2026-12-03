@@ -142,7 +142,7 @@ All operations are available through the gateway's JSON-RPC interface.
 | `meta/ensure_member` | Gateway-profile dependent | Ensure a durable identity or an ephemeral worker as described below |
 | `meta/member_status` | `MobMemberSnapshot` | Inspect one member's deep execution and connectivity state |
 | `meta/retire_member` | Acceptance acknowledgement | Retire a member |
-| `meta/release_member` | `{mob_id, agent_identity, reporting_members}` | Release a plain mob member's live session while it is idle (on the stdio gateway with `member_mob_id`: a member of a mob a member made); it stays seated on its session and its next delivery wakes it (see [the RPC reference](/api/rpc#metarelease_member)) |
+| `meta/release_member` | `{mob_id, agent_identity, reporting_members}` | Release a plain mob member's live session while it is idle (on the stdio gateway with `member_mob_id`: a member of a mob a member made); it stays seated on its session and its next delivery wakes it (see [the RPC reference](/api/rpc#meta/release_member)) |
 | `meta/respawn_member` | Acceptance acknowledgement | Replace a member with a fresh runtime incarnation (identity-first: resets the identity onto a fresh session at a new generation) |
 | `meta/reload_member` | `{reloaded, disposition, session_id, generation}` | Non-destructive cold reload: same identity, same durable session, same generation (identity-first only) |
 | `meta/member_health` | `MemberHealthReport` | Lifecycle and delivery health from in-process reads; answers while the mob actor loop is stalled |

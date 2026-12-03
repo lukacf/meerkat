@@ -271,12 +271,18 @@ pub async fn inject_workgraph_attention_turn_overlay_from_labels(
     labels: &BTreeMap<String, String>,
     request: &mut meerkat_core::StartTurnRequest,
 ) -> Result<(), WorkGraphAttentionTurnOverlayError> {
-    let existing_overlay = request
-        .runtime
-        .turn_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.turn_tool_overlay.clone())
-        .or_else(|| request.runtime.turn_tool_overlay.clone());
+    // The overlay the turn would take without this injection: the
+    // metadata's before the request's flat one, except where the metadata's
+    // holds only the runtime's statements about the turn (then the flat
+    // overlay stands, with the statements carried on it).
+    let existing_overlay = meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+        request
+            .runtime
+            .turn_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_tool_overlay.clone()),
+        request.runtime.turn_tool_overlay.clone(),
+    );
     let Some(overlay) = compose_workgraph_attention_turn_overlay_from_labels(
         workgraph_service,
         Some(session_service),
@@ -2578,6 +2584,18 @@ mod tests {
     /// The overlay the injector composes for the session the goal of
     /// [`owner_scoped_workgraph_service`] is bound to.
     async fn bound_attention_overlay() -> meerkat_core::service::TurnToolOverlay {
+        injected_for_the_bound_session(empty_start_turn_request())
+            .await
+            .runtime
+            .turn_tool_overlay
+            .expect("the bound session receives the attention overlay")
+    }
+
+    /// `request` after the injector ran on it for the session the goal of
+    /// [`owner_scoped_workgraph_service`] is bound to.
+    async fn injected_for_the_bound_session(
+        mut request: meerkat_core::StartTurnRequest,
+    ) -> meerkat_core::StartTurnRequest {
         let labels = mob_owner_labels();
         let session_id = meerkat_core::SessionId::new();
         let session_service = RespawnOverlapSessionService {
@@ -2589,7 +2607,6 @@ mod tests {
             labels: labels.clone(),
         };
         let workgraph_service = owner_scoped_workgraph_service().await;
-        let mut request = empty_start_turn_request();
         inject_workgraph_attention_turn_overlay(
             &session_service,
             Some(&workgraph_service),
@@ -2599,9 +2616,67 @@ mod tests {
         .await
         .expect("inject for the bound session");
         request
+    }
+
+    /// Metadata a runtime stamped for a prompt holds an overlay with nothing
+    /// but the runtime's statement about the turn. The injector composes the
+    /// attention overlay with the request's flat overlay beside it: the flat
+    /// overlay's block list holds, and the statement is carried along.
+    #[tokio::test]
+    async fn an_attention_overlay_composes_with_a_flat_overlay_beside_metadata_of_turn_statements()
+    {
+        let statements = meerkat_core::service::TurnToolOverlay {
+            dispatch_context: BTreeMap::from([(
+                meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                serde_json::json!(true),
+            )]),
+            ..Default::default()
+        };
+        assert!(statements.holds_only_turn_statements());
+        let mut request = empty_start_turn_request();
+        request.runtime.turn_metadata = Some(
+            meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                turn_tool_overlay: Some(statements),
+                ..Default::default()
+            },
+        );
+        request.runtime.turn_tool_overlay = Some(meerkat_core::service::TurnToolOverlay {
+            blocked_tools: Some(vec![tool("blocked_by_the_caller")]),
+            ..Default::default()
+        });
+
+        let request = injected_for_the_bound_session(request).await;
+
+        let flat = request
             .runtime
             .turn_tool_overlay
-            .expect("the bound session receives the attention overlay")
+            .expect("the bound session receives the attention overlay");
+        assert!(
+            flat.dispatch_context
+                .contains_key("workgraph.attention_projection"),
+            "the attention overlay was composed"
+        );
+        assert!(
+            flat.blocked_tools
+                .as_ref()
+                .is_some_and(|blocked| blocked.contains(&tool("blocked_by_the_caller"))),
+            "the caller's block list holds: {:?}",
+            flat.blocked_tools
+        );
+        assert_eq!(
+            flat.dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the runtime's statement is carried along"
+        );
+        assert_eq!(
+            request
+                .runtime
+                .turn_metadata
+                .and_then(|metadata| metadata.turn_tool_overlay),
+            Some(flat),
+            "the metadata's overlay and the flat one are the same composed overlay"
+        );
     }
 
     /// The tools the overlay's deferred-tool authorities name.

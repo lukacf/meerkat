@@ -11666,10 +11666,17 @@ async fn session_task<A: SessionAgent>(
                 let skill_references = metadata
                     .as_ref()
                     .and_then(|metadata| metadata.skill_references.clone());
-                let turn_tool_overlay = metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.turn_tool_overlay.clone())
-                    .or(runtime.turn_tool_overlay);
+                // The metadata's overlay stands before the request's flat
+                // one, except where it holds only the runtime's statements
+                // about the turn: those are nobody's tool selection, and
+                // the flat overlay then decides the turn's tools.
+                let turn_tool_overlay =
+                    meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+                        metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.turn_tool_overlay.clone()),
+                        runtime.turn_tool_overlay,
+                    );
                 // #345 / dogma K13: forward the full typed keep-alive
                 // tri-state to the machine. The metadata carrier is
                 // `Option<KeepAliveDirective>`: Enable(policy) -> Enable,

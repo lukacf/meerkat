@@ -32,6 +32,9 @@ use std::sync::Arc;
 use meerkat_mob::{AgentIdentity, MobDefinition, MobRuntimeMode, SpawnMemberSpec};
 use serde_json::{Value, json};
 
+use super::console_private_member_schedule_end_tests::{
+    NEVER, eventually, leaves_the_roster, retire_to_its_end,
+};
 use super::console_private_side_chat_tests::{
     alice_claims, bearer, bob_claims, enforced_console, fork_on_console, send_on_console,
 };
@@ -941,8 +944,8 @@ async fn the_listing_of_identities_names_each_member_by_its_three_values() -> Te
         })
         .collect();
     // A member is listed a moment after it is seated: the listings are
-    // asked until they answer as expected, or ten seconds passed.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // asked until they answer as expected, or the rows' one bound passed.
+    let deadline = tokio::time::Instant::now() + NEVER;
     let mut by_rpc: Vec<String>;
     let mut by_route: Vec<String>;
     loop {
@@ -1229,26 +1232,24 @@ impl Nested {
             .is_some())
     }
 
-    /// Whether the nested member is retired, within ten seconds: it has
-    /// left its mob's roster, and the status read answers the owner for
-    /// its two values what it answers for a mob the host does not have
+    /// Whether the nested member comes to be retired ([`eventually`]): it
+    /// has left its mob's roster, and the status read answers the owner
+    /// for its two values what it answers for a mob the host does not have
     /// and a name no member holds, the names apart.
     async fn nested_member_is_retired(&self) -> bool {
-        let the_nested = json!({ "identity": NESTED_MEMBER, "member_mob_id": self.team });
-        let nobody = json!({ "identity": "nobody", "member_mob_id": self.nowhere() });
-        for _ in 0..100 {
+        let the_nested = &json!({ "identity": NESTED_MEMBER, "member_mob_id": self.team });
+        let nobody = &json!({ "identity": "nobody", "member_mob_id": self.nowhere() });
+        eventually(move || async move {
             let left = matches!(self.nested_member_is_seated().await, Ok(false));
-            if left
+            (left
                 && self.apart_from_the_names(
                     &self.ask("meta/status_identity", the_nested.clone()).await,
                 ) == self
-                    .apart_from_the_names(&self.ask("meta/status_identity", nobody.clone()).await)
-            {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        false
+                    .apart_from_the_names(&self.ask("meta/status_identity", nobody.clone()).await))
+            .then_some(())
+        })
+        .await
+        .is_some()
     }
 
     /// [`Self::ask`], given up after ten seconds.
@@ -2333,14 +2334,12 @@ impl Nested {
         let identity =
             AgentIdentity::from(crate::member_comms_id::mob_member_id_str(&one_string).as_ref());
         let handle = self.runtime.handle();
-        handle.retire(identity.clone()).await?;
-        for _ in 0..100 {
-            if handle.get_member(&identity).await?.is_none() {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        retire_to_its_end(&handle, &identity).await?;
+        if leaves_the_roster(&handle, &identity).await? {
+            Ok(())
+        } else {
+            Err("the fixture: the launch mob's member did not leave its roster".into())
         }
-        Err("the fixture: the launch mob's member did not leave its roster".into())
     }
 
     /// What a row of ended members holds once one member of the one
@@ -2475,17 +2474,15 @@ async fn a_read_by_one_string_of_an_ended_nested_member_and_a_live_launch_one_is
     if !retired["error"].is_null() {
         return Err(format!("the fixture: the nested member is not retired: {retired}").into());
     }
-    let mut ended = false;
-    for _ in 0..50 {
-        if !nested
-            .owner_inspects(json!({ "identity": one_string }))
-            .await
-        {
-            ended = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let (nested_ref, one_string_ref) = (&nested, &one_string);
+    let ended = eventually(move || async move {
+        (!nested_ref
+            .owner_inspects(json!({ "identity": one_string_ref }))
+            .await)
+            .then_some(())
+    })
+    .await
+    .is_some();
     if !ended {
         return Err("the fixture: the retired nested member is still inspected".into());
     }
@@ -2808,22 +2805,37 @@ async fn the_refusing_methods_by_the_one_string(
 ) -> TestResult {
     use super::console_token_lapse_tests::console_rpc_as;
 
-    /// The answer of `method` on `app` for the holder of `bearer`, given
-    /// up after ten seconds.
-    async fn asked(app: &Router, bearer: &str, method: &str, params: Value) -> Value {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            console_rpc_as(app, Some(bearer), method, params),
-        )
-        .await
-        .unwrap_or_else(|_| json!({ "no answer within ten seconds": method }))
+    /// The answer of `method` on `app` for the holder of `bearer`, and how
+    /// long it took. The answer is waited for: a method that changes a
+    /// member goes on after its caller stopped waiting (a respawn is the
+    /// mob's own step, not its caller's), so a row that went on without the
+    /// answer would ask its next method of a member in the middle of that
+    /// change. A method that has not answered within [`NEVER`] ends the
+    /// row, which says which.
+    async fn asked(
+        app: &Router,
+        bearer: &str,
+        method: &str,
+        params: Value,
+    ) -> TestResult<(Value, std::time::Duration)> {
+        let asked_at = std::time::Instant::now();
+        let answer = tokio::time::timeout(NEVER, console_rpc_as(app, Some(bearer), method, params))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{method} gave no answer within {} s: the row ends here",
+                    NEVER.as_secs()
+                )
+            })?;
+        Ok((answer, asked_at.elapsed()))
     }
 
     /// The session the inspect on `app` answers the holder of `bearer` for
     /// the member `member` names; null where it answers no member.
-    async fn session_on(app: &Router, bearer: &str, member: &Value) -> Value {
-        let answer = asked(app, bearer, "meta/console/inspect_identity", member.clone()).await;
-        answer["result"]["identity"]["session_id"].clone()
+    async fn session_on(app: &Router, bearer: &str, member: &Value) -> TestResult<Value> {
+        let (answer, _) =
+            asked(app, bearer, "meta/console/inspect_identity", member.clone()).await?;
+        Ok(answer["result"]["identity"]["session_id"].clone())
     }
 
     let nested = Nested::start_without_the_nested_mob(tag).await?;
@@ -2858,15 +2870,19 @@ async fn the_refusing_methods_by_the_one_string(
         .collect::<Vec<_>>();
     let mut before = Vec::new();
     for method in &unchanging {
-        before.push(asked(&app, &nested.owner, method, request(method)).await);
+        before.push(asked(&app, &nested.owner, method, request(method)).await?.0);
     }
     nested.create_the_nested_mob().await?;
     let asks_for_the_field =
         |answer: &Value| answer["error"]["data"]["kind"] == json!("member_mob_id_required");
     let mut wrong = Vec::new();
     for (method, before) in unchanging.iter().zip(before) {
-        let after = asked(&app, &nested.owner, method, request(method)).await;
-        eprintln!("{console}: {method}: {}", shown(&after));
+        let (after, took) = asked(&app, &nested.owner, method, request(method)).await?;
+        eprintln!(
+            "{console}: {method} ({} ms): {}",
+            took.as_millis(),
+            shown(&after)
+        );
         if asks_for_the_field(&after) || after != before {
             wrong.push(format!(
                 "{method}: once the nested mob exists: {after}\n  before: {before}"
@@ -2877,7 +2893,7 @@ async fn the_refusing_methods_by_the_one_string(
     // inspect names that member's session.
     let launch_member = json!({ "identity": one_string });
     for method in METHODS_THAT_CHANGE_A_MEMBER {
-        let session = session_on(&app, &nested.other, &launch_member).await;
+        let session = session_on(&app, &nested.other, &launch_member).await?;
         if !METHODS_OF_ONE_MEMBER
             .iter()
             .any(|(listed, takes)| listed == method && *takes == Takes::Nothing)
@@ -2886,8 +2902,12 @@ async fn the_refusing_methods_by_the_one_string(
                 "{method} is not a method of the list that refuses the field"
             ));
         }
-        let answer = asked(&app, &nested.owner, method, request(method)).await;
-        eprintln!("{console}: {method}: {}", shown(&answer));
+        let (answer, took) = asked(&app, &nested.owner, method, request(method)).await?;
+        eprintln!(
+            "{console}: {method} ({} ms): {}",
+            took.as_millis(),
+            shown(&answer)
+        );
         if asks_for_the_field(&answer) {
             wrong.push(format!("{method} asks for the field: {answer}"));
         }
@@ -2897,7 +2917,7 @@ async fn the_refusing_methods_by_the_one_string(
             ));
         }
         if matches!(*method, "meta/respawn" | "meta/reset") {
-            let moved = session_on(&app, &nested.other, &launch_member).await;
+            let moved = session_on(&app, &nested.other, &launch_member).await?;
             eprintln!("{console}: {method}: the launch mob's member: {session} then {moved}");
             let as_it_should = if with_an_identity_runtime {
                 // An identity runtime takes no name that holds `/`: the
@@ -2916,20 +2936,9 @@ async fn the_refusing_methods_by_the_one_string(
     }
     let namesake =
         AgentIdentity::from(crate::member_comms_id::mob_member_id_str(&one_string).as_ref());
-    let mut ended = false;
-    for _ in 0..100 {
-        if nested
-            .runtime
-            .handle()
-            .get_member(&namesake)
-            .await?
-            .is_none()
-        {
-            ended = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    // The retire was answered: the member leaves the roster with it or a
+    // moment after ([`leaves_the_roster`]).
+    let ended = leaves_the_roster(&nested.runtime.handle(), &namesake).await?;
     eprintln!("{console}: the launch mob's member ended: {ended}");
     if !ended {
         wrong.push("the retire by the one string does not end the launch mob's member".to_string());

@@ -4608,7 +4608,8 @@ read by member.
 
 `member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
 its identity) and `job_id` the job's id, as a retirement names it or a
-job read returned it. The answer is the result of `jobs/get`. A job is
+job read returned it. The answer is [`MobMemberJobResult`]: the job as
+`jobs/get` answers it, and why its cancel was requested. A job is
 answered only when the mob's own records hold its origin session as a
 session of that member; every other case (an unknown job, a job of
 another member or another mob, a member or a mob that does not exist, a
@@ -4616,6 +4617,19 @@ caller the mob does not let read the member's history) is answered
 exactly as `jobs/get` answers an unknown job id."""
     job_id: str
     member_ref: WireMemberRef
+
+
+@dataclass
+class MobMemberJobResult:
+    """Response payload for `mob/member_job`: the job as `jobs/get` answers it,
+and why its cancel was requested where the request named a cause.
+
+`cancel_cause` is absent for a job with no cancel request and for a
+request that named no cause (a caller's own cancel, or a request recorded
+before the cause existed); the answer is then the result of `jobs/get`,
+member for member."""
+    job: JobSummary
+    cancel_cause: Optional[WireJobCancelCause] = None
 
 
 @dataclass
@@ -8797,6 +8811,10 @@ WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['i
 # one. The vocabulary may grow: a reader keeps a cause it does not
 # know.
 WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
+
+# Why a job's cancel was requested, where the request named a cause.
+# The vocabulary may grow: a reader keeps a word it does not know.
+WireJobCancelCause = Literal['origin_session_archived'] | str
 
 # Whether a `mob/member_inbox` answer may leave something out because
 # of who asked. It is said from the caller alone, never from whether

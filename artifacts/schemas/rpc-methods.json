@@ -1188,10 +1188,10 @@
       "result_type": "MobStandingResult"
     },
     {
-      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
+      "description": "Read one durable job of a mob member by member (the job as jobs/get answers it, and why its cancel was requested)",
       "name": "mob/member_job",
       "params_type": "MobMemberJobParams",
-      "result_type": "JobsGetResult"
+      "result_type": "MobMemberJobResult"
     },
     {
       "description": "Read how WorkGraph waits and their wakes stand",

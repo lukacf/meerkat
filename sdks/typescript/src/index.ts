@@ -529,6 +529,7 @@ export type {
   MobMemberHistoryParams,
   MobMemberHistoryResult,
   MobMemberJobParams,
+  MobMemberJobResult,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,

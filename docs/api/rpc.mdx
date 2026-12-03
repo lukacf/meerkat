@@ -264,7 +264,7 @@ of this full catalog.
 | `mob/revoke_scopes` | Mob | `MobRevokeScopesParams` | `MobRevokeScopesResult` | Revoke control scopes from a principal's grant; omit scopes to revoke the entire grant (mob feature) |
 | `mob/grants` | Mob | `MobIdParams` | `MobGrantsResult` | List raw control-scope grant records; expired rows appear verbatim (mob feature) |
 | `mob/member_history` | Mob | `MobMemberHistoryParams` | `MobMemberHistoryResult` | Read a mob member transcript page by identity; one shape local and remote (mob feature) |
-| `mob/member_job` | Mob | `MobMemberJobParams` | `JobsGetResult` | Read one durable job of a mob member by member; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
+| `mob/member_job` | Mob | `MobMemberJobParams` | `MobMemberJobResult` | Read one durable job of a mob member by member, with why its cancel was requested; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
 | `mob/hosts` | Mob | `MobIdParams` | `MobHostsResult` | List tracked member hosts with bind phase and declared capabilities (mob feature) |
 | `mob/route_installs` | Mob | `MobIdParams` | `MobRouteInstallsResult` | Outstanding cross-host route-install obligations (mob feature) |
 | `mob/bind_host` | Mob | `MobBindHostParams` | `MobBindHostResult` | Bind a member-host daemon to a mob from its binding descriptor (mob feature) |
@@ -2566,8 +2566,13 @@ record/notification/event delivery.
 
 A mob member's background shell jobs are recorded under its mob's realm tag,
 which `jobs/get` does not read. `mob/member_job` reads one such job by member:
-it takes the member's `member_ref` and the `job_id`, returns the same
-`JobsGetResult` as `jobs/get`, and still answers after the member is retired.
+it takes the member's `member_ref` and the `job_id`, returns the job as
+`jobs/get` answers it (`MobMemberJobResult`: `job`, and `cancel_cause` where
+the job's cancel request named a cause), and still answers after the member is
+retired. `cancel_cause` is `origin_session_archived` for a job ended with the
+archived session that started it; a caller's own cancel names none and the
+member is absent. The vocabulary may grow: a reader keeps a word it does not
+know.
 It answers only a job whose origin session the mob's own records hold for that
 member. Every other case (an unknown job, a job of another member or another
 mob, a member or a mob that does not exist, a caller the mob does not let read

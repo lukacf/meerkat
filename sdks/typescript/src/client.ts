@@ -85,6 +85,7 @@ import {
   type JobsCancelResult,
   type JobsGetParams,
   type JobsGetResult,
+  type MobMemberJobResult,
   type JobsHealthResult,
   type JobsListParams,
   type JobsListResult,
@@ -3922,15 +3923,19 @@ export class MeerkatClient {
    * the member's history) rejects with the same `MeerkatError` that
    * {@link jobsGet} rejects with for an unknown job id. The caller's
    * principal must hold the mob's `ReadHistory` and `SubscribeEvents`
-   * scopes. A server of an
+   * scopes. The answer holds `job`, as {@link jobsGet} answers it, and
+   * `cancel_cause`: why the job's cancel was requested, where the request
+   * named a cause (`"origin_session_archived"` for a job ended with the
+   * archived session that started it). The vocabulary may grow; a word this
+   * SDK does not know is kept as it came. A server of an
    * earlier release answers it as an unknown method.
    */
-  async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+  async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<MobMemberJobResult> {
     const params: RpcMobMemberJobParams = {
       member_ref: memberRef,
       job_id: jobId,
     };
-    return this.request("mob/member_job", params) as Promise<JobsGetResult>;
+    return this.request("mob/member_job", params) as Promise<MobMemberJobResult>;
   }
 
   /** List tracked member hosts with bind phase and declared capabilities. */

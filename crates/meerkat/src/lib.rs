@@ -298,7 +298,7 @@ pub use job_composition::{
     ScheduledJobTemplate,
 };
 mod job_surface;
-pub use job_surface::{project_job_description, project_job_receipt};
+pub use job_surface::{project_job_cancel_cause, project_job_description, project_job_receipt};
 #[cfg(feature = "schedule")]
 mod predicate_schedule;
 #[cfg(feature = "schedule")]
@@ -669,13 +669,13 @@ pub use meerkat_jobs::SqliteDetachedJobStore;
 pub use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
     CheckpointRef, DetachedJobError, DetachedJobService, DetachedJobStore, ExecutionIntentId,
-    FenceToken, InteractionLineageId, JobDeliveryKind, JobDescription, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot, JobId,
-    JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress, JobProgressKind,
-    JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec, JobSubmissionKey,
-    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind, JobTerminalResult,
-    MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef, RunnerIdentity,
-    RunnerSpecificationRef, ToolIdentity, WorkerId,
+    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDescription,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress,
+    JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
+    JobTerminalResult, MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef,
+    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 pub use meerkat_runtime::{InMemoryRuntimeStore, Input, PromptInput, RuntimeStore};
 #[cfg(feature = "session-compaction")]

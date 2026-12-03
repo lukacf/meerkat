@@ -12,7 +12,6 @@ else:
 from .generated.types import (
     BridgeLiveControlOutcome,
     BridgeLiveControlVerb,
-    JobsGetResult,
     LiveCloseResult,
     LiveOpenResult,
     LiveStatusResult,
@@ -20,6 +19,7 @@ from .generated.types import (
     MobForkMemberResult,
     MobHostStatus,
     MobMemberHistoryResult,
+    MobMemberJobResult,
     MobStopMemberRunResult,
     MobCompactMemberResult,
     MobMemberInboxResult,
@@ -596,12 +596,17 @@ class Mob:
             self.id, agent_identity, from_index=from_index, limit=limit
         )
 
-    async def member_job(self, member_ref: MobMemberRef, job_id: str) -> JobsGetResult:
+    async def member_job(
+        self, member_ref: MobMemberRef, job_id: str
+    ) -> MobMemberJobResult:
         """Read one durable job of a member by member.
 
         ``member_ref`` is the opaque handle returned by spawn and member-list
         responses; the server resolves the mob from it. The call reads a
         member's background shell job, also after the member is retired.
+        The answer holds ``job`` and ``cancel_cause`` (why the job's cancel
+        was requested, where the request named a cause; a word this SDK does
+        not know is kept as it came).
         Every miss raises the same error ``jobs_get`` raises for an unknown
         job id.
         """

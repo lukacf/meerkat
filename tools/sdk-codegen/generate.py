@@ -249,6 +249,7 @@ MOB_RPC_CONTRACT_TYPES = [
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
     "MobMemberJobParams",
+    "MobMemberJobResult",
     "WireMemberHistoryPageBody",
     "MobHostsResult",
     "MobHostStatus",
@@ -815,6 +816,9 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobStanding",
     "WireMobStandingReason",
     "WireMobUnknownCause",
+    # Why a job's cancel was requested (`mob/member_job`): a vocabulary that
+    # may grow.
+    "WireJobCancelCause",
     # The member inbox read (`mob/member_inbox`): three vocabularies that may
     # grow, who sent a row, how a hand-off left the queue, and the four
     # parts, each a union on `state` (observed, not observed with its cause,

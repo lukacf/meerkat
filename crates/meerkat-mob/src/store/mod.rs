@@ -5864,10 +5864,19 @@ pub(crate) trait MobIdentityMemberStore: Send + Sync {
         identity: &AgentIdentity,
     ) -> Result<IdentityMemberTargetObservation, MobStoreError>;
 
+    /// Append the member's `MemberSpawned` row under the identity's
+    /// authority. `kickoff`, when the spawn owes one, is the member's
+    /// `MemberKickoffUpdated` row: it is appended right after the member's
+    /// row in the same transaction, both rows or neither, so no member is in
+    /// the journal without the kickoff its spawn owes. An answer that the
+    /// exact member row is already current appends nothing. The store
+    /// writes the row it is given: that it is the Pending kickoff of the
+    /// member row's own identity is the caller's to hold.
     async fn commit_identity_member_spawned(
         &self,
         permit: &IdentityActuationPermit,
         event: &NewMobEvent,
+        kickoff: Option<&NewMobEvent>,
     ) -> Result<IdentityMemberEventCommitOutcome, MobStoreError>;
 
     async fn observe_identity_wiring_target(

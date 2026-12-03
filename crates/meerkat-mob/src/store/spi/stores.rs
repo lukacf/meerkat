@@ -1548,6 +1548,7 @@ impl MobIdentityMemberStore for SpiMobIdentityStore {
         &self,
         permit: &IdentityActuationPermit,
         event: &NewMobEvent,
+        kickoff: Option<&NewMobEvent>,
     ) -> Result<IdentityMemberEventCommitOutcome, MobStoreError> {
         let touch = Touch {
             intents: true,
@@ -1559,7 +1560,7 @@ impl MobIdentityMemberStore for SpiMobIdentityStore {
                 touch,
                 self.bundle
                     .identity
-                    .commit_identity_member_spawned(permit, event),
+                    .commit_identity_member_spawned(permit, event, kickoff),
             )
             .await
     }

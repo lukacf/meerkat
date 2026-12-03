@@ -8021,6 +8021,7 @@ impl MobIdentityMemberStore for SqliteMobIdentityStore {
         &self,
         permit: &IdentityActuationPermit,
         event: &NewMobEvent,
+        kickoff: Option<&NewMobEvent>,
     ) -> Result<IdentityMemberEventCommitOutcome, MobStoreError> {
         let Some(event_bus) = self.event_bus.clone() else {
             return Err(MobStoreError::IdentityMemberAtomicPersistenceUnavailable);
@@ -8031,11 +8032,24 @@ impl MobIdentityMemberStore for SqliteMobIdentityStore {
                 detail: error.to_string(),
             });
         }
+        if let Some(kickoff) = kickoff
+            && let Err(error) = validate_mob_event_write_authority(&kickoff.kind)
+        {
+            return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
+                evidence_digest: None,
+                detail: error.to_string(),
+            });
+        }
         let path = self.path.clone();
         let store_instance_id = self.store_instance_id.clone();
         let clock = Arc::clone(&self.clock);
         let permit = permit.clone();
         let event = event.clone();
+        let kickoff = kickoff.cloned();
+        // The kickoff row this transaction appended after the member's row,
+        // for its publication once the transaction committed.
+        let appended_kickoff = Arc::new(std::sync::Mutex::new(None));
+        let appended_kickoff_out = Arc::clone(&appended_kickoff);
         let result = run_sqlite_task(self.observer_owner(), move || {
             let mut conn = open_existing_identity_write_connection(&path, &store_instance_id)?;
             let tx = begin_identity_immediate(&mut conn, &store_instance_id)?;
@@ -8192,8 +8206,47 @@ impl MobIdentityMemberStore for SqliteMobIdentityStore {
                     detail: "mob event cursor is exhausted".to_string(),
                 });
             };
+            // The kickoff the spawn owes follows the member's row in this
+            // transaction: both rows are committed, or neither.
+            let mut next_cursor = next_cursor;
+            let mut kickoff_row = None;
+            if let Some(kickoff) = kickoff {
+                let row = MobEvent {
+                    cursor: next_cursor,
+                    timestamp: kickoff.timestamp.unwrap_or_else(Utc::now),
+                    mob_id: kickoff.mob_id,
+                    kind: kickoff.kind,
+                };
+                let encoded = match encode_stored_mob_event(&row) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
+                            evidence_digest: None,
+                            detail: format!(
+                                "the member's kickoff row is not serializable: {error}"
+                            ),
+                        });
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+                    params![cursor_to_i64(next_cursor)?, row.mob_id.as_str(), encoded],
+                )
+                .map_err(se)?;
+                let Some(after_kickoff) = next_cursor.checked_add(1) else {
+                    return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
+                        evidence_digest: None,
+                        detail: "mob event cursor is exhausted".to_string(),
+                    });
+                };
+                next_cursor = after_kickoff;
+                kickoff_row = Some(row);
+            }
             set_next_cursor(&tx, next_cursor)?;
             tx.commit().map_err(se)?;
+            if let Ok(mut appended) = appended_kickoff_out.lock() {
+                *appended = kickoff_row;
+            }
             Ok(IdentityMemberEventCommitOutcome::Applied { event: stored })
         })
         .await;
@@ -8215,6 +8268,14 @@ impl MobIdentityMemberStore for SqliteMobIdentityStore {
             // Publish only after the SQLite transaction committed. A failed
             // transaction is never observable through the append bus.
             event_bus.publish_committed(event.clone());
+            // The kickoff row the same transaction appended, in cursor order.
+            let kickoff_row = appended_kickoff
+                .lock()
+                .ok()
+                .and_then(|mut appended| appended.take());
+            if let Some(kickoff_row) = kickoff_row {
+                event_bus.publish_committed(kickoff_row);
+            }
         }
         Ok(outcome)
     }

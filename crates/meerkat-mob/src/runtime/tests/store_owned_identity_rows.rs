@@ -9978,9 +9978,10 @@ impl crate::store::MobIdentityMemberStore for FailingChangeCommit {
         &self,
         permit: &crate::identity::IdentityActuationPermit,
         event: &crate::event::NewMobEvent,
+        kickoff: Option<&crate::event::NewMobEvent>,
     ) -> Result<crate::store::IdentityMemberEventCommitOutcome, MobStoreError> {
         self.inner
-            .commit_identity_member_spawned(permit, event)
+            .commit_identity_member_spawned(permit, event, kickoff)
             .await
     }
 

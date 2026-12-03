@@ -345,9 +345,10 @@ impl crate::store::MobIdentityMemberStore for CountingJournal {
         &self,
         permit: &crate::identity::IdentityActuationPermit,
         event: &NewMobEvent,
+        kickoff: Option<&NewMobEvent>,
     ) -> Result<crate::store::IdentityMemberEventCommitOutcome, MobStoreError> {
         self.inner
-            .commit_identity_member_spawned(permit, event)
+            .commit_identity_member_spawned(permit, event, kickoff)
             .await
     }
 

@@ -2308,11 +2308,20 @@ impl MobIdentityMemberStore for InMemoryMobIdentityStore {
         &self,
         permit: &IdentityActuationPermit,
         event: &NewMobEvent,
+        kickoff: Option<&NewMobEvent>,
     ) -> Result<IdentityMemberEventCommitOutcome, MobStoreError> {
         let Some(event_tx) = &self.event_tx else {
             return Err(MobStoreError::IdentityMemberAtomicPersistenceUnavailable);
         };
         if let Err(error) = validate_mob_event_write_authority(&event.kind) {
+            return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
+                evidence_digest: None,
+                detail: error.to_string(),
+            });
+        }
+        if let Some(kickoff) = kickoff
+            && let Err(error) = validate_mob_event_write_authority(&kickoff.kind)
+        {
             return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
                 evidence_digest: None,
                 detail: error.to_string(),
@@ -2425,10 +2434,33 @@ impl MobIdentityMemberStore for InMemoryMobIdentityStore {
             mob_id: proposed.mob_id,
             kind: proposed.kind,
         };
+        // The kickoff the spawn owes follows the member's row under the same
+        // write lock: both rows are appended, or neither.
+        let kickoff_row = match kickoff {
+            Some(kickoff) => {
+                let Some(kickoff_cursor) = cursor.checked_add(1) else {
+                    return Ok(IdentityMemberEventCommitOutcome::RepairBlocked {
+                        evidence_digest: None,
+                        detail: "mob event cursor is exhausted".to_string(),
+                    });
+                };
+                Some(MobEvent {
+                    cursor: kickoff_cursor,
+                    timestamp: kickoff.timestamp.unwrap_or_else(Utc::now),
+                    mob_id: kickoff.mob_id.clone(),
+                    kind: kickoff.kind.clone(),
+                })
+            }
+            None => None,
+        };
         aggregate.events.push(stored.clone());
         // Broadcast under the write lock so live subscribers see appends in
         // cursor order; `send` never blocks.
         let _ = event_tx.send(stored.clone());
+        if let Some(kickoff_row) = kickoff_row {
+            aggregate.events.push(kickoff_row.clone());
+            let _ = event_tx.send(kickoff_row);
+        }
         drop(aggregate);
         Ok(IdentityMemberEventCommitOutcome::Applied { event: stored })
     }

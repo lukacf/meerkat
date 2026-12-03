@@ -17,9 +17,12 @@
 //! gateways' sources.
 //!
 //! The rows on wrappers that must forward a provided trait method stand
-//! here too: the session service wrappers' forwards, and the list of every
+//! here too: the session service wrappers' forwards, the list of every
 //! `BinaryBlobStore` implementor in this package with what it does about
-//! `stored_size`, which reads the package's source tree when it runs.
+//! `stored_size`, which reads the package's source tree when it runs, and
+//! the schedule mob hosts of the schedule wiring, each of which says what
+//! it does about every method of its trait; that row reads the trait's
+//! methods from the facade file that declares it, when it runs.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -487,37 +490,49 @@ fn impl_header_start(text: &str, at: usize) -> Option<usize> {
     }
 }
 
-/// The `impl ... BinaryBlobStore for <Name>` headers this reading sees in
-/// `text`: where each one's `impl` line starts and where the implementor's
-/// name starts. The trait's name stands as a whole word, and any
-/// whitespace, a line break included, may stand between it and `for`:
-/// rustfmt breaks a long header there. The `impl` line may stand above the
-/// trait's name, where rustfmt broke a long parameter list over lines. Not
-/// seen: a header whose text before the trait's name holds a brace or a
-/// semicolon (an array type with its length in the parameters, for one).
-fn binary_blob_store_headers(text: &str) -> Vec<(usize, usize)> {
-    const TRAIT: &str = "BinaryBlobStore";
-    let mut headers = Vec::new();
-    for (at, _) in text.match_indices(TRAIT) {
+/// Every `<trait_name> for <Name>` in `text`, a comment's included: where
+/// the trait's name starts and where the name after `for` starts. The
+/// trait's name stands as a whole word, and any whitespace, a line break
+/// included, may stand between it and `for`: rustfmt breaks a long header
+/// there.
+fn trait_for_mentions(text: &str, trait_name: &str) -> Vec<(usize, usize)> {
+    let mut mentions = Vec::new();
+    for (at, _) in text.match_indices(trait_name) {
         let whole_word = !text[..at]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        let after = &text[at + TRAIT.len()..];
+        let after = &text[at + trait_name.len()..];
         let Some(after_for) = after.trim_start().strip_prefix("for") else {
             continue;
         };
         let spaced =
             after.starts_with(char::is_whitespace) && after_for.starts_with(char::is_whitespace);
-        let Some(impl_line) = impl_header_start(text, at) else {
-            continue;
-        };
         if whole_word && spaced {
-            let name = text.len() - after_for.trim_start().len();
-            headers.push((impl_line, name));
+            mentions.push((at, text.len() - after_for.trim_start().len()));
         }
     }
-    headers
+    mentions
+}
+
+/// The `impl ... <trait_name> for <Name>` headers this reading sees in
+/// `text`: where each one's `impl` line starts and where the implementor's
+/// name starts ([`trait_for_mentions`], those that stand in an `impl`
+/// header). The `impl` line may stand above the trait's name, where rustfmt
+/// broke a long parameter list over lines. Not seen: a header whose text
+/// before the trait's name holds a brace or a semicolon (an array type with
+/// its length in the parameters, for one).
+fn trait_impl_headers(text: &str, trait_name: &str) -> Vec<(usize, usize)> {
+    trait_for_mentions(text, trait_name)
+        .into_iter()
+        .filter_map(|(at, name)| Some((impl_header_start(text, at)?, name)))
+        .collect()
+}
+
+/// The `impl ... BinaryBlobStore for <Name>` headers this reading sees in
+/// `text` ([`trait_impl_headers`]).
+fn binary_blob_store_headers(text: &str) -> Vec<(usize, usize)> {
+    trait_impl_headers(text, "BinaryBlobStore")
 }
 
 /// The implementors of `BinaryBlobStore` in the production text of
@@ -679,8 +694,439 @@ fn binary_blob_store_impls_are_found_with_their_decision() {
     );
 }
 
-/// Both production schedule mob host wrappers (the launch mob's lane and the
-/// lanes of the host's other mobs) hand on to the host they wrap the three
+/// The trait a schedule mob host implements.
+const SCHEDULE_MOB_HOST_TRAIT: &str = "SurfaceScheduleMobHost";
+
+/// The file of Core's facade that declares it, from this package's
+/// directory.
+const SCHEDULE_MOB_HOST_TRAIT_FILE: &str = "../../../crates/meerkat/src/surface/schedule_host.rs";
+
+/// The two lanes among the schedule mob hosts of the wiring: the launch
+/// mob's and the one of the host's other mobs.
+const LANE_WRAPPERS: [&str; 2] = [
+    "InternalDeliveryScheduleMobHost",
+    "HostMobsInternalDelivery",
+];
+
+/// How a comment line in an implementor's block begins when it states that
+/// the implementor keeps a method's trait default. The method's name
+/// follows, then a backtick, a colon and the reason.
+const KEEPS_DEFAULT: &str = "// Keeps the trait's default for `";
+
+/// One implementor of a trait in a text: its name, the indentation of its
+/// `impl` line, and where its block stands in the text, from the
+/// implementor's name to the end of the line before the closing brace at
+/// the `impl` line's own indentation, as rustfmt writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraitImpl<'a> {
+    name: &'a str,
+    indentation: &'a str,
+    block: std::ops::Range<usize>,
+}
+
+/// The implementors of `trait_name` in `text`, by their headers
+/// ([`trait_impl_headers`]), in the text's order.
+fn trait_impls<'a>(text: &'a str, trait_name: &str) -> Vec<TraitImpl<'a>> {
+    trait_impl_headers(text, trait_name)
+        .into_iter()
+        .map(|(impl_line, name)| {
+            let header = &text[impl_line..];
+            let indentation = &header[..header.len() - header.trim_start().len()];
+            let rest = &text[name..];
+            let name_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let block_end = format!("\n{indentation}}}\n");
+            let block_len = rest.find(block_end.as_str()).unwrap_or(rest.len());
+            TraitImpl {
+                name: &rest[..name_len],
+                indentation,
+                block: name..name + block_len,
+            }
+        })
+        .collect()
+}
+
+/// The methods a block declares or defines at `indentation`, by name, in
+/// the block's order: each line that begins, after exactly that
+/// indentation, with `fn <name>` or `async fn <name>`. A function nested in
+/// a method's body stands further in and is no method of the block.
+fn methods_at<'a>(block: &'a str, indentation: &str) -> Vec<&'a str> {
+    block
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix(indentation)?;
+            let rest = line
+                .strip_prefix("async ")
+                .unwrap_or(line)
+                .strip_prefix("fn ")?;
+            let name_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            (name_len > 0).then(|| &rest[..name_len])
+        })
+        .collect()
+}
+
+/// The methods `trait_name` declares in `source`, required and provided, in
+/// the trait's order: the method lines one level in ([`methods_at`]) of the
+/// block that follows the column-0 line `pub trait <trait_name>`, up to the
+/// first later line that is exactly `}`. Empty when the text declares no
+/// such trait.
+fn declared_trait_methods<'a>(source: &'a str, trait_name: &str) -> Vec<&'a str> {
+    let header = format!("pub trait {trait_name}");
+    source
+        .match_indices(header.as_str())
+        .find(|(at, _)| {
+            let at_line_start = *at == 0 || source[..*at].ends_with('\n');
+            let whole_word = !source[at + header.len()..]
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            at_line_start && whole_word
+        })
+        .map_or_else(Vec::new, |(at, _)| {
+            let declaration = &source[at..];
+            let block = declaration.split("\n}\n").next().unwrap_or(declaration);
+            methods_at(block, "    ")
+        })
+}
+
+/// The trait defaults a block states it keeps: for each comment line that
+/// begins with [`KEEPS_DEFAULT`], the method named up to the closing
+/// backtick and the reason written after the colon that follows it (empty
+/// when that line writes none).
+fn stated_defaults(block: &str) -> Vec<(&str, &str)> {
+    block
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix(KEEPS_DEFAULT)?;
+            let (method, after) = rest.split_once('`')?;
+            Some((method, after.strip_prefix(':').map_or("", str::trim)))
+        })
+        .collect()
+}
+
+/// What is wrong with what an implementor says about one method.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MethodFault {
+    /// The trait declares it; the implementor neither defines it nor states
+    /// that it keeps the default.
+    Undecided(String),
+    /// The implementor states that it keeps the default and writes no
+    /// reason beside it.
+    KeptWithoutReason(String),
+    /// The implementor defines it and also states that it keeps the default.
+    DefinedAndKept(String),
+    /// The implementor states that it keeps the default of a method the
+    /// trait does not declare.
+    KeptButNotDeclared(String),
+}
+
+/// What an implementor's block leaves wrong about the `declared` methods of
+/// its trait: each declared method is defined one level in from the `impl`
+/// line's `indentation`, or is stated as kept with a reason
+/// ([`stated_defaults`]), and no statement names another method.
+fn method_faults(block: &str, indentation: &str, declared: &[&str]) -> Vec<MethodFault> {
+    let defined = methods_at(block, &format!("{indentation}    "));
+    let kept = stated_defaults(block);
+    let mut faults = Vec::new();
+    for method in declared {
+        let statement = kept.iter().find(|(name, _)| name == method);
+        match (defined.contains(method), statement) {
+            (true, None) => {}
+            (false, Some((_, reason))) if !reason.is_empty() => {}
+            (true, Some(_)) => faults.push(MethodFault::DefinedAndKept((*method).to_string())),
+            (false, Some(_)) => faults.push(MethodFault::KeptWithoutReason((*method).to_string())),
+            (false, None) => faults.push(MethodFault::Undecided((*method).to_string())),
+        }
+    }
+    for (method, _) in &kept {
+        if !declared.contains(method) {
+            faults.push(MethodFault::KeptButNotDeclared((*method).to_string()));
+        }
+    }
+    faults
+}
+
+/// Every implementor of the schedule mob host trait in `production`, by
+/// name, with what it leaves wrong about the `declared` methods.
+fn schedule_mob_host_faults(
+    production: &str,
+    declared: &[&str],
+) -> Vec<(String, Vec<MethodFault>)> {
+    trait_impls(production, SCHEDULE_MOB_HOST_TRAIT)
+        .into_iter()
+        .map(|implementor| {
+            let faults = method_faults(
+                &production[implementor.block.clone()],
+                implementor.indentation,
+                declared,
+            );
+            (implementor.name.to_string(), faults)
+        })
+        .collect()
+}
+
+/// `production` without the definition of `method` in `implementor`'s
+/// block: from the method's line to its closing brace one level in, as
+/// rustfmt writes it. `None` when the implementor or the definition is not
+/// found.
+fn without_method(production: &str, implementor: &str, method: &str) -> Option<String> {
+    let found = trait_impls(production, SCHEDULE_MOB_HOST_TRAIT)
+        .into_iter()
+        .find(|candidate| candidate.name == implementor)?;
+    let indentation = found.indentation;
+    let block = &production[found.block.clone()];
+    let start = found.block.start
+        + [
+            format!("\n{indentation}    async fn {method}("),
+            format!("\n{indentation}    fn {method}("),
+        ]
+        .iter()
+        .find_map(|line| block.find(line.as_str()))?
+        + 1;
+    let close = format!("\n{indentation}    }}\n");
+    let end = start + production[start..].find(close.as_str())? + close.len();
+    Some(format!("{}{}", &production[..start], &production[end..]))
+}
+
+/// The text of the facade file that declares the schedule mob host trait,
+/// read when the row runs from the checkout this package stands in.
+fn schedule_mob_host_trait_source() -> String {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || env!("CARGO_MANIFEST_DIR").into(),
+        std::path::PathBuf::from,
+    );
+    let path = manifest_dir.join(SCHEDULE_MOB_HOST_TRAIT_FILE);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("the trait's file {}: {error}", path.display()))
+}
+
+/// The trait's methods, read from its file: the nine it declared when this
+/// row was written are among them, so a reading that loses a method fails
+/// here and not as a wrapper that seems whole.
+fn assert_the_trait_was_read(declared: &[&str]) {
+    for known in [
+        "probe_mob_target",
+        "deliver_mob_target",
+        "probe_identity_target",
+        "resolve_identity_target",
+        "deliver_identity_target",
+        "identity_holding",
+        "deliver_owned_occurrence_with_wake",
+        "deliver_existing_mob_target",
+        "deliver_existing_identity_target",
+    ] {
+        assert!(
+            declared.contains(&known),
+            "{SCHEDULE_MOB_HOST_TRAIT}'s methods are read from {SCHEDULE_MOB_HOST_TRAIT_FILE}: \
+             {known} is not among {declared:?}"
+        );
+    }
+}
+
+/// Every production implementor of the schedule mob host trait in the
+/// schedule wiring says what it does about every method the trait declares:
+/// it defines the method, or a comment line in its block states that it
+/// keeps the trait's default and why
+/// (``// Keeps the trait's default for `<method>`: <reason>``). The trait's
+/// provided methods answer for one host alone (no session, no fact held, a
+/// delivery without its wake, a late redelivery never admitted), which is
+/// wrong for a host that wraps another: such a wrapper compiles without the
+/// method and keeps the question from the host it wraps. A method the trait
+/// gains later is provided, or every implementor would stop compiling, so
+/// each wrapper here takes its default in silence until this row names it.
+///
+/// The implementors are found by their headers, not by a list of names, and
+/// the trait's methods are read from the facade file that declares the
+/// trait, when the row runs. The two lanes are among the implementors.
+///
+/// Not seen: an implementor in another file of this package (the wiring's
+/// out-of-line test modules hold doubles) or in another package; the trait
+/// imported under another name; an impl written by a macro call; and
+/// whether a method that is defined hands its question on rightly (the
+/// lanes' forwards are the row below, the behavior is in the lane rows and
+/// the rows of each wrapper).
+#[test]
+fn every_schedule_mob_host_of_the_wiring_decides_every_method_the_trait_declares() {
+    let trait_source = schedule_mob_host_trait_source();
+    let declared = declared_trait_methods(&trait_source, SCHEDULE_MOB_HOST_TRAIT);
+    assert_the_trait_was_read(&declared);
+    let production = production_source(SCHEDULE_WIRING_SOURCE);
+    let found = schedule_mob_host_faults(&production, &declared);
+    assert_eq!(
+        trait_for_mentions(&production, SCHEDULE_MOB_HOST_TRAIT).len(),
+        found.len(),
+        "every `{SCHEDULE_MOB_HOST_TRAIT} for` in the wiring's production text is the header of \
+         an implementor this row reads; a comment that spells one, or a header the reading does \
+         not take, is counted here and not read"
+    );
+    for lane in LANE_WRAPPERS {
+        assert!(
+            found.iter().any(|(name, _)| name == lane),
+            "{lane} is among the implementors found: {found:?}"
+        );
+    }
+    let undecided: Vec<_> = found
+        .iter()
+        .filter(|(_, faults)| !faults.is_empty())
+        .collect();
+    assert!(
+        undecided.is_empty(),
+        "an implementor of {SCHEDULE_MOB_HOST_TRAIT} in the schedule wiring does not say what it \
+         does about a method the trait declares. Define the method (a host that wraps another \
+         hands the question on), or state in the implementor's block, as a comment line, \
+         \"{KEEPS_DEFAULT}<method>`: <reason>\": {undecided:#?}"
+    );
+}
+
+/// The wiring with any one method cut from any one implementor is refused,
+/// for exactly that implementor and that method: the copy is made of the
+/// production text itself, one for every method every implementor defines.
+#[test]
+fn the_wiring_without_any_one_method_of_any_one_schedule_mob_host_is_refused() {
+    let trait_source = schedule_mob_host_trait_source();
+    let declared = declared_trait_methods(&trait_source, SCHEDULE_MOB_HOST_TRAIT);
+    assert_the_trait_was_read(&declared);
+    let production = production_source(SCHEDULE_WIRING_SOURCE);
+    let whole = schedule_mob_host_faults(&production, &declared);
+    let implementors = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT);
+    assert!(
+        implementors.len() >= LANE_WRAPPERS.len(),
+        "the implementors are read: {whole:?}"
+    );
+    for (index, implementor) in implementors.iter().enumerate() {
+        let defined = methods_at(
+            &production[implementor.block.clone()],
+            &format!("{}    ", implementor.indentation),
+        );
+        let mut copies = 0;
+        for method in defined.iter().filter(|method| declared.contains(*method)) {
+            let copy = without_method(&production, implementor.name, method)
+                .unwrap_or_else(|| panic!("{}'s definition of {method}", implementor.name));
+            let mut expected = whole.clone();
+            expected[index]
+                .1
+                .push(MethodFault::Undecided((*method).to_string()));
+            expected[index].1.sort();
+            let mut read = schedule_mob_host_faults(&copy, &declared);
+            read[index].1.sort();
+            assert_eq!(
+                read, expected,
+                "the wiring without {}'s {method} is refused for that method alone",
+                implementor.name
+            );
+            copies += 1;
+        }
+        // The trait's required methods are defined by every implementor.
+        assert!(
+            copies > 0,
+            "a copy was read for every method {} defines",
+            implementor.name
+        );
+    }
+}
+
+/// The reading on a text of its own: an implementor that defines every
+/// method, one that leaves a provided method out (a function of that name
+/// nested in another method's body is no definition), one that states each
+/// default it keeps with its reason, one whose statements write no reason,
+/// and one that states a default it also defines and the default of a
+/// method the trait does not declare. A mention in a comment and a test
+/// module's double are no implementors; a trait whose longer name begins
+/// with this trait's name declares none of its methods.
+#[test]
+fn a_schedule_mob_host_is_read_with_what_it_leaves_undecided() {
+    let trait_source = concat!(
+        "pub trait SurfaceScheduleMobHostExtension {\n    fn other(&self);\n}\n",
+        "#[async_trait]\npub trait SurfaceScheduleMobHost: Send + Sync {\n",
+        "    async fn probe(\n        &self,\n        binding: &Binding,\n    ) -> Probe;\n\n",
+        "    /// The default states no fact.\n",
+        "    async fn holding(&self) -> Holding {\n        Holding::CannotSay\n    }\n\n",
+        "    fn redeliver(&self) -> Answer {\n        fn nested() {}\n        Answer::Late\n    }\n",
+        "}\n",
+        "pub fn after_the_trait() {}\n",
+    );
+    let declared = declared_trait_methods(trait_source, SCHEDULE_MOB_HOST_TRAIT);
+    assert_eq!(declared, vec!["probe", "holding", "redeliver"]);
+    assert!(declared_trait_methods("pub trait Other {}\n", SCHEDULE_MOB_HOST_TRAIT).is_empty());
+
+    let wiring = concat!(
+        "/// A wrapper: `impl SurfaceScheduleMobHost for Mentioned` is only named here.\n",
+        "#[async_trait]\nimpl SurfaceScheduleMobHost for Whole {\n",
+        "    async fn probe(\n        &self,\n        binding: &Binding,\n    ) -> Probe {\n",
+        "        self.inner.probe(binding).await\n    }\n",
+        "    async fn holding(&self) -> Holding {\n        self.inner.holding().await\n    }\n",
+        "    fn redeliver(&self) -> Answer {\n        self.inner.redeliver()\n    }\n}\n",
+        "impl SurfaceScheduleMobHost for Forgets {\n",
+        "    async fn probe(&self, binding: &Binding) -> Probe {\n",
+        "        fn holding() {}\n        self.inner.probe(binding).await\n    }\n",
+        "    fn redeliver(&self) -> Answer {\n        self.inner.redeliver()\n    }\n}\n",
+        "impl SurfaceScheduleMobHost for Says {\n",
+        "    async fn probe(&self, binding: &Binding) -> Probe {\n        Probe::Ready\n    }\n",
+        "    // Keeps the trait's default for `holding`: this host holds no mob.\n",
+        "    // Keeps the trait's default for `redeliver`: it admits no delivery.\n}\n",
+        "impl SurfaceScheduleMobHost for SaysNoReason {\n",
+        "    async fn probe(&self, binding: &Binding) -> Probe {\n        Probe::Ready\n    }\n",
+        "    // Keeps the trait's default for `holding`:\n",
+        "    // Keeps the trait's default for `redeliver`\n}\n",
+        "mod inner {\n    impl crate::SurfaceScheduleMobHost for SaysTooMuch {\n",
+        "        async fn probe(&self, binding: &Binding) -> Probe {\n            Probe::Ready\n        }\n",
+        "        // Keeps the trait's default for `holding`: it is defined below all the same.\n",
+        "        async fn holding(&self) -> Holding {\n            Holding::HeldHere\n        }\n",
+        "        fn redeliver(&self) -> Answer {\n            Answer::Late\n        }\n",
+        "        // Keeps the trait's default for `gone`: the trait no longer declares it.\n",
+        "    }\n}\n",
+        "#[cfg(test)]\nmod tests {\n    impl SurfaceScheduleMobHost for Double {\n",
+        "        async fn probe(&self, binding: &Binding) -> Probe {\n            Probe::Ready\n        }\n",
+        "    }\n}\n",
+    );
+    let production = production_source(wiring);
+    assert_eq!(
+        schedule_mob_host_faults(&production, &declared),
+        vec![
+            ("Whole".to_string(), vec![]),
+            (
+                "Forgets".to_string(),
+                vec![MethodFault::Undecided("holding".to_string())]
+            ),
+            ("Says".to_string(), vec![]),
+            (
+                "SaysNoReason".to_string(),
+                vec![
+                    MethodFault::KeptWithoutReason("holding".to_string()),
+                    MethodFault::KeptWithoutReason("redeliver".to_string()),
+                ]
+            ),
+            (
+                "SaysTooMuch".to_string(),
+                vec![
+                    MethodFault::DefinedAndKept("holding".to_string()),
+                    MethodFault::KeptButNotDeclared("gone".to_string()),
+                ]
+            ),
+        ]
+    );
+    assert_eq!(
+        trait_for_mentions(&production, SCHEDULE_MOB_HOST_TRAIT).len(),
+        6,
+        "the comment's mention is counted beside the five headers"
+    );
+
+    let cut = without_method(&production, "Whole", "redeliver").expect("Whole's redeliver");
+    assert_eq!(
+        schedule_mob_host_faults(&cut, &declared)[0],
+        (
+            "Whole".to_string(),
+            vec![MethodFault::Undecided("redeliver".to_string())]
+        )
+    );
+    assert_eq!(without_method(&production, "Says", "holding"), None);
+    assert_eq!(without_method(&production, "Absent", "probe"), None);
+}
+
+/// The two production lane wrappers of the schedule mob host (the launch
+/// mob's lane and the lanes of the host's other mobs) hand on to the host
+/// they wrap the three
 /// questions a schedule host asks beside a delivery: which session an
 /// identity is in, and the redelivery of a mob target and of an identity
 /// target whose earlier attempt recorded its dispatch. Their trait defaults
@@ -710,17 +1156,13 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
     ];
     const ACTION_FORMS: [&str; 2] = ["ScheduledMobAction::", "ScheduledSessionAction::"];
     let production = production_source(SCHEDULE_WIRING_SOURCE);
-    for wrapper in [
-        "InternalDeliveryScheduleMobHost",
-        "HostMobsInternalDelivery",
-    ] {
-        let implementation = production
-            .split(&format!("impl SurfaceScheduleMobHost for {wrapper} {{"))
-            .nth(1)
-            .unwrap_or_else(|| panic!("the schedule mob host implementation of {wrapper}"))
-            .split("\n}\n")
-            .next()
-            .expect("the implementation's body");
+    let implementors = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT);
+    for wrapper in LANE_WRAPPERS {
+        let implementation = implementors
+            .iter()
+            .find(|implementor| implementor.name == wrapper)
+            .map(|implementor| &production[implementor.block.clone()])
+            .unwrap_or_else(|| panic!("the schedule mob host implementation of {wrapper}"));
         for forward in FORWARDS {
             assert_eq!(
                 occurrences(implementation, forward),

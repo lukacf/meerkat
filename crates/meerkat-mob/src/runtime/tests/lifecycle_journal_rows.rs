@@ -1776,7 +1776,7 @@ fn every_member_retired_writer_records_its_facts_but_the_spawn_compensations() {
     assert_eq!(
         unannotated,
         BTreeSet::from([
-            "runtime/actor.rs::finalize_spawn_admit".to_string(),
+            "runtime/actor.rs::append_failed_spawn_terminal".to_string(),
             "runtime/actor/retirement_io.rs::prepare_spawn_rollback_step".to_string(),
         ]),
         "the spawn compensations record none"

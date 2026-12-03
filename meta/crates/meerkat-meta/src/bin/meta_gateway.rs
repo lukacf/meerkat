@@ -5810,7 +5810,7 @@ command = "files-server"
                 key.clone(),
                 key.clone(),
                 false,
-                one_hour.clone(),
+                one_hour,
                 false
             ),
             "no maximum and the default maximum keep the key; every other maximum has its own"
@@ -5873,7 +5873,7 @@ command = "files-server"
                 key.clone(),
                 false,
                 on.clone(),
-                on.clone(),
+                on,
                 false,
                 false
             ),
@@ -5966,7 +5966,7 @@ command = "files-server"
                 off == key,
                 resolved(Some(false))
             ),
-            (key.clone(), key.clone(), false, off.clone()),
+            (key.clone(), key.clone(), false, off),
             "left on, named or not, the key is unchanged; off, the key differs, stably"
         );
     }

@@ -9,7 +9,7 @@
 //! chat-completions server run by this test, which records every request:
 //! no provider is called.
 //!
-//! The row:
+//! The first row:
 //!
 //! 1. `control` raises an alert to a person with its own tool, and the
 //!    tool's answer says it is raised and names it by an id;
@@ -22,6 +22,11 @@
 //!    with the outcome and its time;
 //! 5. `control` is told once, by the alert's id, that the alert was
 //!    acknowledged and when, and never by whom.
+//!
+//! The second row stops the gateway between the raise and the
+//! acknowledgement: the next process over the same state lists the alert
+//! as it was, the viewer acknowledges it there, `control` is told once, and
+//! a third process lists nothing and tells nothing again.
 //!
 
 #![allow(
@@ -227,6 +232,31 @@ fn told_of(log: &Arc<Mutex<Vec<Value>>>, alert_id: &str) -> Vec<String> {
         .flat_map(|role| messages_of(log, role))
         .filter(|text| text.contains(alert_id))
         .collect()
+}
+
+/// How many times the member was told of `alert_id`: the most messages
+/// that are not a tool's answer and name it that any one model request
+/// carried. A request carries the member's whole conversation, so a second
+/// telling, even of the same words, is a second such message of a request.
+fn times_told(log: &Arc<Mutex<Vec<Value>>>, alert_id: &str) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|message| {
+                    ["user", "system", "developer"]
+                        .iter()
+                        .any(|role| message["role"] == *role)
+                        && message_text(message).contains(alert_id)
+                })
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The id a tool answer names under `"alert_id"`, when it is JSON that says
@@ -670,55 +700,93 @@ fn acknowledge(pending_id: &str, presented_digest: &Value) -> Value {
     })
 }
 
+/// What the rows' gateway processes run over: the directories a restart
+/// keeps, the loopback model and its log, and the two signed-in people.
+struct Rig {
+    state: tempfile::TempDir,
+    config_dir: tempfile::TempDir,
+    xdg_state: tempfile::TempDir,
+    log: Arc<Mutex<Vec<Value>>>,
+    viewer: String,
+    outsider: String,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let model = Model::default();
+        let log = Arc::clone(&model.log);
+        let base_url = start_model(model);
+        std::fs::write(
+            config_dir.path().join("config.toml"),
+            host_config_text(&base_url),
+        )
+        .expect("write host config");
+        std::fs::write(config_dir.path().join("access.toml"), access_config_text())
+            .expect("write access config");
+        Self {
+            state: tempfile::tempdir().expect("state dir"),
+            config_dir,
+            xdg_state: tempfile::tempdir().expect("XDG state dir"),
+            log,
+            viewer: token(VIEWER_SUBJECT, VIEWER_EMAIL),
+            outsider: token("outsider-subject", OUTSIDER_EMAIL),
+        }
+    }
+
+    /// One gateway process over the rig's state: the first, or the next
+    /// after a restart.
+    fn boot(&self, label: &str) -> Gateway {
+        boot(
+            label,
+            self.state.path(),
+            &self.config_dir.path().join("config.toml"),
+            &self.config_dir.path().join("access.toml"),
+            self.xdg_state.path(),
+        )
+    }
+
+    /// The viewer has the member raise the rows' alert with its own tool:
+    /// the id the tool answered.
+    fn raise(&self, gateway: &Gateway) -> String {
+        let asked = gateway.console_rpc(
+            &self.viewer,
+            "meta/console/send",
+            send_params(CONTROL, CALL_RAISE, RAISE_KEY),
+        );
+        assert!(
+            answered(&asked),
+            "the prompt that has the member raise an alert is accepted: {asked}\n{}",
+            gateway.stderr_tail()
+        );
+        let raise_answered = eventually(SETTLE_TIMEOUT, || !tool_answers(&self.log).is_empty());
+        let answers = tool_answers(&self.log);
+        eprintln!("ROW agent alert, the answer of {RAISE_TOOL} to the member: {answers:?}");
+        assert!(
+            raise_answered,
+            "the member's call of {RAISE_TOOL} is answered\n{}",
+            gateway.stderr_tail()
+        );
+        let alert_id = answers.first().and_then(|answer| raised_id_of(answer));
+        assert!(
+            alert_id.is_some(),
+            "the answer of {RAISE_TOOL} says the alert is raised and names it by an id: {answers:?}\n{}",
+            gateway.stderr_tail()
+        );
+        alert_id.unwrap()
+    }
+}
+
 #[test]
 fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told_once_by_its_id() {
-    let state = tempfile::tempdir().expect("state dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
-    let xdg_state = tempfile::tempdir().expect("XDG state dir");
-    let model = Model::default();
-    let log = Arc::clone(&model.log);
-    let base_url = start_model(model);
-    let host_config = config_dir.path().join("config.toml");
-    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
-    let access_config = config_dir.path().join("access.toml");
-    std::fs::write(&access_config, access_config_text()).expect("write access config");
-    let viewer = token(VIEWER_SUBJECT, VIEWER_EMAIL);
-    let outsider = token("outsider-subject", OUTSIDER_EMAIL);
-
-    let mut gateway = boot(
-        "agent-alert",
-        state.path(),
-        &host_config,
-        &access_config,
-        xdg_state.path(),
-    );
+    let rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+    let viewer = rig.viewer.clone();
+    let outsider = rig.outsider.clone();
+    let mut gateway = rig.boot("agent-alert");
 
     // 1. The member raises the alert with its own tool.
-    let asked = gateway.console_rpc(
-        &viewer,
-        "meta/console/send",
-        send_params(CONTROL, CALL_RAISE, RAISE_KEY),
-    );
-    assert!(
-        answered(&asked),
-        "the prompt that has the member raise an alert is accepted: {asked}\n{}",
-        gateway.stderr_tail()
-    );
-    let raise_answered = eventually(SETTLE_TIMEOUT, || !tool_answers(&log).is_empty());
-    let answers = tool_answers(&log);
-    eprintln!("ROW agent alert, the answer of {RAISE_TOOL} to the member: {answers:?}");
-    assert!(
-        raise_answered,
-        "the member's call of {RAISE_TOOL} is answered\n{}",
-        gateway.stderr_tail()
-    );
-    let alert_id = answers.first().and_then(|answer| raised_id_of(answer));
-    assert!(
-        alert_id.is_some(),
-        "the answer of {RAISE_TOOL} says the alert is raised and names it by an id: {answers:?}\n{}",
-        gateway.stderr_tail()
-    );
-    let alert_id = alert_id.unwrap();
+    let alert_id = rig.raise(&gateway);
 
     // 2. The viewer lists it with the alerts read; the question read
     //    does not hold it.
@@ -864,12 +932,17 @@ fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told
     // the time one model request takes.
     thread::sleep(Duration::from_secs(5));
     let tellings = told_of(&log, &alert_id);
+    let times = times_told(&log, &alert_id);
     eprintln!("ROW agent alert, what the member is told of {alert_id}: {tellings:?}");
     gateway.shutdown_and_reap();
     drop(gateway);
 
     assert!(told, "the member is told of the alert's end by its id");
     assert_eq!(tellings.len(), 1, "it is told once: {tellings:?}");
+    assert_eq!(
+        times, 1,
+        "no request of the member carries a second telling"
+    );
     let telling = &tellings[0];
     let result = result_in(telling);
     assert!(
@@ -902,4 +975,124 @@ fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told
             "it is not told who acknowledged ({word}): {telling}"
         );
     }
+}
+
+/// A restart between the raise and the acknowledgement loses nothing: the
+/// alert a member raised before the gateway stopped is listed by the next
+/// process as it was, the viewer acknowledges it there, the member is told
+/// once by the alert's id, and a third process finds nothing left to tell.
+#[test]
+fn an_alert_raised_before_a_restart_is_listed_acknowledged_and_told_once_after_it() {
+    let rig = Rig::new();
+    let log = Arc::clone(&rig.log);
+
+    // 1. The member raises the alert; the first process lists it and stops
+    //    before anybody acknowledged.
+    let mut first = rig.boot("agent-alert-first");
+    let alert_id = rig.raise(&first);
+    let list = first.console_rpc(&rig.viewer, ALERTS_READ, json!({}));
+    eprintln!("ROW alert restart, {ALERTS_READ} before the restart: {list}");
+    let before = alerts_of(&list);
+    assert_eq!(
+        before.len(),
+        1,
+        "the first process lists the one alert: {list}"
+    );
+    assert_eq!(before[0]["pending_id"], json!(alert_id), "{list}");
+    first.shutdown_and_reap();
+    drop(first);
+    assert_eq!(
+        told_of(&log, &alert_id),
+        Vec::<String>::new(),
+        "nobody acknowledged yet: the member is told nothing"
+    );
+
+    // 2. The next process, over the same state and with no new alert, lists
+    //    the alert as it was: its id, words, digest, raise time and
+    //    deadline. The outsider's list is still empty.
+    let mut second = rig.boot("agent-alert-second");
+    let list = second.console_rpc(&rig.viewer, ALERTS_READ, json!({}));
+    eprintln!("ROW alert restart, {ALERTS_READ} after the restart: {list}");
+    assert_eq!(
+        alerts_of(&list),
+        before,
+        "the alert survived the restart as it was listed before it: {list}\n{}",
+        second.stderr_tail()
+    );
+    let outsiders_list = second.console_rpc(&rig.outsider, ALERTS_READ, json!({}));
+    assert_eq!(
+        outsiders_list["result"],
+        json!({ "alerts": [] }),
+        "the outsider's list is empty after the restart too"
+    );
+
+    // 3. The viewer acknowledges it at the next process.
+    let acknowledged = second.console_rpc(
+        &rig.viewer,
+        DECIDE,
+        acknowledge(&alert_id, &before[0]["subject_digest"]),
+    );
+    eprintln!("ROW alert restart, {DECIDE} after the restart: {acknowledged}");
+    assert!(
+        answered(&acknowledged),
+        "the acknowledgement after the restart is accepted: {acknowledged}\n{}",
+        second.stderr_tail()
+    );
+    assert_eq!(
+        acknowledged["result"]["pending_id"],
+        json!(alert_id),
+        "{acknowledged}"
+    );
+    assert_eq!(
+        acknowledged["result"]["outcome"],
+        json!("acknowledged"),
+        "{acknowledged}"
+    );
+
+    // 4. The member is told once, by the alert's id.
+    let told = eventually(SETTLE_TIMEOUT, || !told_of(&log, &alert_id).is_empty());
+    // A second telling would come as a second input of the member: give it
+    // the time one model request takes.
+    thread::sleep(Duration::from_secs(5));
+    let tellings = told_of(&log, &alert_id);
+    let times = times_told(&log, &alert_id);
+    eprintln!("ROW alert restart, what the member is told of {alert_id}: {tellings:?}");
+    second.shutdown_and_reap();
+    drop(second);
+    assert!(
+        told,
+        "the member is told of the alert's end after the restart"
+    );
+    assert_eq!(tellings.len(), 1, "it is told once: {tellings:?}");
+    assert_eq!(
+        times, 1,
+        "no request of the member carries a second telling"
+    );
+    let result = result_in(&tellings[0]);
+    assert!(
+        result.is_some(),
+        "the telling carries the alert's result as one object: {tellings:?}"
+    );
+    let result = result.unwrap();
+    assert_eq!(result["outcome"], json!("acknowledged"), "{tellings:?}");
+    assert_eq!(result["alert_id"], json!(alert_id), "{tellings:?}");
+
+    // 5. A third process lists nothing and tells nothing again.
+    let mut third = rig.boot("agent-alert-third");
+    let after = third.console_rpc(&rig.viewer, ALERTS_READ, json!({}));
+    thread::sleep(Duration::from_secs(5));
+    let tellings_after = told_of(&log, &alert_id);
+    let times_after = times_told(&log, &alert_id);
+    third.shutdown_and_reap();
+    drop(third);
+    assert_eq!(
+        after["result"],
+        json!({ "alerts": [] }),
+        "an acknowledged alert is not open at a later process"
+    );
+    assert_eq!(
+        tellings_after, tellings,
+        "a later process tells nothing again"
+    );
+    assert_eq!(times_after, 1, "a later process tells nothing again");
 }

@@ -377,6 +377,43 @@ fn a_run_id_that_is_not_one_is_refused() {
     );
 }
 
+/// A well-formed id of a session the realm does not hold: the subcommand
+/// fails with `Session not found: <id>` and prints neither a record nor
+/// `none`.
+#[test]
+fn a_session_that_does_not_exist_is_not_found() {
+    let fixture = Fixture::new();
+    // A session with a record in the realm, so that a read which fell back
+    // to some other session would have a record to print.
+    let held = fixture.run_once(Some("nothing_to_do"));
+    // The held session's id with its last hex digit changed: well formed,
+    // and held by no session of this realm.
+    let last = held.chars().last().expect("a session id is not empty");
+    let stem = held
+        .strip_suffix(last)
+        .expect("the id ends in its last character");
+    let other = if last == '0' { '1' } else { '0' };
+    let missing = format!("{stem}{other}");
+    assert_ne!(missing, held);
+
+    let output = fixture.rkat(&["session", "no-action-record", &missing]);
+    assert!(
+        !output.status.success(),
+        "a session the realm does not hold is not answered; stdout:\n{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        text(&output.stdout),
+        "",
+        "a missing session prints no record and not `none`"
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Session not found: {missing}")),
+        "the failure names the session: {stderr}"
+    );
+}
+
 /// `rkat session --help` lists the subcommand.
 #[test]
 fn the_session_help_lists_the_subcommand() {

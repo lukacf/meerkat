@@ -209,8 +209,11 @@ pub struct MemberBuildReport {
 /// ([`crate::MobBuilder::with_member_wake_timeout`]) and then drop it: the
 /// build ends for a retry with nothing built, and the member's next wake
 /// asks again, so a preparer must be safe to drop at any await and to be
-/// asked again. The spawn of a store-owned identity's member is not bounded
-/// by Core: it waits for its host's answer, and so does the spawn's caller.
+/// asked again. Core does not bound the rest. The spawn of a store-owned
+/// identity's member waits for its host's answer, and whoever makes the
+/// spawn waits with it: its caller, or the mob's start for a seat that start
+/// owes. [`Self::member_built`] is awaited in a task of the mob's work, so
+/// the mob does not stand idle until its host answers it.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait MemberBuildPreparer: Send + Sync {

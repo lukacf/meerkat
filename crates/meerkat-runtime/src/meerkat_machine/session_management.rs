@@ -12137,6 +12137,8 @@ ControlFlow::Break(()) => return Ok(()),
         })
         .await
         .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?;
+        #[cfg(feature = "test-support")]
+        self.run_unregister_drain_window_test_hold().await;
         tracing::info!(%session_id, "MeerkatMachine::unregister_session_inner_locked_authorized awaiting runtime-loop and comms-drain quiescence");
         // Track whether each producer concluded cleanly or had to be
         // force-aborted after its drain grace window. The feedback inputs
@@ -13657,6 +13659,48 @@ Ok::<(), RuntimeDriverError>(())
             .is_some()
     }
 
+    /// Report whether `session_id`'s registration is leaving through an
+    /// unregister that has begun: its drain window is open (ingress is
+    /// refused there as not ready), or its unregister is owed
+    /// ([`Self::unregister_owed`]). `false` when the session is not
+    /// registered here.
+    ///
+    /// A door reads it to tell a registration that will be gone in a moment
+    /// (the host retires an idle session-owned registration on its own, for
+    /// one) from one that serves: input for the first belongs to the
+    /// registration built next.
+    pub async fn unregistration_in_progress(&self, session_id: &SessionId) -> bool {
+        let draining = self.session_dsl_state(session_id).await.is_ok_and(|state| {
+            state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+        });
+        draining || self.unregister_owed(session_id).await
+    }
+
+    /// Wait while `session_id`'s registration is leaving through an
+    /// unregister that has begun ([`Self::unregistration_in_progress`]), at
+    /// most `bound`. Answers `true` once no such registration stands (it is
+    /// gone, or the session was never leaving), `false` when it is still
+    /// leaving at the bound.
+    ///
+    /// The wait reads the registration every few milliseconds on the
+    /// runtime's timer and holds nothing between reads, so the unregister it
+    /// waits for is never held up by it.
+    pub async fn wait_out_unregistration_in_progress(
+        &self,
+        session_id: &SessionId,
+        bound: std::time::Duration,
+    ) -> bool {
+        const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
+        let reads = (bound.as_millis() / READ_EVERY.as_millis()).max(1);
+        for _ in 0..reads {
+            if !self.unregistration_in_progress(session_id).await {
+                return true;
+            }
+            crate::tokio::time::sleep(READ_EVERY).await;
+        }
+        !self.unregistration_in_progress(session_id).await
+    }
+
     /// The refusal a registration whose unregister is owed
     /// ([`Self::unregister_owed`]) answers every other lifecycle mutation
     /// with, typed: `UnregisterFinalizationOutcomeUnknown` while the
@@ -13849,6 +13893,47 @@ Ok::<(), RuntimeDriverError>(())
             "unregister saga test hold already armed"
         );
         (entered_rx, release_tx)
+    }
+
+    /// Hold the next unregister this machine runs inside its drain window:
+    /// the registration's phase is draining, its mutation gate is let go,
+    /// and the runtime loop's quiescence is not yet awaited. The first
+    /// receiver resolves when the unregister reaches the hold; sending on
+    /// (or dropping) the returned sender lets it go on. While the hold
+    /// stands, ingress for the session is refused as not ready and
+    /// [`Self::unregistration_in_progress`] answers `true`.
+    #[cfg(feature = "test-support")]
+    pub fn test_hold_next_unregister_drain_window(
+        &self,
+    ) -> (
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = crate::tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = crate::tokio::sync::oneshot::channel();
+        let replaced = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "unregister drain window test hold already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_unregister_drain_window_test_hold(&self) {
+        let hold = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((entered_tx, release_rx)) = hold {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
     }
 
     /// Shorten this machine's unregister caller grace (the plain unregister's

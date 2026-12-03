@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust API of `meerkat-meta`: the released non-exhaustive enum
+  `meerkat_meta::identity_first::DeferredIdentityReason` gains the variant
+  `meerkat_meta::identity_first::DeferredIdentityReason::MobStopped`, wire
+  name `mob_stopped`: the reason a candidate launch defers every identity of
+  its roster with when the stored mob reads stopped (see Fixed, "A candidate
+  launch no longer resumes a stopped launch mob"). The enum is
+  non-exhaustive, so a reader outside the crate already matches it with a
+  wildcard arm; `as_str` answers `mob_stopped`. On the wire it is a new
+  value of `deferred[].reason` in `meta/status_identity_bootstrap`; both
+  SDKs keep a value they do not know as sent.
+
 ### Added
 
 - **A member of a Meta gateway can wait for a work item with `workgraph_wait`.** A member whose profile holds the WorkGraph tools names an item and a deadline, and takes one turn when the item closes or when the deadline passes while it is still open; the waiter is the member that calls the tool. The tool is offered only while the gateway's schedule host serves the WorkGraph store's waits (a candidate launch offers none), to members of the launch's mob and of every other mob the gateway serves. The wait's record, the wakes it owes and how an owed wake ends are Meerkat's; the configuration reference (WorkGraph) and the scheduling page (Work item waits) say what a Meta host adds.
@@ -792,14 +805,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   candidate now stages no lift and carries none out. It serves the stopped
   mob as stopped: its reads answer, its writes are refused as every
   candidate's are, and after its shutdown the mob's journal holds what it
-  held before. The authoritative launch lifts the mob as before. A
+  held before. Nothing of its roster is weighed against the stopped mob,
+  which declares, seats and ends nothing while it is stopped: the identity
+  bootstrap asks the mob for no declaration and defers every listed
+  identity to the authoritative launch with the reason `mob_stopped` (see
+  Breaking), whether the roster lists the stored members unchanged, one
+  more or one fewer, so none reads broken and the bootstrap is ready; and
+  neither the identity bootstrap nor the activation without an identity
+  context asks the mob to seat the agents owed their seat. The
+  authoritative launch lifts the mob as before and applies the roster. A
   candidate beside a running authoritative launch is unchanged (the mob
   reads Running there and no lift is staged). 0.9.19 has the lift. Shown
-  by two rows over a persistent store an authoritative launch created and
-  shut down: a candidate's activation without an identity context, and a
-  candidate's identity bootstrap over a stored roster of two members; the
-  first also shows the authoritative launch that follows lifting the mob
-  and journaling one resume.
+  by rows over a persistent store an authoritative launch created and shut
+  down: a candidate's activation without an identity context, over a mob
+  with no member and over a stored roster of two members; and a
+  candidate's identity bootstrap over that stored roster, listing it
+  unchanged, with one member added and with one removed, each followed by
+  the authoritative launch, which lifts the mob, journals one resume,
+  resumes the stored members, creates the added one and unlists the
+  removed one.
+- An identity context a Rust host builds itself is a candidate's on a
+  candidate launch. The identity runtime learned that it serves a candidate
+  only from the runtime builder and `rpc_gateway`; a host that set the
+  candidate authority on its own runtime spec and installed an identity
+  context it had built by hand got a roster pass without the candidate's
+  census, a real reconcile of the managed peer edges and a prepared
+  lifecycle projection, as on an authoritative launch. The runtime now marks
+  the identity runtime when the context is installed and it does not speak
+  for the composition, so the mark follows the runtime's own authority.
 - A delivery a gateway holds back for a mob member is tried again when an
   input its runtime had accepted ends without a run. `meta_gateway`, and an
   `rpc_gateway` whose host composes no operation review that routes consent

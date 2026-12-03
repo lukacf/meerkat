@@ -90,6 +90,13 @@
   when it registers; a `presented` notice is not kept. A host that
   registers no handler sees no change. See Changed and Upgrade notes in
   Meta's changelog.
+- `DeferredIdentity.reason` has a new value, `"mob_stopped"`, named in the
+  type's union: a candidate launch whose stored mob reads stopped defers
+  every identity of its roster with it, since the roster was not weighed
+  against a mob the candidate does not lift; the authoritative launch lifts
+  the mob and applies the roster. A value the SDK does not know was always
+  kept as sent, so a reader of this field is unchanged. See Breaking and
+  Fixed in Meta's changelog.
 
 ## 0.9.18
 

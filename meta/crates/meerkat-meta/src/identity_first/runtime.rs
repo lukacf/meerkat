@@ -2008,6 +2008,11 @@ const CANDIDATE_RESUME_MEMBER: &str =
 /// The operation a candidate launch refuses a pending fresh first-boot row
 /// with.
 const CANDIDATE_FIRST_BOOT_FRESH: &str = "carrying it out on a candidate launch";
+/// The operation a candidate launch whose mob reads stopped refuses each
+/// identity of its roster with: nothing was weighed
+/// ([`DeferredIdentityReason::MobStopped`]).
+const CANDIDATE_MOB_STOPPED: &str =
+    "apply the roster, on a candidate launch whose mob reads stopped, to";
 
 /// Why a candidate launch deferred an identity to the authoritative launch,
 /// when `error` is the candidate's refusal of a roster change; `None` for
@@ -2022,6 +2027,7 @@ pub(super) fn candidate_deferral_of(
             CANDIDATE_MOVE_ROLE => Some(DeferredIdentityReason::MoveRole),
             CANDIDATE_FRESH_SESSION => Some(DeferredIdentityReason::FreshSession),
             CANDIDATE_RESUME_MEMBER => Some(DeferredIdentityReason::ResumeMember),
+            CANDIDATE_MOB_STOPPED => Some(DeferredIdentityReason::MobStopped),
             _ => None,
         },
         IdentityRuntimeError::FirstBootRowPending { operation, .. }
@@ -2030,6 +2036,32 @@ pub(super) fn candidate_deferral_of(
             Some(DeferredIdentityReason::FirstBootFresh)
         }
         _ => None,
+    }
+}
+
+/// The one predicate of a candidate launch whose mob reads stopped:
+/// `candidate` says the launch does not speak for its composition, and
+/// `mob` is its mob. A candidate lifts no stopped mob, and a stopped mob
+/// declares, seats and ends nothing, so such a launch asks Core for none of
+/// it: its roster pass defers every identity to the authoritative launch
+/// unweighed ([`DeferredIdentityReason::MobStopped`]), and neither it nor
+/// the activation without an identity context asks Core to seat the
+/// identities owed their seat. `false` when the mob's phase does not read.
+pub(crate) async fn candidate_launch_over_stopped_mob(
+    candidate: bool,
+    mob: &meerkat_mob::MobHandle,
+) -> bool {
+    candidate && matches!(mob.status().await, Ok(meerkat_mob::MobState::Stopped))
+}
+
+/// The refusal a candidate launch whose mob reads stopped answers
+/// `identity` with: its roster was not weighed
+/// ([`DeferredIdentityReason::MobStopped`]).
+pub(super) fn candidate_mob_stopped(identity: &AgentIdentity) -> IdentityRuntimeError {
+    IdentityRuntimeError::InvalidState {
+        identity: identity.clone(),
+        state: IdentityLifecycleState::Dormant,
+        operation: CANDIDATE_MOB_STOPPED,
     }
 }
 
@@ -2048,7 +2080,8 @@ fn log_candidate_deferral_census(status: &IdentityBootstrapStatus) {
         deferred = deferred.len(),
         identities = %deferred.join(", "),
         "candidate launch roster census: these identities are deferred to the authoritative \
-         launch, whose wake creates, moves, freshly starts or resumes them; they are not broken"
+         launch, whose wake creates, moves, freshly starts or resumes them, or which lifts the \
+         stopped mob the roster was not weighed against; they are not broken"
     );
 }
 
@@ -3401,6 +3434,44 @@ impl IdentityFirstRuntimeContext {
         self.runtime
             .begin_identity_bootstrap(generation, self.bootstrap_mode.clone(), &tracked)
             .await;
+        // A candidate launch whose mob reads stopped weighs nothing: Core
+        // is asked for no declaration, since a stopped mob refuses the apply
+        // at its opening, which would read every identity broken from an
+        // apply that was never made. Every identity the pass tracks is
+        // deferred to the authoritative launch, which lifts the mob and
+        // applies the roster. A held setup is not this case: it creates its
+        // members held or fails, and a candidate creates none, so it goes
+        // on to its own refusal.
+        if self.runtime.held_create_pass().is_none()
+            && self.runtime.candidate_over_stopped_mob().await
+        {
+            let result = match super::orchestrator::defer_roster_over_stopped_mob(
+                &self.runtime,
+                roster,
+                &row_specs,
+                self.topology_provider.as_deref(),
+            )
+            .await
+            {
+                Ok(mut result) => {
+                    result.roster_listings_superseded = roster_listings_superseded;
+                    result
+                }
+                Err(error) => {
+                    self.runtime.fail_identity_bootstrap(generation, &error);
+                    return Err(error);
+                }
+            };
+            self.runtime
+                .install_identity_bootstrap(
+                    generation,
+                    self.bootstrap_mode.clone(),
+                    &tracked,
+                    &result,
+                )
+                .await;
+            return Ok(result);
+        }
         // A candidate launch applies no roster change: Core refuses its
         // declarations, and the pass logs what the authoritative launch
         // would retire or move.
@@ -6273,6 +6344,12 @@ impl IdentityRuntime {
     /// respawns none, creates none and moves none to another role, and
     /// logs what it would have changed
     /// ([`Self::census_roster_changes_for_candidate`]).
+    ///
+    /// The unified runtime marks it when an identity context is installed
+    /// on a runtime that does not speak for its composition, so the mark
+    /// follows the runtime's own authority whoever built the context. The
+    /// builder and the gateway also mark the runtimes they build; those
+    /// marks say the same and are harmless.
     pub(crate) fn mark_candidate_launch(&self) {
         self.candidate_launch.store(true, Ordering::Release);
     }
@@ -6281,6 +6358,20 @@ impl IdentityRuntime {
     /// ([`Self::mark_candidate_launch`]).
     pub(crate) fn is_candidate_launch(&self) -> bool {
         self.candidate_launch.load(Ordering::Acquire)
+    }
+
+    /// Whether this runtime serves a candidate launch whose mob reads
+    /// stopped ([`candidate_launch_over_stopped_mob`]), read from the mob
+    /// handle its runtime services hold. `false` when the services hold no
+    /// handle.
+    pub(crate) async fn candidate_over_stopped_mob(&self) -> bool {
+        if !self.is_candidate_launch() {
+            return false;
+        }
+        let Some(mob) = self.runtime_services.mob_handle() else {
+            return false;
+        };
+        candidate_launch_over_stopped_mob(true, &mob).await
     }
 
     pub async fn set_agent_memory(&self, injector: Option<AgentMemoryRuntimeInjector>) {
@@ -25191,6 +25282,7 @@ mod candidate_deferral_tests {
                 candidate_deferral_of(&invalid(CANDIDATE_FRESH_SESSION)),
                 candidate_deferral_of(&first_boot(CANDIDATE_FIRST_BOOT_FRESH)),
                 candidate_deferral_of(&invalid(CANDIDATE_RESUME_MEMBER)),
+                candidate_deferral_of(&invalid(CANDIDATE_MOB_STOPPED)),
             ],
             [
                 Some(DeferredIdentityReason::CreateMember),
@@ -25198,6 +25290,7 @@ mod candidate_deferral_tests {
                 Some(DeferredIdentityReason::FreshSession),
                 Some(DeferredIdentityReason::FirstBootFresh),
                 Some(DeferredIdentityReason::ResumeMember),
+                Some(DeferredIdentityReason::MobStopped),
             ]
         );
         assert_eq!(

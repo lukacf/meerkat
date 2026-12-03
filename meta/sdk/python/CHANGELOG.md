@@ -94,6 +94,13 @@ All notable changes to the Python SDK are documented here.
   The helper builds what it is given and checks nothing; a dispatch that
   carries one of the two keys without the other is refused by the gateway,
   as before.
+- `DeferredIdentity.reason` has a new value, `"mob_stopped"`: a candidate
+  launch whose stored mob reads stopped defers every identity of its roster
+  with it, since the roster was not weighed against a mob the candidate does
+  not lift; the authoritative launch lifts the mob and applies the roster.
+  The field is a string and a value the SDK does not know was always kept as
+  sent, so no code changes; the docstring names the value. See Breaking and
+  Fixed in Meta's changelog.
 
 ## 0.9.19
 

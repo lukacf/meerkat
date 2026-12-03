@@ -16570,7 +16570,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `attempt_open`
   - `no_build_preparation_to_record`
-- Emits: `MemberWakeFeedbackResolved`
+- Emits: `MemberWakeFeedbackResolved`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `ResolveMemberRevivalRetryableBuildPreparationRunning`
@@ -16580,7 +16580,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `attempt_open`
   - `build_preparation_refused`
   - `no_host_preparation_owed`
-- Emits: `MemberWakeFeedbackResolved`, `MemberBuildPreparationRetryArmed`
+- Emits: `MemberWakeFeedbackResolved`, `MemberBuildPreparationRetryArmed`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `AbandonMemberWakeDormantRunning`
@@ -16589,7 +16589,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `attempt_open`
   - `abandon_to_dormant`
-- Emits: `MemberWakeFeedbackResolved`
+- Emits: `MemberWakeFeedbackResolved`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `AbandonMemberWakeBrokenRunning`
@@ -21391,7 +21391,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
 - Guards:
   - `release_closing_marked`
-- Emits: `MemberMaterializationReleased`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
 - To: `Running`
 
 ### `ResolveMemberReleaseClosedStopped`
@@ -21399,7 +21399,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
 - Guards:
   - `release_closing_marked`
-- Emits: `MemberMaterializationReleased`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
 - To: `Stopped`
 
 ### `ResolveMemberReleaseClosedCompleted`
@@ -21407,7 +21407,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
 - Guards:
   - `release_closing_marked`
-- Emits: `MemberMaterializationReleased`
+- Emits: `MemberMaterializationReleased`, `OwedMemberWakesRecorded`
 - To: `Completed`
 
 ### `ResolveMemberReleaseClosedStaleRunning`

@@ -1533,12 +1533,13 @@ pub(super) enum MobCommand {
         release_rx: oneshot::Receiver<()>,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
-    /// Test-only: whether `agent_identity`'s owed-boot wake retry timer is
-    /// armed now.
+    /// Test-only: `agent_identity`'s owed-boot wake retry state now: whether
+    /// its retry timer is armed and the backoff step it has reached, or
+    /// `None` when the owner holds no retry state for the member.
     #[cfg(test)]
     OwedMemberWakeRetryArmedForTest {
         agent_identity: AgentIdentity,
-        reply_tx: oneshot::Sender<Result<bool, MobError>>,
+        reply_tx: oneshot::Sender<Result<Option<(bool, u32)>, MobError>>,
     },
     /// Test-only: realize one kickoff notice of `agent_identity`, as the
     /// actor does for MobMachine's `EmitKickoffLifecycleNotice`. It stands

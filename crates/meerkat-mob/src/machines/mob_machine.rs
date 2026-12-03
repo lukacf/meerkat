@@ -12006,7 +12006,7 @@ mod tests {
             Some(MemberMaterializationPhase::Live)
         );
 
-        MobMachineMutator::apply(&mut authority, release_closed(&member))
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&member))
             .expect("the close reports the registration closed");
         assert_eq!(
             residency(&authority, &member),
@@ -12020,6 +12020,14 @@ mod tests {
                 .get(&member.identity),
             Some(&MemberBootObligationCause::EndpointPending),
             "a Dormant member without an endpoint is owed one once the plan is sealed"
+        );
+        assert!(
+            closed
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, MobMachineEffect::OwedMemberWakesRecorded)),
+            "the report tells the owner a wake was recorded owed: {:?}",
+            closed.effects()
         );
     }
 
@@ -12249,6 +12257,58 @@ mod tests {
             residency(&authority, &placed),
             Some(MemberMaterializationPhase::Live),
             "the placed member is as it was"
+        );
+    }
+
+    /// The report of a closed registration that leaves its member owed a
+    /// wake says so to the owner (`OwedMemberWakesRecorded`). No attempt is
+    /// open for the member, so only the owner's retry timer wakes it, and
+    /// the owner arms that timer when the machine says a wake was recorded
+    /// owed.
+    ///
+    /// RED: leave `OwedMemberWakesRecorded` out of
+    /// `ResolveMemberReleaseClosed`. The member is Dormant and owed, and the
+    /// report says only that the registration was released.
+    #[test]
+    fn a_closed_registration_that_owes_a_wake_tells_the_owner() {
+        let (mut authority, member, _epoch) = releasable_member("close-owed-told", 57);
+        let placed = seat_placed_member(&mut authority, "close-owed-told-peer");
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+        let edge = WiringEdge::new(member.identity.clone(), placed.identity.clone());
+        MobMachineMutator::apply(&mut authority, MobMachineInput::WireMembers { edge })
+            .expect("a wiring of the marked member to a placed member is admitted");
+
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("the close reports the registration closed");
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Dormant)
+        );
+        assert_eq!(
+            authority
+                .state()
+                .member_boot_obligation_owed
+                .get(&member.identity),
+            Some(&MemberBootObligationCause::PlacedPeerWired)
+        );
+        assert!(
+            closed.effects().iter().any(|effect| matches!(
+                effect,
+                MobMachineEffect::MemberMaterializationReleased {
+                    outcome: MemberMaterializationReleaseOutcome::Released,
+                    ..
+                }
+            )),
+            "the report says the registration was released"
+        );
+        assert!(
+            closed
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, MobMachineEffect::OwedMemberWakesRecorded)),
+            "the report tells the owner a wake was recorded owed: {:?}",
+            closed.effects()
         );
     }
 

@@ -51,6 +51,22 @@ fn preparation_of(
         .copied()
 }
 
+/// The owner's owed-wake retry state for `identity`: whether its one retry
+/// timer is armed and the backoff step it has reached, or `None` when the
+/// owner holds no retry state for the member.
+async fn owed_wake_retry(handle: &MobHandle, identity: &AgentIdentity) -> Option<(bool, u32)> {
+    handle
+        .enqueue_actor_command_for_test(|reply_tx| MobCommand::OwedMemberWakeRetryArmedForTest {
+            agent_identity: identity.clone(),
+            reply_tx,
+        })
+        .await
+        .expect("the probe is queued")
+        .await
+        .expect("the actor answers")
+        .expect("the probe reads")
+}
+
 /// A persistent runtime over `store`, as one process opens it.
 fn runtime_over(store: &Arc<InMemoryRuntimeStore>) -> Arc<MeerkatMachine> {
     Arc::new(
@@ -666,18 +682,592 @@ async fn owed_work_whose_host_asks_to_retry_its_build_arms_no_owed_retry() {
         "MobMachine records the build preparation the host asked to retry"
     );
 
-    let armed = handle
-        .enqueue_actor_command_for_test(|reply_tx| MobCommand::OwedMemberWakeRetryArmedForTest {
-            agent_identity: owed_member.clone(),
-            reply_tx,
-        })
+    let armed = owed_wake_retry(&handle, &owed_member)
         .await
-        .expect("the probe is queued")
-        .await
-        .expect("the actor answers")
-        .expect("the probe reads");
+        .is_some_and(|(armed, _step)| armed);
     assert!(
         !armed,
         "no owed-boot retry is armed while the cause stands: its own timer wakes the member"
+    );
+}
+
+/// A host whose first build preparation waits until the row releases it and
+/// then asks to retry; every later one is prepared. It counts every
+/// preparation asked.
+struct HoldsFirstPreparation {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl crate::runtime::MemberBuildPreparer for HoldsFirstPreparation {
+    async fn prepare_member_build(
+        &self,
+        _request: crate::runtime::MemberBuildPreparation,
+    ) -> Result<crate::runtime::MemberBuildPrepared, crate::runtime::MemberBuildPreparationRefusal>
+    {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Err(crate::runtime::MemberBuildPreparationRefusal::Retryable {
+                reason: "the host is not ready for this member yet".to_string(),
+            });
+        }
+        Ok(crate::runtime::MemberBuildPrepared::Prepared)
+    }
+}
+
+/// How the operator's wake of the row's member ends.
+#[derive(Clone, Copy, Debug)]
+enum HeldWakeEnds {
+    /// The mob's wake bound ends it while the host still holds the build
+    /// preparation: a retryable failure. Once the row has read the member,
+    /// the host's held preparation is released, so the member's retried
+    /// wake is not held behind it.
+    TimesOut,
+    /// The host asks to retry the build preparation.
+    BuildPreparationRefused,
+}
+
+/// The wake retry backoff and the wake bound of the rows below.
+const WIRED_WHILE_WAKING_RETRY: Duration = Duration::from_secs(2);
+const WIRED_WHILE_WAKING_WAKE_BOUND: Duration = Duration::from_secs(2);
+
+/// What is read of a local member that an edge joined to a placed member
+/// while an operator's wake of it was in flight, once that wake has ended.
+#[derive(Debug, PartialEq, Eq)]
+struct WiredToAPlacedMemberWhileWaking {
+    /// What the machine owes the member while the operator's wake is open.
+    owed_while_waking: Option<dsl::MemberBootObligationCause>,
+    edge_wired: bool,
+    /// Whether the operator's wake was answered with a refusal.
+    wake_refused: bool,
+    phase_after_the_wake: Option<dsl::MemberMaterializationPhase>,
+    /// Whether the machine owes the member a wake once its wake has ended.
+    owed_after_the_wake: bool,
+    preparation_after_the_wake: Option<dsl::HostPreparationCause>,
+    /// Whether the owner's owed-wake retry timer is armed for the member.
+    owed_retry_armed: bool,
+    /// Whether the owner's timers woke the member again: the host was asked
+    /// to prepare its build a second time.
+    woken_again: bool,
+}
+
+async fn wired_to_a_placed_member_while_waking(
+    label: &str,
+    end: HeldWakeEnds,
+) -> WiredToAPlacedMemberWhileWaking {
+    let mob = CrashedStoreMob::new(label, 2).await;
+    let (member, _session) = mob.sessions[1].clone();
+    let preparer = Arc::new(HoldsFirstPreparation {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        asked: AtomicUsize::new(0),
+    });
+    let wake_bound = match end {
+        HeldWakeEnds::TimesOut => WIRED_WHILE_WAKING_WAKE_BOUND,
+        HeldWakeEnds::BuildPreparationRefused => ROW_STEP,
+    };
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_build_preparer(preparer.clone())
+    .with_member_wake_retry_backoff(WIRED_WHILE_WAKING_RETRY, WIRED_WHILE_WAKING_RETRY)
+    .with_member_wake_timeout(wake_bound);
+    let handle = tokio::time::timeout(ROW_STEP, Box::pin(builder.resume()))
+        .await
+        .expect("the resume answers")
+        .expect("the resume succeeds");
+    assert_eq!(
+        phase_of(&handle, &member),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the member owes nothing at the start and stays Dormant"
+    );
+    assert_eq!(preparer.asked.load(Ordering::SeqCst), 0);
+
+    // A member placed on another host, as the machine records it.
+    seed_operator_execution_residency(&handle, "placed-member-session").await;
+    let member_key = dsl::AgentIdentity::from_domain(&member);
+    let edge = dsl::WiringEdge::new(member_key.clone(), dsl::AgentIdentity::from("member-a"));
+    let owed = |handle: &MobHandle| {
+        handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_boot_obligation_owed
+            .get(&member_key)
+            .copied()
+    };
+
+    // The operator's wake, held in the host's build preparation.
+    let waker = {
+        let handle = handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    tokio::time::timeout(ROW_STEP, preparer.entered.notified())
+        .await
+        .expect("the wake asks the host to prepare the member's build");
+    assert_eq!(
+        phase_of(&handle, &member),
+        Some(dsl::MemberMaterializationPhase::Waking)
+    );
+    let owed_while_waking = owed(&handle);
+
+    // The edge to the placed member is recorded while the member is Waking.
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::WireMembers { edge: edge.clone() })
+        .await
+        .expect("the machine records the edge");
+
+    // The wake ends.
+    if matches!(end, HeldWakeEnds::BuildPreparationRefused) {
+        preparer.release.notify_one();
+    }
+    let woken = tokio::time::timeout(ROW_STEP, waker)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends");
+    let mut published = handle.machine_state_watch_rx.clone();
+    let _ = tokio::time::timeout(
+        ROW_STEP,
+        published.wait_for(|state| {
+            state.member_materialization.get(&member_key)
+                == Some(&dsl::MemberMaterializationPhase::Dormant)
+        }),
+    )
+    .await;
+    let phase_after_the_wake = phase_of(&handle, &member);
+    let owed_cause_after_the_wake = owed(&handle);
+    let preparation_after_the_wake = preparation_of(&handle, &member);
+    let edge_wired = handle
+        .machine_state_watch_rx
+        .borrow()
+        .wiring_edges
+        .contains(&edge);
+    let owed_retry_armed = owed_wake_retry(&handle, &member)
+        .await
+        .is_some_and(|(armed, _step)| armed);
+
+    // The member is read. The host now answers the preparation it held
+    // through the timed-out wake: one effect of a member runs at a time, so
+    // the owner's retried wake starts, and asks the host again, only after
+    // the earlier wake's step has settled. That late answer is for an
+    // attempt the wake bound has closed, and the reads above stand beside
+    // the timed-out wake alone.
+    if matches!(end, HeldWakeEnds::TimesOut) {
+        preparer.release.notify_one();
+    }
+
+    // Room for the owner's timers: several backoffs.
+    let woken_again = tokio::time::timeout(WIRED_WHILE_WAKING_RETRY * 5, async {
+        while preparer.asked.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .is_ok();
+    eprintln!(
+        "{end:?}: the operator's wake answered {woken:?}; owed after the wake: {owed_cause_after_the_wake:?}; the member's phase at the end: {:?}",
+        phase_of(&handle, &member)
+    );
+
+    WiredToAPlacedMemberWhileWaking {
+        owed_while_waking,
+        edge_wired,
+        wake_refused: woken.is_err(),
+        phase_after_the_wake,
+        owed_after_the_wake: owed_cause_after_the_wake.is_some(),
+        preparation_after_the_wake,
+        owed_retry_armed,
+        woken_again,
+    }
+}
+
+/// An edge joins a local member to a placed member while an operator's wake
+/// of the member is in flight, and the mob's wake bound then ends that wake:
+/// a retryable failure, so the member is Dormant again. The placed peer, in
+/// another process, cannot wake it through an inproc route, so the member
+/// must be owed a wake as a member wired while Dormant is: the owner's
+/// owed-wake retry timer is armed for it and wakes it again.
+///
+/// RED without the cure: the wake owed nothing of its own and the wiring
+/// recorded nothing for a Waking member, so the member is Dormant with
+/// nothing owed, no retry timer is armed, and nothing wakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_wired_to_a_placed_member_while_waking_is_woken_again_after_its_wake_times_out() {
+    let read = wired_to_a_placed_member_while_waking(
+        "boot-rows-wired-while-waking-times-out",
+        HeldWakeEnds::TimesOut,
+    )
+    .await;
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        WiredToAPlacedMemberWhileWaking {
+            owed_while_waking: None,
+            edge_wired: true,
+            wake_refused: true,
+            phase_after_the_wake: Some(dsl::MemberMaterializationPhase::Dormant),
+            owed_after_the_wake: true,
+            preparation_after_the_wake: None,
+            owed_retry_armed: true,
+            woken_again: true,
+        }
+    );
+}
+
+/// The same edge, recorded while the operator's wake is in flight, and the
+/// host then asks to retry the member's build preparation: the member is
+/// Dormant again and owes its host that preparation. Its own retry timer
+/// ends the cause; the member, still owed a wake for its placed peer, is
+/// then woken again. No owed-wake retry is armed beside the cause.
+///
+/// RED without the cure: nothing is owed once the wake has ended, so the
+/// preparation's retry ends the cause and wakes nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_wired_to_a_placed_member_while_waking_is_woken_again_after_a_refused_build_preparation()
+ {
+    let read = wired_to_a_placed_member_while_waking(
+        "boot-rows-wired-while-waking-preparation-refused",
+        HeldWakeEnds::BuildPreparationRefused,
+    )
+    .await;
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        WiredToAPlacedMemberWhileWaking {
+            owed_while_waking: None,
+            edge_wired: true,
+            wake_refused: true,
+            phase_after_the_wake: Some(dsl::MemberMaterializationPhase::Dormant),
+            owed_after_the_wake: true,
+            preparation_after_the_wake: Some(dsl::HostPreparationCause::BuildPreparationRetry),
+            owed_retry_armed: false,
+            woken_again: true,
+        }
+    );
+}
+
+/// The owed-wake retry backoff of the row below: long, so the row reads the
+/// timer armed and ends before it fires.
+const CLOSED_PINNED_RETRY: Duration = Duration::from_mins(10);
+
+/// What is read of a local member whose registration a release's close
+/// reported closed while a wiring edge joined it to a placed member.
+#[derive(Debug, PartialEq, Eq)]
+struct ClosedBesideAPlacedMember {
+    edge_wired: bool,
+    phase: Option<dsl::MemberMaterializationPhase>,
+    owed: Option<dsl::MemberBootObligationCause>,
+    /// Whether the owner's owed-wake retry timer is armed for the member.
+    owed_retry_armed: bool,
+}
+
+/// The close of a member's release reports its registration closed while a
+/// wiring edge, recorded since the close began, joins the member to a placed
+/// member. The machine leaves the member Dormant and owed a wake
+/// (`PlacedPeerWired`), and the owner arms the member's owed-wake retry
+/// timer for it: the placed peer, in another process, cannot wake the member
+/// through an inproc route, and no wake attempt is open for it.
+///
+/// RED without the cure: the report says nothing of the wake it recorded
+/// owed, so the member is Dormant and owed with no retry timer armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_registration_joined_to_a_placed_member_arms_the_owed_wake_retry() {
+    let mob = CrashedStoreMob::new("boot-rows-closed-beside-a-placed-member", 2).await;
+    let (member, _session) = mob.sessions[1].clone();
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_wake_retry_backoff(CLOSED_PINNED_RETRY, CLOSED_PINNED_RETRY);
+    let handle = tokio::time::timeout(ROW_STEP, Box::pin(builder.resume()))
+        .await
+        .expect("the resume answers")
+        .expect("the resume succeeds");
+    tokio::time::timeout(ROW_STEP, handle.ensure_member_live(&member))
+        .await
+        .expect("the wake answers")
+        .expect("the member is woken");
+    assert_eq!(
+        phase_of(&handle, &member),
+        Some(dsl::MemberMaterializationPhase::Live)
+    );
+
+    // A member placed on another host, as the machine records it.
+    seed_operator_execution_residency(&handle, "placed-member-session").await;
+    let member_key = dsl::AgentIdentity::from_domain(&member);
+    let edge = dsl::WiringEdge::new(member_key.clone(), dsl::AgentIdentity::from("member-a"));
+    let (agent_runtime_id, fence_token) = {
+        let state = handle.machine_state_watch_rx.borrow();
+        (
+            state
+                .identity_to_runtime
+                .get(&member_key)
+                .cloned()
+                .expect("the Live member holds a runtime"),
+            state
+                .identity_runtime_fence_tokens
+                .get(&member_key)
+                .copied()
+                .expect("the Live member's runtime holds a fence"),
+        )
+    };
+
+    // The close of the member's release begins; the edge to the placed
+    // member is recorded while it runs; the close then reports the
+    // registration closed.
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::BeginMemberReleaseClose {
+            agent_identity: member_key.clone(),
+            agent_runtime_id: agent_runtime_id.clone(),
+            fence_token,
+        })
+        .await
+        .expect("the close begins");
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::WireMembers { edge: edge.clone() })
+        .await
+        .expect("the machine records the edge");
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::ResolveMemberReleaseClosed {
+            agent_identity: member_key.clone(),
+            agent_runtime_id,
+        })
+        .await
+        .expect("the close reports the registration closed");
+    let mut published = handle.machine_state_watch_rx.clone();
+    let _ = tokio::time::timeout(
+        ROW_STEP,
+        published.wait_for(|state| {
+            state.member_materialization.get(&member_key)
+                == Some(&dsl::MemberMaterializationPhase::Dormant)
+        }),
+    )
+    .await;
+
+    let owed_retry_armed = owed_wake_retry(&handle, &member)
+        .await
+        .is_some_and(|(armed, _step)| armed);
+    let phase = phase_of(&handle, &member);
+    let read = {
+        let state = handle.machine_state_watch_rx.borrow();
+        ClosedBesideAPlacedMember {
+            edge_wired: state.wiring_edges.contains(&edge),
+            phase,
+            owed: state.member_boot_obligation_owed.get(&member_key).copied(),
+            owed_retry_armed,
+        }
+    };
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        ClosedBesideAPlacedMember {
+            edge_wired: true,
+            phase: Some(dsl::MemberMaterializationPhase::Dormant),
+            owed: Some(dsl::MemberBootObligationCause::PlacedPeerWired),
+            owed_retry_armed: true,
+        }
+    );
+}
+
+/// A host that never answers a build preparation of `held` and prepares
+/// every other member's build; it counts the preparations asked for `held`.
+struct HoldsOneMembersPreparations {
+    held: AgentIdentity,
+    asked_of_held: AtomicUsize,
+}
+
+#[async_trait]
+impl crate::runtime::MemberBuildPreparer for HoldsOneMembersPreparations {
+    async fn prepare_member_build(
+        &self,
+        request: crate::runtime::MemberBuildPreparation,
+    ) -> Result<crate::runtime::MemberBuildPrepared, crate::runtime::MemberBuildPreparationRefusal>
+    {
+        if request.agent_identity == self.held {
+            self.asked_of_held.fetch_add(1, Ordering::SeqCst);
+            return std::future::pending().await;
+        }
+        Ok(crate::runtime::MemberBuildPrepared::Prepared)
+    }
+}
+
+/// The first owed-wake retry delay and the wake bound of the row below: the
+/// held member is retried soon after its wake ends, and its retried wake
+/// stays open long enough for the row's reads.
+const SWEEP_ROW_FIRST_RETRY: Duration = Duration::from_millis(300);
+const SWEEP_ROW_WAKE_BOUND: Duration = Duration::from_secs(6);
+
+/// Two members are owed a wake for an edge to a placed member. The first
+/// one's wake ended retryable, its owed-wake retry timer fired and woke it
+/// again, and that wake is in flight: the owner holds its backoff step for
+/// the next retry. The report of the second member's closed registration
+/// then tells the owner a wake was recorded owed. The owner arms the second
+/// member's timer and leaves the first member's retry state as it is: a
+/// member that is being woken is not this step's to schedule.
+///
+/// RED without the guard: scheduling every owed member drops the retry
+/// state of the member that is Waking, so its next retry starts over at the
+/// first delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owed_wake_recorded_for_one_member_leaves_a_waking_members_backoff() {
+    let mob = CrashedStoreMob::new("boot-rows-owed-sweep-leaves-waking", 3).await;
+    let (waking, _) = mob.sessions[1].clone();
+    let (closed, _) = mob.sessions[2].clone();
+    let preparer = Arc::new(HoldsOneMembersPreparations {
+        held: waking.clone(),
+        asked_of_held: AtomicUsize::new(0),
+    });
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_build_preparer(preparer.clone())
+    .with_member_wake_retry_backoff(SWEEP_ROW_FIRST_RETRY, ROW_STEP * 10)
+    .with_member_wake_timeout(SWEEP_ROW_WAKE_BOUND);
+    let handle = tokio::time::timeout(ROW_STEP, Box::pin(builder.resume()))
+        .await
+        .expect("the resume answers")
+        .expect("the resume succeeds");
+
+    // The second member is Live, a placed member is recorded, and the close
+    // of the second member's release has begun with an edge to the placed
+    // member recorded since.
+    tokio::time::timeout(ROW_STEP, handle.ensure_member_live(&closed))
+        .await
+        .expect("the wake answers")
+        .expect("the member is woken");
+    seed_operator_execution_residency(&handle, "placed-member-session").await;
+    let placed = dsl::AgentIdentity::from("member-a");
+    let closed_key = dsl::AgentIdentity::from_domain(&closed);
+    let waking_key = dsl::AgentIdentity::from_domain(&waking);
+    let (agent_runtime_id, fence_token) = {
+        let state = handle.machine_state_watch_rx.borrow();
+        (
+            state
+                .identity_to_runtime
+                .get(&closed_key)
+                .cloned()
+                .expect("the Live member holds a runtime"),
+            state
+                .identity_runtime_fence_tokens
+                .get(&closed_key)
+                .copied()
+                .expect("the Live member's runtime holds a fence"),
+        )
+    };
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::BeginMemberReleaseClose {
+            agent_identity: closed_key.clone(),
+            agent_runtime_id: agent_runtime_id.clone(),
+            fence_token,
+        })
+        .await
+        .expect("the close begins");
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::WireMembers {
+            edge: dsl::WiringEdge::new(closed_key.clone(), placed.clone()),
+        })
+        .await
+        .expect("the machine records the second member's edge");
+
+    // The first member: an operator's wake held in the host's build
+    // preparation, the edge recorded while it is Waking, the wake ended by
+    // the mob's wake bound, and the owner's retry opening a new wake of it.
+    // The host still holds the first preparation, so the retried wake's
+    // restore waits behind that step (one effect of a member at a time):
+    // the member is Waking under the new attempt for the wake bound.
+    let attempt_of = |handle: &MobHandle| {
+        handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_wake_attempts
+            .get(&waking_key)
+            .copied()
+    };
+    let waker = {
+        let handle = handle.clone();
+        let waking = waking.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&waking).await })
+    };
+    tokio::time::timeout(ROW_STEP, async {
+        while preparer.asked_of_held.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the wake asks the host to prepare the member's build");
+    let first_attempt = attempt_of(&handle);
+    assert!(first_attempt.is_some(), "the operator's wake is open");
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::WireMembers {
+            edge: dsl::WiringEdge::new(waking_key.clone(), placed),
+        })
+        .await
+        .expect("the machine records the first member's edge");
+    let woken = tokio::time::timeout(ROW_STEP, waker)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends");
+    assert!(woken.is_err(), "the held wake ends at the mob's wake bound");
+    let retried_attempt = tokio::time::timeout(ROW_STEP, async {
+        loop {
+            let attempt = attempt_of(&handle);
+            if attempt.is_some()
+                && attempt != first_attempt
+                && phase_of(&handle, &waking) == Some(dsl::MemberMaterializationPhase::Waking)
+            {
+                break attempt;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the owner's owed-wake retry opens a new wake of the member");
+
+    let before = owed_wake_retry(&handle, &waking).await;
+    handle
+        .apply_machine_input_effects(dsl::MobMachineInput::ResolveMemberReleaseClosed {
+            agent_identity: closed_key.clone(),
+            agent_runtime_id,
+        })
+        .await
+        .expect("the close reports the registration closed");
+    let after = owed_wake_retry(&handle, &waking).await;
+    let armed_for_the_closed_member = owed_wake_retry(&handle, &closed).await;
+    // The reads stand only while the retried wake is still in flight.
+    assert_eq!(
+        (phase_of(&handle, &waking), attempt_of(&handle)),
+        (
+            Some(dsl::MemberMaterializationPhase::Waking),
+            retried_attempt
+        ),
+        "the first member's retried wake ended while the row read: the row's window was missed"
+    );
+    eprintln!(
+        "the Waking member's retry state before: {before:?}, after: {after:?}; the closed member's: {armed_for_the_closed_member:?}"
+    );
+    assert_eq!(
+        before,
+        Some((false, 1)),
+        "the first member's timer fired and its backoff step is held"
+    );
+    assert_eq!(
+        after, before,
+        "an owed wake recorded for another member leaves a Waking member's retry state as it is"
+    );
+    assert_eq!(
+        armed_for_the_closed_member,
+        Some((true, 1)),
+        "the closed member's owed-wake retry timer is armed"
     );
 }

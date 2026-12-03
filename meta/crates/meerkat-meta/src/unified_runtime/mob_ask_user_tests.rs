@@ -274,3 +274,210 @@ async fn a_second_mobs_agent_that_asks_a_person_in_a_turn_is_answered_that_none_
     );
     kept.shut_down().await;
 }
+
+/// Rows of a destroy of a mob of the host whose request is abandoned while
+/// the host releases what it kept for the mob.
+///
+/// The fixture is the launch of the agent memory rows with its second mob,
+/// which is the mob the rows destroy, and a third mob the mob set built for
+/// the host that has no entry yet: the task that follows the set is held,
+/// and a destroy asks for no pass, so the first pass after the third mob's
+/// build is the one the destroy's release makes. That pass is stood still
+/// between taking the third mob's wiring and putting its entry in, and the
+/// destroy's request is dropped there.
+mod a_destroy_that_is_abandoned {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use meerkat_mob::MobId;
+
+    use super::super::mob_entries_tests::{set_of, shut_down};
+    use super::super::mob_memory_tests::{
+        KeptMemory, definition_keeping_memory, launch_keeping_memory,
+    };
+    use crate::memory::sqlite_store::HOSTED_MOBS_DIR;
+    use crate::rpc::mob_addressing::MobRefusalDoor;
+    use crate::rpc::mob_hosting::{MOBS_DESTROY, handle_mob_hosting_method};
+
+    /// How long a row waits for a step of the host before it says that the
+    /// step did not come.
+    const A_STEP: Duration = Duration::from_secs(60);
+
+    /// What a row reads after the abandoned destroy.
+    struct Abandoned {
+        kept: KeptMemory,
+        /// The mob the destroy named.
+        destroyed: MobId,
+        /// The mob whose entry the destroy's release was making.
+        built: MobId,
+        /// The directory of the destroyed mob's memory.
+        memory_of_the_destroyed: PathBuf,
+        /// The topology state file beside the destroyed mob's store, when
+        /// the mob had a store file.
+        state_of_the_destroyed: Option<PathBuf>,
+    }
+
+    /// The destroy of the second mob, dropped while its release's pass
+    /// stands between taking the third mob's wiring and putting its entry
+    /// in; then the standstill ended, and the table's tasks at rest.
+    async fn a_destroy_dropped_in_its_release(temp: &tempfile::TempDir) -> Abandoned {
+        let kept = launch_keeping_memory(temp).await;
+        let destroyed = kept.second_id.clone();
+        let table = Arc::clone(kept.host.other_mobs());
+        assert!(
+            kept.second_context().await.is_some(),
+            "the second mob resolves before its destroy"
+        );
+        assert!(
+            table.entry_in_tests(&destroyed).is_some(),
+            "the second mob has its entry before its destroy"
+        );
+
+        // What the host keeps for the second mob: its memory directory, and
+        // a topology state file beside its store when it has a store file.
+        let memory_of_the_destroyed = kept.of_the_second().root().to_path_buf();
+        assert_eq!(
+            memory_of_the_destroyed,
+            temp.path()
+                .join("agent-memory")
+                .join(HOSTED_MOBS_DIR)
+                .join(destroyed.as_str()),
+            "the second mob's memory is its own directory"
+        );
+        assert!(
+            memory_of_the_destroyed.exists(),
+            "the second mob's memory directory stands before the destroy"
+        );
+        let set = set_of(&kept.host);
+        let state_of_the_destroyed =
+            super::super::mob_topology::state_path_of(&set, &kept.second_handle().await);
+        if let Some(state) = &state_of_the_destroyed
+            && !state.exists()
+        {
+            std::fs::write(state, b"{}").expect("a topology state file beside the store");
+        }
+
+        // From here a pass runs only when a request asks for one.
+        table.hold_the_follower_in_tests().await;
+        table.destroys_ask_for_no_pass_in_tests();
+        let of_the_built = definition_keeping_memory("built");
+        let built = of_the_built.id.clone();
+        Box::pin(set.mob_create_definition(of_the_built))
+            .await
+            .expect("the mob set builds a third mob for the host");
+        assert!(
+            table.entry_in_tests(&built).is_none(),
+            "no pass made the third mob's entry yet"
+        );
+
+        table.stand_the_next_pass_still_in_tests();
+        let resolver = kept.host.mob_resolver();
+        let named = destroyed.clone();
+        let destroy = tokio::spawn(async move {
+            handle_mob_hosting_method(
+                &resolver,
+                MobRefusalDoor::Host,
+                MOBS_DESTROY,
+                &serde_json::json!({ "mob_id": named.as_str() }),
+            )
+            .await
+        });
+        tokio::time::timeout(A_STEP, table.a_pass_stands_still_in_tests())
+            .await
+            .expect("the destroy's release makes the pass that takes the third mob's wiring");
+        // The request is abandoned: its future is dropped where it waits.
+        destroy.abort();
+        let _ = destroy.await;
+        table.end_the_standstill_in_tests();
+        tokio::time::timeout(A_STEP, async {
+            while table.pass_tasks_running_in_tests() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the table's tasks come to rest");
+        Abandoned {
+            kept,
+            destroyed,
+            built,
+            memory_of_the_destroyed,
+            state_of_the_destroyed,
+        }
+    }
+
+    /// A destroy that is abandoned while its release makes another mob's
+    /// entry leaves that entry made: the table holds it, and a request that
+    /// names the mob resolves it.
+    #[tokio::test]
+    async fn an_abandoned_destroy_leaves_the_entry_it_was_making_made() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        let table = Arc::clone(abandoned.kept.host.other_mobs());
+        assert!(
+            table.entry_in_tests(&abandoned.built).is_some(),
+            "the table holds the entry of the mob the abandoned destroy's release was making"
+        );
+        assert!(
+            abandoned
+                .kept
+                .host
+                .resolve_mob(Some(&abandoned.built))
+                .await
+                .is_ok(),
+            "a request that names that mob resolves it"
+        );
+        assert!(
+            table.entry_in_tests(&abandoned.destroyed).is_none(),
+            "the destroyed mob's entry went"
+        );
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
+
+    /// A destroy that is abandoned while the host releases what it kept
+    /// for the mob has released it all the same: the mob's memory
+    /// directory and its topology state are gone. A repeat of the destroy
+    /// finds no mob of the host under the id and releases nothing: what
+    /// stands under the id after the first release stays.
+    #[tokio::test]
+    async fn an_abandoned_destroy_has_released_what_the_host_kept() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abandoned = a_destroy_dropped_in_its_release(&temp).await;
+        assert!(
+            !abandoned.memory_of_the_destroyed.exists(),
+            "the destroyed mob's memory directory is gone"
+        );
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            assert!(
+                !state.exists(),
+                "the destroyed mob's topology state file is gone"
+            );
+        }
+
+        // What stands under the id from here on is not the destroyed mob's.
+        std::fs::create_dir_all(&abandoned.memory_of_the_destroyed)
+            .expect("a directory under the destroyed mob's id");
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            std::fs::write(state, b"{}").expect("a file under the destroyed mob's store name");
+        }
+        let repeated = handle_mob_hosting_method(
+            &abandoned.kept.host.mob_resolver(),
+            MobRefusalDoor::Host,
+            MOBS_DESTROY,
+            &serde_json::json!({ "mob_id": abandoned.destroyed.as_str() }),
+        )
+        .await;
+        assert!(
+            repeated.is_err(),
+            "a repeat of the destroy finds no mob of the host under the id"
+        );
+        assert!(
+            abandoned.memory_of_the_destroyed.exists(),
+            "the repeat releases no memory"
+        );
+        if let Some(state) = &abandoned.state_of_the_destroyed {
+            assert!(state.exists(), "the repeat removes no topology state");
+        }
+        shut_down(&abandoned.kept.host, &[&abandoned.built]).await;
+    }
+}

@@ -1512,14 +1512,19 @@ export interface CreateProfileParams {
 }
 
 export interface CreateScheduleRequest {
+  condition?: string | null;
   description?: string | null;
+  expires_at_utc?: string | null;
   labels?: Record<string, string>;
   misfire_policy?: Record<string, unknown>;
   missing_target_policy?: "skip" | "mark_misfired";
   name?: string | null;
+  overdue?: "each" | "latest_only" | null;
   overlap_policy?: "allow_concurrent" | "skip_if_running";
   planning_horizon_days?: number | null;
   planning_horizon_occurrences?: number | null;
+  read_at_wake?: Record<string, unknown>[] | null;
+  successor?: string | null;
   target: Record<string, unknown>;
   trigger: Record<string, unknown>;
 }
@@ -1851,21 +1856,27 @@ export interface RuntimeHostInfo {
 
 export interface Schedule {
   commissioning_agent?: PrincipalRef | null;
+  condition?: string | null;
   created_at_utc: string;
   deleted_at_utc?: string | null;
   description?: string | null;
+  ended?: Record<string, unknown> | null;
+  expires_at_utc?: string | null;
   labels?: Record<string, string>;
   misfire_policy: Record<string, unknown>;
   missing_target_policy: "skip" | "mark_misfired";
   name?: string | null;
   next_occurrence_ordinal: number;
+  overdue?: "each" | "latest_only" | string | null;
   overlap_policy: "allow_concurrent" | "skip_if_running";
   phase: "active" | "paused" | "deleted";
   planning_cursor_utc?: string | null;
   planning_horizon_days: number;
   planning_horizon_occurrences: number;
+  read_at_wake?: Record<string, unknown>[];
   revision: number;
   schedule_id: string;
+  successor?: string | null;
   superseded_ack_ids?: string[];
   target: Record<string, unknown>;
   trigger: Record<string, unknown>;
@@ -4869,16 +4880,21 @@ export interface ScheduleOccurrencesParams {
 }
 
 export interface UpdateScheduleParams {
+  condition?: string | null;
   description?: string | null;
   expected_revision?: number | null;
+  expires_at_utc?: string | null;
   labels?: Record<string, string> | null;
   misfire_policy?: Record<string, unknown> | null;
   missing_target_policy?: "skip" | "mark_misfired" | null;
   name?: string | null;
+  overdue?: "each" | "latest_only" | null;
   overlap_policy?: "allow_concurrent" | "skip_if_running" | null;
   planning_horizon_days?: number | null;
   planning_horizon_occurrences?: number | null;
+  read_at_wake?: Record<string, unknown>[] | null;
   schedule_id: string;
+  successor?: string | null;
   target?: Record<string, unknown> | null;
   trigger?: Record<string, unknown> | null;
 }

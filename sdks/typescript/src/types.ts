@@ -1416,7 +1416,49 @@ export interface Schedule {
   readonly deletedAtUtc?: string;
   readonly labels: Readonly<Record<string, string>>;
   readonly supersededAckIds: readonly string[];
+  /** The expiry the schedule carries, for a schedule that has one. */
+  readonly expiresAtUtc?: string;
+  /**
+   * Why the schedule has ended and when, and the schedule that takes its
+   * place where it names one. A read answers it (get, list).
+   */
+  readonly ended?: {
+    readonly reason: string;
+    readonly atUtc: string;
+    readonly successor?: string;
+  };
+  /**
+   * Which overdue occurrences fire; present for a schedule that does not
+   * fire each. Open on a read: a choice a later release added is kept as
+   * it came. A write takes the known choices only.
+   */
+  readonly overdue?: "each" | "latest_only" | (string & {});
+  /**
+   * What each wake of the schedule reads for the turn it wakes; present for
+   * a schedule that holds references. Open on a read: a reference of a kind
+   * a later release added is kept as it came. A write takes the known kinds
+   * only.
+   */
+  readonly readAtWake?: readonly ScheduleWakeReferenceAnswer[];
+  /** The condition the host checks before each occurrence fires. */
+  readonly condition?: string;
+  /** The schedule that takes this one's place once it has expired. */
+  readonly successor?: string;
 }
+
+/**
+ * One thing a schedule's wakes name for the turn they wake: a work item, read
+ * when the wake is delivered as the woken target would read it, or a file,
+ * named and not carried.
+ */
+export type ScheduleWakeReference =
+  | { readonly kind: "work_item"; readonly id: string }
+  | { readonly kind: "file"; readonly path: string };
+
+/** A reference as an answer tells it: a known kind, or one a later release added. */
+export type ScheduleWakeReferenceAnswer =
+  | ScheduleWakeReference
+  | { readonly kind: string & {}; readonly [member: string]: unknown };
 
 export interface ScheduleOccurrence {
   readonly occurrenceId: string;
@@ -1452,6 +1494,10 @@ export interface ScheduleOccurrence {
   readonly dispatchedAtUtc?: string;
   readonly completedAtUtc?: string;
   readonly supersededByRevision?: number;
+  readonly supersededByOccurrence?: string;
+  readonly missedDueTimes?: number;
+  /** True for an occurrence that ended skipped because its schedule's condition was not met. */
+  readonly conditionNotMet?: boolean;
 }
 
 export interface CreateScheduleRequest {
@@ -1465,6 +1511,16 @@ export interface CreateScheduleRequest {
   readonly labels?: Readonly<Record<string, string>>;
   readonly planningHorizonDays?: number;
   readonly planningHorizonOccurrences?: number;
+  /** An RFC 3339 UTC time after which no due time fires. */
+  readonly expiresAtUtc?: string;
+  /** Beside a catch_up_within misfire policy: fire each overdue occurrence (default) or the newest only. */
+  readonly overdue?: "each" | "latest_only";
+  /** What each wake reads for the turn it wakes; the prompt is not changed. */
+  readonly readAtWake?: readonly ScheduleWakeReference[];
+  /** The name of a condition the host registered; an occurrence whose condition is not met never fires. */
+  readonly condition?: string;
+  /** The id of the schedule that takes this one's place once it has expired. */
+  readonly successor?: string;
 }
 
 export interface UpdateSchedulePatch {
@@ -1479,6 +1535,16 @@ export interface UpdateSchedulePatch {
   readonly planningHorizonDays?: number;
   readonly planningHorizonOccurrences?: number;
   readonly labels?: Readonly<Record<string, string>>;
+  /** A time sets or moves the expiry, null removes it, leaving it out keeps it. */
+  readonly expiresAtUtc?: string | null;
+  /** Leaving it out keeps the choice. */
+  readonly overdue?: "each" | "latest_only";
+  /** A list replaces what the schedule holds, null removes it, leaving it out keeps it. */
+  readonly readAtWake?: readonly ScheduleWakeReference[] | null;
+  /** A name sets the condition, null removes it, leaving it out keeps it. */
+  readonly condition?: string | null;
+  /** An id sets the successor, null removes it, leaving it out keeps it. */
+  readonly successor?: string | null;
 }
 
 export interface UpdateScheduleRequest {

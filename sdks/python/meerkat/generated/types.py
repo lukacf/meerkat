@@ -1793,7 +1793,7 @@ class CreateProfileParams:
 
 @dataclass
 class CreateScheduleRequest:
-    """Request payload for CreateScheduleRequest."""
+    """Request payload for schedule/create: a schedule's definition."""
     target: dict[str, Any]
     trigger: dict[str, Any]
     description: Optional[str] = None
@@ -1804,6 +1804,11 @@ class CreateScheduleRequest:
     overlap_policy: Optional[Literal['allow_concurrent', 'skip_if_running']] = None
     planning_horizon_days: Optional[int] = None
     planning_horizon_occurrences: Optional[int] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only']] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass
@@ -2255,14 +2260,7 @@ class RuntimeHostInfo:
 
 @dataclass
 class Schedule:
-    """Canonical public projection returned by every `schedule/*` RPC method.
-
-The durable schedule domain object has a custom persistence serializer
-which includes generated machine authority state. That persistence shape
-must not double as the public contract. This projection deliberately keeps
-the existing flattened schedule configuration while excluding the private
-machine state, and it is the single source for both production responses
-and generated SDK schemas."""
+    """Canonical public projection returned by every `schedule/*` RPC method. `ended`, `expires_at_utc`, `overdue`, `read_at_wake`, `condition` and `successor` are left out when they do not apply."""
     created_at_utc: str
     misfire_policy: dict[str, Any]
     missing_target_policy: Literal['skip', 'mark_misfired']
@@ -2283,6 +2281,12 @@ and generated SDK schemas."""
     name: Optional[str] = None
     planning_cursor_utc: Optional[str] = None
     superseded_ack_ids: Optional[list[str]] = None
+    ended: Optional[dict[str, Any]] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only'] | str] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass
@@ -6878,6 +6882,11 @@ class UpdateScheduleParams:
     planning_horizon_occurrences: Optional[int] = None
     target: Optional[dict[str, Any]] = None
     trigger: Optional[dict[str, Any]] = None
+    expires_at_utc: Optional[str] = None
+    overdue: Optional[Literal['each', 'latest_only']] = None
+    read_at_wake: Optional[list[dict[str, Any]]] = None
+    condition: Optional[str] = None
+    successor: Optional[str] = None
 
 
 @dataclass

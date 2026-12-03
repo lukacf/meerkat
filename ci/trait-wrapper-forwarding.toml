@@ -94,7 +94,7 @@ min_methods = 85
 [[trait]]
 name = "SurfaceScheduleMobHost"
 file = "crates/meerkat/src/surface/schedule_host.rs"
-min_methods = 8
+min_methods = 9
 
 [[impl]]
 trait = "CommsRuntime"
@@ -443,6 +443,7 @@ role = "wrapper"
 keeps_default = [
   { method = "deliver_existing_mob_target", also_default_in = "NoopScheduleMobHost", reason = "the default answers from deliver_mob_target, which this impl defines by handing the target to the refusing host it holds; that host keeps this method at the default as well, so a forward would answer the same" },
   { method = "identity_holding", also_default_in = "NoopScheduleMobHost", reason = "the one implementor it holds is the refusing host for ordinary mob targets, which keeps this method at the default as well: a forward would state no fact, as the default does" },
+  { method = "deliver_owned_occurrence_with_wake", also_default_in = "NoopScheduleMobHost", reason = "the default delivers through this impl's own deliver_mob_target and deliver_identity_target: a mob target goes to the refusing host it holds, which keeps this method at the default as well, and an identity target is answered by this impl itself, so that the session host delivers it with its wake; a forward would carry nothing more" },
 ]
 
 [[impl]]

@@ -14221,6 +14221,28 @@ impl MobMcpState {
             .await
     }
 
+    /// [`Self::mob_member_send_with_external_identity`] for a scheduled wake
+    /// that carries the request-only context its host composed for the
+    /// member's turn. The mob decides whether the member's lane carries it
+    /// ([`meerkat_mob::MemberHandle::send_scheduled_wake`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn mob_member_send_scheduled_wake(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: meerkat_mob::MobExternalDeliveryIdentity,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<meerkat_mob::ScheduledWakeContext, MobError> {
+        self.admitted_handle_for_work(mob_id, ControlScope::SendCommand)
+            .await?
+            .member(&identity)
+            .await?
+            .send_scheduled_wake(content, render_metadata, delivery_identity, context)
+            .await
+    }
+
     /// Deliver `content` to a member under a caller idempotency key: the
     /// keyed member-send door for RPC (`mob/member_send` with a key) and the
     /// public MCP tool. A keyed send is external work, as the unkeyed send
@@ -36800,6 +36822,15 @@ mod tests {
             ("mob_list_members", json!({ "mob_id": mob_id })),
             ("mob_check_member", member.clone()),
             ("mob_member_inbox", member.clone()),
+            (
+                "mob_member_input_cause",
+                json!({
+                    "mob_id": mob_id,
+                    "member_id": "worker-1",
+                    "input_id": "7b1f3c52-6f0e-4c3e-9d2a-0c9f6a1d4e55",
+                }),
+            ),
+            ("mob_member_load", member.clone()),
             ("mob_retire_member", member),
             ("mob_wire", edge.clone()),
             ("mob_unwire", edge),

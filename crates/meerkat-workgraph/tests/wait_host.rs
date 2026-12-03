@@ -761,6 +761,88 @@ async fn closing_a_waited_item_tells_the_timer_once_after_the_commit() {
     }
 }
 
+/// A caller's view of the store is the same store for the host's timer. A
+/// service bound to a caller writes through the store's view for that
+/// caller, which records the caller with every event; the view shares the
+/// timer slot of the store it is a view of. So the view's slot answers the
+/// timer the host installed, a wait opened through the view arms it, and
+/// the close of a waited item through the view tells it once. A view with
+/// a slot of its own would be a store no host serves: no wait could be
+/// opened through it and its closes would tell nobody.
+#[tokio::test]
+async fn a_callers_view_of_the_store_arms_and_tells_the_hosts_timer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("workgraph.sqlite3");
+    for store in [memory_store(), sqlite_store(&path)] {
+        let kind = store.kind();
+        let timer = RecordingTimer::install(&store);
+        let caller = WorkOwnerKey::label("calling-worker").expect("label key");
+        let service = scoped(&store, "realm-a", "default")
+            .for_caller(caller.clone())
+            .await
+            .expect("a service bound to the caller");
+        assert_eq!(
+            service.caller(),
+            Some(&caller),
+            "{kind}: the service writes through the caller's view"
+        );
+        let installed = service
+            .store()
+            .wait_timer_slot()
+            .expect("the view keeps a timer slot")
+            .installed();
+        assert!(
+            installed.is_some(),
+            "{kind}: the view's slot answers the timer the host installed in the store"
+        );
+
+        let now = Utc::now();
+        let host = WorkWaitHost::new(Arc::clone(&store));
+        let waited = open_item(&service, "report somebody waits for").await;
+        let receipt = tool(&service, WAIT, wait_args(&waited, now + Duration::hours(1))).await;
+        let wait: WorkWait = serde_json::from_value(receipt["wait"].clone()).expect("the wait");
+        assert_eq!(
+            timer.armed().len(),
+            1,
+            "{kind}: the wait opened through the view armed the host's timer"
+        );
+        assert_eq!(timer.armed()[0].request.wait_id, wait.wait_id);
+
+        // A wait set through the view fires: the close through the view
+        // ends it, tells the host's timer once, and its wake is owed.
+        close_item(&service, &waited).await;
+        assert_eq!(
+            timer.told(),
+            1,
+            "{kind}: the close through the view tells the host's timer once"
+        );
+        let owed = host.owed_wakes(None, 8).await.expect("owed wakes");
+        assert_eq!(owed.wakes.len(), 1, "{kind}: {:?}", owed.wakes);
+        assert_eq!(owed.wakes[0].wake.wait_id, wait.wait_id);
+        assert_eq!(owed.wakes[0].wake.reason, WorkWaitWakeReason::ConditionMet);
+
+        // A wait set through the store itself sees a write through the
+        // view: the view writes the same store.
+        let unbound = scoped(&store, "realm-a", "default");
+        let other = open_item(&unbound, "report waited for through the store").await;
+        let other_wait = open_wait(&unbound, &other, now + Duration::hours(1)).await;
+        close_item(&service, &other).await;
+        assert_eq!(
+            timer.told(),
+            2,
+            "{kind}: the view's close of an item waited for through the store tells the timer"
+        );
+        let owed = host.owed_wakes(None, 8).await.expect("owed wakes");
+        assert!(
+            owed.wakes
+                .iter()
+                .any(|owed| owed.wake.wait_id == other_wait.wait_id),
+            "{kind}: {:?}",
+            owed.wakes
+        );
+    }
+}
+
 /// A mob member's waiter is the member, not one of its sessions: tools bound
 /// to an owner key record that owner as the waiter and no session id, and an
 /// agent still cannot name the waiter.

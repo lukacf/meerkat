@@ -847,10 +847,11 @@ mod a_destroy_that_is_abandoned {
     }
 
     /// A destroy that is abandoned while the host releases what it kept
-    /// for the mob has released the mob's topology state and its memory
-    /// all the same. A repeat of the destroy finds no mob of the host under
-    /// the id and releases nothing: what stands under the id after the
-    /// first release stays.
+    /// for the mob has released the mob's memory all the same, and its
+    /// topology state file where the mob has a store file: the mob of this
+    /// launch has none, so that half is not read here. A repeat of the
+    /// destroy finds no mob of the host under the id and releases nothing:
+    /// what stands under the id after the first release stays.
     #[tokio::test]
     async fn an_abandoned_destroy_has_released_what_the_host_kept() {
         let temp = tempfile::tempdir().expect("tempdir");

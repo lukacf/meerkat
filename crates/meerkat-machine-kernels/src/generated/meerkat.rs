@@ -15451,6 +15451,8 @@ pub struct State {
     pub input_operator_notice: std::collections::BTreeMap<String, OperatorNoticePhase>,
     pub next_operator_notice_seq: u64,
     pub input_acknowledged: std::collections::BTreeSet<String>,
+    pub completion_notice_owed_through: u64,
+    pub op_end_told_from_record: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -17123,6 +17125,11 @@ impl std::fmt::Debug for State {
             .field("input_operator_notice", &self.input_operator_notice)
             .field("next_operator_notice_seq", &self.next_operator_notice_seq)
             .field("input_acknowledged", &self.input_acknowledged)
+            .field(
+                "completion_notice_owed_through",
+                &self.completion_notice_owed_through,
+            )
+            .field("op_end_told_from_record", &self.op_end_told_from_record)
             .finish()
     }
 }
@@ -20207,6 +20214,16 @@ pub mod inputs {
     pub struct RecoverInputAcknowledgement {
         pub input_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyCompletionNoticeOwed {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
+        pub session_id: SessionId,
+        pub agent_runtime_id: Option<AgentRuntimeId>,
+        pub fence_token: Option<FenceToken>,
+        pub generation: Option<Generation>,
+        pub runtime_epoch_id: Option<RuntimeEpochId>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20683,6 +20700,10 @@ pub enum Input {
     AcknowledgeInput(inputs::AcknowledgeInput),
     RecoverOperatorNotice(inputs::RecoverOperatorNotice),
     RecoverInputAcknowledgement(inputs::RecoverInputAcknowledgement),
+    ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
+        inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
+    ),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21337,6 +21358,10 @@ impl Input {
             Self::AcknowledgeInput(_) => InputKind::AcknowledgeInput,
             Self::RecoverOperatorNotice(_) => InputKind::RecoverOperatorNotice,
             Self::RecoverInputAcknowledgement(_) => InputKind::RecoverInputAcknowledgement,
+            Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
+            Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
+                InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
+            }
         }
     }
 }
@@ -21802,6 +21827,8 @@ pub enum InputKind {
     AcknowledgeInput,
     RecoverOperatorNotice,
     RecoverInputAcknowledgement,
+    ClassifyCompletionNoticeOwed,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
 }
 
 pub mod signals {
@@ -23673,6 +23700,10 @@ pub mod effects {
         pub input_id: String,
         pub disposition: InputAcknowledgeDisposition,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletionNoticeOwedClassified {
+        pub owed: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23968,6 +23999,7 @@ pub enum Effect {
     AgentCompletionCursorCarried(effects::AgentCompletionCursorCarried),
     AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
     InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
+    CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24250,6 +24282,7 @@ pub enum EffectKind {
     AgentCompletionCursorCarried,
     AgentCompletionCarryOutstandingClassified,
     InputAcknowledgeResolved,
+    CompletionNoticeOwedClassified,
 }
 
 pub mod command_capabilities {
@@ -27952,6 +27985,21 @@ pub enum TransitionId {
     AcknowledgeInputUntrackedDestroyed,
     AcknowledgeInputClosedInitializing,
     AcknowledgeInputClosedDestroyed,
+    ClassifyCompletionNoticeOwedOwedIdle,
+    ClassifyCompletionNoticeOwedOwedAttached,
+    ClassifyCompletionNoticeOwedOwedRunning,
+    ClassifyCompletionNoticeOwedOwedRetired,
+    ClassifyCompletionNoticeOwedOwedStopped,
+    ClassifyCompletionNoticeOwedToldIdle,
+    ClassifyCompletionNoticeOwedToldAttached,
+    ClassifyCompletionNoticeOwedToldRunning,
+    ClassifyCompletionNoticeOwedToldRetired,
+    ClassifyCompletionNoticeOwedToldStopped,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndIdle,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndAttached,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired,
+    ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28534,5 +28582,7 @@ pub fn initial_state() -> State {
         input_operator_notice: Default::default(),
         next_operator_notice_seq: 1,
         input_acknowledged: Default::default(),
+        completion_notice_owed_through: 0,
+        op_end_told_from_record: Default::default(),
     }
 }

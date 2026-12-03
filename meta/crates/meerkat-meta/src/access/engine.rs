@@ -224,7 +224,9 @@ enum SelectorMatch {
     DoesNotMatch,
     /// No selector rules the resource out, and one of them reads a field
     /// that is not known: its role, a label it may carry, or another agent
-    /// that may be its spawn ancestor.
+    /// that may be its spawn ancestor. Where the spawner is not known, a
+    /// selector the resource's own role or labels would rule out is among
+    /// them: a spawn ancestor may be what it selects.
     NotKnown,
 }
 
@@ -232,9 +234,18 @@ enum SelectorMatch {
 /// the one place that matches a rule against a resource. A selector on a
 /// field that is known decides as the field says. A selector on a field
 /// that is not known decides nothing: a role that is not known is never
-/// "has no role", a label key that is not held is never "has none" (a held
-/// label with another value still rules the rule out), and, where the
-/// spawner is not known, an agent the rule names may be a spawn ancestor.
+/// "has no role", a label key that is not held is never "has none", and,
+/// where the spawner is not known, an agent the rule names may be a spawn
+/// ancestor.
+///
+/// A resource stands for its lineage: a rule that selects a spawn ancestor
+/// selects what the ancestor spawned
+/// ([`evaluate_access_lineage`]). So where the spawner is not known, the
+/// resource's own role and labels rule no rule out either: a role that is
+/// not listed, a held label with another value and a label that is not
+/// held say nothing of an ancestor nobody can name, and the selector
+/// decides nothing. Where the spawner is known, the ancestors are links of
+/// their own and each field decides for its own link alone.
 /// Every field of [`AccessRule`] is named, so a new selector kind does not
 /// compile until it is classified.
 fn resource_match(rule: &AccessRule, known: &KnownResource<'_>) -> SelectorMatch {
@@ -269,6 +280,10 @@ fn resource_match(rule: &AccessRule, known: &KnownResource<'_>) -> SelectorMatch
         return SelectorMatch::DoesNotMatch;
     }
     let mut not_known = false;
+    // What a selector says that a field of the resource's own rules out:
+    // the rule does not match where the spawner is known, and nothing is
+    // decided where it is not (a spawn ancestor may be what it selects).
+    let ancestor_may_be_selected = knowledge.spawner == Knowledge::NotKnown;
     if !agents.is_empty() {
         let agent_listed = agents.iter().any(|candidate| {
             candidate == "*"
@@ -280,11 +295,11 @@ fn resource_match(rule: &AccessRule, known: &KnownResource<'_>) -> SelectorMatch
                     .is_some_and(|agent_id| agent_id == candidate)
         });
         if !agent_listed {
-            match knowledge.spawner {
-                Knowledge::Known => return SelectorMatch::DoesNotMatch,
-                // Any other name may be a spawn ancestor of the agent.
-                Knowledge::NotKnown => not_known = true,
+            // Any other name may be a spawn ancestor of the agent.
+            if !ancestor_may_be_selected {
+                return SelectorMatch::DoesNotMatch;
             }
+            not_known = true;
         }
     }
     if !roles.is_empty() {
@@ -296,7 +311,11 @@ fn resource_match(rule: &AccessRule, known: &KnownResource<'_>) -> SelectorMatch
                         .any(|candidate| candidate == "*" || candidate == role)
                 });
                 if !role_listed {
-                    return SelectorMatch::DoesNotMatch;
+                    // Another role may be a spawn ancestor's.
+                    if !ancestor_may_be_selected {
+                        return SelectorMatch::DoesNotMatch;
+                    }
+                    not_known = true;
                 }
             }
             Knowledge::NotKnown => not_known = true,
@@ -305,14 +324,23 @@ fn resource_match(rule: &AccessRule, known: &KnownResource<'_>) -> SelectorMatch
     for (key, value) in match_labels {
         match resource.labels.and_then(|labels| labels.get(key)) {
             Some(held) if held == value => {}
-            Some(_) => return SelectorMatch::DoesNotMatch,
+            // A held label with another value: a spawn ancestor may carry
+            // the value the rule selects.
+            Some(_) => {
+                if !ancestor_may_be_selected {
+                    return SelectorMatch::DoesNotMatch;
+                }
+                not_known = true;
+            }
             // No labels at all (attributes never captured) and a key that
-            // is not held fail a label selector closed when the labels are
-            // known, and decide nothing when they are not.
-            None => match knowledge.labels {
-                Knowledge::Known => return SelectorMatch::DoesNotMatch,
-                Knowledge::NotKnown => not_known = true,
-            },
+            // is not held fail a label selector closed when the labels and
+            // the spawner are known, and decide nothing when either is not.
+            None => {
+                if knowledge.labels == Knowledge::Known && !ancestor_may_be_selected {
+                    return SelectorMatch::DoesNotMatch;
+                }
+                not_known = true;
+            }
         }
     }
     if not_known {
@@ -621,9 +649,10 @@ mod tests {
     /// applies only when every selector is decided: by `*`, by the
     /// identity, or by a label that is known. A deny applies also when a
     /// selector reads the role, a label that is not among the known ones,
-    /// or another agent that may be a spawn ancestor; a deny on a known
-    /// label with another value, or with a known label that differs, does
-    /// not apply. An admin is allowed, and a disabled configuration allows.
+    /// or another agent that may be a spawn ancestor, and when it reads a
+    /// known label with another value: who spawned the agent is not known,
+    /// and a spawn ancestor may carry the value the rule selects. An admin
+    /// is allowed, and a disabled configuration allows.
     #[test]
     fn an_agent_known_in_part_is_decided_closed_by_what_is_not_known() {
         const AGENT: &str = "aide";
@@ -762,13 +791,6 @@ mod tests {
                 },
                 "a deny by the known label and one that is not known",
             ),
-        ] {
-            assert!(
-                !view(vec![everything.clone(), rule]),
-                "{why} refuses, with another allow present"
-            );
-        }
-        for (rule, why) in [
             (
                 AccessRule {
                     match_labels: label("kept", "other"),
@@ -787,7 +809,10 @@ mod tests {
                 "a deny whose known label differs",
             ),
         ] {
-            assert!(view(vec![everything.clone(), rule]), "{why} does not apply");
+            assert!(
+                !view(vec![everything.clone(), rule]),
+                "{why} refuses, with another allow present"
+            );
         }
 
         // An admin, and a disabled configuration.
@@ -954,6 +979,145 @@ mod tests {
             ]),
             "a deny on an agent that is not an ancestor does not apply: the spawner is known"
         );
+    }
+
+    /// Where who spawned an agent is not known, the agent's own role and
+    /// labels rule no deny out: a deny on another role, on a held label
+    /// with another value and on a label that is not held applies, as a
+    /// deny on another agent's name does, since a spawn ancestor may be
+    /// what the rule selects. An allow by any of them grants nothing, and
+    /// a rule the agent's own fields match is decided by them. Where the
+    /// spawner is known, the same rules read the agent's own fields alone.
+    #[test]
+    fn where_the_spawner_is_not_known_the_agents_own_role_and_labels_rule_no_deny_out() {
+        let caller = principal("bob@example.test", &[]);
+        let own_labels = BTreeMap::from([("tier".to_string(), "open".to_string())]);
+        let view = |knowledge: AttributeKnowledge, rules: Vec<AccessRule>| {
+            evaluate_access_lineage(
+                &config_with_rules(rules),
+                &caller,
+                "agent.view",
+                &[KnownResource {
+                    resource: AccessResource {
+                        identity: Some("aide"),
+                        agent_id: Some("aide"),
+                        role: Some("worker"),
+                        labels: Some(&own_labels),
+                        mob: AccessResourceMob::default(),
+                    },
+                    knowledge,
+                }],
+                &|_| true,
+            )
+            .is_allow()
+        };
+        let allow = |id: &str| AccessRule {
+            subjects: vec!["*".to_string()],
+            actions: vec!["agent.*".to_string()],
+            ..allow_rule(id)
+        };
+        let label = |key: &str, value: &str| BTreeMap::from([(key.to_string(), value.to_string())]);
+        let everything = AccessRule {
+            agents: vec!["*".to_string()],
+            ..allow("everything")
+        };
+        // Each selects what the agent's own fields are not.
+        let selectors = [
+            (
+                AccessRule {
+                    roles: vec!["lead".to_string()],
+                    ..allow("by-another-role")
+                },
+                "another role",
+            ),
+            (
+                AccessRule {
+                    match_labels: label("tier", "closed"),
+                    ..allow("by-a-held-label-with-another-value")
+                },
+                "a held label with another value",
+            ),
+            (
+                AccessRule {
+                    match_labels: label("org", "payments"),
+                    ..allow("by-a-label-not-held")
+                },
+                "a label that is not held",
+            ),
+            (
+                AccessRule {
+                    agents: vec!["builder".to_string()],
+                    ..allow("by-another-agent")
+                },
+                "another agent's name",
+            ),
+        ];
+        // The spawner alone is not known, and the agent as the console
+        // records a live one whose spawn facts cannot be told.
+        let spawner_alone = AttributeKnowledge {
+            spawner: Knowledge::NotKnown,
+            ..AttributeKnowledge::WHOLE
+        };
+        let spawn_facts = AttributeKnowledge {
+            role: Knowledge::Known,
+            ..AttributeKnowledge::IDENTITY_AND_HELD_LABELS
+        };
+
+        for (selector, what) in &selectors {
+            let deny = AccessRule {
+                effect: AccessEffect::Deny,
+                ..selector.clone()
+            };
+            assert!(
+                view(
+                    AttributeKnowledge::WHOLE,
+                    vec![everything.clone(), deny.clone()]
+                ),
+                "a deny on {what} does not apply: the spawner is known"
+            );
+            assert!(
+                !view(AttributeKnowledge::WHOLE, vec![selector.clone()]),
+                "an allow on {what} grants nothing: the spawner is known"
+            );
+            for knowledge in [spawner_alone, spawn_facts] {
+                assert!(
+                    !view(knowledge, vec![everything.clone(), deny.clone()]),
+                    "a deny on {what} refuses: the spawner is not known"
+                );
+                assert!(
+                    !view(knowledge, vec![selector.clone()]),
+                    "an allow on {what} grants nothing: the spawner is not known"
+                );
+            }
+        }
+        // What the agent's own fields match decides as they say.
+        for knowledge in [spawner_alone, spawn_facts] {
+            assert!(
+                view(
+                    knowledge,
+                    vec![AccessRule {
+                        roles: vec!["worker".to_string()],
+                        match_labels: label("tier", "open"),
+                        ..allow("by-its-own-role-and-label")
+                    }]
+                ),
+                "an allow on the agent's own role and held label"
+            );
+            assert!(
+                !view(
+                    knowledge,
+                    vec![
+                        everything.clone(),
+                        AccessRule {
+                            effect: AccessEffect::Deny,
+                            roles: vec!["worker".to_string()],
+                            ..allow("by-its-own-role")
+                        }
+                    ]
+                ),
+                "a deny on the agent's own role refuses"
+            );
+        }
     }
 
     /// A field that is not known is decided closed on every link of a

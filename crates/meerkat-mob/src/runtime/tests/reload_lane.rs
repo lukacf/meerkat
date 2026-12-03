@@ -2279,17 +2279,16 @@ async fn reporter_stays_pending_if_the_owners_attachment_commit_fails() {
         failed_count
     );
 
-    // An attachment commit failure records Broken, not a retryable reload
-    // refusal. A second reload cannot force the machine past that fact.
+    // Reload reports the registration, not member health. With the failed
+    // registration gone it answers NotCurrent without publishing a successor.
     let retry = pair
         .mob
         .handle
         .reload_member_registration(pair.mob.member(0))
-        .await;
-    assert!(
-        matches!(retry, Err(MobError::MemberRestoreFailed { .. })),
-        "ordinary reload of a Broken member must stay refused: {retry:?}"
-    );
+        .await
+        .expect("an absent registration has a typed reload disposition");
+    assert_eq!(retry.disposition, MemberReloadDisposition::NotCurrent);
+    assert_eq!(retry.session_id, pair.owner_session);
     // The host explicitly repairs this member on the same session. This is
     // a new incarnation, not an automatic retry of the failed attachment.
     let repair = pair

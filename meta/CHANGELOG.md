@@ -694,6 +694,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- A delivery a gateway holds back for a mob member is tried again when an
+  input its runtime had accepted ends without a run. `meta_gateway`, and an
+  `rpc_gateway` whose host composes no operation review that routes consent
+  to an approval owner, were told nothing at such an end (a queued input
+  cancelled, superseded or coalesced, a stop, a retirement with no run in
+  flight). A delivery waiting for an address no session served yet, or one
+  the runtime was not ready to admit, then waited for the next unrelated
+  run, attachment or commit, and on an idle host nothing bounded that wait.
+  The delivery owner now hears those ends on every gateway and asks again
+  for what it holds back at each of them; a delivery that still cannot be
+  admitted stays where it is. No request, answer or SDK type changes.
 
 ### Security
 

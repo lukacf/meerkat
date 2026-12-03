@@ -1,7 +1,8 @@
 //! A member's scheduled fire on Meta's internal lane, with its wake: a
 //! dormant member is woken before the work items its wake refers to are
 //! read, and each member lane carries the wake's context or gets the
-//! released delivery.
+//! released delivery. The lane of the host's other mobs resolves no mob for
+//! a fire with a wake of a form no lane delivers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -669,4 +670,167 @@ async fn an_autonomous_members_fire_is_the_released_delivery_once_on_the_direct_
 async fn an_autonomous_members_fire_is_the_released_delivery_once_through_the_identity_runtime() {
     let fire = wake_lane_fire(meerkat_mob::MobRuntimeMode::AutonomousHost, true).await;
     assert_the_released_delivery_once(&fire);
+}
+
+/// A runtime whose mob is `mob_id`, with one profile and no member, for the
+/// row on the host-wide lane.
+async fn host_lane_runtime(mob_id: &str) -> (tempfile::TempDir, crate::UnifiedRuntime) {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let factory = meerkat::AgentFactory::new(temp_dir.path()).comms(true);
+    let session_service = Arc::new(meerkat::build_ephemeral_service(
+        factory,
+        Config::default(),
+        4,
+    ));
+    let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+        r#"
+[mob]
+id = "{mob_id}"
+
+[profiles.general]
+model = "gpt-5.5"
+external_addressable = true
+
+[profiles.general.tools]
+comms = true
+"#
+    ))
+    .expect("host-lane mob definition");
+    let mob_spec = crate::mob_handle_runtime::MobBootstrapSpec::new(
+        definition,
+        meerkat_mob::MobStorage::in_memory(),
+        session_service,
+    )
+    .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
+        allow_ephemeral_sessions: true,
+        notify_orchestrator_on_resume: true,
+        default_llm_client: Some(Arc::new(RequestKeepingLlmClient {
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })),
+    });
+    let runtime = crate::UnifiedRuntime::bootstrap(
+        mob_spec,
+        crate::MetaConfig {
+            modules: vec![],
+            discovery: crate::DiscoverySpec {
+                namespace: mob_id.to_string(),
+                modules: vec![],
+            },
+            pre_spawn: vec![],
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("bootstrap the host-lane runtime");
+    (temp_dir, runtime)
+}
+
+/// The lane of the host's other mobs resolves no mob for a fire with a wake
+/// of a form no lane delivers. A prompt that brings a system prompt of its
+/// own, for a member of another mob the host serves and has not loaded, is
+/// the wrapped host's: the mob set is asked for no resolve, which is what
+/// loads a mob. A plain prompt for the same member is a lane's, and that
+/// fire resolves the mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
+    let (_first_dir, first) = host_lane_runtime("wake-host-first").await;
+    let (_second_dir, second) = host_lane_runtime("wake-host-second").await;
+    let second_id = second.mob_handle().mob_id().clone();
+    let resolver = first
+        .mob_resolver()
+        .serving_a_second_mob_in_tests(&second.mob_resolver())
+        .not_loaded_in_tests();
+    let host = launch_mob_host_over(
+        Arc::new(NoopScheduleMobHost::new("the wrapped host")),
+        first.mob_handle(),
+        None,
+        Some(resolver.clone()),
+    );
+
+    let schedule_service = meerkat::ScheduleService::new(Arc::new(
+        meerkat::MemoryScheduleStore::new(),
+    ) as Arc<dyn meerkat::ScheduleStore>);
+    let member_of_the_second_mob =
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: second_id.to_string(),
+            role: "general".to_string(),
+            member: "digest-owner".to_string(),
+        });
+    let mut occurrences = Vec::new();
+    for system_prompt in [Some("a system prompt of its own".to_string()), None] {
+        let schedule = schedule_service
+            .create(CreateScheduleRequest {
+                name: None,
+                description: None,
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc: chrono::Utc::now(),
+                    every_seconds: 60,
+                    end_at_utc: None,
+                }),
+                target: TargetBinding::identity(meerkat::IdentityTargetBinding::resumable(
+                    member_of_the_second_mob.clone(),
+                    meerkat::ScheduledSessionAction::Prompt {
+                        prompt: meerkat_core::ContentInput::Text(WAKE_LANE_PROMPT.to_string()),
+                        system_prompt,
+                        render_metadata: None,
+                        skill_refs: Vec::new(),
+                        additional_instructions: Vec::new(),
+                    },
+                )),
+                misfire_policy: meerkat::MisfirePolicy::Skip,
+                overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            })
+            .await
+            .expect("schedule create");
+        occurrences.push(
+            schedule_service
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("list occurrences")
+                .into_iter()
+                .next()
+                .expect("the create planned an occurrence"),
+        );
+    }
+    let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+        schedule_service,
+        Arc::new(NoSessionDeliveries),
+        host,
+    );
+
+    // What the fire's delivery answers is the wrapped host's and the
+    // session host's; the row reads only what the mob set was asked.
+    let with_a_system_prompt = &occurrences[0];
+    let _ = meerkat::ScheduleTargetDelivery::deliver_occurrence(
+        &adapter,
+        with_a_system_prompt,
+        &meerkat::ScheduleDeliveryIdentity::for_occurrence(with_a_system_prompt),
+    )
+    .await;
+    assert_eq!(
+        resolver.resolved_for_in_tests(),
+        Vec::<Option<meerkat_mob::MobId>>::new(),
+        "a fire no lane delivers resolves no mob"
+    );
+
+    let plain = &occurrences[1];
+    let _ = meerkat::ScheduleTargetDelivery::deliver_occurrence(
+        &adapter,
+        plain,
+        &meerkat::ScheduleDeliveryIdentity::for_occurrence(plain),
+    )
+    .await;
+    let resolved = resolver.resolved_for_in_tests();
+    assert!(
+        !resolved.is_empty() && resolved.iter().all(|mob| mob.as_ref() == Some(&second_id)),
+        "a plain prompt for a member of the mob is a lane's fire: it resolves that mob: \
+         {resolved:?}"
+    );
+
+    first.shutdown().await;
+    second.shutdown().await;
 }

@@ -760,14 +760,14 @@ async fn read_no_action_record(state: AppState, session_id: &str) -> (StatusCode
         .expect("build request");
     let response = timeout(Duration::from_secs(30), app.oneshot(request))
         .await
-        .expect("record read timed out")
-        .expect("record request");
+        .expect("the no-action read timed out")
+        .expect("the no-action read answers");
     let status = response.status();
     let body = response
         .into_body()
         .collect()
         .await
-        .expect("read record body")
+        .expect("the answer's body is read")
         .to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     (status, json)

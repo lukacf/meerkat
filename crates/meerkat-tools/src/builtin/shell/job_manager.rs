@@ -1217,8 +1217,8 @@ impl JobManager {
     /// poll reads again until this manager starts a job, a waiting one the
     /// queue starts included. Two things owe the next poll's read all the
     /// same: a read marked owed while this poll worked (the mark stands; the
-    /// poll's own answer is not written over it), and an ended job in the
-    /// poll's last list whose end this registry does not hold.
+    /// poll's own answer is not written over it), and a job that ended while
+    /// the poll's pass ran and whose end this registry does not hold.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -1337,6 +1337,13 @@ impl JobManager {
         {
             return Ok(next_boundary_recovery(&jobs));
         }
+        // The jobs that had ended when this boundary began: the pass below
+        // is given every one of them.
+        let ended_before: Vec<meerkat_jobs::JobId> = jobs
+            .iter()
+            .filter(|job| job.terminal_result.is_some())
+            .map(|job| job.job_id.clone())
+            .collect();
         {
             let _no_admission_asked = BoundaryPassMark::set(&self.boundary_pass);
             self.reconcile_recovered_jobs().await?;
@@ -1346,11 +1353,17 @@ impl JobManager {
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
             .await
             .map_err(shell_job_error)?;
-        // A job that ended after the pass read the list its last loop works
-        // through has its end in this list and not in this registry: the
-        // next boundary reads again for it. A job the pass has seen holds
-        // an operation here, so this owes no read twice for one end.
-        if jobs.iter().any(|job| self.end_not_applied_here(job)) {
+        // A job that ended while the pass ran, after the pass read the list
+        // its last loop works through, has its end in this list and not in
+        // this registry: the next boundary reads again for it. Only such a
+        // job owes that read. One that had ended when this boundary began
+        // was given to the pass, whatever the registry keeps of it now (it
+        // keeps a bounded number of ended operations), so one end owes no
+        // read without end.
+        if jobs
+            .iter()
+            .any(|job| !ended_before.contains(&job.job_id) && self.end_not_applied_here(job))
+        {
             return Ok(BoundaryRecovery::Owed);
         }
         Ok(next_boundary_recovery(&jobs))
@@ -8872,6 +8885,69 @@ mod durable_tests {
                 "{case}: the next model call reads again and tells the second end"
             );
         }
+    }
+
+    /// A job the pass was given owes no further read, whatever its registry
+    /// keeps of it afterwards. The session has two ended jobs no completed
+    /// run took, and its registry keeps one ended operation. The first
+    /// model call's pass registers both operations and applies both ends;
+    /// the registry drops the first operation as the second ends. Both jobs
+    /// had ended before the boundary began and the pass had both: later
+    /// model calls read nothing, so nothing is registered and told a second
+    /// time. (The read a boundary owes for its last list is for a job that
+    /// ended while the pass ran, the row above.)
+    #[tokio::test]
+    async fn a_job_the_pass_was_given_owes_no_further_read_when_its_operation_is_dropped() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let first =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &first, 20_000).await;
+        let second = second_job_left_running(&service, session_id.clone(), 10, 10_000).await;
+        end_by_worker_loss(&service, &second, 20_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::with_config(
+            meerkat_runtime::OpsLifecycleConfig {
+                max_completed: 1,
+                max_concurrent: None,
+            },
+        ));
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        dispatcher.poll_external_updates().await;
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let kept = [&first, &second]
+            .into_iter()
+            .filter(|job| {
+                manager
+                    .ops_registry
+                    .snapshot(&operation_id_for_job(&JobId::from_string(job.as_str())))
+                    .is_ok_and(|operation| operation.is_some())
+            })
+            .count();
+        assert_eq!(
+            kept, 1,
+            "the registry kept one of the two ended operations and dropped the other"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
+            "later model calls read nothing: the pass was given both jobs"
+        );
     }
 
     /// A dispatcher is polled before any agent can be told: an agent's build

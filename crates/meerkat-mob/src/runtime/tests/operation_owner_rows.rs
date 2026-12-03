@@ -51,13 +51,14 @@ impl OwnedMob {
         Self::populated(handle, service).await
     }
 
-    /// The same mob over a runtime store that can park the end of a
-    /// registration, with that store.
+    /// The mob, the runtime store that can park a registration's close, and
+    /// the mob journal that records which member the release applied to.
     async fn over_a_parking_store(
         label: &str,
     ) -> (
         Self,
         Arc<super::actor_isolation::FaultInjectingRuntimeStore>,
+        Arc<dyn MobEventStore>,
     ) {
         let store = super::actor_isolation::FaultInjectingRuntimeStore::wrapping(Arc::new(
             meerkat_runtime::InMemoryRuntimeStore::new(),
@@ -72,12 +73,16 @@ impl OwnedMob {
         );
         let service = Arc::new(MockSessionService::new());
         service.set_runtime_adapter(adapter);
-        let handle = MobBuilder::new(Self::definition(label), MobStorage::in_memory())
-            .with_session_service(service.clone())
-            .create()
-            .await
-            .expect("the mob is created");
-        (Self::populated(handle, service).await, store)
+        let events: Arc<dyn MobEventStore> = Arc::new(InMemoryMobEventStore::new());
+        let handle = MobBuilder::new(
+            Self::definition(label),
+            MobStorage::with_events(events.clone()),
+        )
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("the mob is created");
+        (Self::populated(handle, service).await, store, events)
     }
 
     /// The owner and the member that reports to it, placed in `handle`'s
@@ -592,7 +597,7 @@ async fn release_held_at_its_close(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_by_name_is_recorded_for_the_incarnation_it_was_admitted_for_and_a_respawn_waits_behind_its_close()
  {
-    let (mob, store) = OwnedMob::over_a_parking_store("pinned").await;
+    let (mob, store, _events) = OwnedMob::over_a_parking_store("pinned").await;
     mob.retire_the_owner().await;
     let admitted_for = mob.incarnation();
     let release = release_held_at_its_close(&mob, &store, true).await;
@@ -668,107 +673,86 @@ async fn a_release_by_name_is_recorded_for_the_incarnation_it_was_admitted_for_a
     );
 }
 
-// A retire of the member does start while the release's close waits:
-// MobMachine holds the member as retiring and takes its session binding
-// when the retire is admitted, before anything of it waits on the runtime.
-// When the store lets the close finish, the release is sent with the
-// incarnation and session it was admitted for, and the member no longer
-// sits on that session: nothing is recorded for it and the answer is
-// stale.
+/// A retire waits behind a release that is closing the same member's
+/// registration. The journal keeps the release even after retirement has
+/// removed the member's session binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_by_name_answers_stale_when_the_member_was_retired_before_it_applied() {
-    let seen = retired_under_a_release_in_flight("retired", true).await;
-    assert!(
-        seen.started_while_held,
-        "the retire starts while the release is between its admission and its record"
-    );
-    assert_eq!(
-        seen.answer.expect("the release answers"),
-        MemberReleaseDetail::Stale,
-        "a release admitted on a session the member no longer sits on answers stale"
-    );
-    assert!(!seen.released, "and nothing is recorded for the member");
-}
-
-/// What a retire of the reporting member did under a release by name whose
-/// close waited, and what the release then answered.
-struct RetiredUnderRelease {
-    started_while_held: bool,
-    answer: Result<MemberReleaseDetail, MobError>,
-    released: bool,
-}
-
-/// Retire the held member while a release by name of it (from its
-/// operation owner, or the resting one) waits at its close, then let the
-/// close finish. Prints what happened, with a second retire after it.
-async fn retired_under_a_release_in_flight(
-    label: &str,
-    from_operation_owner: bool,
-) -> RetiredUnderRelease {
-    let (mob, store) = OwnedMob::over_a_parking_store(label).await;
+async fn a_retire_waits_for_the_release_by_name_to_record_the_members_session() {
+    let (mob, store, events) = OwnedMob::over_a_parking_store("retired").await;
     mob.retire_the_owner().await;
-    let identity = crate::machines::mob_machine::AgentIdentity::from_domain(&reporting());
-    let bound_session = || {
-        mob.handle
-            .machine_state_watch_rx
-            .borrow()
-            .member_session_bindings
-            .get(&identity)
-            .map(|session| session.0.clone())
-    };
-    let admitted_for = (mob.incarnation(), bound_session());
-    let release = release_held_at_its_close(&mob, &store, from_operation_owner).await;
-
+    let member = reporting();
+    let identity = crate::machines::mob_machine::AgentIdentity::from_domain(&member);
+    let session = mob.scope().await.session_id().clone();
+    let release = release_held_at_its_close(&mob, &store, true).await;
+    let mut parked = mob
+        .handle
+        .lifecycle_observations
+        .parked_member_controls
+        .subscribe();
+    let before = parked.borrow().get(&member).copied().unwrap_or(0);
     let retire = tokio::spawn({
         let handle = mob.handle.clone();
-        async move { handle.retire(reporting()).await }
+        let member = member.clone();
+        async move { handle.retire(member).await }
     });
-    let mut state = mob.handle.machine_state_watch_rx.clone();
-    let unbound_while_held = tokio::time::timeout(
-        Duration::from_secs(20),
-        state.wait_for(|state| !state.member_session_bindings.contains_key(&identity)),
-    )
-    .await
-    .is_ok();
-    let settled_while_held = release.is_finished();
-    let holds_when_opened = (mob.incarnation(), bound_session());
-
-    store.release_unregister_finalizations();
-    let answer = tokio::time::timeout(STEP, release)
-        .await
-        .expect("the release answers once its close finishes")
-        .expect("the release's task ends");
-    let released = mob.facts().1;
-    let retired = match tokio::time::timeout(STEP, retire).await {
-        Ok(Ok(Ok(()))) => "ended".to_string(),
-        Ok(Ok(Err(error))) => format!("refused ({error})"),
-        Ok(Err(error)) => format!("its task failed ({error})"),
-        Err(_) => "not answered".to_string(),
-    };
-    let facts_after_retire = mob.facts();
-    let retired_again = match tokio::time::timeout(STEP, mob.handle.retire(reporting())).await {
-        Ok(Ok(())) => "ended".to_string(),
-        Ok(Err(error)) => format!("refused ({error})"),
-        Err(_) => "not answered".to_string(),
-    };
-    let facts_after_second_retire = mob.facts();
-    let still_seated = mob.incarnation().0.is_some();
-    println!(
-        "RELEASE OF A MEMBER RETIRED MEANWHILE | the release from its operation \
-         owner={from_operation_owner} | admitted for {admitted_for:?} | while the release's \
-         close waited: the member's session binding gone={unbound_while_held}, the release \
-         settled={settled_while_held}, MobMachine holds {holds_when_opened:?} | the release then \
-         answered {} | a release recorded for the member={released} | the retire {retired} | \
-         marked, released after it: {facts_after_retire:?} | a second retire {retired_again} | \
-         marked, released after it: {facts_after_second_retire:?}, a member still under the \
-         name={still_seated}",
-        answered(&answer)
+    let retire_parked = matches!(
+        tokio::time::timeout(
+            STEP,
+            parked.wait_for(|counts| counts.get(&member).copied().unwrap_or(0) > before),
+        )
+        .await,
+        Ok(Ok(_))
     );
-    RetiredUnderRelease {
-        started_while_held: unbound_while_held && !settled_while_held,
-        answer,
-        released,
-    }
+    let binding = mob
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_session_bindings
+        .get(&identity)
+        .cloned();
+    let both_pending = !retire.is_finished() && !release.is_finished();
+    store.release_unregister_finalizations();
+    assert!(
+        retire_parked && both_pending,
+        "the actor parked the retire behind the held close"
+    );
+    assert_eq!(binding.map(|id| id.0), Some(session.to_string()));
+    let released = tokio::time::timeout(STEP, release)
+        .await
+        .expect("release answers")
+        .expect("release task ends");
+    assert_eq!(
+        released.expect("release succeeds"),
+        MemberReleaseDetail::Released
+    );
+    let retired = tokio::time::timeout(STEP, retire)
+        .await
+        .expect("retire answers")
+        .expect("retire task ends");
+    let journal = events
+        .replay_journal()
+        .await
+        .expect("the journal is readable");
+    let sessions: Vec<_> = journal
+        .records
+        .iter()
+        .filter_map(|row| match &row.kind {
+            crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(record)
+                if record.agent_identity == member
+                    && record.record == crate::event::MemberOperationOwnerRecord::Released =>
+            {
+                Some(record.session_id.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        vec![Some(&session)],
+        "only the original session's release was recorded"
+    );
+    retired.expect("the parked retire succeeds after the release");
+    assert!(mob.incarnation().0.is_none(), "the retired member is gone");
 }
 
 /// A controlling mob over real comms with a member placed on a scripted
@@ -2875,23 +2859,44 @@ async fn shut_down_with_the_owner_standing_then_loaded(
     let events: Arc<dyn MobEventStore> = Arc::new(InMemoryMobEventStore::new());
     let storage = MobStorage::with_events(Arc::clone(&events));
     let service = Arc::new(MockSessionService::new());
-    let _adapter = service.enable_runtime_adapter();
+    let adapter = service.enable_runtime_adapter();
     let handle = MobBuilder::new(OwnedMob::definition(label), storage.clone())
         .with_session_service(service.clone())
         .with_member_comms_identity_root(keys.path())
         .create()
         .await
         .expect("the mob is created");
-    let mob = OwnedMob::populated(handle, service).await;
+    let mob = if idle_close_first {
+        // Both members are turn-driven: no autonomous kickoff is owed.
+        let pair = ReportingPair::placed(handle, service, adapter).await;
+        OwnedMob {
+            handle: pair.handle,
+            _service: pair.service,
+        }
+    } else {
+        OwnedMob::populated(handle, service).await
+    };
     let before = (mob.facts(), recorded_owner_ends(&events).await);
     let idle_close = if idle_close_first {
-        tokio::time::timeout(STEP, mob.handle.close_if_idle())
-            .await
-            .expect("the idle close answers")
-            .map_or_else(
-                |error| format!("failed ({error})"),
-                |outcome| format!("{outcome:?}"),
-            )
+        tokio::time::timeout(STEP, async {
+            loop {
+                match mob
+                    .handle
+                    .close_if_idle()
+                    .await
+                    .expect("idle close answers")
+                {
+                    crate::CloseIfIdleOutcome::Closed => break,
+                    crate::CloseIfIdleOutcome::Busy(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    other => panic!("expected a fresh idle close, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the reporting pair goes idle and the close takes effect before shutdown");
+        "Closed".to_string()
     } else {
         "not asked".to_string()
     };

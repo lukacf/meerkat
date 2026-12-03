@@ -1326,6 +1326,16 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 scenario(
+                    "explicit-resume-records-held-member-dormant",
+                    "In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).",
+                    CoverageClaims::none().transitions(&[
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantRunning",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped",
+                    ]),
+                ),
+                scenario(
                     "member-custody-degraded",
                     "a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)",
                     CoverageClaims::none()

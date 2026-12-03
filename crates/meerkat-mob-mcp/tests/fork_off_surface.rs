@@ -4795,11 +4795,28 @@ async fn seed_declaring_member(
     fixture: &CouncilFixture,
     flows: Vec<(&'static str, meerkat_mob::definition::StepOutputFormat)>,
 ) {
+    seed_declaring_member_as(fixture, flows, false).await;
+}
+
+/// [`seed_declaring_member`] without flows, with `worker` externally
+/// addressable: a mob admits host human input only for such a member.
+async fn seed_addressable_declaring_member(fixture: &CouncilFixture) {
+    seed_declaring_member_as(fixture, Vec::new(), true).await;
+}
+
+async fn seed_declaring_member_as(
+    fixture: &CouncilFixture,
+    flows: Vec<(&'static str, meerkat_mob::definition::StepOutputFormat)>,
+    external_addressable: bool,
+) {
     let mob_id = fixture.source_mob_id();
     let mut definition = council_definition(mob_id.as_str());
     for binding in definition.profiles.values_mut() {
         if let meerkat_mob::ProfileBinding::Inline(profile) = binding {
             profile.tools.builtins = true;
+            if external_addressable {
+                profile.external_addressable = true;
+            }
         }
     }
     for (flow, format) in flows {
@@ -5103,7 +5120,7 @@ async fn host_human_input_to_a_member_does_not_end_by_a_declaration_of_no_action
     let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fixture =
         CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
-    seed_declaring_member(&fixture, Vec::new()).await;
+    seed_addressable_declaring_member(&fixture).await;
 
     drive_host_human_turn(
         &fixture,
@@ -5141,7 +5158,7 @@ async fn a_scheduled_host_human_send_to_a_member_may_end_by_a_declaration_of_no_
     let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fixture =
         CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
-    seed_declaring_member(&fixture, Vec::new()).await;
+    seed_addressable_declaring_member(&fixture).await;
 
     drive_host_human_turn(
         &fixture,

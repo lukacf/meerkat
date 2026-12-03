@@ -872,6 +872,80 @@ class MemberSnapshot:
 
 
 @dataclass(frozen=True)
+class MemberReleaseResult:
+    """Result of ``meta/release_member``: the plain mob member the release
+    was asked for, by its mob and its member name.
+
+    The call answers what it did to the member (``release``): the member's
+    live session in the host process was released, nothing was closed, or,
+    for a call that named an expected session the member is not on, nobody
+    was released. A released member stays seated on its session at its
+    generation and its next delivery wakes it. A refusal is an
+    :class:`RpcError` whose ``data`` holds the host's typed reason (see
+    :meth:`MobHandle.release_member`).
+    """
+    mob_id: str
+    agent_identity: str
+    #: The members whose dispatched work reported to the released member's
+    #: session when the call was made (members it seated with its own
+    #: tools, in its own mob or in a mob it made), each as
+    #: ``(mob_id, agent_identity)``. Work sent
+    #: to each is refused from now on (``member_operation_owner_ended``)
+    #: until the host releases that member too; this release released none
+    #: of them. Empty when nobody reports to the member.
+    reporting_members: tuple[tuple[str, str], ...] = ()
+    #: True when this release recorded that the member's mob stands although
+    #: the member that created it was retired: without it such a mob ends at
+    #: its next load, at the latest the host's next start. False otherwise
+    #: (a member of the served mob,
+    #: a mob whose creator still stands, a keep an earlier release already
+    #: recorded), and when the host's answer does not carry this field.
+    mob_kept: bool = False
+    #: What the call did to the member, in the host's own word, kept as it
+    #: was sent: ``"released"`` (its live session in the host process was
+    #: closed), ``"nothing_to_release"`` (nothing was closed: it held no live
+    #: session, or the host keeps no durable sessions) or ``"stale"`` (a
+    #: call that named ``expected_session_id`` and the member is not on that
+    #: session: nobody was released and nothing else was done). A word this
+    #: SDK does not list is kept too. Empty when the host's answer does not
+    #: carry the field.
+    release: str = ""
+    #: The session of the member the call addressed. ``None`` for a stale
+    #: call and when the host's answer does not carry the field.
+    session_id: str | None = None
+    #: Why this release did not record that the host keeps the member's mob,
+    #: when that record was owed (the member that created the mob is
+    #: retired) and this call did not make it: the host's word, kept as it
+    #: was sent (``"record_failed"``, ``"record_outcome_unknown"``,
+    #: ``"lifecycle_quiesce_open"``, ``"mob_not_running"``, or a later
+    #: one). ``mob_kept`` is then False. ``None`` in every other answer: it
+    #: says what this call did not record, and nothing of what a later start
+    #: of the host does with the mob.
+    keep_not_recorded: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MemberReleaseResult:
+        reporting = data.get("reporting_members")
+        release = data.get("release")
+        session_id = data.get("session_id")
+        not_recorded = data.get("keep_not_recorded")
+        reason = not_recorded.get("reason") if isinstance(not_recorded, dict) else None
+        return cls(
+            mob_id=str(data.get("mob_id", "")),
+            agent_identity=str(data.get("agent_identity", "")),
+            mob_kept=data.get("mob_kept") is True,
+            release=release if isinstance(release, str) else "",
+            session_id=session_id if isinstance(session_id, str) else None,
+            keep_not_recorded=reason if isinstance(reason, str) else None,
+            reporting_members=tuple(
+                (str(member.get("mob_id", "")), str(member.get("agent_identity", "")))
+                for member in (reporting if isinstance(reporting, list) else [])
+                if isinstance(member, dict)
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class MemberReloadResult:
     """Result of ``meta/reload_member`` (non-destructive cold reload).
 

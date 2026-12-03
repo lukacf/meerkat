@@ -1377,6 +1377,7 @@ async fn the_routes_that_reach_a_nested_member_answer_another_person_as_for_no_m
         ("meta/status_identity", "identity"),
         ("meta/retire", "identity"),
         ("meta/retire_member", "member_id"),
+        ("meta/release_member", "member_id"),
         ("meta/schedule/list", "identity"),
         ("meta/get_member", "member_id"),
         ("meta/member_status", "member_id"),

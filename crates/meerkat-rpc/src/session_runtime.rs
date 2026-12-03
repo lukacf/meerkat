@@ -250,13 +250,64 @@ struct RuntimePreAdmissionEntry {
     admission: RpcRuntimePreAdmission,
 }
 
+/// The typed failure the first apply of an input left for the request that
+/// admitted it: what its session's build was refused for. It holds typed
+/// data only; nothing of it is read back from a sentence.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TurnFirstApplyFailure {
+    /// Provider authentication prevented the build, or the client build of
+    /// the reconfiguration before the turn (with what the provider runtime
+    /// added to the failure's kind).
+    ProviderAuth(meerkat_core::service::DetailedProviderAuthFailure),
+    /// The account behind the session's route does not serve the model the
+    /// session names: the typed refusal, and the build error's own sentence
+    /// beside it (carried as the answer's text, never parsed).
+    AccountModel {
+        refusal: meerkat_core::service::SessionAccountModelRefusal,
+        message: String,
+    },
+}
+
+impl TurnFirstApplyFailure {
+    /// The typed build failure in a failed apply's error: read from the
+    /// error's typed data as the session error projected it, by its typed
+    /// members. `None` for an apply that failed any other way.
+    pub(crate) fn from_apply_error(error: &RpcError) -> Option<Self> {
+        let data = error.data.as_ref()?;
+        if let Some(failure) = SessionError::detailed_provider_auth_failure_from_data(data) {
+            return Some(Self::ProviderAuth(failure));
+        }
+        let refusal = SessionError::FailedWithData {
+            message: String::new(),
+            data: data.clone(),
+        }
+        .account_model_refusal_data()?;
+        Some(Self::AccountModel {
+            refusal,
+            message: error.message.clone(),
+        })
+    }
+
+    /// The session error a session build answers this failure with.
+    fn into_session_error(self) -> SessionError {
+        match self {
+            Self::ProviderAuth(failure) => {
+                SessionError::provider_auth_failure_with_detail(failure.failure, failure.detail)
+            }
+            Self::AccountModel { refusal, message } => {
+                SessionError::account_model_refused(refusal, message)
+            }
+        }
+    }
+}
+
 /// What the first apply of one input left, kept for the request that
-/// admitted `input_id`: the typed provider-auth failure when that apply
-/// failed for it (with what the provider runtime added to its kind),
-/// `None` while it runs and when it left any other way.
+/// admitted `input_id`: the typed failure of its session's build when that
+/// apply failed for one ([`TurnFirstApplyFailure`]), `None` while it runs
+/// and when it left any other way.
 struct TurnProviderAuthFailureEntry {
     input_id: InputId,
-    failure: Option<meerkat_core::service::DetailedProviderAuthFailure>,
+    failure: Option<TurnFirstApplyFailure>,
 }
 
 /// How many first-apply records one session keeps. An entry is taken
@@ -3313,10 +3364,11 @@ pub struct SessionRuntime {
     /// materialized into live session handles.
     staged_capacity_admissions: StagedCapacityAdmissions,
     runtime_pre_admissions: Arc<StdMutex<HashMap<SessionId, Vec<RuntimePreAdmissionEntry>>>>,
-    /// The typed provider-auth failures of turns whose build provider
-    /// authentication prevented, by session and by the input the failed
-    /// apply was for (see [`Self::record_turn_provider_auth_failure`]). In
-    /// process only: nothing of it is stored or sent.
+    /// The typed failures of turns whose session build was refused
+    /// (provider authentication, or a model the account behind the route
+    /// does not serve), by session and by the input the failed apply was
+    /// for (see [`Self::record_turn_first_apply_failure`]). In process
+    /// only: nothing of it is stored or sent.
     turn_provider_auth_failures:
         Arc<StdMutex<HashMap<SessionId, Vec<TurnProviderAuthFailureEntry>>>>,
     /// The inputs whose admitting request is still waiting, with where the
@@ -5348,8 +5400,8 @@ impl SessionRuntime {
     /// apply of. The turn's executor calls it at the start of every apply.
     ///
     /// One writer, once: an input's record is made here, empty, by its
-    /// first apply, and only that same apply may put a provider-auth
-    /// failure on it ([`Self::record_turn_first_apply_provider_auth_failure`]).
+    /// first apply, and only that same apply may put the typed failure of
+    /// its session's build on it ([`Self::record_turn_first_apply_failure`]).
     /// An input the runtime replays already has its record, so a later
     /// apply marks nothing and can put nothing on it, however the first
     /// apply left. A record is therefore always of the attempt the input's
@@ -5390,17 +5442,18 @@ impl SessionRuntime {
     }
 
     /// Put `failure` on the records of `first_apply_inputs`: the typed
-    /// provider-auth failure of the apply that
-    /// [`Self::begin_turn_first_apply`] returned those inputs to. The
-    /// runtime's turn error for the apply keeps its released members and
-    /// holds the failure's sentence only, so the typed data is kept here,
-    /// in this process. An input whose record the bound dropped meanwhile
-    /// gets none.
-    pub(crate) fn record_turn_first_apply_provider_auth_failure(
+    /// failure of the session build of the apply that
+    /// [`Self::begin_turn_first_apply`] returned those inputs to (provider
+    /// authentication, or a model the account behind the route does not
+    /// serve). The runtime's turn error for the apply keeps its released
+    /// members and holds the failure's sentence only, so the typed data is
+    /// kept here, in this process. An input whose record the bound dropped
+    /// meanwhile gets none.
+    pub(crate) fn record_turn_first_apply_failure(
         &self,
         session_id: &SessionId,
         first_apply_inputs: &[InputId],
-        failure: &meerkat_core::service::DetailedProviderAuthFailure,
+        failure: &TurnFirstApplyFailure,
     ) {
         let mut failures = self
             .turn_provider_auth_failures
@@ -5415,6 +5468,22 @@ impl SessionRuntime {
         {
             entry.failure = Some(failure.clone());
         }
+    }
+
+    /// [`Self::record_turn_first_apply_failure`] for a provider-auth
+    /// failure.
+    #[cfg(test)]
+    pub(crate) fn record_turn_first_apply_provider_auth_failure(
+        &self,
+        session_id: &SessionId,
+        first_apply_inputs: &[InputId],
+        failure: &meerkat_core::service::DetailedProviderAuthFailure,
+    ) {
+        self.record_turn_first_apply_failure(
+            session_id,
+            first_apply_inputs,
+            &TurnFirstApplyFailure::ProviderAuth(failure.clone()),
+        );
     }
 
     /// [`Self::begin_turn_first_apply`] and
@@ -5436,14 +5505,14 @@ impl SessionRuntime {
     }
 
     /// Take the record of `input_id`, once: a second take of the same input
-    /// finds nothing. Returns the provider-auth failure the record holds;
+    /// finds nothing. Returns the typed build failure the record holds;
     /// the record of a first apply that left any other way is taken too and
     /// gives `None`.
-    pub(crate) fn take_turn_provider_auth_failure(
+    pub(crate) fn take_turn_first_apply_failure(
         &self,
         session_id: &SessionId,
         input_id: &InputId,
-    ) -> Option<meerkat_core::service::DetailedProviderAuthFailure> {
+    ) -> Option<TurnFirstApplyFailure> {
         let mut failures = self
             .turn_provider_auth_failures
             .lock()
@@ -5459,6 +5528,20 @@ impl SessionRuntime {
         entry.failure
     }
 
+    /// [`Self::take_turn_first_apply_failure`], read as a provider-auth
+    /// failure: `None` for a record that holds any other failure, or none.
+    #[cfg(test)]
+    pub(crate) fn take_turn_provider_auth_failure(
+        &self,
+        session_id: &SessionId,
+        input_id: &InputId,
+    ) -> Option<meerkat_core::service::DetailedProviderAuthFailure> {
+        match self.take_turn_first_apply_failure(session_id, input_id)? {
+            TurnFirstApplyFailure::ProviderAuth(failure) => Some(failure),
+            TurnFirstApplyFailure::AccountModel { .. } => None,
+        }
+    }
+
     /// Forget every record of `session_id`.
     fn forget_turn_provider_auth_failures(&self, session_id: &SessionId) {
         self.turn_provider_auth_failures
@@ -5469,21 +5552,22 @@ impl SessionRuntime {
 
     /// The answer of a turn request whose runtime completion is `outcome`.
     ///
-    /// A turn whose build provider authentication prevented answers what a
-    /// session build answers, from the typed failure its executor recorded,
-    /// when three typed facts hold. The request ADMITTED the input:
-    /// `admitted_input_id` is the input this request's own accept created,
-    /// and `None` for a request that waits on an input another request
-    /// admitted. The outcome is the failed attempt itself:
+    /// A turn whose session build was refused for provider authentication,
+    /// or because the account behind its route does not serve its model,
+    /// answers what a session build answers, from the typed failure its
+    /// executor recorded, when three typed facts hold. The request ADMITTED
+    /// the input: `admitted_input_id` is the input this request's own accept
+    /// created, and `None` for a request that waits on an input another
+    /// request admitted. The outcome is the failed attempt itself:
     /// `AbandonedWithError` whose error kind is the runtime apply failure.
-    /// And the input's first apply failed for provider authentication
-    /// ([`Self::record_turn_first_apply_provider_auth_failure`]). The answer
-    /// is made from that record.
+    /// And the input's first apply failed for that build failure
+    /// ([`Self::record_turn_first_apply_failure`]). The answer is made from
+    /// that record.
     ///
     /// Every other outcome answers as [`completion_outcome_to_rpc_result`]
     /// does, and takes the admitted input's record with it. Deliberately
     /// not typed: a first attempt that was suspended and then fails for
-    /// provider authentication when it resumes (its record says "another
+    /// such a build failure when it resumes (its record says "another
     /// cause"), and a request that waits on an input it did not admit.
     fn turn_completion_to_rpc_result(
         &self,
@@ -5494,17 +5578,12 @@ impl SessionRuntime {
         use meerkat_runtime::completion::CompletionOutcome;
 
         let recorded = admitted_input_id
-            .and_then(|input_id| self.take_turn_provider_auth_failure(session_id, input_id));
+            .and_then(|input_id| self.take_turn_first_apply_failure(session_id, input_id));
         match (&outcome, recorded) {
             (CompletionOutcome::AbandonedWithError { error, .. }, Some(failure))
                 if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure =>
             {
-                Err(session_error_to_rpc(
-                    SessionError::provider_auth_failure_with_detail(
-                        failure.failure,
-                        failure.detail,
-                    ),
-                ))
+                Err(session_error_to_rpc(failure.into_session_error()))
             }
             _ => completion_outcome_to_rpc_result(outcome, session_id),
         }
@@ -17404,7 +17483,9 @@ fn turn_failure_rpc_code(turn_error: &meerkat_core::TurnErrorMetadata) -> i32 {
 /// authentication prevented is not answered here: its turn error carries the
 /// failure's sentence and no typed reason, and the request that waits on the
 /// turn answers the typed provider-auth failure from what the turn's executor
-/// recorded ([`SessionRuntime::turn_completion_to_rpc_result`]).
+/// recorded ([`SessionRuntime::turn_completion_to_rpc_result`]). A turn whose
+/// session's build was refused because the account behind its route does not
+/// serve its model is answered the same way, from the same record.
 pub(crate) fn abandoned_turn_rpc_error(
     reason: String,
     turn_error: meerkat_core::TurnErrorMetadata,
@@ -32189,6 +32270,100 @@ mod tests {
     /// The parts of an answer a caller reads.
     fn answer_parts(answer: RpcError) -> (i32, String, Option<serde_json::Value>) {
         (answer.code, answer.message, answer.data)
+    }
+
+    /// The first-apply record holds a refused account model as it holds a
+    /// provider-auth failure: the typed refusal, read from the failed
+    /// apply's typed data by its members, and the request that admitted
+    /// the input answers it as the session error is answered. An apply
+    /// error without that data is no such failure, and the record goes
+    /// with the answer.
+    #[tokio::test]
+    async fn a_turn_abandoned_for_a_refused_account_model_answers_its_recorded_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(temp_factory(&temp), 1);
+        let session_id = SessionId::new();
+        let input_id = InputId::new();
+        let refusal = meerkat_core::service::SessionAccountModelRefusal::new(
+            meerkat_core::service::SessionAccountModelRefusalReason::NotOffered,
+            "asked-model",
+        )
+        .with_provider(meerkat_core::Provider::OpenAI)
+        .with_available(vec!["offered-model".to_string()])
+        .with_binding(
+            meerkat_core::RealmId::parse("global").unwrap(),
+            meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+        );
+        let sentence = "account model refused: the account behind global/copilot_openai does \
+                        not offer model 'asked-model'; it offers: offered-model";
+        let build_error = || SessionError::account_model_refused(refusal.clone(), sentence);
+        let session_answer = answer_parts(session_error_to_rpc(build_error()));
+        assert_eq!(session_answer.0, error::INVALID_PARAMS);
+
+        // The failed apply's error is the build's session error as it is
+        // projected; its typed data gives the refusal back.
+        let recorded =
+            TurnFirstApplyFailure::from_apply_error(&session_error_to_rpc(build_error()))
+                .expect("the apply error's data is the typed refusal");
+        assert_eq!(
+            recorded,
+            TurnFirstApplyFailure::AccountModel {
+                refusal: refusal.clone(),
+                message: sentence.to_string(),
+            }
+        );
+        for other_data in [
+            None,
+            Some(serde_json::json!({"agent_build_failure_cause": "LlmIdentityUnresolvable"})),
+        ] {
+            assert_eq!(
+                TurnFirstApplyFailure::from_apply_error(&RpcError {
+                    code: error::INTERNAL_ERROR,
+                    message: sentence.to_string(),
+                    data: other_data,
+                }),
+                None,
+                "a sentence alone records nothing"
+            );
+        }
+
+        let abandoned = || {
+            let cause =
+                meerkat_core::lifecycle::CoreApplyFailureCause::from_session_error(&build_error());
+            let mut turn_error =
+                meerkat_core::TurnErrorMetadata::runtime_apply_failure(cause.message());
+            turn_error.reason = cause.reason().cloned();
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: cause.message().to_string(),
+                error: turn_error,
+            }
+        };
+        let first_apply_inputs =
+            runtime.begin_turn_first_apply(&session_id, std::slice::from_ref(&input_id));
+        runtime.record_turn_first_apply_failure(&session_id, &first_apply_inputs, &recorded);
+        let typed = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(abandoned(), &session_id, Some(&input_id))
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_eq!(
+            typed, session_answer,
+            "the turn answers as the session error"
+        );
+
+        // The record went with the answer: asked again, the same input is
+        // answered with the released turn failure.
+        let again = answer_parts(
+            runtime
+                .turn_completion_to_rpc_result(abandoned(), &session_id, Some(&input_id))
+                .expect_err("an abandoned turn is an error"),
+        );
+        assert_ne!(again, session_answer);
+        assert_eq!(
+            again.2.as_ref().and_then(|data| data.get("kind")),
+            None,
+            "{again:?}"
+        );
     }
 
     /// A turn abandoned for a build that provider authentication prevented

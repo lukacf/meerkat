@@ -99,6 +99,45 @@ fn session_account_model_refusal(
     Some(typed)
 }
 
+/// The sentence of a typed account refusal, as the session error's text:
+/// what the account stated about the model, with the ids it offers. The
+/// account is named by the binding the request named, never by the
+/// credential's identity. People read it; a caller reads the typed data.
+fn account_model_refusal_sentence(
+    typed: &meerkat_core::service::SessionAccountModelRefusal,
+) -> String {
+    use meerkat_core::service::SessionAccountModelRefusalReason as Reason;
+
+    let account = match (typed.realm_id.as_ref(), typed.binding_id.as_ref()) {
+        (Some(realm), Some(binding)) => {
+            format!("the account behind {}/{}", realm.as_str(), binding.as_str())
+        }
+        _ => "the account behind the route".to_string(),
+    };
+    let model = typed.model.as_str();
+    let stated = match typed.reason {
+        Reason::NotOffered if typed.available.is_empty() => {
+            format!("does not offer model '{model}'")
+        }
+        Reason::NotOffered => format!(
+            "does not offer model '{model}'; it offers: {}",
+            typed.available.join(", ")
+        ),
+        Reason::PolicyNotEnabled => match typed.policy_state.as_deref() {
+            Some(state) => {
+                format!("lists model '{model}' with policy state '{state}', not 'enabled'")
+            }
+            None => format!("lists model '{model}' with a policy that is not enabled"),
+        },
+        Reason::NoEndpoints => format!("lists model '{model}' with no endpoints"),
+        Reason::UnsupportedEndpoints => {
+            format!("offers model '{model}' on no endpoint Meerkat speaks")
+        }
+        _ => format!("does not serve model '{model}'"),
+    };
+    format!("account model refused: {account} {stated}")
+}
+
 /// `auth_failure_detail` is what the provider runtime stated for the
 /// build's provider-auth failure, taken from the build's slot
 /// ([`AgentFactory::with_auth_failure_detail_slot`]); it is used only for
@@ -151,14 +190,19 @@ fn build_agent_error_to_session_error(
         ),
         BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(refusal)) => {
             // The account's own statement, typed: a model it does not serve
-            // is the caller's choice of model. A statement that refuses
-            // nothing about that choice keeps the answer of any other
-            // client build failure. Nothing is read from the text.
-            let typed = session_account_model_refusal(&refusal, provider, auth_binding);
-            let message = meerkat_client::FactoryError::AccountModel(refusal).to_string();
-            match typed {
-                Some(typed) => SessionError::account_model_refused(typed, message),
-                None => SessionError::build_llm_identity_unresolvable(message),
+            // is the caller's choice of model, and its sentence is written
+            // from the typed refusal (it names the request's binding, not
+            // the credential's identity). A statement that refuses nothing
+            // about that choice keeps the answer of any other client build
+            // failure. Nothing is read from the text.
+            match session_account_model_refusal(&refusal, provider, auth_binding) {
+                Some(typed) => {
+                    let message = account_model_refusal_sentence(&typed);
+                    SessionError::account_model_refused(typed, message)
+                }
+                None => SessionError::build_llm_identity_unresolvable(
+                    meerkat_client::FactoryError::AccountModel(refusal).to_string(),
+                ),
             }
         }
         BuildAgentError::LlmClient(error) => {
@@ -2781,8 +2825,9 @@ mod tests {
     /// the model the caller named is the caller's input: the session error
     /// carries the typed kind `account_model_refused` with `retryable` false
     /// and the account's statement, built from the typed refusal. It stays a
-    /// build failure of the model identity, and its message keeps the ids
-    /// the account offers.
+    /// build failure of the model identity. Its sentence is written from
+    /// the typed refusal: it keeps the ids the account offers and names the
+    /// request's binding, not the credential's identity.
     #[test]
     fn a_model_the_account_does_not_serve_is_a_typed_refusal_of_the_callers_input() {
         use meerkat_llm_core::provider_runtime::AccountModelRefusal;
@@ -2804,6 +2849,8 @@ mod tests {
                     "realm_id": "global",
                     "binding_id": "copilot_openai",
                 }),
+                "account model refused: the account behind global/copilot_openai does not offer \
+                 model 'gpt-5.4-mini'; it offers: gpt-5.5, gpt-5.6-luna",
             ),
             (
                 AccountModelRefusal::PolicyNotEnabled {
@@ -2819,6 +2866,8 @@ mod tests {
                     "realm_id": "global",
                     "binding_id": "copilot_openai",
                 }),
+                "account model refused: the account behind global/copilot_openai lists model \
+                 'gpt-5.4-mini' with policy state 'disabled', not 'enabled'",
             ),
             (
                 AccountModelRefusal::NoEndpoints {
@@ -2832,6 +2881,8 @@ mod tests {
                     "realm_id": "global",
                     "binding_id": "copilot_openai",
                 }),
+                "account model refused: the account behind global/copilot_openai lists model \
+                 'gpt-5.4-mini' with no endpoints",
             ),
             (
                 AccountModelRefusal::UnsupportedEndpoints {
@@ -2845,10 +2896,17 @@ mod tests {
                     "realm_id": "global",
                     "binding_id": "copilot_openai",
                 }),
+                "account model refused: the account behind global/copilot_openai offers model \
+                 'gpt-5.4-mini' on no endpoint Meerkat speaks",
             ),
         ];
-        for (refusal, document) in cases {
+        let credential = copilot_account().to_string();
+        for (refusal, document, sentence) in cases {
             let said = refusal.to_string();
+            assert!(
+                said.contains(&credential),
+                "the account's own statement names its credential: {said}"
+            );
             let error = build_agent_error_to_session_error(
                 BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(Box::new(
                     refusal,
@@ -2873,9 +2931,14 @@ mod tests {
                 meerkat_contracts::ErrorCode::InvalidParams,
                 "{said}"
             );
+            assert_eq!(
+                error.to_string(),
+                sentence,
+                "the sentence says what the account stated and names the binding"
+            );
             assert!(
-                error.to_string().contains(&said),
-                "the message keeps the account's own statement: {error}"
+                !error.to_string().contains(&credential),
+                "the sentence does not name the credential's identity: {error}"
             );
         }
     }
@@ -2909,6 +2972,11 @@ mod tests {
                 },
                 "agent_build_failure_cause": "LlmIdentityUnresolvable",
             }))
+        );
+        assert_eq!(
+            error.to_string(),
+            "account model refused: the account behind the route does not offer model \
+             'gpt-5.4-mini'"
         );
     }
 

@@ -3038,11 +3038,33 @@ fn provider_auth_tool_error(error: &SessionError) -> Option<ToolCallError> {
     ))
 }
 
+/// A session build refused because the account behind its route does not
+/// serve the model the caller named (`SessionError::account_model_refused`),
+/// as a tool error in the form `rkat run` prints it: the session
+/// transport's code (invalid params, -32602), the refusal's message, and the
+/// typed data `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`. A host reads the refusal from the data and
+/// never from the text. `None` for any other error.
+fn account_model_refused_tool_error(error: &SessionError) -> Option<ToolCallError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ToolCallError::new(
+        meerkat_contracts::error::session_transport_error_code(error).jsonrpc_code(),
+        error.to_string(),
+        meerkat_contracts::error::session_error_details(error),
+    ))
+}
+
 /// The tool error of a failure this server answers with typed data: a
-/// refused `reasoning_effort` level, or a build that provider authentication
-/// prevented. `None` for any other error.
+/// refused `reasoning_effort` level, a model the account behind the route
+/// does not serve, or a build that provider authentication prevented.
+/// `None` for any other error.
 fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
-    reasoning_effort_refused_tool_error(error).or_else(|| provider_auth_tool_error(error))
+    reasoning_effort_refused_tool_error(error)
+        .or_else(|| account_model_refused_tool_error(error))
+        .or_else(|| provider_auth_tool_error(error))
 }
 
 /// The typed answer of a live turn whose run ended in a machine-owned

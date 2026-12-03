@@ -125,7 +125,8 @@ impl SessionAttachmentBlobStore {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl BlobStore for SessionAttachmentBlobStore {
     async fn put_image(&self, media_type: &str, data: &str) -> Result<BlobRef, BlobStoreError> {
         match self.now() {

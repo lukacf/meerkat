@@ -550,6 +550,18 @@ impl MobActor {
         self.dispatch_classed_member_effect(request, parked, MemberEffectClass::Member, None)
     }
 
+    /// [`Self::dispatch_member_effect_parking`] whose `begin`, when given,
+    /// runs on the actor in the step that starts the effect: this step, or
+    /// the one that starts it from the queue once the graph gate clears.
+    pub(in crate::runtime) fn dispatch_member_effect_parking_beginning(
+        &mut self,
+        request: MemberEffectRequest,
+        parked: Vec<AgentIdentity>,
+        begin: Option<MemberEffectBegin>,
+    ) -> MemberEffectTicket {
+        self.dispatch_classed_member_effect(request, parked, MemberEffectClass::Member, begin)
+    }
+
     /// [`Self::dispatch_member_effect`] whose `begin` runs on the actor in
     /// the step that starts the effect: this step, or the one that starts
     /// it from the queue once the graph gate clears.

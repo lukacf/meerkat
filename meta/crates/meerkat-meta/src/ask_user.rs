@@ -27,7 +27,11 @@
 //!   (`STOCK_MEMBER_TOOLS`) to the build's declared tool restriction as
 //!   names of its host tools, the vocabulary Core's deny check reads. On a
 //!   build without the stock tool the entry is inert, or hides and refuses
-//!   the build's own tool of that name, as a deny does to every tool.
+//!   the build's own tool of that name, as a deny does to every tool. The
+//!   same hook declares the identity tools' names
+//!   (`crate::identity_creation::IDENTITY_TOOLS`) that way too: a member is
+//!   offered them only while the host's identity surface is mounted on its
+//!   session, so a member build can come without them.
 //! - **Surface.** The slot is late-bound: the runtime fills it
 //!   (`AskUserSurface`) once it keeps durable decisions and serves its
 //!   long-term agents. A call answers `no_human_surface` at once, holding
@@ -115,11 +119,15 @@ const ASKED_WHERE_THE_CONSOLE_ADMITS_NOBODY: &str = "The host holds these questi
 /// stock tool in a profile used for any member.
 pub(crate) const STOCK_MEMBER_TOOLS: [&str; 1] = [ASK_USER_TOOL];
 
-/// Declare `STOCK_MEMBER_TOOLS` to a member build's declared tool
-/// restriction as names of its host tools
-/// ([`meerkat_core::ToolVocabularySource::HostTools`]): names its deny list
-/// may name on this build, mounted here or not. A build without a declared
-/// restriction denies nothing, so it has nothing to tell.
+/// Declare to a member build's declared tool restriction, as names of its
+/// host tools ([`meerkat_core::ToolVocabularySource::HostTools`]), the names
+/// its deny list may name on this build whether or not the build carries a
+/// tool of that name: `STOCK_MEMBER_TOOLS`, and the identity tools
+/// ([`crate::identity_creation::IDENTITY_TOOLS`]). A member is offered the
+/// identity tools only while the host's identity surface is mounted on its
+/// session, so a member build can come without them, and a deny of one is
+/// then a deny of a known name that is inert on that build. A build without
+/// a declared restriction denies nothing, so it has nothing to tell.
 fn declare_stock_tools(restriction: Option<&mut meerkat_core::ops::DeclaredToolRestriction>) {
     let Some(restriction) = restriction else {
         return;
@@ -128,7 +136,10 @@ fn declare_stock_tools(restriction: Option<&mut meerkat_core::ops::DeclaredToolR
         .vocabulary
         .entry(meerkat_core::ToolVocabularySource::HostTools)
         .or_default();
-    for name in STOCK_MEMBER_TOOLS {
+    for name in STOCK_MEMBER_TOOLS
+        .into_iter()
+        .chain(crate::identity_creation::IDENTITY_TOOLS)
+    {
         names.insert(name);
     }
 }
@@ -1516,3 +1527,8 @@ pub(crate) fn answer_question_set(
         Err(error) => Err(QuestionSetRefusal::Failed(error.to_string())),
     }
 }
+
+/// Rows for the names a deny list may name on every member build.
+#[cfg(test)]
+#[path = "ask_user_deny_names_tests.rs"]
+mod deny_names_tests;

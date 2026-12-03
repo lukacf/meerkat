@@ -360,6 +360,23 @@ mod tests {
         serde_json::value::to_raw_value(&params).expect("raw params")
     }
 
+    /// A WorkGraph write whose attention mark could not be made is answered
+    /// with the service's own text and nothing of this door's: the internal
+    /// error number, the error's sentence as the message, no data.
+    #[test]
+    fn a_mark_that_could_not_be_made_is_answered_with_the_services_text_alone() {
+        let service_answer = meerkat::WorkGraphError::AttentionMarkNotMade {
+            binding_id: None,
+            detail: "one fixed sentence".to_string(),
+        };
+        let service_text = service_answer.to_string();
+        let response = super::map_workgraph_error(Some(RpcId::Num(1)), service_answer);
+        let answered = response.error.as_ref().expect("an error answer");
+        assert_eq!(answered.code, crate::error::INTERNAL_ERROR);
+        assert_eq!(answered.message, service_text);
+        assert!(answered.data.is_none(), "{:?}", answered.data);
+    }
+
     /// An RPC runtime of realm `realm-a` over an in-memory WorkGraph store.
     fn workgraph_runtime(temp: &tempfile::TempDir) -> Arc<SessionRuntime> {
         let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());

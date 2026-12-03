@@ -318,9 +318,18 @@ struct RetirementPlacementFence {
     binding_incarnation: Option<u64>,
 }
 
+/// What the begin of a retirement's first stage hands the stage: the
+/// member-live mutation tasks to drain, or the answer the retirement ends
+/// not started with.
+type RetirementFirstStage = Result<tokio::task::JoinSet<MemberLiveMutationCompletion>, MobError>;
+
 enum RetirementObservation {
     SpawnRollback(SpawnRollbackObservation),
     LiveMutations(Vec<Result<MemberLiveMutationCompletion, tokio::task::JoinError>>),
+    /// The first stage of a retirement that has not started ran nothing:
+    /// its begin refused it, and the retirement ends not started with this
+    /// answer.
+    LiveMutationsNotStarted(MobError),
     LiveClosed(Result<(), MobError>),
     /// What a failed release left of the member's registration was ended,
     /// or there was nothing of it to end.
@@ -4241,11 +4250,14 @@ impl MobActor {
                         if release_closing {
                             // The retirement has started nothing: MobMachine
                             // is unchanged and the member stays seated and
-                            // Live. Its steps before this one (the drain of
-                            // member-live mutations, the close of the
-                            // member's live channel when it has one) have
-                            // run. Its caller tries it again once the
-                            // release has ended.
+                            // Live. A release whose close was running when
+                            // the retirement's first stage started is
+                            // answered there, before any step; this answer
+                            // is left for a close that began after that
+                            // stage started, so here the drain of
+                            // member-live mutations and the close of the
+                            // member's live channel have run. Its caller
+                            // tries it again once the release has ended.
                             MobError::LifecycleOperationPending {
                                 intent: format!(
                                     "release of member '{}': its registration is closing",
@@ -5236,29 +5248,81 @@ impl MobActor {
             }
             self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeAdmission);
         } else {
-            if let Err(error) = self.schedule_retained_member_live_open_cleanups() {
-                self.finish_retirement(continuation, Err(error)).await;
-                return;
-            }
-            let mut tasks = std::mem::take(&mut self.member_live_mutation_tasks);
+            // The first stage decides, in the step that starts it, whether
+            // the retirement runs at all: its begin reads MobMachine's mark
+            // of a release that is closing the member's registration, and
+            // only an unmarked member's retirement schedules the retained
+            // member-live cleanups and takes the member-live mutation tasks
+            // to drain. A stage that waits in the lane's queue has taken
+            // nothing, and a refused retirement has run none of its steps.
+            let identity = continuation.entry.agent_identity.clone();
+            let first = Arc::new(std::sync::Mutex::new(None::<RetirementFirstStage>));
+            let begun = Arc::clone(&first);
+            let begin: super::member_effect_lane::MemberEffectBegin = Box::new(
+                move |actor: &mut MobActor,
+                      effects: super::member_effect_lane::MemberEffectFuture| {
+                    let first = actor.begin_retirement_first_stage(&identity);
+                    *begun
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(first);
+                    effects
+                },
+            );
             // Fence scope: self-only; drains every member-live mutation task, not only this
             // member's, but grants no new peer authorization: each drained operation keeps its
             // own exact-target currentness and cleanup checks (a stale Open goes to exact-channel
             // cleanup, an ambiguous Control is preserved, cleanup obligations are retained) and
             // the outstanding-cleanup refusal below still applies.
-            self.dispatch_retirement(
+            self.dispatch_retirement_beginning(
                 continuation,
                 "retire-live-mutation-drain",
                 RetirementFenceScope::SelfOnly,
                 async move {
-                    let mut completed = Vec::new();
-                    while let Some(joined) = tasks.join_next().await {
-                        completed.push(joined);
+                    let first = first
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    match first {
+                        Some(Ok(mut tasks)) => {
+                            let mut completed = Vec::new();
+                            while let Some(joined) = tasks.join_next().await {
+                                completed.push(joined);
+                            }
+                            RetirementObservation::LiveMutations(completed)
+                        }
+                        Some(Err(error)) => RetirementObservation::LiveMutationsNotStarted(error),
+                        None => RetirementObservation::LiveMutationsNotStarted(MobError::Internal(
+                            "a retirement's first stage ran without its begin".to_string(),
+                        )),
                     }
-                    RetirementObservation::LiveMutations(completed)
                 },
+                Some(begin),
             );
         }
+    }
+
+    /// The step that starts the first stage of a retirement that has not
+    /// started. While MobMachine holds the member's release as closing its
+    /// registration, the retirement is answered "pending" here, before any
+    /// of its steps: the machine would refuse its start (`retirement_admit`),
+    /// and a retirement that cannot start drains and closes nothing.
+    /// Otherwise the retained member-live cleanups are scheduled and the
+    /// member-live mutation tasks are handed to the stage to drain.
+    fn begin_retirement_first_stage(&mut self, identity: &AgentIdentity) -> RetirementFirstStage {
+        let closing = self
+            .dsl_authority
+            .state()
+            .member_release_closing
+            .contains_key(&mob_dsl::AgentIdentity::from_domain(identity));
+        if closing {
+            return Err(MobError::LifecycleOperationPending {
+                intent: format!("release of member '{identity}': its registration is closing"),
+            });
+        }
+        self.schedule_retained_member_live_open_cleanups()?;
+        #[cfg(test)]
+        retirement_stage_test_hooks::record_live_mutation_drain(identity);
+        Ok(std::mem::take(&mut self.member_live_mutation_tasks))
     }
 
     fn retirement_runtime_quiesce(
@@ -5438,6 +5502,11 @@ impl MobActor {
                             RetirementObservation::LiveClosed(result)
                         },
                     );
+                })
+            }
+            RetirementObservation::LiveMutationsNotStarted(error) => {
+                boxed_arm_future(move || async move {
+                    self.finish_retirement(continuation, Err(error)).await;
                 })
             }
             RetirementObservation::LiveClosed(result) => boxed_arm_future(move || async move {
@@ -5805,12 +5874,27 @@ impl MobActor {
 
     fn dispatch_retirement(
         &mut self,
+        continuation: RetirementContinuation,
+        context: &'static str,
+        scope: RetirementFenceScope,
+        effect: impl std::future::Future<Output = RetirementObservation>
+        + super::member_effect_lane::MemberEffectSend
+        + 'static,
+    ) {
+        self.dispatch_retirement_beginning(continuation, context, scope, effect, None);
+    }
+
+    /// [`Self::dispatch_retirement`] whose `begin`, when given, runs on the
+    /// actor in the step that starts the stage's effect.
+    fn dispatch_retirement_beginning(
+        &mut self,
         mut continuation: RetirementContinuation,
         context: &'static str,
         scope: RetirementFenceScope,
         effect: impl std::future::Future<Output = RetirementObservation>
         + super::member_effect_lane::MemberEffectSend
         + 'static,
+        begin: Option<super::member_effect_lane::MemberEffectBegin>,
     ) {
         let identity = continuation.entry.agent_identity.clone();
         let ticket = self.next_retirement_ticket;
@@ -5839,7 +5923,7 @@ impl MobActor {
         let commit_identity = identity.clone();
         #[cfg(test)]
         let held = super::retirement_stage_hold::take(&identity, context);
-        self.dispatch_member_effect_parking(
+        self.dispatch_member_effect_parking_beginning(
             MemberEffectRequest {
                 context,
                 members: commit,
@@ -5880,6 +5964,7 @@ impl MobActor {
                 }),
             },
             parked,
+            begin,
         );
     }
 
@@ -7733,6 +7818,26 @@ pub(crate) mod retirement_stage_test_hooks {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|reloaded| *reloaded == session)
+            .count()
+    }
+
+    static LIVE_MUTATION_DRAINS: Mutex<Vec<crate::ids::AgentIdentity>> = Mutex::new(Vec::new());
+
+    pub(super) fn record_live_mutation_drain(identity: &crate::ids::AgentIdentity) {
+        LIVE_MUTATION_DRAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(identity.clone());
+    }
+
+    /// How many times a retirement of `identity` took the member-live
+    /// mutation tasks to drain: the first of its steps.
+    pub(crate) fn live_mutation_drains(identity: &crate::ids::AgentIdentity) -> usize {
+        LIVE_MUTATION_DRAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|drained| *drained == identity)
             .count()
     }
 

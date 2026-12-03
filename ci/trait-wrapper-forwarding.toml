@@ -28,11 +28,18 @@
 #   wrapper exists in the source, and no path of a shipped host was found
 #   that reaches it. "rank C": no call on the wrapper was found. A note is
 #   an aid to whoever judges the line, not a judgment: the gate ignores it.
+# - also_default_in (optional, on a keeps_default line): the self type, as
+#   written, of the implementor the wrapper hands its calls to. Use it when
+#   the reason is that this implementor keeps the method at the default
+#   too, so a forward would answer the same. The gate reads that fact: the
+#   line fails once a production impl of the trait for that type defines
+#   the method, where a written reason alone would go stale unseen.
 #
 # The gate fails on an impl missing from this file, on an entry whose impl
 # is gone, on a wrapper method neither defined nor listed, on a line whose
-# method is now defined or no longer in the trait, and on an unused type
-# that production code names.
+# method is now defined or no longer in the trait, on an also_default_in
+# line whose named implementor defines the method or is not read, and on an
+# unused type that production code names.
 
 scan_roots = ["crates", "connect"]
 

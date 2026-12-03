@@ -3452,8 +3452,8 @@ mod store_open_hold {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A hold armed by [`arm`]. Dropping it lets the held door go on, and
-    /// disarms the seam when no door reached it.
+    /// A hold armed by `hold_next_store_open_for_test`. Dropping it lets the
+    /// held door go on, and disarms the seam when no door reached it.
     #[derive(Debug)]
     pub struct HeldStoreOpen {
         key: PathBuf,

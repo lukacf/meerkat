@@ -68,10 +68,41 @@ impl fmt::Display for WorkWaitId {
 pub enum WorkWaitCondition {
     /// The item reaches a terminal status.
     Closed,
+    /// An evidence record is appended after the commit that recorded the
+    /// wait. The close of the item ends such a wait too, as
+    /// [`WorkWaitStatus::ItemClosed`], with a wake that says the item closed
+    /// first.
+    Evidence,
+}
+
+/// What a wait's condition is judged over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkWaitOn {
+    /// The item itself.
+    #[default]
+    Item,
+    /// The item's direct entries: the items with a `parent` edge to it.
+    Checklist,
+}
+
+impl WorkWaitOn {
+    /// Whether the condition is judged over the item itself. A wait on the
+    /// item does not write the member, so it keeps the form it had before
+    /// a wait could be on a checklist.
+    #[must_use]
+    pub fn is_item(&self) -> bool {
+        matches!(self, Self::Item)
+    }
 }
 
 /// How a wait stands. `Waiting` is the only state a wait leaves, and it
-/// leaves it once.
+/// leaves it once. `Satisfied` says the wait's condition was met, with one
+/// exception: a wait for a close on a checklist that the close of the item
+/// itself ended is satisfied too, and its waiter's wake says which
+/// ([`WorkWaitWakeReason::ItemClosedFirst`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -88,6 +119,12 @@ pub enum WorkWaitStatus {
     TimedOut {
         at: DateTime<Utc>,
         owner: Option<WorkOwnerKey>,
+    },
+    /// The item of a wait for evidence closed first, with the wait's
+    /// condition not met: the wait ended, not by its deadline and not
+    /// satisfied.
+    ItemClosed {
+        at: DateTime<Utc>,
     },
 }
 
@@ -117,6 +154,15 @@ pub struct WorkWait {
     /// wait does depends on it. Absent in a wait no carrier was armed for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_carrier_schedule_id: Option<String>,
+    /// What `until` is judged over. Absent in a wait on the item itself.
+    #[serde(default, skip_serializing_if = "WorkWaitOn::is_item")]
+    pub on: WorkWaitOn,
+    /// The evidence count the commit that recorded a wait for evidence
+    /// read: of the item, or, for a wait on a checklist, of its direct
+    /// entries together. The wait is met by the first count above it.
+    /// Absent in a wait for a close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_count_at_open: Option<u64>,
 }
 
 #[cfg(feature = "schema")]
@@ -142,6 +188,14 @@ struct WorkWaitMachineStateSchema {
     waiter_wake_owner_not_found: bool,
     #[schemars(default)]
     owner_wake_owner_not_found: bool,
+    // Held only by a wait for evidence: the evidence count the commit that
+    // opened the wait read. Absent in the record of a wait for a close.
+    #[schemars(default)]
+    evidence_baseline: Option<u64>,
+    // Held only by a wait judged over its item's direct entries. Absent in
+    // the record of a wait on the item itself.
+    #[schemars(default)]
+    judged_over_entries: bool,
 }
 
 impl WorkWait {
@@ -156,7 +210,9 @@ impl WorkWait {
     pub fn ended_at(&self) -> Option<DateTime<Utc>> {
         match &self.status {
             WorkWaitStatus::Waiting => None,
-            WorkWaitStatus::Satisfied { at } | WorkWaitStatus::TimedOut { at, .. } => Some(*at),
+            WorkWaitStatus::Satisfied { at }
+            | WorkWaitStatus::TimedOut { at, .. }
+            | WorkWaitStatus::ItemClosed { at } => Some(*at),
         }
     }
 
@@ -290,6 +346,9 @@ pub enum WorkWaitWakeReason {
     DeadlinePassed,
     /// The condition the wait waited for was met.
     ConditionMet,
+    /// The waited item itself closed before the wait's condition was met:
+    /// a wait for evidence, or a wait on a checklist for either condition.
+    ItemClosedFirst,
 }
 
 impl From<crate::machines::work_wait_lifecycle::WorkWaitWakeCause> for WorkWaitWakeReason {
@@ -300,6 +359,9 @@ impl From<crate::machines::work_wait_lifecycle::WorkWaitWakeCause> for WorkWaitW
             }
             crate::machines::work_wait_lifecycle::WorkWaitWakeCause::ConditionMet => {
                 Self::ConditionMet
+            }
+            crate::machines::work_wait_lifecycle::WorkWaitWakeCause::ItemClosedFirst => {
+                Self::ItemClosedFirst
             }
         }
     }
@@ -333,6 +395,10 @@ pub struct OpenWorkWaitRequest {
     pub until: WorkWaitCondition,
     pub deadline_at: DateTime<Utc>,
     pub waiter: GoalAttentionTarget,
+    /// What `until` is judged over: the item (the default) or its
+    /// checklist, the item's direct entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<WorkWaitOn>,
 }
 
 /// Trusted host observation of a wait at a supplied time. WorkGraph judges
@@ -362,19 +428,26 @@ pub enum WorkWaitDeadlineOutcome {
     /// The deadline passed while no owner held the item: the waiter is owed
     /// a wake and nobody else is.
     TimedOutNoOwner,
-    /// The condition was met by the time of this observation.
+    /// The wait was found satisfied at this observation: its condition was
+    /// met, or, for a wait for a close on a checklist, the item itself was
+    /// found closed with the checklist not complete.
     Satisfied,
     /// An earlier observation or the item's close already ended the wait.
     AlreadyEnded,
+    /// The item of a wait for evidence was found closed at this observation
+    /// with the wait's condition not met: the wait ended because its item
+    /// closed first.
+    ItemClosed,
 }
 
 impl WorkWaitDeadlineOutcome {
     /// Whether this observation is the one that ended the wait: it timed
-    /// the wait out or found its condition met. An observation before the
-    /// deadline, and one of a wait that had already ended, ended nothing.
+    /// the wait out, found its condition met, or found its item closed
+    /// first. An observation before the deadline, and one of a wait that
+    /// had already ended, ended nothing.
     pub fn ended_the_wait(self) -> bool {
         match self {
-            Self::TimedOut | Self::TimedOutNoOwner | Self::Satisfied => true,
+            Self::TimedOut | Self::TimedOutNoOwner | Self::Satisfied | Self::ItemClosed => true,
             Self::NotDue | Self::AlreadyEnded => false,
         }
     }

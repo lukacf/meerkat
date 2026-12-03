@@ -30,7 +30,8 @@ use crate::types::{
 use crate::types::{WorkAdmission, WorkAdmissionKey, WorkItemAdmissionState};
 use crate::wait::{
     WorkWait, WorkWaitDeadlineObservation, WorkWaitDeadlineOutcome, WorkWaitId, WorkWaitPage,
-    WorkWaitPageCursor, WorkWaitStatus, WorkWaitWakeDeliveryOutcome, WorkWaitWakeRecipientKind,
+    WorkWaitPageCursor, WorkWaitStatus, WorkWaitWake, WorkWaitWakeDeliveryOutcome,
+    WorkWaitWakeRecipientKind,
 };
 use crate::wait_host::WorkWaitTimerSlot;
 use crate::{ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine};
@@ -98,6 +99,21 @@ pub enum WorkGraphAudienceHistory {
     /// namespace. It stays the answer when every audience is cleared again.
     Held,
     /// The store cannot say for this realm and namespace.
+    NotKnown,
+}
+
+/// Whether a store keeps audiences, as it answers when the answer may be
+/// one it cannot give: the answer of [`WorkGraphStore::audience_keeping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkGraphAudienceKeeping {
+    /// The store keeps audiences: an item of it can be hidden from a reader.
+    Kept,
+    /// The store keeps no audience: nothing in it is hidden from any
+    /// reader.
+    NotKept,
+    /// The store could not say now: what it reads the answer from could
+    /// not be read.
     NotKnown,
 }
 
@@ -1173,6 +1189,32 @@ pub trait WorkGraphStore: Send + Sync {
         false
     }
 
+    /// [`Self::keeps_audiences`] for a caller that must not take a failed
+    /// read for "keeps none": kept, not kept, or the store could not say.
+    ///
+    /// [`Self::keeps_audiences`] answers `false` when a store cannot read
+    /// what it answers from, which is right for a write (a store that
+    /// cannot be read is not one to write an audience to) and wrong for a
+    /// decision that hides something only where audiences are kept. The
+    /// service asks this where it decides whether a reader is answered
+    /// what a wait on a checklist says, and treats
+    /// [`WorkGraphAudienceKeeping::NotKnown`] as the store not being
+    /// available.
+    ///
+    /// The provided answer is [`Self::keeps_audiences`] as kept or not
+    /// kept, so a store whose answer cannot fail needs no change. An
+    /// implementor whose answer can fail says `NotKnown` then: the SQLite
+    /// store does, when its file cannot be read. The memory store's answer
+    /// is its host's opt-in and cannot fail. A store that wraps another
+    /// answers what the wrapped store answers.
+    fn audience_keeping(&self) -> WorkGraphAudienceKeeping {
+        if self.keeps_audiences() {
+            WorkGraphAudienceKeeping::Kept
+        } else {
+            WorkGraphAudienceKeeping::NotKept
+        }
+    }
+
     /// Whether an item with an audience has ever been written in one realm
     /// and namespace of this store. [`WorkGraphAudienceHistory::NotKnown`]
     /// unless the implementor says otherwise.
@@ -1502,8 +1544,13 @@ pub trait WorkGraphStore: Send + Sync {
     ///
     /// The wait methods have refusing defaults: a store that does not hold
     /// waits answers that it does not support them, and nothing is opened.
-    /// A store that holds waits also ends, in the commit that makes an item
-    /// terminal, every wait still waiting on that item as satisfied.
+    /// A store that holds waits also judges them in its own commits: the
+    /// commit that writes an item ends the waits on that item whose
+    /// condition it meets (its close, or evidence above the count the wait
+    /// was opened at), and the commit that writes or links an entry judges
+    /// the waits on the checklist of the item it is an entry of. The wait is
+    /// recorded as the commit that records it reads it: a wait for evidence
+    /// at the evidence count that commit read.
     async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
         let _ = wait;
         Err(unsupported(self.kind()))
@@ -1806,6 +1853,14 @@ pub struct DisabledWorkGraphStore;
 impl WorkGraphStore for DisabledWorkGraphStore {
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Disabled
+    }
+
+    // The store that stands where the work graph is disabled holds no item
+    // and keeps no audience: nothing in it can be hidden, and the answer
+    // cannot fail. Every read and write answers that the backend does not
+    // support it.
+    fn audience_keeping(&self) -> WorkGraphAudienceKeeping {
+        WorkGraphAudienceKeeping::NotKept
     }
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
@@ -2494,6 +2549,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    // The same flag: the host's opt-in is noted in the store, and reading
+    // it cannot fail.
+    fn audience_keeping(&self) -> WorkGraphAudienceKeeping {
+        if self.keeps_audiences() {
+            WorkGraphAudienceKeeping::Kept
+        } else {
+            WorkGraphAudienceKeeping::NotKept
+        }
+    }
+
     // The host's act. Its items live in this process and no other build
     // writes them, so there is no step to take: the store notes the opt-in,
     // once, for every view of it.
@@ -2798,12 +2863,21 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
+        // This commit writes the item, so it judges the waits the item can
+        // end, as every commit that writes an item does.
+        let ended_waits = guard.waits_ended_by(&item)?;
+        let wakes_owed = !ended_waits.is_empty();
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(self.recorded_for(refresh_event, &written_by))?;
         }
         guard.append_event(self.recorded_for(event, &written_by))?;
         guard.apply_item_write_marks(marks);
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok(Some(item))
     }
 
@@ -2897,12 +2971,21 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
+        // This commit writes the item, so it judges the waits the item can
+        // end, as every commit that writes an item does.
+        let ended_waits = guard.waits_ended_by(&item)?;
+        let wakes_owed = !ended_waits.is_empty();
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(self.recorded_for(refresh_event, &written_by))?;
         }
         guard.append_event(self.recorded_for(event, &written_by))?;
         guard.apply_item_write_marks(marks);
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok(Some(item))
     }
 
@@ -3795,7 +3878,12 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 wait.item_id.clone(),
             ));
         };
-        refuse_wait_on_terminal_item(item)?;
+        // The entries are read only for a wait on a checklist.
+        let checklist = match wait.on {
+            crate::wait::WorkWaitOn::Item => None,
+            crate::wait::WorkWaitOn::Checklist => Some(guard.wait_checklist(item)),
+        };
+        let evidence_count = admit_wait(wait.until, wait.on, item, checklist.as_ref())?;
         let key = wait_key(&wait.realm_id, &wait.namespace, &wait.wait_id);
         if guard.waits.contains_key(&key) {
             return Err(WorkGraphError::Conflict(format!(
@@ -3803,6 +3891,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 wait.wait_id
             )));
         }
+        // A wait for evidence is opened at the count this commit read.
+        let wait = crate::WorkWaitMachine::opened_in_recording_commit(wait, evidence_count)?;
         guard.waits.insert(key, wait.clone());
         Ok(wait)
     }
@@ -3842,7 +3932,13 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                     wait.item_id.clone(),
                 )
             })?;
-        let observation = observe_wait_deadline_over_item(wait, item, observed_at)?;
+        // The entries are read only for a wait on the checklist.
+        let checklist = match wait.on {
+            crate::wait::WorkWaitOn::Item => None,
+            crate::wait::WorkWaitOn::Checklist => Some(guard.wait_checklist(item)),
+        };
+        let observation =
+            observe_wait_deadline_over_item(wait, item, checklist.as_ref(), observed_at)?;
         guard.waits.insert(key, observation.wait.clone());
         Ok(Some(observation))
     }
@@ -4172,8 +4268,19 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         if guard.edges.iter().any(|existing| existing == &edge) {
             return Err(duplicate_edge_error(&edge));
         }
-        guard.edges.push(edge.clone());
+        // The link is a judging commit. Its waits are judged with the edge
+        // before anything is added, and the edge and the waits it ends are
+        // put once the event is appended: a link whose waits cannot be
+        // judged, or whose event is refused, leaves nothing behind.
+        let ended_waits = guard.checklist_waits_ended_by_link(&edge)?;
+        let wakes_owed = !ended_waits.is_empty();
         guard.append_event(self.recorded(event))?;
+        guard.edges.push(edge.clone());
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok(edge)
     }
 
@@ -4201,8 +4308,19 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .cloned()
             .collect::<Vec<_>>();
         WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
-        guard.edges.push(edge.clone());
+        // The link is a judging commit. Its waits are judged with the edge
+        // before anything is added, and the edge and the waits it ends are
+        // put once the event is appended: a link whose waits cannot be
+        // judged, or whose event is refused, leaves nothing behind.
+        let ended_waits = guard.checklist_waits_ended_by_link(&edge)?;
+        let wakes_owed = !ended_waits.is_empty();
         guard.append_event(self.recorded(event))?;
+        guard.edges.push(edge.clone());
+        guard.put_waits(ended_waits);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
         Ok(edge)
     }
 
@@ -4695,21 +4813,179 @@ impl MemoryWorkGraphState {
         }
     }
 
-    /// The waits a commit of `item` ends (see
-    /// [`waits_ended_by_terminal_item`]).
+    /// The waits of one namespace that are still waiting.
+    fn waiting_waits_in<'a>(
+        &'a self,
+        realm_id: &'a str,
+        namespace: &'a WorkNamespace,
+    ) -> impl Iterator<Item = &'a WorkWait> {
+        self.waits.values().filter(move |wait| {
+            wait.realm_id == realm_id
+                && &wait.namespace == namespace
+                && wait.status == WorkWaitStatus::Waiting
+        })
+    }
+
+    /// The waits a commit of `item` ends, each judged by
+    /// [`judge_waiting_wait`]: the waits still waiting on `item` itself, and
+    /// the waits on the checklist of each item `item` is a direct entry of.
+    /// Computed before the commit writes anything, so a refusal writes
+    /// nothing.
     fn waits_ended_by(&self, item: &WorkItem) -> Result<Vec<WorkWait>, WorkGraphError> {
-        let waiting = self
-            .waits
-            .values()
+        let mut ended = Vec::new();
+        let mut own_checklist = None;
+        for wait in self
+            .waiting_waits_in(&item.realm_id, &item.namespace)
+            .filter(|wait| wait.item_id == item.id)
+        {
+            // The entries are read only for a wait on the checklist.
+            let checklist = match wait.on {
+                crate::wait::WorkWaitOn::Item => None,
+                crate::wait::WorkWaitOn::Checklist => {
+                    Some(&*own_checklist.get_or_insert_with(|| self.wait_checklist(item)))
+                }
+            };
+            if let WaitJudgement::Ended(wait, _) =
+                judge_waiting_wait(wait.clone(), item, checklist, item.updated_at)?
+            {
+                ended.push(wait);
+            }
+        }
+        ended.extend(self.checklist_waits_ended_by_entry(item)?);
+        Ok(ended)
+    }
+
+    /// The waits on a checklist that a commit of `entry` ends: the waiting
+    /// checklist waits of every item `entry` is a direct entry of. Edges and
+    /// other items are read only when the namespace holds a waiting
+    /// checklist wait.
+    fn checklist_waits_ended_by_entry(
+        &self,
+        entry: &WorkItem,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let holds_waiting_checklist_wait = self
+            .waiting_waits_in(&entry.realm_id, &entry.namespace)
+            .any(|wait| wait.on == crate::wait::WorkWaitOn::Checklist);
+        if !holds_waiting_checklist_wait {
+            return Ok(Vec::new());
+        }
+        wait_read_probe::graph_read();
+        let mut ended = Vec::new();
+        for edge in self.edges.iter().filter(|edge| {
+            edge.kind == crate::types::WorkEdgeKind::Parent
+                && edge.realm_id == entry.realm_id
+                && edge.namespace == entry.namespace
+                && edge.from_id == entry.id
+        }) {
+            ended.extend(self.checklist_waits_ended_over(
+                &edge.realm_id,
+                &edge.namespace,
+                &edge.to_id,
+                Some(entry),
+                None,
+                entry.updated_at,
+            )?);
+        }
+        Ok(ended)
+    }
+
+    /// The waiting checklist waits of `parent_id` that end when its checklist
+    /// is judged at `at`: in the commit of one of its entries (`written`, the
+    /// entry as that commit writes it), or in the commit that links an entry
+    /// to it (`linked`, the edge that commit adds). The parent and its
+    /// entries are read only when such a wait waits.
+    fn checklist_waits_ended_over(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        parent_id: &WorkItemId,
+        written: Option<&WorkItem>,
+        linked: Option<&WorkEdge>,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let waiting: Vec<&WorkWait> = self
+            .waiting_waits_in(realm_id, namespace)
             .filter(|wait| {
-                wait.realm_id == item.realm_id
-                    && wait.namespace == item.namespace
-                    && wait.item_id == item.id
-                    && wait.status == WorkWaitStatus::Waiting
+                wait.on == crate::wait::WorkWaitOn::Checklist && &wait.item_id == parent_id
+            })
+            .collect();
+        if waiting.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(parent) = self.items.get(&item_key(realm_id, namespace, parent_id)) else {
+            return Ok(Vec::new());
+        };
+        wait_read_probe::graph_read();
+        let mut checklist = self.wait_checklist(parent);
+        if let Some(written) = written {
+            for entry in &mut checklist.entries {
+                if entry.id == written.id {
+                    *entry = written.clone();
+                }
+            }
+        }
+        if let Some(edge) = linked.filter(|edge| is_entry_edge_of(edge, parent)) {
+            // The edge this commit adds, and the entry it brings with it, as
+            // `wait_checklist` reads them once the edge is added.
+            if let Some(entry) = self
+                .items
+                .get(&item_key(realm_id, namespace, &edge.from_id))
+            {
+                checklist.entries.push(entry.clone());
+            }
+            checklist.edges.push(edge.clone());
+        }
+        let mut ended = Vec::new();
+        for wait in waiting {
+            if let WaitJudgement::Ended(wait, _) =
+                judge_waiting_wait(wait.clone(), parent, Some(&checklist), at)?
+            {
+                ended.push(wait);
+            }
+        }
+        Ok(ended)
+    }
+
+    /// The checklist waits that the commit which links `edge` ends: the
+    /// waiting checklist waits of the item the edge makes its `from` item an
+    /// entry of, judged with the edge and that entry in the checklist. An
+    /// edge of another kind ends none. Nothing is added or changed here:
+    /// the commit adds the edge and puts these waits.
+    fn checklist_waits_ended_by_link(
+        &self,
+        edge: &WorkEdge,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        if edge.kind != crate::types::WorkEdgeKind::Parent {
+            return Ok(Vec::new());
+        }
+        self.checklist_waits_ended_over(
+            &edge.realm_id,
+            &edge.namespace,
+            &edge.to_id,
+            None,
+            Some(edge),
+            edge.created_at,
+        )
+    }
+
+    /// The checklist of `item` as this state holds it: the edges that make
+    /// an item its direct entry, and those entries.
+    fn wait_checklist(&self, item: &WorkItem) -> WaitChecklistRead {
+        let edges: Vec<WorkEdge> = self
+            .edges
+            .iter()
+            .filter(|edge| is_entry_edge_of(edge, item))
+            .cloned()
+            .collect();
+        let entries = edges
+            .iter()
+            .filter_map(|edge| {
+                self.items
+                    .get(&item_key(&item.realm_id, &item.namespace, &edge.from_id))
             })
             .cloned()
             .collect();
-        waits_ended_by_terminal_item(item, waiting)
+        WaitChecklistRead { entries, edges }
     }
 
     fn put_waits(&mut self, waits: Vec<WorkWait>) {
@@ -4791,42 +5067,236 @@ pub(crate) fn refuse_wait_on_terminal_item(item: &WorkItem) -> Result<(), WorkGr
     Ok(())
 }
 
-/// The waits a commit of `item` ends: when `item` is terminal, every wait
-/// still waiting on it, satisfied at the item's own update time. Computed
-/// before the commit writes anything, so a refusal writes nothing.
-fn waits_ended_by_terminal_item(
-    item: &WorkItem,
-    waiting: Vec<WorkWait>,
-) -> Result<Vec<WorkWait>, WorkGraphError> {
-    if waiting.is_empty() || !WorkGraphMachine::classify_terminality(item)? {
-        return Ok(Vec::new());
-    }
-    waiting
-        .into_iter()
-        .map(|wait| {
-            crate::WorkWaitMachine::observe_condition_met(wait, item.updated_at)
-                .map(|(wait, _, _)| wait)
-        })
-        .collect()
+/// The checklist of an item as one read holds it: the item's direct entries
+/// (the items with a `parent` edge to it) and those edges. Read only for a
+/// wait on a checklist; a wait on the item itself reads no edge and no
+/// other item.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WaitChecklistRead {
+    pub(crate) entries: Vec<WorkItem>,
+    pub(crate) edges: Vec<WorkEdge>,
 }
 
-/// One deadline observation over the wait and its item as one commit reads
-/// them. An item that is terminal although its wait still waits (a terminal
-/// write that did not pass a wait-ending commit) satisfies the wait here
-/// instead of timing it out.
+/// Whether `edge` makes its `from` item a direct entry of `item`.
+pub(crate) fn is_entry_edge_of(edge: &WorkEdge, item: &WorkItem) -> bool {
+    edge.kind == crate::types::WorkEdgeKind::Parent
+        && edge.realm_id == item.realm_id
+        && edge.namespace == item.namespace
+        && edge.to_id == item.id
+}
+
+/// The number of evidence records `item` holds, every appended ref counted.
+fn evidence_count_of(item: &WorkItem) -> u64 {
+    u64::try_from(item.evidence_refs.len()).unwrap_or(u64::MAX)
+}
+
+/// The evidence count a wait is judged by: the item's own for a wait on the
+/// item, the direct entries' counts together for a wait on a checklist (the
+/// item's own evidence is not in that sum).
+fn wait_evidence_count(item: &WorkItem, checklist: Option<&WaitChecklistRead>) -> u64 {
+    match checklist {
+        None => evidence_count_of(item),
+        Some(read) => read
+            .entries
+            .iter()
+            .map(evidence_count_of)
+            .fold(0, u64::saturating_add),
+    }
+}
+
+/// The checklist a wait on a checklist was read with. A commit that judges
+/// such a wait without having read its entries is a store fault, never a
+/// reason to judge the wait over the item.
+fn checklist_read_of<'a>(
+    item: &WorkItem,
+    checklist: Option<&'a WaitChecklistRead>,
+) -> Result<&'a WaitChecklistRead, WorkGraphError> {
+    checklist.ok_or_else(|| {
+        WorkGraphError::Store(format!(
+            "the entries of work item {} were not read for a wait on its checklist",
+            item.id
+        ))
+    })
+}
+
+/// Refuse a wait that has nothing to wait for, as the read that judges its
+/// opening finds the item and, for a wait on a checklist, its entries; the
+/// answer is the evidence count a wait for evidence is opened at, and
+/// `None` for a wait for a close.
+///
+/// Refused: a wait on a closed item; a wait on the checklist of an item
+/// without entries; a wait for the close of a checklist whose child join
+/// already reads satisfied.
+pub(crate) fn admit_wait(
+    until: crate::wait::WorkWaitCondition,
+    on: crate::wait::WorkWaitOn,
+    item: &WorkItem,
+    checklist: Option<&WaitChecklistRead>,
+) -> Result<Option<u64>, WorkGraphError> {
+    use crate::wait::{WorkWaitCondition, WorkWaitOn};
+    refuse_wait_on_terminal_item(item)?;
+    let checklist = match on {
+        WorkWaitOn::Item => None,
+        WorkWaitOn::Checklist => {
+            let read = checklist_read_of(item, checklist)?;
+            if read.entries.is_empty() {
+                return Err(WorkGraphError::InvalidTransition(format!(
+                    "work item {} has no entries; a wait on its checklist has nothing to wait for",
+                    item.id
+                )));
+            }
+            Some(read)
+        }
+    };
+    match until {
+        WorkWaitCondition::Closed => {
+            if let Some(read) = checklist
+                && matches!(
+                    child_join_disposition_with_graph(item, &read.entries, &read.edges)?,
+                    ChildJoinDisposition::Satisfied
+                )
+            {
+                return Err(WorkGraphError::InvalidTransition(format!(
+                    "the checklist of work item {} is already complete; there is nothing to wait for",
+                    item.id
+                )));
+            }
+            Ok(None)
+        }
+        WorkWaitCondition::Evidence => Ok(Some(wait_evidence_count(item, checklist))),
+    }
+}
+
+/// How one judging of a waiting wait came out.
+enum WaitJudgement {
+    /// The wait goes on, and nothing of it is written.
+    GoesOn(WorkWait),
+    /// The wait ended in this judging, and owes these wakes.
+    Ended(WorkWait, Vec<WorkWaitWake>),
+}
+
+/// Judge one wait over its item and, for a wait on a checklist, over the
+/// item's direct entries, as one commit reads them at `at`.
+///
+/// Every commit that can end a wait before its deadline judges through
+/// here: the commit that writes the wait's item, the commit that writes or
+/// links one of its entries, and a host's observation of the wait. In both
+/// stores every commit that writes the row of an existing item judges,
+/// whatever it writes it for: an update, a close, added evidence, a claim,
+/// a readiness observation, a child join's reconcile, an item written with
+/// its attention binding. The commit that creates an item does not: a new
+/// item has no wait and is no entry. Each of them tells the host's timer
+/// when it ended a wait. This
+/// function observes and reports, and the wait machine decides: it reads
+/// the item machine's terminality and child join and counts evidence
+/// records, and tells the wait machine what it found.
+///
+/// THE CONDITION FIRST. When one judging finds both that the wait's
+/// condition is met and that the item itself is closed, it reports the
+/// condition, and the wait's wake says the condition was met. That the item
+/// closed first is reported only when the condition is NOT met and the item
+/// itself is closed: that cause says the condition was not met.
+///
+/// - A wait for the close of the item itself: the item's close is its
+///   condition.
+/// - A wait for the close of a checklist is met when the item's own child
+///   join over its entries reads satisfied.
+/// - A wait for evidence reports the evidence count (of the item, or of its
+///   direct entries together), which the wait machine compares with the
+///   count the wait was opened at.
+fn judge_waiting_wait(
+    wait: WorkWait,
+    item: &WorkItem,
+    checklist: Option<&WaitChecklistRead>,
+    at: DateTime<Utc>,
+) -> Result<WaitJudgement, WorkGraphError> {
+    use crate::wait::{WorkWaitCondition, WorkWaitOn};
+    if wait.status != WorkWaitStatus::Waiting {
+        return Ok(WaitJudgement::GoesOn(wait));
+    }
+    let checklist = match wait.on {
+        WorkWaitOn::Item => None,
+        WorkWaitOn::Checklist => Some(checklist_read_of(item, checklist)?),
+    };
+    let item_closed = WorkGraphMachine::classify_terminality(item)?;
+    match wait.until {
+        WorkWaitCondition::Closed => {
+            let condition_met = match checklist {
+                None => item_closed,
+                Some(read) => matches!(
+                    child_join_disposition_with_graph(item, &read.entries, &read.edges)?,
+                    ChildJoinDisposition::Satisfied
+                ),
+            };
+            if condition_met {
+                let (wait, _, wakes) = crate::WorkWaitMachine::observe_condition_met(wait, at)?;
+                return Ok(WaitJudgement::Ended(wait, wakes));
+            }
+            if checklist.is_some() && item_closed {
+                // The checklist is not complete and the item itself closed.
+                let (wait, _, wakes) = crate::WorkWaitMachine::observe_item_closed(wait, at)?;
+                return Ok(WaitJudgement::Ended(wait, wakes));
+            }
+            Ok(WaitJudgement::GoesOn(wait))
+        }
+        WorkWaitCondition::Evidence => {
+            let evidence_count = wait_evidence_count(item, checklist);
+            let (wait, outcome, wakes) =
+                crate::WorkWaitMachine::observe_evidence_count(wait, evidence_count, at)?;
+            match outcome {
+                crate::WorkWaitEvidenceOutcome::Satisfied
+                | crate::WorkWaitEvidenceOutcome::ItemClosedFirst => {
+                    Ok(WaitJudgement::Ended(wait, wakes))
+                }
+                crate::WorkWaitEvidenceOutcome::AlreadyEnded => Ok(WaitJudgement::GoesOn(wait)),
+                crate::WorkWaitEvidenceOutcome::NoNewEvidence => {
+                    if !item_closed {
+                        return Ok(WaitJudgement::GoesOn(wait));
+                    }
+                    // No evidence above the count, and the item closed.
+                    let (wait, _, wakes) = crate::WorkWaitMachine::observe_item_closed(wait, at)?;
+                    Ok(WaitJudgement::Ended(wait, wakes))
+                }
+            }
+        }
+    }
+}
+
+/// One deadline observation over the wait, its item and, for a wait on a
+/// checklist, the item's entries as one commit reads them. The wait is
+/// judged first ([`judge_waiting_wait`]): a write that passed no judging
+/// commit (an item found closed, evidence found added, a checklist found
+/// complete) ends the wait here instead of timing it out. The outcome says
+/// how it ended: satisfied, or, for a wait for evidence whose item was found
+/// closed with no evidence above its count, that the item closed.
 fn observe_wait_deadline_over_item(
     wait: WorkWait,
     item: &WorkItem,
+    checklist: Option<&WaitChecklistRead>,
     observed_at: DateTime<Utc>,
 ) -> Result<WorkWaitDeadlineObservation, WorkGraphError> {
-    if wait.status == WorkWaitStatus::Waiting && WorkGraphMachine::classify_terminality(item)? {
-        let (wait, _, wakes) = crate::WorkWaitMachine::observe_condition_met(wait, observed_at)?;
-        return Ok(WorkWaitDeadlineObservation {
-            wait,
-            outcome: WorkWaitDeadlineOutcome::Satisfied,
-            wakes,
-        });
-    }
+    let wait = match judge_waiting_wait(wait, item, checklist, observed_at)? {
+        WaitJudgement::Ended(wait, wakes) => {
+            // The outcome names the state the wait machine moved the wait to.
+            let outcome = match &wait.status {
+                WorkWaitStatus::Satisfied { .. } => WorkWaitDeadlineOutcome::Satisfied,
+                WorkWaitStatus::ItemClosed { .. } => WorkWaitDeadlineOutcome::ItemClosed,
+                WorkWaitStatus::Waiting | WorkWaitStatus::TimedOut { .. } => {
+                    return Err(WorkGraphError::Store(format!(
+                        "work wait {} was judged as ended, not by its deadline, and is neither \
+                         satisfied nor ended by its item's close",
+                        wait.wait_id
+                    )));
+                }
+            };
+            return Ok(WorkWaitDeadlineObservation {
+                wait,
+                outcome,
+                wakes,
+            });
+        }
+        WaitJudgement::GoesOn(wait) => wait,
+    };
     let owner = item.owner.as_ref().map(|owner| owner.key.clone());
     let (wait, outcome, wakes) =
         crate::WorkWaitMachine::observe_deadline(wait, observed_at, owner)?;
@@ -4835,6 +5305,41 @@ fn observe_wait_deadline_over_item(
         outcome,
         wakes,
     })
+}
+
+/// What the judging step of a commit read for waits, counted in this
+/// crate's own tests: the rows that pin the step's cost read the counts.
+/// Outside those tests the calls do nothing.
+pub(crate) mod wait_read_probe {
+    #[cfg(test)]
+    thread_local! {
+        static GRAPH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static WAIT_ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An edge or another item was read for a wait.
+    #[inline]
+    pub(crate) fn graph_read() {
+        #[cfg(test)]
+        GRAPH_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    /// The wait table was read in the judging step of a commit.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn wait_rows_read() {
+        #[cfg(test)]
+        WAIT_ROW_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    /// The counts since the last call, graph reads then wait table reads.
+    #[cfg(test)]
+    pub(crate) fn take() -> (usize, usize) {
+        (
+            GRAPH_READS.with(|reads| reads.replace(0)),
+            WAIT_ROW_READS.with(|reads| reads.replace(0)),
+        )
+    }
 }
 
 fn execution_binding_key(
@@ -5528,8 +6033,9 @@ impl SqliteWorkGraphStore {
         }
     }
 
-    /// [`Self::wakes_may_be_owed_after_commit`] for an item write, once its
-    /// transaction has ended: told when the write committed, and when its
+    /// [`Self::wakes_may_be_owed_after_commit`] for an item write, and for
+    /// a link, once its transaction has ended: told when the write
+    /// committed, and when its
     /// commit call failed, so that whether it committed is not known (a
     /// notice that finds nothing costs the wait host one pass). That the
     /// commit call failed is the transaction's own fact. In a write that
@@ -5923,6 +6429,24 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             .unwrap_or(false)
     }
 
+    // The same read of the file, with its failure kept apart from "no": a
+    // held maintenance fence, a file that cannot be opened and a schema
+    // that cannot be read say nothing of whether the host opted in. What
+    // failed goes to the host's log; the answer carries none of it.
+    fn audience_keeping(&self) -> WorkGraphAudienceKeeping {
+        match self.with_observation(stands_on_the_audience_step) {
+            Ok(true) => WorkGraphAudienceKeeping::Kept,
+            Ok(false) => WorkGraphAudienceKeeping::NotKept,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "workgraph store could not say whether it keeps named audiences"
+                );
+                WorkGraphAudienceKeeping::NotKnown
+            }
+        }
+    }
+
     // The host's opt-in: the audience step, in a transaction of its own. A
     // store that already stands on it is left as it is.
     async fn opt_into_named_audiences(&self) -> Result<(), WorkGraphError> {
@@ -6165,6 +6689,10 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         observed_at: DateTime<Utc>,
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -6240,7 +6768,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges.iter(),
                 &mut event,
             )?;
-            let changed = update_item_tx(&tx, &item, previous.revision)?;
+            let changed = update_item_noting_waits_tx(&tx, &item, previous.revision, &ended_waits)?;
             if changed == 0 {
                 return Err(WorkGraphError::StaleRevision {
                     id: item.id.clone(),
@@ -6268,6 +6796,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
                 // Through a handle that holds the witness, whether the write
                 // and its mark were committed is not known. A handle that
                 // holds none marked nothing and is answered the store's
@@ -6281,6 +6810,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             Ok(Some(item))
         });
+        self.wakes_may_be_owed_after_item_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 
@@ -6307,6 +6837,10 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         mut request: ObserveReadinessRequest,
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the write was committed
+        // is then not known, through every handle.
+        let commit_call_failed = std::cell::Cell::new(false);
         let mut typed_answer = None;
         // Who the events of this write are recorded for: the writer its
         // mark names, or this view's actor when it names nobody.
@@ -6380,7 +6914,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges.iter(),
                 &mut event,
             )?;
-            let changed = update_item_tx(&tx, &item, previous.revision)?;
+            let changed = update_item_noting_waits_tx(&tx, &item, previous.revision, &ended_waits)?;
             if changed == 0 {
                 return Err(WorkGraphError::StaleRevision {
                     id: item.id.clone(),
@@ -6408,6 +6942,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
                 // Through a handle that holds the witness, whether the write
                 // and its mark were committed is not known. A handle that
                 // holds none marked nothing and is answered the store's
@@ -6421,6 +6956,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             }
             Ok(Some(item))
         });
+        self.wakes_may_be_owed_after_item_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
     }
 
@@ -7387,13 +7923,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 wait.item_id.clone(),
             )
         };
-        self.with_waits_connection(|conn| {
+        let wait = self.with_waits_connection(|conn| {
             // Refuse before provisioning: a wait on an item that is missing
-            // or already terminal opens nothing, so it must not be what
-            // adds the waits' domain to the file.
+            // or already terminal, or on a checklist with nothing to wait
+            // for, opens nothing, so it must not be what adds the waits'
+            // domain to the file.
             let item = select_item(conn, &wait.realm_id, &wait.namespace, &wait.item_id)?
                 .ok_or_else(missing_item)?;
-            refuse_wait_on_terminal_item(&item)?;
+            let checklist = select_wait_checklist(conn, &item, wait.on)?;
+            admit_wait(wait.until, wait.on, &item, checklist.as_ref())?;
             // The ONLY place the `workgraph-waits` ledger row is stamped:
             // recording a wait marks the file, opening the store, reading
             // waits or updating items does not.
@@ -7403,20 +7941,26 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            // The item as this commit reads it decides; the read above only
-            // kept a refusal from provisioning.
+            // The item and, for a wait on a checklist, its entries as this
+            // commit reads them decide; the read above only kept a refusal
+            // from provisioning. A wait for evidence is opened at the count
+            // this commit read.
             let item = select_item(&tx, &wait.realm_id, &wait.namespace, &wait.item_id)?
                 .ok_or_else(missing_item)?;
-            refuse_wait_on_terminal_item(&item)?;
+            let checklist = select_wait_checklist(&tx, &item, wait.on)?;
+            let evidence_count = admit_wait(wait.until, wait.on, &item, checklist.as_ref())?;
             if select_wait(&tx, &wait.realm_id, &wait.namespace, &wait.wait_id)?.is_some() {
                 return Err(WorkGraphError::Conflict(format!(
                     "work wait {} already exists",
                     wait.wait_id
                 )));
             }
+            let wait =
+                crate::WorkWaitMachine::opened_in_recording_commit(wait.clone(), evidence_count)?;
             write_wait_tx(&tx, &wait)?;
             tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok(wait)
         })?;
         Ok(wait)
     }
@@ -7455,7 +7999,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     wait.item_id.clone(),
                 )
             })?;
-            let observation = observe_wait_deadline_over_item(wait, &item, observed_at)?;
+            let checklist = select_wait_checklist(&tx, &item, wait.on)?;
+            let observation =
+                observe_wait_deadline_over_item(wait, &item, checklist.as_ref(), observed_at)?;
             write_wait_tx(&tx, &observation.wait)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -7880,16 +8426,27 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         edge: WorkEdge,
         event: WorkGraphEvent,
     ) -> Result<WorkEdge, WorkGraphError> {
-        self.with_connection(|conn| {
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the link was committed is
+        // then not known.
+        let commit_call_failed = std::cell::Cell::new(false);
+        let linked = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             insert_edge_tx(&tx, &edge)?;
+            judge_checklist_waits_of_linked_parent_tx(&tx, &edge, &ended_waits)?;
             insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
+                return Err(WorkGraphError::Store(error.to_string()));
+            }
             Ok(edge)
-        })
+        });
+        // A link is a judging commit: its notice follows the item write's
+        // rule.
+        self.wakes_may_be_owed_after_item_write(&linked, &commit_call_failed, &ended_waits);
+        linked
     }
 
     async fn insert_edge_validated(
@@ -7897,7 +8454,11 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         edge: WorkEdge,
         event: WorkGraphEvent,
     ) -> Result<WorkEdge, WorkGraphError> {
-        self.with_connection(|conn| {
+        let ended_waits = std::cell::Cell::new(false);
+        // Set where the commit call fails: whether the link was committed is
+        // then not known.
+        let commit_call_failed = std::cell::Cell::new(false);
+        let linked = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -7913,11 +8474,18 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             )?;
             WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
             insert_edge_tx(&tx, &edge)?;
+            judge_checklist_waits_of_linked_parent_tx(&tx, &edge, &ended_waits)?;
             insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Err(error) = tx.commit() {
+                commit_call_failed.set(true);
+                return Err(WorkGraphError::Store(error.to_string()));
+            }
             Ok(edge)
-        })
+        });
+        // A link is a judging commit: its notice follows the item write's
+        // rule.
+        self.wakes_may_be_owed_after_item_write(&linked, &commit_call_failed, &ended_waits);
+        linked
     }
 
     async fn list_edges(
@@ -8840,9 +9408,10 @@ fn insert_item_row_tx(
     Ok(())
 }
 
-/// A revision-checked rewrite of an item's row that keeps the targets the
-/// row holds: what every verb that does not name targets writes.
-#[cfg(not(target_arch = "wasm32"))]
+/// The rewrite of an item's row as a row of this crate's tests makes it,
+/// outside a store's commit: there is no commit whose timer notice it could
+/// owe, so its cell is nobody's. No product code calls it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn update_item_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
@@ -8856,9 +9425,11 @@ fn update_item_tx(
     )
 }
 
-/// [`update_item_tx`] for a commit that can make an item terminal:
+/// A revision-checked rewrite of an item's row that keeps the targets the
+/// row holds: what every verb that does not name targets writes.
 /// `ended_waits` is set when this update ended a wait, so that the store can
-/// tell the host's timer after the commit.
+/// tell the host's timer after the commit. Every such write passes its
+/// commit's cell: no write that ends a wait is silent to the timer.
 #[cfg(not(target_arch = "wasm32"))]
 fn update_item_noting_waits_tx(
     tx: &Transaction<'_>,
@@ -8898,18 +9469,42 @@ fn update_item_row_tx(
             ],
         )
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    // Every update of an item row passes here, so every commit that makes
-    // an item terminal ends the waits still waiting on it. The waits are
-    // read only for such a commit: an update that leaves the item open
-    // reads none. A file without the waits' domain holds no wait, and
-    // nothing of it is read or written.
-    if changed == 1 && waits_domain_stamped_tx(tx)? && WorkGraphMachine::classify_terminality(item)?
-    {
-        let (waiting, unreadable) = list_waiting_waits_of_closing_item_tx(tx, item)?;
+    // Every update of an item row passes here, so every commit that writes
+    // an item judges the waits it can end: the waits still waiting on the
+    // item, and the checklist waits of the items it is a direct entry of.
+    // A file without the waits' domain holds no wait, and nothing of it is
+    // read or written.
+    if changed == 1 && waits_domain_stamped_tx(tx)? {
+        judge_waits_in_item_update_tx(tx, item, ended_waits)?;
+    }
+    Ok(changed)
+}
+
+/// The judging step of an item update, in the update's own transaction and
+/// after its row is written.
+///
+/// The waits still waiting on `item` are read by the wait table's index on
+/// the item and judged ([`judge_waiting_wait`]); the item's entries are
+/// read only for a wait on its checklist. Then the checklist waits of the
+/// items `item` is a direct entry of are judged. That part reads edges and
+/// other items only when the namespace holds a waiting checklist wait, which
+/// is asked of the wait table alone.
+#[cfg(not(target_arch = "wasm32"))]
+fn judge_waits_in_item_update_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    ended_waits: &std::cell::Cell<bool>,
+) -> Result<(), WorkGraphError> {
+    let (waiting, unreadable) =
+        list_waiting_waits_of_item_tx(tx, &item.realm_id, &item.namespace, &item.id)?;
+    // A row that does not read is passed over and left stored as it is:
+    // this commit neither ends it nor owes it a wake. The commit that
+    // closes the item says so, once per row; an update that leaves the
+    // item open passes over it without a line, as often as it is written.
+    // The line names the item and the row's key, and nothing the row
+    // holds.
+    if !unreadable.is_empty() && WorkGraphMachine::classify_terminality(item)? {
         for row in &unreadable {
-            // A row that does not read is passed over and left stored as it
-            // is: this commit neither ends it nor owes it a wake. The line
-            // names the item and the row's key, and nothing the row holds.
             tracing::warn!(
                 realm_id = %item.realm_id,
                 namespace = %item.namespace,
@@ -8918,12 +9513,157 @@ fn update_item_row_tx(
                 "a wait row of the item being closed does not read: it is passed over and left stored as it is"
             );
         }
-        for wait in waits_ended_by_terminal_item(item, waiting)? {
+    }
+    let mut own_checklist = None;
+    for wait in waiting {
+        if wait.on == crate::wait::WorkWaitOn::Checklist && own_checklist.is_none() {
+            own_checklist = select_wait_checklist(tx, item, wait.on)?;
+        }
+        let checklist = match wait.on {
+            crate::wait::WorkWaitOn::Item => None,
+            crate::wait::WorkWaitOn::Checklist => own_checklist.as_ref(),
+        };
+        if let WaitJudgement::Ended(wait, _) =
+            judge_waiting_wait(wait, item, checklist, item.updated_at)?
+        {
             write_wait_tx(tx, &wait)?;
             ended_waits.set(true);
         }
     }
-    Ok(changed)
+
+    let waited_checklists =
+        items_with_waiting_checklist_waits_tx(tx, &item.realm_id, &item.namespace)?;
+    if waited_checklists.is_empty() {
+        return Ok(());
+    }
+    wait_read_probe::graph_read();
+    for edge in sqlite_edges_touching(
+        tx,
+        &item.realm_id,
+        &item.namespace,
+        std::slice::from_ref(&item.id),
+    )? {
+        if edge.kind == crate::types::WorkEdgeKind::Parent
+            && edge.from_id == item.id
+            && waited_checklists
+                .iter()
+                .any(|waited| waited == edge.to_id.as_str())
+        {
+            judge_checklist_waits_of_tx(
+                tx,
+                &item.realm_id,
+                &item.namespace,
+                &edge.to_id,
+                item.updated_at,
+                ended_waits,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The question an item update asks of the wait table: which items of one
+/// namespace (`?1` the realm, `?2` the namespace) have a checklist a wait
+/// still waits on.
+///
+/// The statement names the partial index of waiting waits
+/// (`idx_workgraph_waits_due`, whose entries hold the realm and the
+/// namespace and exist only `WHERE waiting = 1`), so it walks the waiting
+/// waits of the file and never visits a wait that has ended, however many
+/// the file holds. A wait row is read only for a waiting wait of the
+/// namespace, for the `on` member its wait holds.
+#[cfg(not(target_arch = "wasm32"))]
+const ITEMS_WITH_WAITING_CHECKLIST_WAITS_SQL: &str =
+    "SELECT DISTINCT item_id FROM workgraph_waits INDEXED BY idx_workgraph_waits_due
+      WHERE realm_id = ?1 AND namespace = ?2 AND waiting = 1
+        AND CASE WHEN typeof(wait_json) = 'text' THEN
+                CASE WHEN json_valid(wait_json)
+                     THEN json_extract(wait_json, '$.on') END
+            END = 'checklist'";
+
+/// The ids of the items of one namespace whose checklist a wait still waits
+/// on ([`ITEMS_WITH_WAITING_CHECKLIST_WAITS_SQL`]). Asked of the wait table
+/// alone, by the `on` member each waiting wait holds. No edge and no item is
+/// read. The cost follows the number of waiting waits in the store's file.
+#[cfg(not(target_arch = "wasm32"))]
+fn items_with_waiting_checklist_waits_tx(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+) -> Result<Vec<String>, WorkGraphError> {
+    wait_read_probe::wait_rows_read();
+    let mut stmt = conn
+        .prepare(ITEMS_WITH_WAITING_CHECKLIST_WAITS_SQL)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(params![realm_id, namespace.as_str()], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|err| WorkGraphError::Store(err.to_string()))?);
+    }
+    Ok(items)
+}
+
+/// Judge, at `at`, the waiting checklist waits of `parent_id` over the
+/// parent and its entries as `tx` reads them: in the commit of one of its
+/// entries, or in the commit that links an entry to it. The parent and its
+/// entries are read only when such a wait waits.
+#[cfg(not(target_arch = "wasm32"))]
+fn judge_checklist_waits_of_tx(
+    tx: &Transaction<'_>,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    parent_id: &WorkItemId,
+    at: DateTime<Utc>,
+    ended_waits: &std::cell::Cell<bool>,
+) -> Result<(), WorkGraphError> {
+    let (waiting, _unreadable) = list_waiting_waits_of_item_tx(tx, realm_id, namespace, parent_id)?;
+    let waiting: Vec<WorkWait> = waiting
+        .into_iter()
+        .filter(|wait| wait.on == crate::wait::WorkWaitOn::Checklist)
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let Some(parent) = select_item(tx, realm_id, namespace, parent_id)? else {
+        return Ok(());
+    };
+    let checklist = select_wait_checklist(tx, &parent, crate::wait::WorkWaitOn::Checklist)?;
+    for wait in waiting {
+        if let WaitJudgement::Ended(wait, _) =
+            judge_waiting_wait(wait, &parent, checklist.as_ref(), at)?
+        {
+            write_wait_tx(tx, &wait)?;
+            ended_waits.set(true);
+        }
+    }
+    Ok(())
+}
+
+/// The judging step of a link, in the link's own transaction and after its
+/// edge is written: a `parent` edge makes its `from` item an entry of its
+/// `to` item, so the checklist waits of that item are judged. An edge of
+/// another kind, and a file without the waits' domain, judge nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn judge_checklist_waits_of_linked_parent_tx(
+    tx: &Transaction<'_>,
+    edge: &WorkEdge,
+    ended_waits: &std::cell::Cell<bool>,
+) -> Result<(), WorkGraphError> {
+    if edge.kind != crate::types::WorkEdgeKind::Parent || !waits_domain_stamped_tx(tx)? {
+        return Ok(());
+    }
+    judge_checklist_waits_of_tx(
+        tx,
+        &edge.realm_id,
+        &edge.namespace,
+        &edge.to_id,
+        edge.created_at,
+        ended_waits,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8988,16 +9728,55 @@ fn select_wait(
     .map_err(|err| WorkGraphError::Store(err.to_string()))
 }
 
-/// The waits still waiting on `item`, for the commit that makes it terminal,
+/// The checklist of `item` as `conn` reads it, for a wait on a checklist:
+/// the edges that touch the item, of which the `parent` edges into it are
+/// kept, and the item each of those names. For a wait on the item itself
+/// the answer is `None` and nothing is read.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_wait_checklist(
+    conn: &Connection,
+    item: &WorkItem,
+    on: crate::wait::WorkWaitOn,
+) -> Result<Option<WaitChecklistRead>, WorkGraphError> {
+    match on {
+        crate::wait::WorkWaitOn::Item => Ok(None),
+        crate::wait::WorkWaitOn::Checklist => {
+            wait_read_probe::graph_read();
+            let edges: Vec<WorkEdge> = sqlite_edges_touching(
+                conn,
+                &item.realm_id,
+                &item.namespace,
+                std::slice::from_ref(&item.id),
+            )?
+            .into_iter()
+            .filter(|edge| is_entry_edge_of(edge, item))
+            .collect();
+            let mut entries = Vec::with_capacity(edges.len());
+            for edge in &edges {
+                if let Some(entry) =
+                    select_item(conn, &item.realm_id, &item.namespace, &edge.from_id)?
+                {
+                    entries.push(entry);
+                }
+            }
+            Ok(Some(WaitChecklistRead { entries, edges }))
+        }
+    }
+}
+
+/// The waits still waiting on one item, for a commit that judges them,
 /// read as the store-wide lists read a row ([`wait_of_row`]): a row whose
 /// wait cannot be read, does not match its lifecycle state or does not carry
 /// the key of its row is reported as unreadable under that key and is not
 /// among the waits. One such row hides no other wait.
 #[cfg(not(target_arch = "wasm32"))]
-fn list_waiting_waits_of_closing_item_tx(
+fn list_waiting_waits_of_item_tx(
     conn: &Connection,
-    item: &WorkItem,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
 ) -> Result<(Vec<WorkWait>, Vec<crate::wait::WorkWaitUnreadable>), WorkGraphError> {
+    wait_read_probe::wait_rows_read();
     let mut stmt = conn
         .prepare(
             "SELECT realm_id, namespace, wait_id, wait_json FROM workgraph_waits
@@ -9007,7 +9786,7 @@ fn list_waiting_waits_of_closing_item_tx(
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let rows = stmt
         .query_map(
-            params![item.realm_id, item.namespace.as_str(), item.id.as_str()],
+            params![realm_id, namespace.as_str(), item_id.as_str()],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -13140,8 +13919,8 @@ mod legacy_schema_tests {
 
 // The wait notice after an item write whose commit call fails: a close
 // through a handle that holds the continuity witness (the same case through
-// a handle that holds none is a row of the wait host target), and a child
-// join's reconcile.
+// a handle that holds none is a row of the wait host target), a child
+// join's reconcile, and a link, which is a judging commit too.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod wait_notice_tests {
@@ -13153,9 +13932,10 @@ mod wait_notice_tests {
 
     use super::{KeptWitness, SqliteWorkGraphStore, WorkGraphStore};
     use crate::{
-        CloseWorkItemRequest, OpenWorkWaitRequest, WorkGraphError, WorkGraphService, WorkItemId,
-        WorkNamespace, WorkStatus, WorkWaitStatus, WorkWaitTimer, WorkWaitTimerArmed,
-        WorkWaitTimerError, WorkWaitTimerRequest, handle_unscoped_workgraph_tools_call,
+        AddEvidenceRequest, CloseWorkItemRequest, LinkWorkItemsRequest, OpenWorkWaitRequest,
+        WorkGraphError, WorkGraphService, WorkItemId, WorkNamespace, WorkStatus, WorkWaitStatus,
+        WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest,
+        handle_unscoped_workgraph_tools_call,
     };
 
     /// A host's timer that counts how often it is told that wakes may be
@@ -13396,5 +14176,550 @@ mod wait_notice_tests {
             .await
             .expect("the parent");
         assert_eq!(parent.revision, parent_revision, "the parent was not moved");
+    }
+
+    /// Make every commit call that follows the insert of an edge fail, the
+    /// way [`make_item_commit_calls_fail`] does for an update of an item
+    /// row: a deferred foreign key that each such insert violates is
+    /// checked at the commit call and nowhere before it.
+    fn make_link_commit_calls_fail(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .expect("open the file to make its commit calls fail")
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER row_commit_refused AFTER INSERT ON workgraph_edges
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("install the refusal of commit calls");
+    }
+
+    async fn created(service: &WorkGraphService, title: &str) -> WorkItemId {
+        let created = handle_unscoped_workgraph_tools_call(
+            service,
+            "workgraph_create",
+            &json!({ "title": title }),
+        )
+        .await
+        .expect("create the item");
+        serde_json::from_value(created["item"]["id"].clone()).expect("the item's id")
+    }
+
+    async fn link_entry(
+        service: &WorkGraphService,
+        entry: &WorkItemId,
+        parent: &WorkItemId,
+    ) -> Result<(), WorkGraphError> {
+        let request: LinkWorkItemsRequest = serde_json::from_value(json!({
+            "kind": "parent",
+            "from_id": entry,
+            "to_id": parent,
+        }))
+        .expect("link request");
+        service.link(request).await.map(|_| ())
+    }
+
+    /// A link is a judging commit, and its notice follows the item write's
+    /// rule: a link that ends a wait and whose commit call fails tells the
+    /// timer once, because whether it committed is not known.
+    ///
+    /// The wait is for evidence on a checklist, and the linked item brings
+    /// an evidence record with it, so the link's own commit ends the wait.
+    /// The commit calls are made to fail before the link, by SQLite's own
+    /// check at the commit call. Nothing is committed: the wait still waits
+    /// afterwards and the link was not made.
+    #[tokio::test]
+    async fn a_failed_commit_call_of_a_link_tells_the_timer_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(SqliteWorkGraphStore::open(&path).expect("open the store"));
+        let timer = Arc::new(CountingTimer::default());
+        store
+            .wait_timer_slot()
+            .expect("the store keeps a timer slot")
+            .install(timer.clone());
+        let namespace = WorkNamespace::new("default").expect("namespace");
+        let service =
+            WorkGraphService::with_scope(Arc::clone(&store), "realm-a", namespace.clone());
+        let parent_id = created(&service, "checklist somebody waits on").await;
+        let first_id = created(&service, "its first entry").await;
+        let late_id = created(&service, "an entry linked later").await;
+        link_entry(&service, &first_id, &parent_id)
+            .await
+            .expect("link the first entry");
+        let request: OpenWorkWaitRequest = serde_json::from_value(json!({
+            "id": parent_id,
+            "until": "evidence",
+            "on": "checklist",
+            "deadline_at": Utc::now() + Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+        }))
+        .expect("wait request");
+        let wait = service.open_wait(request).await.expect("open the wait");
+        let late = service
+            .get(None, None, late_id.clone())
+            .await
+            .expect("the item linked later");
+        let add: AddEvidenceRequest = serde_json::from_value(json!({
+            "id": late_id,
+            "expected_revision": late.revision,
+            "evidence": { "kind": "note", "id": "brought-by-the-link" },
+        }))
+        .expect("evidence request");
+        service
+            .add_evidence(add)
+            .await
+            .expect("evidence on the item that is no entry yet");
+        let told_before = timer.told.load(Ordering::SeqCst);
+
+        make_link_commit_calls_fail(&path);
+
+        let refused = link_entry(&service, &late_id, &parent_id).await;
+        assert!(
+            matches!(refused, Err(WorkGraphError::Store(_))),
+            "the link whose commit call failed answers the store's failure: {refused:?}"
+        );
+        assert_eq!(
+            timer.told.load(Ordering::SeqCst),
+            told_before + 1,
+            "a link that ended a wait and whose commit is not known tells the timer once"
+        );
+
+        // What this kind of failure leaves: nothing was committed.
+        let stored = store
+            .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored");
+        assert_eq!(stored.status, WorkWaitStatus::Waiting);
+        let edges = store
+            .list_edges("realm-a", &namespace)
+            .await
+            .expect("the edges");
+        assert_eq!(edges.len(), 1, "the link was not made: {edges:?}");
+    }
+}
+
+// What the judging step of an item update reads for waits. The counts come
+// from `wait_read_probe`, which the reads for waits tick in this crate's
+// tests: a graph read is an edge or another item read for a wait, a wait
+// table read is a query of the wait table in the judging step.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod wait_cost_tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+
+    use super::{MemoryWorkGraphStore, SqliteWorkGraphStore, WorkGraphStore, wait_read_probe};
+    use crate::{
+        AddEvidenceRequest, ClaimWorkItemRequest, CreateWorkItemRequest, LinkWorkItemsRequest,
+        ObserveReadinessRequest, OpenWorkWaitRequest, WorkGraphService, WorkItem, WorkNamespace,
+        WorkWait, WorkWaitStatus,
+    };
+
+    fn service_over(store: Arc<dyn WorkGraphStore>) -> WorkGraphService {
+        WorkGraphService::with_scope(store, "cost-realm", WorkNamespace::default())
+    }
+
+    async fn item(service: &WorkGraphService, title: &str) -> WorkItem {
+        let request: CreateWorkItemRequest =
+            serde_json::from_value(json!({ "title": title })).expect("create request");
+        service.create(request).await.expect("create the item")
+    }
+
+    async fn link_entry(service: &WorkGraphService, entry: &WorkItem, parent: &WorkItem) {
+        let request: LinkWorkItemsRequest = serde_json::from_value(json!({
+            "kind": "parent",
+            "from_id": entry.id,
+            "to_id": parent.id,
+        }))
+        .expect("link request");
+        service.link(request).await.expect("link the entry");
+    }
+
+    async fn wait(
+        service: &WorkGraphService,
+        item: &WorkItem,
+        until: &str,
+        on: Option<&str>,
+    ) -> WorkWait {
+        let mut request = json!({
+            "id": item.id,
+            "until": until,
+            "deadline_at": Utc::now() + Duration::hours(1),
+            "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+        });
+        if let Some(on) = on {
+            request["on"] = json!(on);
+        }
+        let request: OpenWorkWaitRequest = serde_json::from_value(request).expect("wait request");
+        service.open_wait(request).await.expect("open the wait")
+    }
+
+    /// One update of the item: an evidence record is appended to it.
+    async fn add_evidence(service: &WorkGraphService, item: &WorkItem, id: &str) {
+        let current = service
+            .get(None, None, item.id.clone())
+            .await
+            .expect("read the item");
+        let request: AddEvidenceRequest = serde_json::from_value(json!({
+            "id": current.id,
+            "expected_revision": current.revision,
+            "evidence": { "kind": "note", "id": id },
+        }))
+        .expect("evidence request");
+        service
+            .add_evidence(request)
+            .await
+            .expect("add the evidence");
+    }
+
+    async fn status_of(store: &Arc<dyn WorkGraphStore>, wait: &WorkWait) -> WorkWaitStatus {
+        store
+            .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored")
+            .status
+    }
+
+    /// WITH NO WAITING CHECKLIST WAIT IN THE NAMESPACE, AN ITEM UPDATE READS
+    /// NO EDGE AND NO OTHER ITEM FOR WAITS. The namespace holds waits that
+    /// still wait on the updated item and on its parent, and a checklist
+    /// wait that has ended; the update of an entry judges the item's own
+    /// waits (one ends) and reads nothing of the graph. Once a checklist
+    /// wait waits in the namespace, the same update does read it.
+    async fn an_entry_update_reads_no_graph_without_a_waiting_checklist_wait(
+        store_kind: &str,
+        store: Arc<dyn WorkGraphStore>,
+    ) {
+        let service = service_over(Arc::clone(&store));
+        let parent = item(&service, "parent").await;
+        let entry = item(&service, "entry").await;
+        link_entry(&service, &entry, &parent).await;
+        // A checklist wait that ends before the measured update.
+        let ended = wait(&service, &parent, "evidence", Some("checklist")).await;
+        add_evidence(&service, &entry, "first").await;
+        assert!(
+            matches!(
+                status_of(&store, &ended).await,
+                WorkWaitStatus::Satisfied { .. }
+            ),
+            "{store_kind}"
+        );
+        // Waits on the items themselves, which still wait.
+        let on_entry = wait(&service, &entry, "evidence", None).await;
+        let on_parent = wait(&service, &parent, "closed", None).await;
+
+        wait_read_probe::take();
+        add_evidence(&service, &entry, "second").await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert_eq!(
+            graph_reads, 0,
+            "an item update read an edge or another item for waits while no checklist wait waits ({store_kind})"
+        );
+        // The step ran: it ended the entry's own wait and left the parent's.
+        assert!(
+            matches!(
+                status_of(&store, &on_entry).await,
+                WorkWaitStatus::Satisfied { .. }
+            ),
+            "{store_kind}"
+        );
+        assert_eq!(
+            status_of(&store, &on_parent).await,
+            WorkWaitStatus::Waiting,
+            "{store_kind}"
+        );
+
+        // The counter is live: with a waiting checklist wait the same update
+        // reads the entry's edges and the parent's entries.
+        wait(&service, &parent, "closed", Some("checklist")).await;
+        wait_read_probe::take();
+        add_evidence(&service, &entry, "third").await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert!(
+            graph_reads > 0,
+            "a waiting checklist wait is judged in its entry's update ({store_kind})"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_update_reads_no_graph_without_a_waiting_checklist_wait_in_memory() {
+        an_entry_update_reads_no_graph_without_a_waiting_checklist_wait(
+            "memory",
+            Arc::new(MemoryWorkGraphStore::new()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_entry_update_reads_no_graph_without_a_waiting_checklist_wait_in_sqlite() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+            .expect("open the store");
+        an_entry_update_reads_no_graph_without_a_waiting_checklist_wait("sqlite", Arc::new(store))
+            .await;
+    }
+
+    /// IN A FILE WITHOUT THE WAITS' DOMAIN AN ITEM UPDATE READS NOTHING FOR
+    /// WAITS: no wait table, no edge and no other item. Once a wait was
+    /// recorded in the file, the same update reads the wait table.
+    #[tokio::test]
+    async fn an_item_update_in_a_file_without_the_waits_domain_reads_nothing_for_waits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(
+            SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open the store"),
+        );
+        let service = service_over(Arc::clone(&store));
+        let parent = item(&service, "parent").await;
+        let entry = item(&service, "entry").await;
+        link_entry(&service, &entry, &parent).await;
+
+        wait_read_probe::take();
+        add_evidence(&service, &entry, "first").await;
+        assert_eq!(
+            wait_read_probe::take(),
+            (0, 0),
+            "(graph reads, wait table reads) of an item update in a file that holds no wait"
+        );
+
+        // The counter is live: the first wait adds the domain, and from then
+        // on an item update reads the wait table.
+        wait(&service, &parent, "closed", None).await;
+        wait_read_probe::take();
+        add_evidence(&service, &entry, "second").await;
+        let (graph_reads, wait_table_reads) = wait_read_probe::take();
+        assert_eq!(graph_reads, 0);
+        assert!(wait_table_reads > 0);
+    }
+
+    /// One claim of the item.
+    async fn claim(service: &WorkGraphService, item: &WorkItem) {
+        let current = service
+            .get(None, None, item.id.clone())
+            .await
+            .expect("read the item");
+        let request: ClaimWorkItemRequest = serde_json::from_value(json!({
+            "id": current.id,
+            "expected_revision": current.revision,
+            "owner": { "key": { "kind": "label", "id": "claiming-worker" } },
+        }))
+        .expect("claim request");
+        service.claim(request).await.expect("claim the item");
+    }
+
+    /// One readiness observation of the item.
+    async fn observe_readiness(service: &WorkGraphService, item: &WorkItem) {
+        let current = service
+            .get(None, None, item.id.clone())
+            .await
+            .expect("read the item");
+        let request: ObserveReadinessRequest = serde_json::from_value(json!({
+            "id": current.id,
+            "expected_revision": current.revision,
+            "observed_at": Utc::now(),
+        }))
+        .expect("readiness request");
+        service
+            .observe_readiness(request)
+            .await
+            .expect("observe the item's readiness");
+    }
+
+    /// A CLAIM AND A READINESS OBSERVATION WRITE AN ITEM, SO THEY JUDGE, IN
+    /// BOTH STORES, AND UNDER THE SAME GUARD. With no waiting checklist
+    /// wait in the namespace neither reads an edge or another item for
+    /// waits. Once a checklist wait waits on the parent, the claim of one
+    /// entry and the readiness observation of another each read the graph
+    /// for it: the judging step ran in their commits. Neither ends the
+    /// wait, which no entry met.
+    async fn a_claim_and_a_readiness_observation_judge_the_waits_their_item_can_end(
+        store_kind: &str,
+        store: Arc<dyn WorkGraphStore>,
+    ) {
+        let service = service_over(Arc::clone(&store));
+        let parent = item(&service, "parent").await;
+        let mut entries = Vec::new();
+        for title in [
+            "entry claimed before a checklist wait waits",
+            "entry observed before a checklist wait waits",
+            "entry claimed under a checklist wait",
+            "entry observed under a checklist wait",
+        ] {
+            let entry = item(&service, title).await;
+            link_entry(&service, &entry, &parent).await;
+            entries.push(entry);
+        }
+
+        wait_read_probe::take();
+        claim(&service, &entries[0]).await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert_eq!(
+            graph_reads, 0,
+            "a claim read an edge or another item for waits while no checklist wait waits ({store_kind})"
+        );
+        observe_readiness(&service, &entries[1]).await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert_eq!(
+            graph_reads, 0,
+            "a readiness observation read an edge or another item for waits while no checklist wait waits ({store_kind})"
+        );
+
+        let waiting = wait(&service, &parent, "closed", Some("checklist")).await;
+        wait_read_probe::take();
+        claim(&service, &entries[2]).await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert!(
+            graph_reads > 0,
+            "the claim of an entry judges the checklist wait of its parent ({store_kind})"
+        );
+        observe_readiness(&service, &entries[3]).await;
+        let (graph_reads, _) = wait_read_probe::take();
+        assert!(
+            graph_reads > 0,
+            "the readiness observation of an entry judges the checklist wait of its parent ({store_kind})"
+        );
+        assert_eq!(
+            status_of(&store, &waiting).await,
+            WorkWaitStatus::Waiting,
+            "{store_kind}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_and_a_readiness_observation_judge_the_waits_their_item_can_end_in_memory() {
+        a_claim_and_a_readiness_observation_judge_the_waits_their_item_can_end(
+            "memory",
+            Arc::new(MemoryWorkGraphStore::new()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_and_a_readiness_observation_judge_the_waits_their_item_can_end_in_sqlite() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+            .expect("open the store");
+        a_claim_and_a_readiness_observation_judge_the_waits_their_item_can_end(
+            "sqlite",
+            Arc::new(store),
+        )
+        .await;
+    }
+
+    /// THE NAMESPACE QUESTION WALKS THE PARTIAL INDEX OF WAITING WAITS. The
+    /// statement an item update asks the wait table with reaches the table
+    /// through `idx_workgraph_waits_due`, which holds an entry only for a
+    /// wait that still waits: the query plan names that index and no other
+    /// way into the table.
+    #[tokio::test]
+    async fn the_namespace_question_names_the_partial_index_of_waiting_waits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(SqliteWorkGraphStore::open(&path).expect("open the store"));
+        let service = service_over(Arc::clone(&store));
+        // The first wait adds the wait table and its indexes to the file.
+        let waited = item(&service, "item somebody waits for").await;
+        wait(&service, &waited, "closed", None).await;
+
+        let conn = rusqlite::Connection::open(&path).expect("open the file");
+        let mut plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::ITEMS_WITH_WAITING_CHECKLIST_WAITS_SQL
+            ))
+            .expect("the statement is planned: the index it names serves it");
+        let steps: Vec<String> = plan
+            .query_map(
+                rusqlite::params!["cost-realm", WorkNamespace::default().as_str()],
+                |row| row.get::<_, String>(3),
+            )
+            .expect("read the plan")
+            .collect::<Result<_, _>>()
+            .expect("the plan's steps");
+        let into_the_wait_table: Vec<&String> = steps
+            .iter()
+            .filter(|step| step.contains("workgraph_waits"))
+            .collect();
+        assert_eq!(
+            into_the_wait_table.len(),
+            1,
+            "one step reads the wait table: {steps:?}"
+        );
+        assert!(
+            into_the_wait_table[0].contains("USING INDEX idx_workgraph_waits_due"),
+            "the wait table is reached through the partial index of waiting waits: {steps:?}"
+        );
+    }
+
+    /// AN ENDED WAIT COSTS THE NAMESPACE QUESTION NOTHING. The statement
+    /// takes the same number of steps of SQLite's machine over a file with
+    /// one ended wait and over the same file with forty-one, while no wait
+    /// waits: no ended wait is visited. The count is live: one waiting wait
+    /// raises it.
+    #[tokio::test]
+    async fn the_namespace_question_never_visits_an_ended_wait() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store: Arc<dyn WorkGraphStore> =
+            Arc::new(SqliteWorkGraphStore::open(&path).expect("open the store"));
+        let service = service_over(Arc::clone(&store));
+        let waited = item(&service, "item somebody waits for").await;
+        let machine_steps = || -> i32 {
+            let conn = rusqlite::Connection::open(&path).expect("open the file");
+            let mut statement = conn
+                .prepare(super::ITEMS_WITH_WAITING_CHECKLIST_WAITS_SQL)
+                .expect("prepare the question");
+            {
+                let mut rows = statement
+                    .query(rusqlite::params![
+                        "cost-realm",
+                        WorkNamespace::default().as_str()
+                    ])
+                    .expect("ask the question");
+                while rows.next().expect("a row of the answer").is_some() {}
+            }
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+
+        // One wait, ended by the evidence it waited for.
+        let first = wait(&service, &waited, "evidence", None).await;
+        add_evidence(&service, &waited, "ends-wait-0").await;
+        assert!(matches!(
+            status_of(&store, &first).await,
+            WorkWaitStatus::Satisfied { .. }
+        ));
+        let with_one_ended = machine_steps();
+
+        for n in 1..=40 {
+            let ended = wait(&service, &waited, "evidence", None).await;
+            add_evidence(&service, &waited, &format!("ends-wait-{n}")).await;
+            assert!(matches!(
+                status_of(&store, &ended).await,
+                WorkWaitStatus::Satisfied { .. }
+            ));
+        }
+        assert_eq!(
+            machine_steps(),
+            with_one_ended,
+            "forty more ended waits cost the question nothing"
+        );
+
+        wait(&service, &waited, "closed", None).await;
+        assert!(
+            machine_steps() > with_one_ended,
+            "a waiting wait is visited: the count is live"
+        );
     }
 }

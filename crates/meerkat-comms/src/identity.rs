@@ -763,6 +763,59 @@ mod tests {
         assert!(original.public_key().verify(data, &sig));
     }
 
+    // Pinned forms of one fixed key. Ed25519 fixes the public key of a seed
+    // and the one signature of a seed and a message, so a stored key keeps
+    // its identity and a signature stays byte for byte the same whatever
+    // implementation signs.
+    const PINNED_SEED: [u8; 32] = [7u8; 32];
+    const PINNED_PUBKEY_STRING: &str = "ed25519:6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
+    const PINNED_MESSAGE: &[u8] = b"pinned message";
+    const PINNED_SIGNATURE_HEX: &str = "0e811c762f48d2b36d089748da45a1bf7a87290220611c853fa9a06bdd21d0556068475d0cd883bba6125281974b43313c5dacbacec1f593ee06ef0fba37cb0c";
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
+    #[test]
+    fn a_seed_gives_its_pinned_public_key_and_signature() {
+        let keypair = Keypair::from_secret(PINNED_SEED);
+        assert_eq!(keypair.secret_bytes(), PINNED_SEED);
+        assert_eq!(
+            keypair.public_key().to_pubkey_string(),
+            PINNED_PUBKEY_STRING
+        );
+
+        let signature = keypair.sign(PINNED_MESSAGE);
+        assert_eq!(hex(signature.as_bytes()), PINNED_SIGNATURE_HEX);
+        assert!(keypair.public_key().verify(PINNED_MESSAGE, &signature));
+        assert!(
+            PubKey::from_pubkey_string(PINNED_PUBKEY_STRING)
+                .unwrap()
+                .verify(PINNED_MESSAGE, &signature)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_file_loads_to_its_pinned_public_key() {
+        // The stored form: `identity.key` is the 32 raw bytes of the seed.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("identity.key"), PINNED_SEED).unwrap();
+
+        let loaded = Keypair::load(tmp.path()).await.unwrap();
+        assert_eq!(loaded.public_key().to_pubkey_string(), PINNED_PUBKEY_STRING);
+        assert_eq!(
+            hex(loaded.sign(PINNED_MESSAGE).as_bytes()),
+            PINNED_SIGNATURE_HEX
+        );
+
+        let kept = Keypair::load_or_generate(tmp.path()).await.unwrap();
+        assert_eq!(kept.public_key().to_pubkey_string(), PINNED_PUBKEY_STRING);
+    }
+
     /// The mode of the key file [`Keypair::save`] writes, on Unix.
     #[cfg(unix)]
     mod key_file_mode {

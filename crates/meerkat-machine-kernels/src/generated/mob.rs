@@ -11246,6 +11246,9 @@ pub struct State {
         std::collections::BTreeMap<AgentIdentity, AgentRuntimeId>,
     pub member_instruction_lineage: std::collections::BTreeMap<AgentIdentity, AgentIdentity>,
     pub member_release_closing: std::collections::BTreeMap<AgentIdentity, AgentRuntimeId>,
+    pub owner_archive_cleanup_cleared: bool,
+    pub member_operation_owner_ended: std::collections::BTreeSet<AgentIdentity>,
+    pub member_released_from_owner: std::collections::BTreeSet<AgentIdentity>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -12918,6 +12921,23 @@ pub mod inputs {
         pub agent_identity: AgentIdentity,
         pub agent_runtime_id: AgentRuntimeId,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClearOwnerArchiveCleanup {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MarkMemberOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct UnmarkMemberOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReleaseMemberOperationOwner {
+        pub agent_identity: AgentIdentity,
+        pub conditioned: bool,
+        pub closed_live_registration: bool,
+        pub reports_to_owner: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13196,6 +13216,10 @@ pub enum Input {
     BeginMemberReleaseClose(inputs::BeginMemberReleaseClose),
     ResolveMemberReleaseClosed(inputs::ResolveMemberReleaseClosed),
     EndMemberReleaseClose(inputs::EndMemberReleaseClose),
+    ClearOwnerArchiveCleanup(inputs::ClearOwnerArchiveCleanup),
+    MarkMemberOperationOwnerEnded(inputs::MarkMemberOperationOwnerEnded),
+    UnmarkMemberOperationOwnerEnded(inputs::UnmarkMemberOperationOwnerEnded),
+    ReleaseMemberOperationOwner(inputs::ReleaseMemberOperationOwner),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13552,6 +13576,10 @@ impl Input {
             Self::BeginMemberReleaseClose(_) => InputKind::BeginMemberReleaseClose,
             Self::ResolveMemberReleaseClosed(_) => InputKind::ResolveMemberReleaseClosed,
             Self::EndMemberReleaseClose(_) => InputKind::EndMemberReleaseClose,
+            Self::ClearOwnerArchiveCleanup(_) => InputKind::ClearOwnerArchiveCleanup,
+            Self::MarkMemberOperationOwnerEnded(_) => InputKind::MarkMemberOperationOwnerEnded,
+            Self::UnmarkMemberOperationOwnerEnded(_) => InputKind::UnmarkMemberOperationOwnerEnded,
+            Self::ReleaseMemberOperationOwner(_) => InputKind::ReleaseMemberOperationOwner,
         }
     }
 }
@@ -13821,6 +13849,10 @@ pub enum InputKind {
     BeginMemberReleaseClose,
     ResolveMemberReleaseClosed,
     EndMemberReleaseClose,
+    ClearOwnerArchiveCleanup,
+    MarkMemberOperationOwnerEnded,
+    UnmarkMemberOperationOwnerEnded,
+    ReleaseMemberOperationOwner,
 }
 
 pub mod signals {
@@ -14419,6 +14451,24 @@ pub mod signals {
     pub struct RecoverIdentityLifeResets {
         pub resets: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverOwnerArchiveCleanupCleared {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverMemberOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverMemberReleasedFromOperationOwner {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverMemberOperationOwnerEndNotApplied {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverMemberSeatBegan {
+        pub agent_identity: AgentIdentity,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -14533,6 +14583,11 @@ pub enum Signal {
     RecoverRowlessCreatedEntry(signals::RecoverRowlessCreatedEntry),
     EndIdentityLife(signals::EndIdentityLife),
     RecoverIdentityLifeResets(signals::RecoverIdentityLifeResets),
+    RecoverOwnerArchiveCleanupCleared(signals::RecoverOwnerArchiveCleanupCleared),
+    RecoverMemberOperationOwnerEnded(signals::RecoverMemberOperationOwnerEnded),
+    RecoverMemberReleasedFromOperationOwner(signals::RecoverMemberReleasedFromOperationOwner),
+    RecoverMemberOperationOwnerEndNotApplied(signals::RecoverMemberOperationOwnerEndNotApplied),
+    RecoverMemberSeatBegan(signals::RecoverMemberSeatBegan),
 }
 impl Signal {
     pub fn kind(&self) -> SignalKind {
@@ -14683,6 +14738,19 @@ impl Signal {
             Self::RecoverRowlessCreatedEntry(_) => SignalKind::RecoverRowlessCreatedEntry,
             Self::EndIdentityLife(_) => SignalKind::EndIdentityLife,
             Self::RecoverIdentityLifeResets(_) => SignalKind::RecoverIdentityLifeResets,
+            Self::RecoverOwnerArchiveCleanupCleared(_) => {
+                SignalKind::RecoverOwnerArchiveCleanupCleared
+            }
+            Self::RecoverMemberOperationOwnerEnded(_) => {
+                SignalKind::RecoverMemberOperationOwnerEnded
+            }
+            Self::RecoverMemberReleasedFromOperationOwner(_) => {
+                SignalKind::RecoverMemberReleasedFromOperationOwner
+            }
+            Self::RecoverMemberOperationOwnerEndNotApplied(_) => {
+                SignalKind::RecoverMemberOperationOwnerEndNotApplied
+            }
+            Self::RecoverMemberSeatBegan(_) => SignalKind::RecoverMemberSeatBegan,
         }
     }
 }
@@ -14794,6 +14862,11 @@ pub enum SignalKind {
     RecoverRowlessCreatedEntry,
     EndIdentityLife,
     RecoverIdentityLifeResets,
+    RecoverOwnerArchiveCleanupCleared,
+    RecoverMemberOperationOwnerEnded,
+    RecoverMemberReleasedFromOperationOwner,
+    RecoverMemberOperationOwnerEndNotApplied,
+    RecoverMemberSeatBegan,
 }
 
 pub mod effects {
@@ -15953,6 +16026,40 @@ pub mod effects {
         pub signer_peer_id: PeerId,
         pub linked: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OwnerArchiveCleanupCleared {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberOperationOwnerEndedMarked {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberOperationOwnerEndedUnmarked {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberReleasedFromOperationOwner {
+        pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionProvisionOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+        pub session_id: SessionId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberLiveMaterializationOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+        pub observation: MemberLiveMaterializationObservationKind,
+        pub reason: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberWakeRefusedOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+        pub cause: MemberWakeCause,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ExplicitResumeMemberOperationOwnerEnded {
+        pub agent_identity: AgentIdentity,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16170,6 +16277,16 @@ pub enum Effect {
         effects::ExternalPeerReciprocalTrustRemovalRequested,
     ),
     PeerWakeAdmissionResolved(effects::PeerWakeAdmissionResolved),
+    OwnerArchiveCleanupCleared(effects::OwnerArchiveCleanupCleared),
+    MemberOperationOwnerEndedMarked(effects::MemberOperationOwnerEndedMarked),
+    MemberOperationOwnerEndedUnmarked(effects::MemberOperationOwnerEndedUnmarked),
+    MemberReleasedFromOperationOwner(effects::MemberReleasedFromOperationOwner),
+    SessionProvisionOperationOwnerEnded(effects::SessionProvisionOperationOwnerEnded),
+    MemberLiveMaterializationOperationOwnerEnded(
+        effects::MemberLiveMaterializationOperationOwnerEnded,
+    ),
+    MemberWakeRefusedOperationOwnerEnded(effects::MemberWakeRefusedOperationOwnerEnded),
+    ExplicitResumeMemberOperationOwnerEnded(effects::ExplicitResumeMemberOperationOwnerEnded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16380,6 +16497,14 @@ pub enum EffectKind {
     MemberDispatchAdmissionResolved,
     ExternalPeerReciprocalTrustRemovalRequested,
     PeerWakeAdmissionResolved,
+    OwnerArchiveCleanupCleared,
+    MemberOperationOwnerEndedMarked,
+    MemberOperationOwnerEndedUnmarked,
+    MemberReleasedFromOperationOwner,
+    SessionProvisionOperationOwnerEnded,
+    MemberLiveMaterializationOperationOwnerEnded,
+    MemberWakeRefusedOperationOwnerEnded,
+    ExplicitResumeMemberOperationOwnerEnded,
 }
 
 pub mod command_capabilities {
@@ -18576,6 +18701,43 @@ pub enum TransitionId {
     EndMemberReleaseCloseStopped,
     EndMemberReleaseCloseCompleted,
     EndMemberReleaseCloseDestroyed,
+    ClearOwnerArchiveCleanupRunning,
+    ClearOwnerArchiveCleanupNothingToClear,
+    RecoverOwnerArchiveCleanupClearedRunning,
+    ClearOwnerArchiveCleanupLifecycleQuiescing,
+    MarkMemberOperationOwnerEndedRunning,
+    MarkMemberOperationOwnerEndedNoChange,
+    UnmarkMemberOperationOwnerEndedRunning,
+    UnmarkMemberOperationOwnerEndedNoChange,
+    ReleaseMemberOperationOwnerRecorded,
+    ReleaseMemberOperationOwnerNothingRecorded,
+    RecoverMemberOperationOwnerEndedRunning,
+    RecoverMemberReleasedFromOperationOwnerRunning,
+    RecoverMemberOperationOwnerEndNotAppliedRunning,
+    RecoverMemberSessionBindingFreshOwnerEndedRunning,
+    RecoverMemberSessionBindingReplacingOwnerEndedRunning,
+    RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning,
+    RecoverMemberSeatBeganRunning,
+    ClassifyMemberLiveMaterializationOperationOwnerEndedRunning,
+    WakeMemberOperationOwnerEndedRunning,
+    MarkMemberOperationOwnerEndedStopped,
+    MarkMemberOperationOwnerEndedNoChangeStopped,
+    UnmarkMemberOperationOwnerEndedStopped,
+    UnmarkMemberOperationOwnerEndedNoChangeStopped,
+    ReleaseMemberOperationOwnerRecordedStopped,
+    ReleaseMemberOperationOwnerNothingRecordedStopped,
+    MarkMemberOperationOwnerEndedCompleted,
+    MarkMemberOperationOwnerEndedNoChangeCompleted,
+    UnmarkMemberOperationOwnerEndedCompleted,
+    UnmarkMemberOperationOwnerEndedNoChangeCompleted,
+    ReleaseMemberOperationOwnerRecordedCompleted,
+    ReleaseMemberOperationOwnerNothingRecordedCompleted,
+    RecoverMemberOperationOwnerEndedCompleted,
+    RecoverMemberReleasedFromOperationOwnerCompleted,
+    RecoverMemberOperationOwnerEndNotAppliedCompleted,
+    AuthorizeExplicitResumeMemberOperationOwnerEndedRunning,
+    AuthorizeExplicitResumeMemberOperationOwnerEndedStopped,
+    RecoverMemberSeatBeganCompleted,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18988,5 +19150,8 @@ pub fn initial_state() -> State {
         member_dispatch_admission_lineage: Default::default(),
         member_instruction_lineage: Default::default(),
         member_release_closing: Default::default(),
+        owner_archive_cleanup_cleared: false,
+        member_operation_owner_ended: Default::default(),
+        member_released_from_owner: Default::default(),
     }
 }

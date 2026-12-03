@@ -129,7 +129,7 @@ recommended, S = supported):
 | `claude-sonnet-4-6` | R | 1M / 64K | adaptive, enabled (budget) or `disabled` | low, medium, high, max |
 | `claude-haiku-5-5` (0.9.1) | R | 1M / 128K | adaptive or `disabled` (effort `high` or below) | low..max |
 | `claude-haiku-4-5`, `claude-haiku-4-5-20251001` | R | 200K / 64K | enabled (budget) or `disabled` | - |
-| `claude-sonnet-4-5` | S | 200K / 64K | enabled (budget) or `disabled` | - |
+| `claude-sonnet-4-5` (retired by the provider: still catalogued, a call to it fails at the provider) | S | 200K / 64K | enabled (budget) or `disabled` | - |
 | `claude-opus-4-5` | S | 200K / 64K | enabled (budget) or `disabled` | low, medium, high |
 
 The catalog keeps no per-platform model list and the client sends the model

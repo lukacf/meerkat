@@ -4568,6 +4568,17 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["Obligation", "EndpointPending", "PlacedPeerWired"],
             ),
             NamedTypeBinding::string_enum(
+                "PlacedRetirementQuiesce",
+                &[
+                    "Requested",
+                    "Settled",
+                    "SendsOutstanding",
+                    "NotLive",
+                    "HostDoesNotServe",
+                    "HostUnavailable",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
                 "MemberReleaseVerdict",
                 &[
                     "Release",
@@ -5625,6 +5636,12 @@ runtime_internal_inputs!(
         BeginMemberReleaseClose,
         ResolveMemberReleaseClosed,
         EndMemberReleaseClose,
+        // The quiesce a placed member's host runs for the member's
+        // retirement: the actor marks it in the step that starts the stage
+        // and records its outcome in the step that ends it. Neither is a
+        // surface command.
+        BeginPlacedMemberRetirementQuiesce,
+        ResolvePlacedMemberRetirementQuiesce,
         // Identity entries: the handle's legacy adoption and the actor's
         // agent-lane member admission. Neither is a surface command.
         AdoptLegacyIdentityEntry,
@@ -5710,6 +5727,10 @@ runtime_internal_inputs!(
         MarkMemberOperationOwnerEnded,
         UnmarkMemberOperationOwnerEnded,
         ReleaseMemberOperationOwner,
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: sent by the
+        // actor during an explicit resume. Not a surface command of its own.
+        RecordExplicitResumeMemberOperationOwnerEndedDormant,
     ]
 );
 

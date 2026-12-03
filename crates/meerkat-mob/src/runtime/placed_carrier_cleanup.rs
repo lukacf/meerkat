@@ -6,14 +6,16 @@
 //! one exact release retry.
 
 use super::bridge_protocol::{
-    BridgeCommand, BridgeHostStatusPayload, BridgeHostStatusResponse, BridgeProtocolVersion,
+    BridgeCommand, BridgeHostFeaturesPayload, BridgeHostFeaturesResponse, BridgeHostStatusPayload,
+    BridgeHostStatusResponse, BridgeMemberQuiesceOutcome, BridgeMemberQuiescedResponse,
+    BridgeProtocolVersion, BridgeQuiesceMemberPayload, HOST_FEATURE_RETIREMENT_QUIESCE,
     decode_bridge_payload,
 };
 use super::provisioner::{HostMemberReleaseRequest, MobProvisioner};
 use super::supervisor_bridge::MobSupervisorBridge;
 use crate::MobId;
 use crate::error::MobError;
-use crate::machines::mob_machine::{HostId, MobMachineAuthority};
+use crate::machines::mob_machine::{HostId, MobMachineAuthority, PlacedRetirementQuiesce};
 use crate::store::{MobPlacedSpawnCarrierRecord, PlacedSpawnCarrierPhase};
 use meerkat_core::comms::TrustedPeerDescriptor;
 use std::sync::Arc;
@@ -279,6 +281,136 @@ pub(super) async fn realize_placed_release(
                 carrier.agent_identity, carrier.generation, carrier.fence_token
             ))
         })
+}
+
+/// Ask the host of a placed member that is being retired to quiesce it, and
+/// say how that ended. It never fails: every way it can end is an outcome
+/// the mob's machine records, and a retirement goes on after each of them.
+/// `bound` is the stage's whole wait and the wait for each of its answers.
+///
+/// - The host is asked which features it serves first. One that does not
+///   list the quiesce, or that refuses the probe as a command or a protocol
+///   version it does not know, is not sent the command: `HostDoesNotServe`.
+/// - `Settled`, `SendsOutstanding` and `NotLive` are the host's own answers.
+///   A carrier that is already terminal on its host is `NotLive` unasked.
+/// - A host that cannot be reached, does not answer within `bound`, refuses
+///   for another reason or answers something else: `HostUnavailable`.
+pub(super) async fn realize_placed_quiesce(
+    prepared: PreparedPlacedRelease,
+    supervisor_bridge: Arc<MobSupervisorBridge>,
+    bound: std::time::Duration,
+) -> PlacedRetirementQuiesce {
+    let PreparedPlacedRelease {
+        mob_id,
+        carrier,
+        disposition,
+    } = prepared;
+    let PlacedReleaseDisposition::Dispatch {
+        host_id,
+        host_peer,
+        binding_generation,
+    } = disposition
+    else {
+        return PlacedRetirementQuiesce::NotLive;
+    };
+    let asked = async {
+        let bridge_authority = supervisor_bridge.authority().await;
+        let supervisor = supervisor_bridge
+            .supervisor_spec_for_authority_and_recipient(&bridge_authority, &host_peer)
+            .await?;
+        let probe = BridgeCommand::HostFeatures(BridgeHostFeaturesPayload {
+            supervisor: supervisor.clone().into(),
+            epoch: bridge_authority.epoch,
+            binding_generation,
+            protocol_version: BridgeProtocolVersion::V7,
+            mob_id: mob_id.to_string(),
+        });
+        let value = supervisor_bridge
+            .send_bridge_command_as_authority(&bridge_authority, &host_peer, &probe, bound)
+            .await?;
+        if let Some(rejection) =
+            super::bridge_protocol::decode_bridge_rejection_reply(probe.protocol_version(), &value)
+        {
+            return Err(MobError::from(rejection));
+        }
+        let features: BridgeHostFeaturesResponse =
+            decode_bridge_payload(&probe, value, "placed quiesce HostFeatures")?;
+        if !features.serves(HOST_FEATURE_RETIREMENT_QUIESCE) {
+            return Ok(PlacedRetirementQuiesce::HostDoesNotServe);
+        }
+        let command = BridgeCommand::QuiesceMember(BridgeQuiesceMemberPayload::new(
+            supervisor.into(),
+            bridge_authority.epoch,
+            binding_generation,
+            BridgeProtocolVersion::V7,
+            mob_id.to_string(),
+            carrier.agent_identity.clone(),
+            carrier.generation,
+            carrier.fence_token,
+        ));
+        let value = supervisor_bridge
+            .send_bridge_command_as_authority(&bridge_authority, &host_peer, &command, bound)
+            .await?;
+        if let Some(rejection) = super::bridge_protocol::decode_bridge_rejection_reply(
+            command.protocol_version(),
+            &value,
+        ) {
+            return Err(MobError::from(rejection));
+        }
+        let quiesced: BridgeMemberQuiescedResponse =
+            decode_bridge_payload(&command, value, "placed quiesce QuiesceMember")?;
+        if quiesced.agent_identity != carrier.agent_identity
+            || quiesced.generation != carrier.generation
+        {
+            return Err(MobError::Internal(format!(
+                "QuiesceMember for '{}' generation {} was answered for '{}' generation {}",
+                carrier.agent_identity,
+                carrier.generation,
+                quiesced.agent_identity,
+                quiesced.generation
+            )));
+        }
+        Ok(match quiesced.outcome {
+            BridgeMemberQuiesceOutcome::Settled => PlacedRetirementQuiesce::Settled,
+            BridgeMemberQuiesceOutcome::SendsOutstanding => {
+                PlacedRetirementQuiesce::SendsOutstanding
+            }
+            BridgeMemberQuiesceOutcome::NotLive => PlacedRetirementQuiesce::NotLive,
+            // An outcome a later host adds: the member's work was not shown
+            // to be ended, so the answer is read as none.
+            _ => PlacedRetirementQuiesce::HostUnavailable,
+        })
+    };
+    match tokio::time::timeout(bound, asked).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(MobError::BridgeCommandRejected {
+            cause:
+                super::bridge_protocol::BridgeRejectionCause::UnsupportedProtocolVersion
+                | super::bridge_protocol::BridgeRejectionCause::Unsupported,
+            ..
+        })) => PlacedRetirementQuiesce::HostDoesNotServe,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                mob_id = %mob_id,
+                host = %host_id.as_str(),
+                agent_identity = %carrier.agent_identity,
+                %error,
+                "the host of a retiring placed member did not answer its quiesce; the \
+                 retirement goes on without it"
+            );
+            PlacedRetirementQuiesce::HostUnavailable
+        }
+        Err(_) => {
+            tracing::warn!(
+                mob_id = %mob_id,
+                host = %host_id.as_str(),
+                agent_identity = %carrier.agent_identity,
+                "the host of a retiring placed member did not answer its quiesce within the \
+                 stage's bound; the retirement goes on without it"
+            );
+            PlacedRetirementQuiesce::HostUnavailable
+        }
+    }
 }
 
 #[cfg(test)]

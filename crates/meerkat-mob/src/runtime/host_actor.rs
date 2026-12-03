@@ -74,10 +74,11 @@ use meerkat_contracts::wire::supervisor_bridge::{
     BridgePeerTrustPayload, BridgePromptContextFork, BridgeProtocolVersion, BridgeRejectionCause,
     BridgeReleasePayload, BridgeReply, BridgeRevokeForkedParticipantPayload, BridgeTurnOutcomeAck,
     BridgeTurnOutcomeRecord, HOST_FEATURE_ADOPTED_FIRST_TURN,
-    HOST_FEATURE_INSTRUCTION_TARGET_BIRTH, HOST_FEATURE_PROMPT_CONTEXT_FORK, MaterializeLaunchMode,
-    MaterializeLaunchOutcome, MemberSessionDisposal as WireMemberSessionDisposal,
-    RuntimeReleaseCause, WireFlowTurnOutcome, WireHostBindingDescriptor,
-    WireHostBindingDescriptorKind, canonicalize_bridge_address, decode_bridge_command,
+    HOST_FEATURE_INSTRUCTION_TARGET_BIRTH, HOST_FEATURE_PROMPT_CONTEXT_FORK,
+    HOST_FEATURE_RETIREMENT_QUIESCE, MaterializeLaunchMode, MaterializeLaunchOutcome,
+    MemberSessionDisposal as WireMemberSessionDisposal, RuntimeReleaseCause, WireFlowTurnOutcome,
+    WireHostBindingDescriptor, WireHostBindingDescriptorKind, canonicalize_bridge_address,
+    decode_bridge_command,
 };
 use meerkat_contracts::wire::{
     PortableMemberSpec, WireAuthBindingRef, portable_member_spec_digest,
@@ -130,6 +131,7 @@ pub use crate::runtime::host_materialize::HostMemberSubstrate;
 use meerkat_runtime::meerkat_machine::dsl as mm_dsl;
 
 mod instruction_targets;
+mod retirement_quiesce;
 
 async fn commit_revived_member_publication(
     outcome: &mut RevivedMemberOutcome,
@@ -7498,6 +7500,10 @@ impl MobHostActor {
                 self.serve_release_member_instruction_target(candidate, payload)
                     .await;
             }
+            BridgeCommand::QuiesceMember(payload) => {
+                self.serve_quiesce_member_candidate(candidate, payload)
+                    .await;
+            }
             BridgeCommand::IssueHostBindingDescriptor(payload) => {
                 self.serve_issue_host_binding_descriptor_candidate(candidate, payload)
                     .await;
@@ -10551,12 +10557,14 @@ impl MobHostActor {
         // builds: only a host composed with a member substrate serves them.
         // So is a member born with its operator-instruction snapshot, except
         // on a governed member host, which records no snapshot without
-        // prepared authorization.
+        // prepared authorization. The quiesce of a member that is being
+        // retired needs the member's runtime, so the same hosts serve it.
         let features = match self.materializer.as_ref() {
             Some(materializer) => {
                 let mut features = vec![
                     HOST_FEATURE_PROMPT_CONTEXT_FORK.to_string(),
                     HOST_FEATURE_ADOPTED_FIRST_TURN.to_string(),
+                    HOST_FEATURE_RETIREMENT_QUIESCE.to_string(),
                 ];
                 if !materializer
                     .substrate()

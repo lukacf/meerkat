@@ -98,13 +98,15 @@ impl BridgeProtocolVersion {
     /// `Fresh` `MaterializeMember` that carries the new member's
     /// operator-instruction snapshot (`instruction_target`) and the
     /// host-addressed `RecordMemberInstructionTarget` and
-    /// `ReleaseMemberInstructionTarget`. Accepted on decode
+    /// `ReleaseMemberInstructionTarget`, and the host-addressed
+    /// `QuiesceMember` of a placed member that is being retired. Accepted on decode
     /// and used per command, by shape, but never advertised: a 0.9.4
     /// controller cannot decode a capability report that lists it, so a
     /// controller asks a host with `HostFeatures` instead
     /// ([`HOST_FEATURE_PROMPT_CONTEXT_FORK`],
     /// [`HOST_FEATURE_ADOPTED_FIRST_TURN`],
-    /// [`HOST_FEATURE_INSTRUCTION_TARGET_BIRTH`]) before it extends a
+    /// [`HOST_FEATURE_INSTRUCTION_TARGET_BIRTH`],
+    /// [`HOST_FEATURE_RETIREMENT_QUIESCE`]) before it extends a
     /// command, and sends a new V7 command as it is: a host that does not
     /// serve it refuses it typed.
     pub const V7: Self = Self(7);
@@ -356,7 +358,10 @@ impl<'de> Deserialize<'de> for BridgeProtocolVersion {
 ///   V7 refuses the probe with `UnsupportedProtocolVersion` before reading
 ///   it. The two operator-instruction commands are sent as they are: a host
 ///   before V7 refuses them the same way, and a V7 host before them refuses
-///   a command it does not know with `Unsupported`.
+///   a command it does not know with `Unsupported`. The host-addressed
+///   `QuiesceMember` (a placed member that is being retired) is new too, and
+///   is sent only to a host whose `HostFeatures` answer lists
+///   [`HOST_FEATURE_RETIREMENT_QUIESCE`].
 pub const SUPERVISOR_BRIDGE_PROTOCOL_VERSION: BridgeProtocolVersion =
     BridgeProtocolVersion::CURRENT;
 /// Canonical current supervisor bridge protocol version.
@@ -531,6 +536,11 @@ pub enum BridgeCommand {
     /// V7 host-addressed release of a retired placed member's
     /// operator-instruction target, once no member holds its session.
     ReleaseMemberInstructionTarget(BridgeReleaseInstructionTargetPayload),
+    /// V7 host-addressed quiesce of a placed member that is being retired:
+    /// the host ends the work the member has admitted, detaches its peer
+    /// ingress and sends what its session still owes its peers, while those
+    /// peers still trust it. It releases nothing: `ReleaseMember` follows.
+    QuiesceMember(BridgeQuiesceMemberPayload),
 }
 
 impl BridgeCommand {
@@ -576,6 +586,7 @@ impl BridgeCommand {
             Self::ReadMemberVisibleTools(payload) => payload.protocol_version,
             Self::RecordMemberInstructionTarget(payload) => payload.protocol_version,
             Self::ReleaseMemberInstructionTarget(payload) => payload.protocol_version,
+            Self::QuiesceMember(payload) => payload.protocol_version,
         }
     }
 }
@@ -809,7 +820,8 @@ fn bridge_command_minimum_protocol(
         "host_features"
         | "read_member_visible_tools"
         | "record_member_instruction_target"
-        | "release_member_instruction_target" => BridgeProtocolVersion::V7,
+        | "release_member_instruction_target"
+        | "quiesce_member" => BridgeProtocolVersion::V7,
         "bind_member" | "retire_member" => BridgeProtocolVersion::V5,
         "create_forked_participant"
         | "revoke_forked_participant"
@@ -905,6 +917,7 @@ fn bridge_command_minimum_protocol(
         "read_member_visible_tools" => "ReadMemberVisibleTools",
         "record_member_instruction_target" => "RecordMemberInstructionTarget",
         "release_member_instruction_target" => "ReleaseMemberInstructionTarget",
+        "quiesce_member" => "QuiesceMember",
         _ => unreachable!("minimum-version command table is exhaustive"),
     };
     Some((command, minimum))
@@ -1501,6 +1514,106 @@ pub struct BridgeReleasePayload {
     pub fence_token: u64,
 }
 
+/// V7 `QuiesceMember`: quiesce a materialized member that its mob is
+/// retiring, on its owning host. Host-addressed, with `ReleaseMember`'s
+/// fields: the host admits it as it admits that member's release.
+///
+/// The host ends the work the member's session has admitted (its current run
+/// and what is queued behind it), detaches the member's peer ingress, and
+/// sends what the session still owes its peers, waiting until no such send
+/// is in flight or its bound has passed. It archives and releases nothing,
+/// so the member's residency stands until `ReleaseMember`. A controller sends
+/// it before it removes the member from its peers' trust, and only to a host
+/// whose `HostFeatures` answer lists [`HOST_FEATURE_RETIREMENT_QUIESCE`].
+/// Sent again for the same residency it finds nothing left to end.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BridgeQuiesceMemberPayload {
+    pub supervisor: BridgePeerSpec,
+    pub epoch: u64,
+    pub binding_generation: u64,
+    pub protocol_version: BridgeProtocolVersion,
+    /// Mob scope of the member (host authority facts are mob-keyed).
+    pub mob_id: String,
+    pub agent_identity: String,
+    pub generation: u64,
+    pub fence_token: u64,
+}
+
+impl BridgeQuiesceMemberPayload {
+    /// The quiesce of one residency (`generation`, `fence_token`) of the
+    /// member `agent_identity` of `mob_id`, asked under one supervisor
+    /// authority (`supervisor`, `epoch`, `binding_generation`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        supervisor: BridgePeerSpec,
+        epoch: u64,
+        binding_generation: u64,
+        protocol_version: BridgeProtocolVersion,
+        mob_id: impl Into<String>,
+        agent_identity: impl Into<String>,
+        generation: u64,
+        fence_token: u64,
+    ) -> Self {
+        Self {
+            supervisor,
+            epoch,
+            binding_generation,
+            protocol_version,
+            mob_id: mob_id.into(),
+            agent_identity: agent_identity.into(),
+            generation,
+            fence_token,
+        }
+    }
+}
+
+/// Reply to `QuiesceMember`, with the residency echoed so that it is never
+/// read as the answer for another incarnation of the member.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BridgeMemberQuiescedResponse {
+    pub agent_identity: String,
+    pub generation: u64,
+    pub outcome: BridgeMemberQuiesceOutcome,
+}
+
+impl BridgeMemberQuiescedResponse {
+    /// The answer for the residency `generation` of `agent_identity`.
+    pub fn new(
+        agent_identity: impl Into<String>,
+        generation: u64,
+        outcome: BridgeMemberQuiesceOutcome,
+    ) -> Self {
+        Self {
+            agent_identity: agent_identity.into(),
+            generation,
+            outcome,
+        }
+    }
+}
+
+/// What a `QuiesceMember` left on the member's host.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BridgeMemberQuiesceOutcome {
+    /// The member's admitted work is ended, its peer ingress is detached,
+    /// and no answer its session owes a peer is unsent or in flight.
+    Settled,
+    /// The same, except that a send of an owed answer was still in flight
+    /// when the host's bound for those sends passed.
+    SendsOutstanding,
+    /// The host holds no live session for that residency: there was nothing
+    /// to end and nothing to send.
+    NotLive,
+}
+
 /// Install or remove one trusted peer on a materialized member, through the
 /// member's machine-gated trust seam — never direct TrustStore writes (V4).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1559,6 +1672,11 @@ pub const HOST_FEATURE_ADOPTED_FIRST_TURN: &str = "adopted_first_turn";
 /// `Fresh` `MaterializeMember` carrying `instruction_target`. A governed
 /// member host does not serve it.
 pub const HOST_FEATURE_INSTRUCTION_TARGET_BIRTH: &str = "instruction_target_birth";
+
+/// The `HostFeatures` feature that serves `QuiesceMember`: the host quiesces
+/// a placed member its mob is retiring, before the member is removed from
+/// its peers' trust.
+pub const HOST_FEATURE_RETIREMENT_QUIESCE: &str = "retirement_quiesce";
 
 /// Reply to `HostFeatures`: an open vocabulary. Not `deny_unknown_fields`,
 /// and a reader ignores a feature it does not know, so a field or feature a
@@ -2360,6 +2478,8 @@ pub enum BridgeReply {
     MemberInstructionTargetRecorded(BridgeInstructionTargetRecordedResponse),
     /// Reply to [`BridgeCommand::ReleaseMemberInstructionTarget`].
     MemberInstructionTargetReleased(BridgeInstructionTargetReleasedResponse),
+    /// Reply to [`BridgeCommand::QuiesceMember`].
+    MemberQuiesced(BridgeMemberQuiescedResponse),
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -8369,6 +8489,111 @@ mod tests {
                     ))
                 ),
                 "a host before V7 refuses the command before reading it"
+            );
+        }
+    }
+
+    fn quiesce_member(version: BridgeProtocolVersion) -> serde_json::Value {
+        serde_json::to_value(BridgeCommand::QuiesceMember(BridgeQuiesceMemberPayload {
+            supervisor: sample_peer_spec(),
+            epoch: 1,
+            binding_generation: 1,
+            protocol_version: version,
+            mob_id: "mob-1".to_string(),
+            agent_identity: "worker-1".to_string(),
+            generation: 2,
+            fence_token: 9,
+        }))
+        .expect("serialize the quiesce command")
+    }
+
+    /// The quiesce of a placed member that is being retired is a V7 command
+    /// named `quiesce_member`. A host before V7 (a V6 table) refuses it
+    /// before reading it, and so does this release for one stamped below V7;
+    /// a payload with a member this release does not know is refused.
+    #[test]
+    fn the_quiesce_of_a_retiring_placed_member_is_a_v7_command() {
+        let envelope = quiesce_member(BridgeProtocolVersion::V7);
+        assert_eq!(envelope["command"], "quiesce_member");
+        let Ok(BridgeCommand::QuiesceMember(payload)) = decode_bridge_command(envelope.clone())
+        else {
+            panic!("a V7 quiesce decodes");
+        };
+        assert_eq!(
+            (
+                payload.mob_id.as_str(),
+                payload.agent_identity.as_str(),
+                payload.generation,
+                payload.fence_token,
+            ),
+            ("mob-1", "worker-1", 2, 9)
+        );
+        match decode_bridge_command(quiesce_member(BridgeProtocolVersion::V6)) {
+            Err(BridgeCommandDecodeError::UnsupportedProtocolVersion(error)) => {
+                assert_eq!(
+                    error,
+                    UnsupportedBridgeProtocolVersion {
+                        raw: 6,
+                        command: Some("QuiesceMember"),
+                        minimum: Some(7),
+                    }
+                );
+            }
+            other => panic!("a quiesce stamped V6 must be refused typed: {other:?}"),
+        }
+        assert!(
+            matches!(
+                decode_bridge_command_accepting(envelope.clone(), BridgeProtocolVersion::V6),
+                Err(BridgeCommandDecodeError::UnsupportedProtocolVersion(
+                    UnsupportedBridgeProtocolVersion {
+                        raw: 7,
+                        command: None,
+                        minimum: None,
+                    }
+                ))
+            ),
+            "a host before V7 refuses the command before reading it"
+        );
+        let mut with_an_unknown_member = envelope;
+        with_an_unknown_member["wait_ms"] = serde_json::json!(5);
+        assert!(
+            matches!(
+                decode_bridge_command(with_an_unknown_member),
+                Err(BridgeCommandDecodeError::Invalid(_))
+            ),
+            "the payload denies a member it does not know"
+        );
+    }
+
+    /// The reply to the quiesce, on the wire, for each outcome.
+    #[test]
+    fn the_quiesce_reply_round_trips_with_each_outcome() {
+        for (outcome, word) in [
+            (BridgeMemberQuiesceOutcome::Settled, "settled"),
+            (
+                BridgeMemberQuiesceOutcome::SendsOutstanding,
+                "sends_outstanding",
+            ),
+            (BridgeMemberQuiesceOutcome::NotLive, "not_live"),
+        ] {
+            let reply = BridgeReply::MemberQuiesced(BridgeMemberQuiescedResponse {
+                agent_identity: "worker-1".to_string(),
+                generation: 2,
+                outcome,
+            });
+            let wire = serde_json::to_value(&reply).expect("serialize the reply");
+            assert_eq!(
+                wire,
+                serde_json::json!({
+                    "result": "member_quiesced",
+                    "agent_identity": "worker-1",
+                    "generation": 2,
+                    "outcome": { "outcome": word },
+                })
+            );
+            assert_eq!(
+                serde_json::from_value::<BridgeReply>(wire).expect("the reply reads back"),
+                reply
             );
         }
     }

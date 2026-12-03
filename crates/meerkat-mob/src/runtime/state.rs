@@ -861,6 +861,19 @@ pub(super) enum ScopeAdmissionSubject {
     ExternalWork(crate::ids::AgentIdentity),
 }
 
+/// Which release of a member a [`MobCommand::ReleaseMember`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum MemberReleaseKind {
+    /// The member is put to rest: its live materialization is released and
+    /// nothing is recorded about the owner its dispatched work reports to.
+    Resting,
+    /// The host releases the member from an operation owner that ended
+    /// ([`super::handle::MobHandle::release_member_from_operation_owner`]):
+    /// what a resting release does, and the release is recorded for the
+    /// member incarnation it is aimed at.
+    FromOperationOwner,
+}
+
 pub(super) enum MobCommand {
     Spawn {
         spec: Box<super::handle::SpawnMemberSpec>,
@@ -1114,11 +1127,31 @@ pub(super) enum MobCommand {
     /// ([`super::handle::MobHandle::release_member`]). With a scope
     /// ([`super::handle::MobHandle::release_member_at_scope`]) only the
     /// scope's incarnation is released: MobMachine answers any other one
-    /// Stale, and nothing is released.
+    /// Stale, and nothing is released. `kind` says whether the release is
+    /// also the host's release of the member from an operation owner that
+    /// ended.
     ReleaseMember {
         agent_identity: AgentIdentity,
         scope: Option<Box<super::MemberDeliveryScope>>,
+        kind: MemberReleaseKind,
         reply_tx: oneshot::Sender<Result<super::handle::MemberReleaseDetail, MobError>>,
+    },
+    /// Internal: a member's release that closes nothing (the session
+    /// service keeps no durable sessions, so the member stays materialized)
+    /// answered. The actor records a release from an operation owner and
+    /// answers the caller.
+    MemberReleaseSettled {
+        settled: Box<super::actor::member_wake::MemberReleaseSettled>,
+        reply_tx: oneshot::Sender<Result<super::handle::MemberReleaseDetail, MobError>>,
+    },
+    /// Internal: a dispatch of the member was refused because the registry
+    /// its dispatched work reports to is retired. The actor marks the member
+    /// as one whose operation owner ended, when its binding still holds that
+    /// registry and it is not marked yet, and answers when it has: the
+    /// dispatch's caller is answered after that.
+    MarkMemberRefusedByEndedOwner {
+        agent_identity: AgentIdentity,
+        reply_tx: oneshot::Sender<()>,
     },
     /// Internal re-entry carrying the settled recovery, and the readiness
     /// step, of one member a Running start left out (a stopped registration
@@ -2537,7 +2570,12 @@ impl MobCommand {
             | Self::RetryOwedMemberWake { .. }
             | Self::RetryMemberBuildPreparation { .. }
             | Self::RepairOwedEdge { .. }
+            | Self::MemberReleaseSettled { .. }
             | Self::ReleaseHeldMember { .. } => ShutdownAnswerClass::ActorCompletion,
+            // A member's admission task waits for this command's reply: it
+            // is refused at once (its reply dropped), never retained behind
+            // the step that may be joining the task's own work.
+            Self::MarkMemberRefusedByEndedOwner { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ReloadMemberRegistration { .. } => ShutdownAnswerClass::CallerRequest,
             #[cfg(feature = "openai-live")]
             Self::StartLiveBridgeOperation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2768,6 +2806,8 @@ impl MobCommand {
             Self::ResolveMemberBuildPreparation { .. } => "ResolveMemberBuildPreparation",
             Self::RepairOwedEdge { .. } => "RepairOwedEdge",
             Self::ReleaseHeldMember { .. } => "ReleaseHeldMember",
+            Self::MemberReleaseSettled { .. } => "MemberReleaseSettled",
+            Self::MarkMemberRefusedByEndedOwner { .. } => "MarkMemberRefusedByEndedOwner",
             Self::ReleaseMember { .. } => "ReleaseMember",
             Self::ClearOwnerArchiveCleanup { .. } => "ClearOwnerArchiveCleanup",
             Self::StartupMemberRecovered { .. } => "StartupMemberRecovered",

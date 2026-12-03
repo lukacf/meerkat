@@ -459,6 +459,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A store that cannot be answered for another reason ends nothing: the recovery pass is run again, and a callback job stays as it is with nothing claimed.
 - The identity change's refusal for owned mobs counts only mobs that still end with the archive of the session that created them. A mob a member created ends once its creator's session is archived; where the host kept such a mob (a host's release of one of its members records that in the mob's journal), the archive or removal of the agent whose session created it is no longer refused for that mob, and `owns_mobs` does not name it. A mob that was not kept is refused and named as before.
 - The stdio gateway refuses a request that carries `member_mob_id` on a method that does not take it: `-32602`, invalid params that name the field and the method, with no `data`. Only `meta/release_member` and `meta/send_message` take the field there. Until now every stdio method ignored it, so such a request acted on the served mob's member of the name it carried; a caller that sent the field to a method that ignored it is now refused.
+- When a seating member is retired or its registration closes, the mob records a hold for its live reporting members. Restarting the gateway no longer lifts the `member_operation_owner_ended` refusal. Call `meta/release_member` by name for the held member while it is idle; the mob's own shutdown places no new holds.
 
 ### Deprecated
 

@@ -12399,9 +12399,12 @@ impl LiveChannelStatusAuthority {
 /// input while it was queued, a later admission superseded or coalesced it,
 /// or a refused admission at its retry cap, an interrupted run's settlement,
 /// a stop, a retirement without a runtime loop, a replaced or recovered
-/// predecessor, or a failed accepted admission abandoned it. It carries no
-/// state and grants nothing; whoever is told re-reads the native terminal
-/// facts it cares about. It is only a signal: it must neither block nor call
+/// predecessor, or a failed accepted admission abandoned it. A host of
+/// sessions tells it too, through
+/// [`MeerkatMachine::hint_blocked_delivery_source_changed`], when a fact of
+/// its own that a blocked delivery waits on changed without a run. It
+/// carries no state and grants nothing; whoever is told re-reads the facts
+/// it cares about. It is only a signal: it must neither block nor call
 /// back into the machine. See
 /// [`MeerkatMachine::set_runless_input_terminal_hint`].
 pub type RunlessInputTerminalHint = Arc<dyn Fn() + Send + Sync>;
@@ -13706,6 +13709,20 @@ impl MeerkatMachine {
     pub(crate) fn hint_runless_input_terminal(&self) {
         let mut announcement = self.runless_terminal_announcement();
         announcement.owe();
+    }
+
+    /// Tell the installed [`RunlessInputTerminalHint`], if any, that a fact
+    /// a blocked delivery may wait on changed without a run of this
+    /// machine. It is for a host of sessions that refused a delivery for a
+    /// reason of its own and has committed the end of that reason: a mob
+    /// calls it once the hold of a member whose operation owner ended is
+    /// lifted and recorded, so that a delivery kept for the member is tried
+    /// again. It names no session and carries no scope or state, and it
+    /// grants nothing: whoever is told asks its sources again. It takes no
+    /// native lock, does not block, and tells nothing when no hint is
+    /// installed.
+    pub fn hint_blocked_delivery_source_changed(&self) {
+        self.hint_runless_input_terminal();
     }
 
     /// An announcement that tells the installed [`RunlessInputTerminalHint`]

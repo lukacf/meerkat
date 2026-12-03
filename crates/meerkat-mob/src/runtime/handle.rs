@@ -3649,15 +3649,22 @@ impl OwnerBridgeSessionLifecycle {
 pub enum MemberReleaseDetail {
     /// The member's live registration in this process was closed, or the
     /// release set out to close it and found it already gone or being
-    /// closed by another call.
+    /// closed by another call. From a release from the member's operation
+    /// owner ([`MobHandle::release_member_from_operation_owner`] and its
+    /// at-scope form): the call closed the member's live registration, or
+    /// recorded the member's release from that owner, or both.
     Released,
     /// This call released nothing: nothing of the member was materialized
     /// here, or the session service keeps no durable sessions and the
-    /// member stays materialized.
+    /// member stays materialized. A release from the member's operation
+    /// owner that answers this recorded nothing either.
     NothingToRelease,
     /// The scope names an incarnation that is not current (another runtime
     /// id, fence or session, another incarnation of the mob, or no member):
-    /// nothing is released.
+    /// nothing is released and nothing is recorded. A release by name from
+    /// the member's operation owner answers this when the incarnation it
+    /// was admitted for is no longer the member's by the time its record
+    /// is made.
     Stale,
 }
 
@@ -11215,6 +11222,21 @@ impl MobHandle {
             &self.machine_state_watch_rx.borrow(),
             &crate::machines::mob_machine::AgentIdentity::from_domain(identity),
         )
+    }
+
+    /// Where MobMachine holds the quiesce of each retiring placed member's
+    /// host, one value for each marked incarnation, for tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn placed_retirement_quiesce_for_test(
+        &self,
+    ) -> Vec<crate::machines::mob_machine::PlacedRetirementQuiesce> {
+        self.machine_state_watch_rx
+            .borrow()
+            .placed_retirement_quiesce
+            .values()
+            .copied()
+            .collect()
     }
 
     /// The witness that this mob's runtime runs at [`Self::incarnation`], for
@@ -23969,7 +23991,10 @@ impl MobHandle {
     /// has nothing to release. Refused retryably
     /// ([`MobError::LifecycleOperationPending`]) while it is being woken,
     /// while its runtime binding has not landed yet (right after a spawn),
-    /// or while it has work in flight: nothing is closed or interrupted. A
+    /// while it has work in flight, or while another call is closing its
+    /// registration and that close does not end within the bound of a
+    /// member's retire: nothing is closed or interrupted by this call. The
+    /// release waits for such a close, so it may take up to that bound. A
     /// placed member, and a member wired to a placed member (which reaches
     /// it only while it is live), is refused with
     /// [`MobError::UnsupportedForMode`].
@@ -23984,20 +24009,66 @@ impl MobHandle {
     /// discard the session it keeps, and its next delivery could not wake it
     /// on that session. A host that releases idle members to free memory
     /// frees nothing on such a service.
+    ///
+    /// A release that closes the member's registration ends the operations
+    /// its reporters run under it (the members whose dispatched work reports
+    /// to its session): each reporter is refused until its host releases it
+    /// by name ([`Self::release_member_from_operation_owner`]); waking the
+    /// member again does not rebind them.
     pub async fn release_member(&self, identity: &AgentIdentity) -> Result<(), MobError> {
         self.release_member_detailed(identity).await.map(|_| ())
     }
 
     /// [`Self::release_member`], answering what the release did: the
     /// member's live registration was closed, or the call released nothing.
+    /// It records nothing about the owner the member's dispatched work
+    /// reports to ([`Self::release_member_from_operation_owner`] does).
     pub async fn release_member_detailed(
         &self,
         identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(identity, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// The host's release of `identity` from an operation owner that ended.
+    ///
+    /// A member whose dispatched work reports to another member's session is
+    /// held once that session's member ended: an explicit resume does not
+    /// rebuild it until its host releases it. This is that release. It does
+    /// what [`Self::release_member`] does, with the same refusals, and
+    /// records the release for the member incarnation that sat when the call
+    /// was admitted: its runtime id and fence on its session, read in the
+    /// actor step that admits the call. A member that was rotated before the
+    /// release applied is not released from its owner: the answer is
+    /// [`MemberReleaseDetail::Stale`] and the hold stands for the
+    /// incarnation that sits now. Nothing is recorded for a member that has
+    /// no session.
+    ///
+    /// Answers [`MemberReleaseDetail::Released`] when the member's live
+    /// registration was closed or its release was newly recorded, and
+    /// [`MemberReleaseDetail::NothingToRelease`] otherwise.
+    pub async fn release_member_from_operation_owner(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(
+            identity,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release(
+        &self,
+        identity: &AgentIdentity,
+        kind: super::state::MemberReleaseKind,
     ) -> Result<MemberReleaseDetail, MobError> {
         let agent_identity = identity.clone();
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: None,
+            kind,
             reply_tx,
         })
         .await?
@@ -24029,10 +24100,37 @@ impl MobHandle {
 
     /// [`Self::release_member_at_scope`], answering what the release did:
     /// the member's live registration was closed, the call released
-    /// nothing, or the scope is not current.
+    /// nothing, or the scope is not current. It records nothing about the
+    /// owner the member's dispatched work reports to
+    /// ([`Self::release_member_from_operation_owner_at_scope`] does).
     pub async fn release_member_at_scope_detailed(
         &self,
         scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(scope, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// [`Self::release_member_from_operation_owner`] for exactly the member
+    /// incarnation `scope` names, checked as
+    /// [`Self::release_member_at_scope`] checks it. A scope that is not
+    /// current answers [`MemberReleaseDetail::Stale`]: nothing is released
+    /// and nothing is recorded.
+    pub async fn release_member_from_operation_owner_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(
+            scope,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        kind: super::state::MemberReleaseKind,
     ) -> Result<MemberReleaseDetail, MobError> {
         // A scope from another incarnation of this mob names no member of
         // this one.
@@ -24046,6 +24144,7 @@ impl MobHandle {
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: Some(scope),
+            kind,
             reply_tx,
         })
         .await?

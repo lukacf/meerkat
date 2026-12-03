@@ -5967,6 +5967,61 @@
               "member_session_id"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "V7 host-addressed quiesce of a placed member that is being retired:\nthe host ends the work the member has admitted, detaches its peer\ningress and sends what its session still owes its peers, while those\npeers still trust it. It releases nothing: `ReleaseMember` follows.",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "binding_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "command": {
+                "const": "quiesce_member",
+                "type": "string"
+              },
+              "epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fence_token": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mob_id": {
+                "description": "Mob scope of the member (host authority facts are mob-keyed).",
+                "type": "string"
+              },
+              "protocol_version": {
+                "$ref": "#/components/schemas/BridgeProtocolVersion"
+              },
+              "supervisor": {
+                "$ref": "#/components/schemas/BridgePeerSpec"
+              }
+            },
+            "required": [
+              "command",
+              "supervisor",
+              "epoch",
+              "binding_generation",
+              "protocol_version",
+              "mob_id",
+              "agent_identity",
+              "generation",
+              "fence_token"
+            ],
+            "type": "object"
           }
         ],
         "title": "BridgeCommand"
@@ -6946,6 +7001,50 @@
           "fence_token"
         ],
         "type": "object"
+      },
+      "BridgeMemberQuiesceOutcome": {
+        "description": "What a `QuiesceMember` left on the member's host.",
+        "oneOf": [
+          {
+            "description": "The member's admitted work is ended, its peer ingress is detached,\nand no answer its session owes a peer is unsent or in flight.",
+            "properties": {
+              "outcome": {
+                "const": "settled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The same, except that a send of an owed answer was still in flight\nwhen the host's bound for those sends passed.",
+            "properties": {
+              "outcome": {
+                "const": "sends_outstanding",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host holds no live session for that residency: there was nothing\nto end and nothing to send.",
+            "properties": {
+              "outcome": {
+                "const": "not_live",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "BridgeMemberRuntimeState": {
         "description": "Wire projection of a member's runtime state.",
@@ -8588,6 +8687,34 @@
             },
             "required": [
               "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Reply to [`BridgeCommand::QuiesceMember`].",
+            "properties": {
+              "agent_identity": {
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/BridgeMemberQuiesceOutcome"
+              },
+              "result": {
+                "const": "member_quiesced",
+                "type": "string"
+              }
+            },
+            "required": [
+              "result",
+              "agent_identity",
+              "generation",
+              "outcome"
             ],
             "type": "object"
           }

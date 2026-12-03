@@ -1275,6 +1275,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         .invariants(&["release_closing_follows_the_phase"]),
                 ),
                 machine_anchor(
+                    "mob_placed_retirement_quiesce_authority",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/retirement_io.rs",
+                    "MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome",
+                    CoverageClaims::none().transitions(&[
+                        "BeginPlacedMemberRetirementQuiesceRunning",
+                        "BeginPlacedMemberRetirementQuiesceStopped",
+                        "ResolvePlacedMemberRetirementQuiesceRunning",
+                        "ResolvePlacedMemberRetirementQuiesceStopped",
+                    ]),
+                ),
+                machine_anchor(
                     "mob_flow_fault_topology_escalation_authority",
                     "MobMachine",
                     "crates/meerkat-mob/src/runtime/flow.rs",
@@ -1333,6 +1345,16 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "RespawnRunning",
                         "RespawnIdentityEntryRefusedRunning",
                         "RespawnIdentityEntryRefusedStopped",
+                    ]),
+                ),
+                scenario(
+                    "explicit-resume-records-held-member-dormant",
+                    "In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).",
+                    CoverageClaims::none().transitions(&[
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantRunning",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
+                        "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped",
                     ]),
                 ),
                 scenario(

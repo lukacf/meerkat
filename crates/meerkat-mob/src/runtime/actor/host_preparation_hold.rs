@@ -180,6 +180,12 @@ impl MobActor {
             return;
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
-        Box::pin(self.handle_release_member(agent_identity, None, reply_tx)).await;
+        Box::pin(self.handle_release_member(
+            agent_identity,
+            None,
+            crate::runtime::state::MemberReleaseKind::Resting,
+            reply_tx,
+        ))
+        .await;
     }
 }

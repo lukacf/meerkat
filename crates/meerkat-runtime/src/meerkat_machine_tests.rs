@@ -56302,6 +56302,34 @@ fn runless_terminal_announcement_telling(
     }
 }
 
+/// A host of sessions tells the installed hint itself when a fact of its
+/// own that a blocked delivery waits on changed without a run: one tell per
+/// call, and nothing while no hint is installed.
+#[tokio::test]
+async fn a_host_tells_the_installed_hint_that_a_blocked_delivery_source_changed() {
+    let machine = MeerkatMachine::ephemeral();
+    machine.hint_blocked_delivery_source_changed();
+    let (hint, tells, _told) = counting_runless_terminal_hint();
+    machine.set_runless_input_terminal_hint(hint);
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        0,
+        "a call before the install and the install itself tell nothing"
+    );
+    machine.hint_blocked_delivery_source_changed();
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        1,
+        "one call tells the installed hint once"
+    );
+    machine.hint_blocked_delivery_source_changed();
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        2,
+        "each further call tells it again"
+    );
+}
+
 async fn accept_stage_refusal_input(driver: &SharedDriver, text: &str) -> InputId {
     let (input, input_id) = interrupt_yielding_peer_input(text, None);
     assert!(
@@ -59694,6 +59722,33 @@ fn v7_operator_instruction_target_commands_are_classified() {
             "{kind:?} is served by the mob host daemon"
         );
     }
+}
+
+/// Protocol V7 (a placed member that is being retired): the quiesce of its
+/// session is host-addressed, admitted and served off the member drain by the
+/// host daemon, as `ReleaseMember` is; a member drain that receives one keeps
+/// its fail-closed reply.
+#[test]
+fn v7_quiesce_of_a_retiring_placed_member_is_classified() {
+    use crate::meerkat_machine_types::{
+        OffDrainResponder, SupervisorBridgeCommandAdmissionRoute, SupervisorBridgeCommandKind,
+        SupervisorBridgeCommandRealization,
+    };
+
+    let kind = SupervisorBridgeCommandKind::QuiesceMember;
+    assert_eq!(kind.variant_name(), "QuiesceMember");
+    assert_eq!(
+        kind.admission_route(),
+        SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed,
+        "{kind:?} is host-addressed: MobHostBindingAuthority admits it"
+    );
+    assert_eq!(
+        kind.realization(),
+        SupervisorBridgeCommandRealization::RealizedOffDrain {
+            by: OffDrainResponder::HostDaemon,
+        },
+        "{kind:?} is served by the mob host daemon"
+    );
 }
 
 /// Multi-host mobs phase 6 (§7.4, DEC-P6E-1): the observation pair and

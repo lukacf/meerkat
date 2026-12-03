@@ -1865,6 +1865,57 @@ mod tests {
         ));
     }
 
+    /// A stored scope in the form of `version` with `field` removed,
+    /// decoded.
+    fn decoded_without(
+        version: u32,
+        field: &str,
+    ) -> Result<MemberDeliveryScope, DeliveryScopeDecodeError> {
+        let mut value = scope().to_json_value();
+        let object = value.as_object_mut().expect("object");
+        if version == LEGACY_MEMBER_DELIVERY_SCOPE_VERSION {
+            object.remove("mob_incarnation");
+            object.insert("version".to_string(), serde_json::json!(version));
+        }
+        assert!(
+            object.remove(field).is_some(),
+            "the stored scope names `{field}`"
+        );
+        MemberDeliveryScope::from_json_value(value)
+    }
+
+    // A stored scope names the member's incarnation whole: its runtime id,
+    // its fence and its session. One that lacks any of the three is not a
+    // scope: it does not decode, so nothing can be asked of a member with
+    // it. Nothing fills the missing part from the member that sits now.
+    #[test]
+    fn a_stored_version_two_scope_without_its_runtime_id_fence_or_session_does_not_decode() {
+        for field in ["runtime_id", "fence_token", "session_id"] {
+            assert!(
+                matches!(
+                    decoded_without(MEMBER_DELIVERY_SCOPE_VERSION, field),
+                    Err(DeliveryScopeDecodeError::Malformed { .. })
+                ),
+                "a version 2 scope without `{field}` must not decode"
+            );
+        }
+    }
+
+    // The same for the form written before scopes named their mob
+    // incarnation, which this build still reads.
+    #[test]
+    fn a_stored_version_one_scope_without_its_runtime_id_fence_or_session_does_not_decode() {
+        for field in ["runtime_id", "fence_token", "session_id"] {
+            assert!(
+                matches!(
+                    decoded_without(LEGACY_MEMBER_DELIVERY_SCOPE_VERSION, field),
+                    Err(DeliveryScopeDecodeError::Malformed { .. })
+                ),
+                "a version 1 scope without `{field}` must not decode"
+            );
+        }
+    }
+
     #[test]
     fn only_the_scope_incarnation_or_a_migrated_one_hosts_a_scope() {
         let current = MobIncarnationId::mint();

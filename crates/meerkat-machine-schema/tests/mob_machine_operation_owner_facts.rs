@@ -36,16 +36,30 @@
 //! the Destroyed phase cannot leave the facts behind unseen. The others drive
 //! the schema crate's own instantiation of the machine through its replay
 //! signals.
+//!
+//! Three more rows read the definition for the two lifts of the hold (the
+//! release of a member from its operation owner and the unmark of an end
+//! that was not applied): each lift names the incarnation it is aimed at
+//! and cannot be built without it, every arm that takes one reads that
+//! incarnation, and the release verdict is as it was released.
+//!
+//! Three more read the definition for the explicit resume's record of a
+//! marked Live member it found without a live session: the input is declared
+//! last and its recording arm writes the member Dormant and leaves both
+//! facts as they are, every other state takes the input and changes nothing
+//! (the second arm's alternatives are the opposites of the recording arm's
+//! requirements, one for one), and no arm of it asks about a member's wiring
+//! or about another member's placement.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use meerkat_machine_schema::catalog::dsl::mob_machine::{
     AgentIdentity, AgentRuntimeId, FenceToken, Generation, IdentityEntryOrigin,
-    MemberMaterializationPhase, MobMachineAuthority, MobMachineEffect, MobMachineInput,
-    MobMachineMutator, MobMachineSignal, PlacedCompletionLifecycleIntentKind, SessionId,
-    SpawnPolicyRuntimeMode,
+    MemberMaterializationPhase, MemberWakeCause, MobMachineAuthority, MobMachineEffect,
+    MobMachineInput, MobMachineMutator, MobMachineSignal, PeerInputClass,
+    PlacedCompletionLifecycleIntentKind, SessionId, SpawnPolicyRuntimeMode,
 };
 use meerkat_machine_schema::{
-    Expr, MachineSchema, TransitionSchema, Update, canonical_machine_schemas,
+    Expr, MachineSchema, TransitionSchema, TypeRef, Update, canonical_machine_schemas,
 };
 
 type Authority = MobMachineAuthority;
@@ -733,7 +747,10 @@ fn a_mark_is_set_only_without_a_release_and_a_release_removes_the_mark() {
 /// operation owner ended, so the input is taken for a marked member and
 /// nothing is reserved, joined or rebuilt. The arms that answer a member
 /// whose host preparation is owed ask nothing of the mark (they are
-/// answered first: the twins require the preparation settled).
+/// answered first: the twins require the preparation settled). The effect is
+/// also the answer of the two arms that record a marked Live member Dormant
+/// when the resume found it without a live session; those are the arms of
+/// another input and have rows of their own below.
 #[test]
 fn the_explicit_resume_answers_a_marked_member_by_an_effect_of_its_own() {
     const OWN_EFFECT: &str = "ExplicitResumeMemberOperationOwnerEnded";
@@ -840,14 +857,14 @@ fn the_explicit_resume_answers_a_marked_member_by_an_effect_of_its_own() {
         [
             "AuthorizeExplicitResumeMemberOperationOwnerEndedRunning",
             "AuthorizeExplicitResumeMemberOperationOwnerEndedStopped",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantRunning",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
         ],
-        "only the two twins emit the effect"
+        "only the two twins and the two arms that record such a member Dormant emit the effect"
     );
-    for arm in machine
-        .transitions
-        .iter()
-        .filter(|arm| emits(arm, OWN_EFFECT) > 0)
-    {
+    for arm in machine.transitions.iter().filter(|arm| {
+        emits(arm, OWN_EFFECT) > 0 && arm.on.variant_str() == "AuthorizeExplicitResumeMember"
+    }) {
         let name = arm.name.as_str();
         assert!(
             arm.updates.is_empty() && arm.emit.len() == 1,
@@ -1492,5 +1509,928 @@ fn the_first_binding_of_a_marked_member_authorizes_no_operation_owner() {
     assert!(
         bound && dormant,
         "the member is seated Dormant on its session"
+    );
+}
+
+/// A marked member that sits on no session, from the hold to its lift, in
+/// the order it can happen. The row places a member under its name with no
+/// session binding (as the replay of its row leaves it, and as a member
+/// spawned on no session is left under a name that kept its mark) and marks
+/// it. A release aimed at it then
+/// changes nothing: there is no session to record it for. The provision of
+/// a session gives the member its binding and authorizes no operation
+/// owner: the member is Dormant and still marked, and its wake is refused
+/// as one whose operation owner ended. The release that names its
+/// incarnation on that session then lifts the hold. The row does not drive
+/// the spawn of a member on no session through its own inputs: that the arm
+/// which places one (`CommitSpawnMembershipFreshPeerOnly`) never writes the
+/// mark, and ends a recorded release only for a name MobMachine holds an
+/// entry for, is judged by
+/// `a_seat_never_ends_the_mark_and_a_seat_of_an_entrys_member_ends_the_release`,
+/// which lists that arm.
+#[test]
+fn a_marked_member_on_no_session_is_released_once_a_session_is_provided_for_it() {
+    let mut authority = Authority::new();
+    let (member, runtime) = recovered_member(&mut authority, "survivor");
+    let session = SessionId("survivor-session".to_string());
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::MarkMemberOperationOwnerEnded {
+            agent_identity: member.clone(),
+        },
+    )
+    .expect("the end of the owner is taken");
+    assert!(
+        marked(&authority, "survivor")
+            && !authority
+                .state()
+                .member_session_bindings
+                .contains_key(&member),
+        "the member is marked and sits on no session"
+    );
+    let release = |authority: &mut Authority| {
+        MobMachineMutator::apply(
+            authority,
+            MobMachineInput::ReleaseMemberOperationOwner {
+                agent_identity: member.clone(),
+                conditioned: false,
+                closed_live_registration: false,
+                reports_to_owner: true,
+                agent_runtime_id: runtime.clone(),
+                fence_token: FenceToken(7),
+                session_id: session.clone(),
+            },
+        )
+        .expect("the release is taken")
+    };
+
+    let before = authority.state().clone();
+    let unbound = release(&mut authority);
+    let unbound_changes_nothing = unbound.effects().is_empty() && authority.state() == &before;
+
+    let provided = authority
+        .apply_signal(Signal::RecoverMemberSessionBinding {
+            agent_identity: member.clone(),
+            agent_runtime_id: runtime.clone(),
+            bridge_session_id: session.clone(),
+            replacing: None,
+        })
+        .expect("the provision of a session is taken");
+    let authorized = provided.effects().iter().any(|effect| {
+        matches!(
+            effect,
+            MobMachineEffect::SessionProvisionOperationOwnerAuthorized { .. }
+        )
+    });
+    let said_ended = provided.effects().iter().any(|effect| {
+        matches!(
+            effect,
+            MobMachineEffect::SessionProvisionOperationOwnerEnded { agent_identity, session_id }
+                if agent_identity == &member && session_id == &session
+        )
+    });
+    let bound = authority.state().member_session_bindings.get(&member) == Some(&session);
+    let dormant = authority.state().member_materialization.get(&member)
+        == Some(&MemberMaterializationPhase::Dormant);
+    let marked_after_provision = marked(&authority, "survivor");
+
+    let wake = MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WakeMember {
+            agent_identity: member.clone(),
+            cause: MemberWakeCause::Boot,
+            observed_missing: false,
+            input_class: PeerInputClass::Content,
+            sender_waking: false,
+        },
+    )
+    .expect("the wake is taken");
+    let wake_refused = wake.effects().iter().any(|effect| {
+        matches!(
+            effect,
+            MobMachineEffect::MemberWakeRefusedOperationOwnerEnded { agent_identity, .. }
+                if agent_identity == &member
+        )
+    });
+    let still_dormant = authority.state().member_materialization.get(&member)
+        == Some(&MemberMaterializationPhase::Dormant);
+
+    let lifted = release(&mut authority);
+    let recorded = lifted.effects().iter().any(|effect| {
+        matches!(
+            effect,
+            MobMachineEffect::MemberReleasedFromOperationOwner { agent_identity }
+                if agent_identity == &member
+        )
+    });
+    println!(
+        "MARKED MEMBER ON NO SESSION | a release before a session: changes \
+         nothing={unbound_changes_nothing} | the provision: operation owner \
+         authorized={authorized}, said ended={said_ended}, bound={bound}, dormant={dormant}, still \
+         marked={marked_after_provision} | its wake refused as owner ended={wake_refused}, still \
+         dormant={still_dormant} | the release on its session: recorded={recorded}, marked={}, \
+         released={}",
+        marked(&authority, "survivor"),
+        released(&authority, "survivor")
+    );
+    assert!(
+        unbound_changes_nothing,
+        "a release aimed at a member on no session records nothing and changes nothing"
+    );
+    assert!(
+        !authorized && said_ended,
+        "the provision authorizes no operation owner and says the owner ended"
+    );
+    assert!(
+        bound && dormant && marked_after_provision,
+        "the provision gives the member its binding: it is Dormant and still marked"
+    );
+    assert!(
+        wake_refused && still_dormant,
+        "the marked member's wake is refused as one whose operation owner ended"
+    );
+    assert!(
+        recorded && !marked(&authority, "survivor") && released(&authority, "survivor"),
+        "the release that names its incarnation on its session lifts the hold"
+    );
+}
+
+/// The printed form of every guard of `arm` that reads all three facts of
+/// the incarnation a lift is aimed at: the runtime id a member's identity
+/// maps to, its fence token and its session binding.
+fn guards_reading_the_incarnation(arm: &TransitionSchema) -> Vec<&str> {
+    const INCARNATION: [&str; 3] = [
+        "identity_to_runtime",
+        "identity_runtime_fence_tokens",
+        "member_session_bindings",
+    ];
+    arm.guards
+        .iter()
+        .filter(|guard| INCARNATION.iter().all(|name| holds_name(&guard.expr, name)))
+        .map(|guard| guard.name.as_str())
+        .collect()
+}
+
+/// A lift of the hold (the release of a member from its operation owner,
+/// and the unmark of an end that was not applied) is aimed at one
+/// incarnation of the member on its session. Twelve arms take the two
+/// inputs, in a running, a stopped and a completed mob. The six that change
+/// a fact require, by a guard named `scope_current`, that the runtime id,
+/// the fence token and the session the input names are the member's own.
+/// The six that change nothing take every other lift: the complement is one
+/// more alternative of the guard that names what is not recorded. So a lift
+/// aimed at another incarnation or session is taken, changes nothing and
+/// emits nothing, in every phase the inputs are taken in.
+#[test]
+fn every_arm_that_takes_a_lift_of_the_hold_asks_which_incarnation_it_is_aimed_at() {
+    let machine = mob_machine();
+    let mut asked: Vec<(String, bool, String)> = machine
+        .transitions
+        .iter()
+        .filter(|arm| {
+            matches!(
+                arm.on.variant_str(),
+                "ReleaseMemberOperationOwner" | "UnmarkMemberOperationOwnerEnded"
+            )
+        })
+        .map(|arm| {
+            (
+                arm.name.as_str().to_string(),
+                !arm.updates.is_empty(),
+                guards_reading_the_incarnation(arm).join("+"),
+            )
+        })
+        .collect();
+    asked.sort_unstable();
+    println!(
+        "ARMS THAT TAKE A LIFT OF THE HOLD | {}",
+        asked
+            .iter()
+            .map(|(name, changes, guards)| format!(
+                "{name} changes a fact={changes} guards reading the incarnation=[{guards}]"
+            ))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let expected =
+        |name: &str, changes: bool, guard: &str| (name.to_string(), changes, guard.to_string());
+    assert_eq!(
+        asked,
+        [
+            expected(
+                "ReleaseMemberOperationOwnerNothingRecorded",
+                false,
+                "nothing_to_record"
+            ),
+            expected(
+                "ReleaseMemberOperationOwnerNothingRecordedCompleted",
+                false,
+                "nothing_to_record"
+            ),
+            expected(
+                "ReleaseMemberOperationOwnerNothingRecordedStopped",
+                false,
+                "nothing_to_record"
+            ),
+            expected("ReleaseMemberOperationOwnerRecorded", true, "scope_current"),
+            expected(
+                "ReleaseMemberOperationOwnerRecordedCompleted",
+                true,
+                "scope_current"
+            ),
+            expected(
+                "ReleaseMemberOperationOwnerRecordedStopped",
+                true,
+                "scope_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedCompleted",
+                true,
+                "scope_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedNoChange",
+                false,
+                "not_marked_or_scope_not_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedNoChangeCompleted",
+                false,
+                "not_marked_or_scope_not_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedNoChangeStopped",
+                false,
+                "not_marked_or_scope_not_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedRunning",
+                true,
+                "scope_current"
+            ),
+            expected(
+                "UnmarkMemberOperationOwnerEndedStopped",
+                true,
+                "scope_current"
+            ),
+        ],
+        "every arm that takes a lift of the hold reads the incarnation the lift names"
+    );
+}
+
+/// A lift of the hold cannot be built without the incarnation it is aimed
+/// at: the release names a runtime id, a fence token and a session, and the
+/// unmark a runtime id and a fence token, none of them optional. The
+/// unmark's session is optional because a seated member can sit on none;
+/// it is compared as it is given.
+#[test]
+fn a_lift_of_the_hold_cannot_be_built_without_the_incarnation_it_is_aimed_at() {
+    let machine = mob_machine();
+    let fields_of = |input: &str| -> Vec<(String, bool)> {
+        machine
+            .inputs
+            .variants
+            .iter()
+            .find(|variant| holds_name(&variant.name, input))
+            .unwrap_or_else(|| panic!("MobMachine takes {input}"))
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    quoted_names(&field.name).join(""),
+                    matches!(field.ty, TypeRef::Option(_)),
+                )
+            })
+            .collect()
+    };
+    let release = fields_of("ReleaseMemberOperationOwner");
+    let unmark = fields_of("UnmarkMemberOperationOwnerEnded");
+    let printed = |fields: &[(String, bool)]| {
+        fields
+            .iter()
+            .map(|(name, optional)| format!("{name} optional={optional}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!(
+        "FIELDS OF A LIFT OF THE HOLD | release: {} | unmark: {}",
+        printed(&release),
+        printed(&unmark)
+    );
+    let field = |name: &str, optional: bool| (name.to_string(), optional);
+    assert_eq!(
+        release,
+        [
+            field("agent_identity", false),
+            field("conditioned", false),
+            field("closed_live_registration", false),
+            field("reports_to_owner", false),
+            field("agent_runtime_id", false),
+            field("fence_token", false),
+            field("session_id", false),
+        ],
+        "the release names its whole incarnation and session"
+    );
+    assert_eq!(
+        unmark,
+        [
+            field("agent_identity", false),
+            field("agent_runtime_id", false),
+            field("fence_token", false),
+            field("session_id", true),
+        ],
+        "the unmark names its incarnation; its session is given as the member sat"
+    );
+}
+
+/// The release verdict (`ClassifyMemberRelease`) is as it was released: the
+/// lifts of the hold add their own reading of the incarnation and leave
+/// the verdict alone. Its input names the member and three optional scope
+/// facts; every arm that takes it is a pure verdict (no update, the one
+/// effect `MemberReleaseClassified`) under one guard, `scope_current` or
+/// `scope_stale`, that reads the member's runtime id, fence token and
+/// session binding; the two guards are taken in the same phases, each of
+/// Running, Stopped, Completed and Destroyed. Each guard's expression is
+/// pinned whole, spelled out comparison by comparison: `scope_current` is
+/// an unscoped release or all three facts equal to the scope's, and
+/// `scope_stale` is a scoped release with any of the three unequal, so a
+/// comparison turned around or a fact dropped from either is seen.
+#[test]
+fn the_release_verdict_is_as_it_was_released() {
+    let machine = mob_machine();
+    let fields: Vec<(String, bool)> = machine
+        .inputs
+        .variants
+        .iter()
+        .find(|variant| holds_name(&variant.name, "ClassifyMemberRelease"))
+        .expect("MobMachine takes ClassifyMemberRelease")
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                quoted_names(&field.name).join(""),
+                matches!(field.ty, TypeRef::Option(_)),
+            )
+        })
+        .collect();
+    let mut arms: Vec<(String, String, bool, String)> = machine
+        .transitions
+        .iter()
+        .filter(|arm| arm.on.variant_str() == "ClassifyMemberRelease")
+        .map(|arm| {
+            let guards = arm
+                .guards
+                .iter()
+                .filter(|guard| !guard.name.is_empty())
+                .map(|guard| {
+                    format!(
+                        "{} reads the incarnation={}",
+                        guard.name,
+                        guards_reading_the_incarnation(arm).contains(&guard.name.as_str())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+            let from = arm
+                .from
+                .iter()
+                .map(|phase| quoted_names(phase).join(""))
+                .collect::<Vec<_>>()
+                .join("+");
+            let emits = arm
+                .emit
+                .iter()
+                .map(|emit| quoted_names(&emit.variant).join(""))
+                .collect::<Vec<_>>()
+                .join("+");
+            (from, guards, arm.updates.is_empty(), emits)
+        })
+        .collect();
+    arms.sort_unstable();
+    println!(
+        "THE RELEASE VERDICT | fields {} | arms {}",
+        fields
+            .iter()
+            .map(|(name, optional)| format!("{name} optional={optional}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        arms.iter()
+            .map(|(from, guards, pure, emits)| format!(
+                "from {from}: {guards}, no update={pure}, emits {emits}"
+            ))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let field = |name: &str, optional: bool| (name.to_string(), optional);
+    assert_eq!(
+        fields,
+        [
+            field("agent_identity", false),
+            field("scope_agent_runtime_id", true),
+            field("scope_fence_token", true),
+            field("scope_session_id", true),
+        ],
+        "the verdict's input holds its released fields"
+    );
+    let arm = |from: &str, guard: &str| {
+        (
+            from.to_string(),
+            format!("{guard} reads the incarnation=true"),
+            true,
+            "MemberReleaseClassified".to_string(),
+        )
+    };
+    assert_eq!(
+        arms,
+        [
+            arm("Completed", "scope_current"),
+            arm("Completed", "scope_stale"),
+            arm("Destroyed", "scope_current"),
+            arm("Destroyed", "scope_stale"),
+            arm("Running", "scope_current"),
+            arm("Running", "scope_stale"),
+            arm("Stopped", "scope_current"),
+            arm("Stopped", "scope_stale"),
+        ],
+        "every arm of the verdict is a pure verdict under its one released guard"
+    );
+    let mut spelled: Vec<(String, String)> = machine
+        .transitions
+        .iter()
+        .filter(|arm| arm.on.variant_str() == "ClassifyMemberRelease")
+        .flat_map(|arm| arm.guards.iter())
+        .filter(|guard| !guard.name.is_empty())
+        .map(|guard| (guard.name.as_str().to_string(), spelled_out(&guard.expr)))
+        .collect();
+    spelled.sort_unstable();
+    spelled.dedup();
+    println!(
+        "THE RELEASE VERDICT'S GUARDS | {}",
+        spelled
+            .iter()
+            .map(|(name, expression)| format!("{name}: {expression}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let guard = |name: &str, expression: &str| (name.to_string(), expression.to_string());
+    assert_eq!(
+        spelled,
+        [
+            guard(
+                "scope_current",
+                "scope_agent_runtime_id == None \
+                 || (self.identity_to_runtime.get(agent_identity) == scope_agent_runtime_id \
+                 && self.identity_runtime_fence_tokens.get(agent_identity) == scope_fence_token \
+                 && self.member_session_bindings.get(agent_identity) == scope_session_id)"
+            ),
+            guard(
+                "scope_stale",
+                "scope_agent_runtime_id != None \
+                 && (self.identity_to_runtime.get(agent_identity) != scope_agent_runtime_id \
+                 || self.identity_runtime_fence_tokens.get(agent_identity) != scope_fence_token \
+                 || self.member_session_bindings.get(agent_identity) != scope_session_id)"
+            ),
+        ],
+        "each guard holds its released expression, the same in every phase"
+    );
+}
+
+/// A guard's expression spelled out, for the shapes the release verdict's
+/// guards are made of: alternatives, conjunctions, comparisons, an input's
+/// field, `None`, and a map's value looked up under a key (absent as
+/// `None`). Any other shape is printed as the schema holds it, so a guard
+/// that grows one is still compared whole.
+fn spelled_out(expr: &Expr) -> String {
+    let joined = |parts: &[Expr], with: &str| {
+        parts
+            .iter()
+            .map(|part| match part {
+                Expr::And(_) | Expr::Or(_) => format!("({})", spelled_out(part)),
+                _ => spelled_out(part),
+            })
+            .collect::<Vec<_>>()
+            .join(with)
+    };
+    match expr {
+        Expr::Or(parts) => joined(parts, " || "),
+        Expr::And(parts) => joined(parts, " && "),
+        Expr::Eq(left, right) => format!("{} == {}", spelled_out(left), spelled_out(right)),
+        Expr::Neq(left, right) => format!("{} != {}", spelled_out(left), spelled_out(right)),
+        Expr::None => "None".to_string(),
+        Expr::Binding(name) => name.clone(),
+        Expr::IfElse {
+            condition,
+            then_expr,
+            else_expr,
+        } => match (&**condition, &**then_expr, &**else_expr) {
+            (Expr::MapContainsKey { map, key }, Expr::Some(read), Expr::None)
+                if matches!(
+                    &**read,
+                    Expr::MapGet { map: read_map, key: read_key } if read_map == map && read_key == key
+                ) && matches!(&**map, Expr::Field(_)) =>
+            {
+                format!(
+                    "self.{}.get({})",
+                    quoted_names(map).join(""),
+                    spelled_out(key)
+                )
+            }
+            _ => format!("{expr:?}"),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+/// The input by which the explicit resume records a member Dormant: one
+/// marked as a member whose operation owner ended, Live by MobMachine, that
+/// the resume found without a live session.
+const RECORD_DORMANT: &str = "RecordExplicitResumeMemberOperationOwnerEndedDormant";
+
+/// The arm of that input whose name ends in `suffix`.
+fn record_dormant_arm<'a>(machine: &'a MachineSchema, suffix: &str) -> &'a TransitionSchema {
+    let name = format!("{RECORD_DORMANT}{suffix}");
+    machine
+        .transitions
+        .iter()
+        .find(|arm| arm.name.as_str() == name)
+        .unwrap_or_else(|| panic!("MobMachine holds no arm {name}"))
+}
+
+/// The names of an arm's named guards, in the order they are declared.
+fn named_guards(arm: &TransitionSchema) -> Vec<&str> {
+    arm.guards
+        .iter()
+        .filter(|guard| !guard.name.is_empty())
+        .map(|guard| guard.name.as_str())
+        .collect()
+}
+
+/// One update in words: the field, what is done to it and the names it is
+/// done with.
+fn update_in_words(update: &Update) -> String {
+    match update {
+        Update::MapInsert { field, key, value } => format!(
+            "{}[{}] = {}",
+            quoted_names(field).join(""),
+            quoted_names(key).join("."),
+            quoted_names(value).last().cloned().unwrap_or_default()
+        ),
+        Update::MapRemove { field, key } => format!(
+            "{} remove {}",
+            quoted_names(field).join(""),
+            quoted_names(key).join(".")
+        ),
+        Update::SetRemove { field, value } => format!(
+            "{} remove {}",
+            quoted_names(field).join(""),
+            quoted_names(value).join(".")
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The explicit resume records a member Dormant by an input of its own,
+/// declared last, with the fields of the member authorization: the resume
+/// attempt, the member and the binding the resume names for it. The input
+/// has four arms, two in a running and two in a stopped mob. The recording
+/// arm of each phase requires what the member authorization's answer for a
+/// marked member requires (the open resume attempt, not cancelled, no resume
+/// work for the member, no host preparation owed, the mark), that the member
+/// holds no release, is a local member, is Live, and that the binding names
+/// the current definition and the member's own incarnation, fence and
+/// session. It writes what the release of a live registration writes: the
+/// member's phase becomes Dormant, its registration's epoch goes, and its
+/// incarnation leaves the three startup sets. It writes neither the mark nor
+/// the release, so the member stays marked and not released, and it answers
+/// by the one effect that says the member's operation owner ended.
+#[test]
+fn the_explicit_resume_records_a_marked_live_member_it_found_without_a_session_dormant() {
+    const OWN_EFFECT: &str = "ExplicitResumeMemberOperationOwnerEnded";
+    let machine = mob_machine();
+    let fields: Vec<String> = machine
+        .inputs
+        .variants
+        .iter()
+        .find(|variant| holds_name(&variant.name, RECORD_DORMANT))
+        .map(|variant| {
+            variant
+                .fields
+                .iter()
+                .map(|field| quoted_names(&field.name).join(""))
+                .collect()
+        })
+        .unwrap_or_default();
+    let declared_last = machine
+        .inputs
+        .variants
+        .last()
+        .map(|variant| quoted_names(&variant.name).join(""))
+        .unwrap_or_default();
+    let mut arms: Vec<(&str, String, String)> = machine
+        .transitions
+        .iter()
+        .filter(|arm| arm.on.variant_str() == RECORD_DORMANT)
+        .map(|arm| {
+            (
+                arm.name.as_str(),
+                quoted_names(&arm.from).join("+"),
+                quoted_names(&arm.to).join(""),
+            )
+        })
+        .collect();
+    arms.sort_unstable();
+    println!(
+        "THE RECORD OF A MEMBER FOUND WITHOUT A SESSION | fields {} | the last input declared: \
+         {declared_last} | arms {}",
+        fields.join(", "),
+        arms.iter()
+            .map(|(name, from, to)| format!("{name} from={from} to={to}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(
+        fields,
+        ["attempt", "agent_identity", "binding"],
+        "the input holds the fields of the member authorization"
+    );
+    assert_eq!(declared_last, RECORD_DORMANT, "the input is declared last");
+    let arm = |suffix: &str, phase: &str| {
+        (
+            format!("{RECORD_DORMANT}{suffix}"),
+            phase.to_string(),
+            phase.to_string(),
+        )
+    };
+    assert_eq!(
+        arms.iter()
+            .map(|(name, from, to)| (name.to_string(), from.clone(), to.clone()))
+            .collect::<Vec<_>>(),
+        [
+            arm("NoChangeRunning", "Running"),
+            arm("NoChangeStopped", "Stopped"),
+            arm("Running", "Running"),
+            arm("Stopped", "Stopped"),
+        ],
+        "the input has two arms in a running and two in a stopped mob, and none leaves its phase"
+    );
+    for phase in ["Running", "Stopped"] {
+        let arm = record_dormant_arm(&machine, phase);
+        let updates: Vec<String> = flattened(&arm.updates)
+            .into_iter()
+            .map(update_in_words)
+            .collect();
+        let emits: Vec<String> = arm
+            .emit
+            .iter()
+            .map(|emit| quoted_names(&emit.variant).join(""))
+            .collect();
+        println!(
+            "THE RECORDING ARM IN A {phase} MOB | guards {} | updates {} | writes the mark={} | \
+             writes the release={} | emits {}",
+            named_guards(arm).join(", "),
+            updates.join("; "),
+            writes(arm, MARK),
+            writes(arm, RELEASE),
+            emits.join(", ")
+        );
+        assert_eq!(
+            named_guards(arm),
+            [
+                "exact_resume_attempt",
+                "resume_not_cancelled",
+                "member_work_not_pending",
+                "host_preparation_settled",
+                "operation_owner_ended",
+                "not_released_from_owner",
+                "member_local",
+                "member_live",
+                "current_definition",
+                "current_runtime",
+                "current_fence",
+                "current_session",
+            ],
+            "the recording arm in a {phase} mob: what it requires"
+        );
+        assert_eq!(
+            updates,
+            [
+                "member_materialization[agent_identity] = Dormant",
+                "member_materialization_epoch remove agent_identity",
+                "member_startup_binding_requested remove binding.agent_runtime_id",
+                "member_startup_runtime_ready remove binding.agent_runtime_id",
+                "member_startup_ready remove binding.agent_runtime_id",
+            ],
+            "the recording arm in a {phase} mob: what it writes"
+        );
+        assert!(
+            !writes(arm, MARK) && !writes(arm, RELEASE),
+            "the member stays marked and not released"
+        );
+        assert_eq!(
+            emits,
+            [OWN_EFFECT],
+            "the arm answers by the effect that says the member's operation owner ended"
+        );
+    }
+}
+
+/// One requirement of the record's guards in words: `spelled_out`, with the
+/// further shapes these guards are made of (a constant, a field of the
+/// state, a field of the binding, `Some`, a set's or a map's membership and
+/// a phase by its name).
+fn requirement_in_words(expr: &Expr) -> String {
+    let name = |value: &dyn std::fmt::Debug| quoted_names(&value).join("");
+    match expr {
+        Expr::Eq(left, right) => format!(
+            "{} == {}",
+            requirement_in_words(left),
+            requirement_in_words(right)
+        ),
+        Expr::Neq(left, right) => format!(
+            "{} != {}",
+            requirement_in_words(left),
+            requirement_in_words(right)
+        ),
+        Expr::Bool(value) => value.to_string(),
+        Expr::Field(field) => format!("self.{}", name(field)),
+        Expr::FieldAccess { base, field } => {
+            format!("{}.{}", requirement_in_words(base), name(field))
+        }
+        Expr::Some(inner) => format!("Some({})", requirement_in_words(inner)),
+        Expr::Contains { collection, value } => format!(
+            "{}.contains({})",
+            requirement_in_words(collection),
+            requirement_in_words(value)
+        ),
+        Expr::MapContainsKey { map, key } => format!(
+            "{}.contains_key({})",
+            requirement_in_words(map),
+            requirement_in_words(key)
+        ),
+        Expr::NamedVariant { variant, .. } => name(variant),
+        Expr::Variant(variant) => variant.clone(),
+        other => spelled_out(other),
+    }
+}
+
+/// The opposite of one requirement, for the shapes the recording arm's
+/// guards are made of: a comparison with `true` or `false` turns its
+/// constant, any other equality becomes an inequality and the reverse.
+fn opposite(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Eq(left, right) => match right.as_ref() {
+            Expr::Bool(value) => Expr::Eq(left.clone(), Box::new(Expr::Bool(!value))),
+            _ => Expr::Neq(left.clone(), right.clone()),
+        },
+        Expr::Neq(left, right) => Expr::Eq(left.clone(), right.clone()),
+        other => Expr::Not(Box::new(other.clone())),
+    }
+}
+
+/// Every other state takes the record and changes nothing. In each phase
+/// the second arm has one guard, and its alternatives are, one for one and
+/// in order, the opposites of the recording arm's requirements: a resume
+/// attempt that is not the open one, a cancelled resume, resume work
+/// recorded for the member, a host preparation owed, a member that is not
+/// marked, one that holds a release, a placed member, a member that is not
+/// Live, and a binding that names another definition, incarnation, fence or
+/// session. So exactly one of the two arms takes the input in every state of
+/// a running and of a stopped mob. The second arm writes nothing and emits
+/// nothing.
+#[test]
+fn the_record_of_a_member_found_without_a_session_changes_nothing_in_any_other_state() {
+    let machine = mob_machine();
+    for phase in ["Running", "Stopped"] {
+        let recording = record_dormant_arm(&machine, phase);
+        let other = record_dormant_arm(&machine, &format!("NoChange{phase}"));
+        let required: Vec<&Expr> = recording
+            .guards
+            .iter()
+            .filter(|guard| !guard.name.is_empty())
+            .flat_map(|guard| match &guard.expr {
+                Expr::And(parts) => parts.iter().collect::<Vec<_>>(),
+                single => vec![single],
+            })
+            .collect();
+        let opposites: Vec<Expr> = required.iter().map(|expr| opposite(expr)).collect();
+        let alternatives: Vec<&Expr> = other
+            .guards
+            .iter()
+            .filter(|guard| !guard.name.is_empty())
+            .flat_map(|guard| match &guard.expr {
+                Expr::Or(parts) => parts.iter().collect::<Vec<_>>(),
+                single => vec![single],
+            })
+            .collect();
+        println!(
+            "THE OTHER ARM IN A {phase} MOB | guards {} | {} | no update={} | emits {}",
+            named_guards(other).join(", "),
+            required
+                .iter()
+                .zip(&alternatives)
+                .map(|(required, alternative)| format!(
+                    "[{}] against [{}]",
+                    requirement_in_words(required),
+                    requirement_in_words(alternative)
+                ))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            other.updates.is_empty(),
+            other.emit.len()
+        );
+        assert_eq!(
+            named_guards(other),
+            ["nothing_to_record"],
+            "the other arm in a {phase} mob has one guard"
+        );
+        assert_eq!(
+            alternatives
+                .iter()
+                .map(|expr| requirement_in_words(expr))
+                .collect::<Vec<_>>(),
+            opposites
+                .iter()
+                .map(requirement_in_words)
+                .collect::<Vec<_>>(),
+            "its alternatives are the opposites of the recording arm's requirements, one for one"
+        );
+        assert!(
+            alternatives.len() == opposites.len()
+                && alternatives
+                    .iter()
+                    .zip(&opposites)
+                    .all(|(alternative, expected)| *alternative == expected),
+            "and they are the same expressions, not only the same words"
+        );
+        assert!(
+            other.updates.is_empty() && other.emit.is_empty(),
+            "the other arm in a {phase} mob writes nothing and emits nothing"
+        );
+    }
+}
+
+/// A member wired to a placed member is recorded like any other: no arm of
+/// the record reads the wiring, calls a helper or asks about any member but
+/// its own. The one read of the placements is the recording arm's
+/// requirement that the member itself is a local member (and its opposite
+/// in the other arm): a placed member's phase is its member host's to say.
+#[test]
+fn the_record_of_a_member_found_without_a_session_asks_nothing_about_a_placed_peer() {
+    let machine = mob_machine();
+    let own_placement = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Eq(left, right)
+                if matches!(right.as_ref(), Expr::Bool(_))
+                    && matches!(
+                        left.as_ref(),
+                        Expr::MapContainsKey { map, key }
+                            if holds_name(map, "member_placement")
+                                && **key == Expr::Binding("agent_identity".to_string())
+                    )
+        )
+    };
+    let mut read: Vec<String> = Vec::new();
+    for suffix in ["Running", "Stopped", "NoChangeRunning", "NoChangeStopped"] {
+        let arm = record_dormant_arm(&machine, suffix);
+        let parts: Vec<&Expr> = arm
+            .guards
+            .iter()
+            .filter(|guard| !guard.name.is_empty())
+            .flat_map(|guard| match &guard.expr {
+                Expr::And(parts) | Expr::Or(parts) => parts.iter().collect::<Vec<_>>(),
+                single => vec![single],
+            })
+            .collect();
+        let printed = |expr: &Expr| format!("{expr:?}");
+        let wiring = parts
+            .iter()
+            .filter(|part| holds_name(*part, "wiring_edges"))
+            .count();
+        let helpers = parts
+            .iter()
+            .filter(|part| printed(part).contains("Call {"))
+            .count();
+        let quantified = parts
+            .iter()
+            .filter(|part| printed(part).contains("Quantified {"))
+            .count();
+        let placements = parts
+            .iter()
+            .filter(|part| holds_name(*part, "member_placement"))
+            .count();
+        let own = parts.iter().filter(|part| own_placement(part)).count();
+        read.push(format!(
+            "{suffix}: wiring={wiring} helpers={helpers} quantified={quantified} \
+             placements={placements} of them the member's own={own}"
+        ));
+    }
+    println!("THE RECORD AND A PLACED PEER | {}", read.join(" | "));
+    assert_eq!(
+        read,
+        ["Running", "Stopped", "NoChangeRunning", "NoChangeStopped"].map(|suffix| format!(
+            "{suffix}: wiring=0 helpers=0 quantified=0 placements=1 of them the member's own=1"
+        )),
+        "no arm of the record asks about a member's wiring or about another member's placement"
     );
 }

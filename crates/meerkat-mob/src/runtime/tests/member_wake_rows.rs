@@ -18,6 +18,7 @@ use crate::runtime::{
     MemberBuildPreparer, MemberBuildReport,
 };
 
+mod operation_owner_resume_rows;
 mod socket_listener_rows;
 mod survivor_kept_without_restart;
 mod waking_endpoint_rows;

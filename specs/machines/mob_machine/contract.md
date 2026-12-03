@@ -21359,6 +21359,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `identity_binding_matches`
   - `fence_token_matches`
+  - `member_is_local`
   - `member_live`
   - `member_release_not_closing`
 - To: `Running`
@@ -21369,6 +21370,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `identity_binding_matches`
   - `fence_token_matches`
+  - `member_is_local`
   - `member_live`
   - `member_release_not_closing`
 - To: `Stopped`
@@ -21379,6 +21381,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `identity_binding_matches`
   - `fence_token_matches`
+  - `member_is_local`
   - `member_live`
   - `member_release_not_closing`
 - To: `Completed`

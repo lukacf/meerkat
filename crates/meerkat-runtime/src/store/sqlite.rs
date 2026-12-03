@@ -33250,6 +33250,11 @@ ORDER BY runtime_id";
             // Hold SQLite's write reservation on a dedicated thread so the
             // finalizer is known to be inside its first, non-yielding poll when
             // cancellation arrives.
+            //
+            // Every wait below ends on a signal, under a hang guard only: how
+            // long a loaded host takes to open a connection or to finish a
+            // commit is not what this row asserts.
+            const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
             let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
             let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
             let blocker_path = store.path.clone();
@@ -33261,24 +33266,24 @@ ORDER BY runtime_id";
                 drop(blocker_tx);
             });
             locked_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv_timeout(HANG_GUARD)
                 .expect("blocking writer should acquire SQLite reservation");
-            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            // The finalizer signals this right before it asks SQLite for the
+            // write reservation the blocker holds: from then on it is inside
+            // the poll that keeps the finalization.
+            let lock_wait = std::sync::Arc::clone(&store.unregister_finalization_lock_wait);
             let mut finalizer = tokio::spawn({
                 let store = std::sync::Arc::clone(&store);
                 let runtime_id = runtime_id.clone();
-                let entered = std::sync::Arc::clone(&entered);
                 async move {
-                    entered.notify_one();
                     store
                         .commit_unregister_finalization(&runtime_id, finalization)
                         .await
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            tokio::time::timeout(HANG_GUARD, lock_wait.notified())
                 .await
-                .expect("finalizer task should start");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                .expect("finalizer should reach its wait for the SQLite write reservation");
 
             finalizer.abort();
             assert!(
@@ -33290,7 +33295,7 @@ ORDER BY runtime_id";
 
             release_tx.send(()).unwrap();
             blocker.join().unwrap();
-            let joined = tokio::time::timeout(std::time::Duration::from_secs(2), finalizer)
+            let joined = tokio::time::timeout(HANG_GUARD, finalizer)
                 .await
                 .expect("finalizer should finish after the competing writer releases");
             match joined {

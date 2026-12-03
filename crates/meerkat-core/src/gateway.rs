@@ -148,16 +148,38 @@ impl ToolGateway {
         builder.build()
     }
 
+    /// The catalog a composing dispatcher lists for one child.
+    ///
+    /// A child that reports an exact catalog is listed as it states itself.
+    /// Any other child is listed from its `tools()` as inline session
+    /// entries: its catalog proves no precedence, plane or callability. A
+    /// tool's execution contract is not such a fact. It is taken from the
+    /// child's own catalog entry of that name (the default where the child
+    /// states none), so a composition above the child still holds the modes
+    /// the tool's owner resolves.
     fn live_catalog_for_dispatcher(
         dispatcher: &dyn AgentToolDispatcher,
     ) -> Arc<[ToolCatalogEntry]> {
         if dispatcher.tool_catalog_capabilities().exact_catalog {
             return dispatcher.tool_catalog();
         }
+        let stated = dispatcher.tool_catalog();
+        let mut contracts: HashMap<&str, &crate::ToolExecutionContract> = HashMap::new();
+        for entry in stated.iter() {
+            contracts
+                .entry(entry.tool.name.as_str())
+                .or_insert(&entry.execution);
+        }
         dispatcher
             .tools()
             .iter()
-            .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+            .map(|tool| {
+                let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                match contracts.get(tool.name.as_str()) {
+                    Some(contract) => entry.with_execution_contract((*contract).clone()),
+                    None => entry,
+                }
+            })
             .collect::<Vec<_>>()
             .into()
     }

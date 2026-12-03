@@ -104,6 +104,10 @@ pub enum InputAbandonReason {
     /// Resubmitting it is correct only when the host knows the work was not
     /// done elsewhere; a governed input is resubmitted with a fresh
     /// authentication of its caller.
+    ///
+    /// The same reason also records the end of a run left marked resumable
+    /// with no input bound to it: nothing refused that run, there was nothing
+    /// to resume, and no input carries this reason for it.
     ResumeRefused,
     /// The input was bound to a run that resumed from its committed rounds
     /// after a restart, and the resumed run then failed in a way an ordinary

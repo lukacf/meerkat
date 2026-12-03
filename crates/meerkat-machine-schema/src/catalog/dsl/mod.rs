@@ -3508,6 +3508,8 @@ runtime_internal_inputs!(
         CommitAgentCarriedCompletions,
         ClassifyAgentCompletionCarryOutstanding,
         KeepEmptyResumeForCarriedJobEnd,
+        ClassifyCompletionNoticeOwed,
+        ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

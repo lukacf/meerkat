@@ -1689,10 +1689,14 @@ struct OwedMemberMobs {
     /// rows are gone after it).
     members: Vec<(AgentIdentity, Option<SessionId>)>,
     /// `None` once a walk found none of their mobs standing. While the walk
-    /// is owed: the mobs an earlier walk found and could not end, which the
-    /// next walk takes up again whether the set still reads them as owned
-    /// or not (a mob whose own destroy still owes its cleanup is no longer
-    /// read as anybody's). Held across a walk, so walks run one at a time.
+    /// is owed: the mobs whose own destroy an earlier walk started, on the
+    /// proof that their owner was archived, and could not complete. The
+    /// next walk takes those up again whether the set still reads them as
+    /// owned or not (a mob whose own destroy still owes its cleanup is no
+    /// longer read as anybody's). A mob whose owner could not be observed
+    /// is never listed: it keeps the walk owed, and the next walk reads
+    /// the set and observes its owner again. Held across a walk, so walks
+    /// run one at a time.
     owed: Mutex<Option<Vec<MobId>>>,
 }
 
@@ -4436,8 +4440,11 @@ impl MobMcpState {
         self.mob_set_complete() || hosted.destroyed_here(mob_id)
     }
 
-    /// The refusal of an id whose destroyed mob's storage cleanup is still
-    /// owed: a mob created or inserted under it would use that storage.
+    /// The refusal of an id whose destroyed mob's destroy still owes
+    /// something (the end of the mobs its members made, or its storage
+    /// cleanup): a mob created or inserted under it would use that storage.
+    /// The text names the storage cleanup in both cases; the same destroy
+    /// asked again settles either.
     fn owed_destroy_cleanup_error(mob_id: &MobId) -> MobError {
         MobError::Internal(format!(
             "mob {mob_id} was destroyed and its storage cleanup is still outstanding; \
@@ -4481,20 +4488,25 @@ impl MobMcpState {
     /// Continue the destroy recorded as `retired` for its own caller: end
     /// the mobs the destroyed mob's members made that it still owes, settle
     /// the storage cleanup it still owes, and answer with its report. A
-    /// retry of an outstanding cleanup runs the host's release hook again
-    /// first; the hook is not run while a mob the members made still stands.
+    /// retry of a destroy that owed something runs the host's release hook
+    /// first, whatever it owed: a destroy whose walk was incomplete never
+    /// ran the hook, also when it has no storage to clean up. The hook is
+    /// not run while a mob the members made still stands.
     pub(crate) async fn continue_retired_destroy(
         &self,
         mob_id: &MobId,
         retired: &RetiredMob,
     ) -> Result<meerkat_mob::MobDestroyReport, MobMcpDestroyError> {
+        // Read before the walk: a walk that completes owes nothing after
+        // it, and the hook is still due for the destroy it completed.
+        let owed_before = retired.cleanup_owed();
         if let Err(outstanding) = self.end_member_made_mobs(mob_id, retired).await {
             return Err(MobMcpDestroyError::Incomplete {
                 report: retired.report_with_outstanding_cleanup(&outstanding),
             });
         }
         let after_destroy = self.after_destroy.get();
-        if retired.cleanup_owed() {
+        if owed_before {
             run_after_destroy(after_destroy, mob_id);
         }
         Self::settle_retired_destroy(&self.hosted, mob_id, retired, after_destroy).await
@@ -4564,7 +4576,7 @@ impl MobMcpState {
         retired: &RetiredMob,
     ) -> Result<(), String> {
         let mut owed = retired.member_mobs.owed.lock().await;
-        let Some(earlier) = owed.as_mut() else {
+        let Some(earlier) = owed.as_ref() else {
             return Ok(());
         };
         let sessions = retired.member_mobs.sessions();
@@ -4586,10 +4598,20 @@ impl MobMcpState {
                  its mob's members made: the mob is left as it is"
             );
         }
-        // The mobs to end: the ones an earlier walk could not end, then the
-        // ones the set reads as the members' now.
-        let mut to_end: Vec<MobId> = std::mem::take(earlier);
-        let mut standing: Vec<MobId> = Vec::new();
+        // The mobs to end: the ones whose own destroy an earlier walk
+        // started and could not complete (taken up as they are: the proof
+        // of their owner was read when their destroy started), then the
+        // ones the set reads as the members' now, each on a proof read now.
+        // The record keeps its list until this walk writes its own, so a
+        // walk that is dropped half way loses none of it.
+        let mut to_end: Vec<MobId> = earlier.clone();
+        // The mobs whose own destroy this walk started and did not
+        // complete: the only ones the record names for the next walk.
+        let mut started: Vec<MobId> = Vec::new();
+        // The mobs whose owner could not be observed: they hold the
+        // destroy, and the next walk observes them again. A fault is no
+        // proof, so the record does not name them.
+        let mut unobserved: usize = 0;
         for made in read.owned {
             if made.mob_id == *mob_id
                 || !made.owner.destroy_on_owner_archive
@@ -4622,7 +4644,7 @@ impl MobMcpState {
                         error = %error,
                         "could not observe the owner of a mob a member of a destroyed mob made"
                     );
-                    standing.push(made.mob_id);
+                    unobserved += 1;
                 }
             }
         }
@@ -4639,18 +4661,18 @@ impl MobMcpState {
                     error = %error,
                     "a mob a member of a destroyed mob made could not be ended"
                 );
-                standing.push(made);
+                started.push(made);
             }
         }
-        if standing.is_empty() {
+        if started.is_empty() && unobserved == 0 {
             *owed = None;
             return Ok(());
         }
         let outstanding = format!(
             "{} of the mobs its members made still stand",
-            standing.len()
+            started.len() + unobserved
         );
-        *owed = Some(standing);
+        *owed = Some(started);
         Err(outstanding)
     }
 
@@ -4697,10 +4719,13 @@ impl MobMcpState {
 
     /// End one mob a member of a destroyed mob made. A mob this state
     /// already destroyed for itself and whose destroy still owes something
-    /// is continued; one destroyed for another caller is that caller's to
-    /// finish and stands no longer; any other is destroyed as the cleanup
-    /// of a session's mobs destroys it. A mob that is no mob of the state
-    /// any more is ended.
+    /// is continued. One destroyed for another caller stands no longer and
+    /// its storage and its release are that caller's to finish; the mobs
+    /// its own members made still end first, so the walk its destroy owes
+    /// is run here, and a mob of theirs that still stands keeps this one
+    /// counted as standing. Any other is destroyed as the cleanup of a
+    /// session's mobs destroys it. A mob that is no mob of the state any
+    /// more is ended.
     async fn end_member_made_mob(&self, mob_id: &MobId) -> Result<(), MobMcpDestroyError> {
         match self
             .retired_destroy_lookup(mob_id, &MobDestroyCaller::Console)
@@ -4710,7 +4735,17 @@ impl MobMcpState {
                 .continue_retired_destroy(mob_id, &retired)
                 .await
                 .map(|_| ()),
-            RetiredDestroyLookup::OtherCaller => Ok(()),
+            RetiredDestroyLookup::OtherCaller => {
+                let record = self.hosted.read().await.retired(mob_id).cloned();
+                let Some(record) = record else {
+                    return Ok(());
+                };
+                self.end_member_made_mobs(mob_id, &record)
+                    .await
+                    .map_err(|outstanding| MobMcpDestroyError::Incomplete {
+                        report: record.report_with_outstanding_cleanup(&outstanding),
+                    })
+            }
             RetiredDestroyLookup::Ordinary => match self.mob_destroy_unchecked(mob_id).await {
                 Ok(_) | Err(MobMcpDestroyError::Mob(MobError::MobNotFound(_))) => Ok(()),
                 Err(error) => Err(error),
@@ -22007,6 +22042,11 @@ mod tests {
         scripted_observations: std::sync::Mutex<
             HashMap<SessionId, Result<meerkat_mob::LiveDurableSourceObservation, String>>,
         >,
+        /// Observation faults: a session listed here answers
+        /// `observe_live_durable_source` with a store fault until the fault
+        /// is cleared, whatever is scripted for it. An archive of the
+        /// session scripts its archive terminal and leaves the fault.
+        observation_faults: std::sync::Mutex<HashMap<SessionId, String>>,
         /// Archives of these sessions park until their hold is released.
         archive_holds: std::sync::Mutex<HashMap<SessionId, Arc<InsertHold>>>,
         /// When set, every session activation waits at this gate until the
@@ -22115,6 +22155,7 @@ mod tests {
                 runtime_adapter: Arc::new(meerkat_runtime::MeerkatMachine::ephemeral()),
                 build_policies: std::sync::Mutex::default(),
                 scripted_observations: std::sync::Mutex::default(),
+                observation_faults: std::sync::Mutex::default(),
                 archive_holds: std::sync::Mutex::default(),
                 activation_gate: std::sync::Mutex::default(),
                 list_unavailable: AtomicU64::new(0),
@@ -22179,6 +22220,24 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), outcome);
+        }
+
+        /// Make every `observe_live_durable_source` of `id` a store fault
+        /// until [`Self::clear_observation_fault`], whatever is scripted
+        /// for the session and also after its archive.
+        fn fault_observation(&self, id: &SessionId, fault: impl Into<String>) {
+            self.observation_faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), fault.into());
+        }
+
+        /// End the fault [`Self::fault_observation`] set for `id`.
+        fn clear_observation_fault(&self, id: &SessionId) {
+            self.observation_faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id);
         }
 
         /// Give one session id a distinct billing total.
@@ -22255,6 +22314,7 @@ mod tests {
                 runtime_adapter: Arc::new(meerkat_runtime::MeerkatMachine::ephemeral()),
                 build_policies: std::sync::Mutex::new(self.build_policies_snapshot()),
                 scripted_observations: std::sync::Mutex::default(),
+                observation_faults: std::sync::Mutex::default(),
                 archive_holds: std::sync::Mutex::default(),
                 activation_gate: std::sync::Mutex::default(),
                 list_unavailable: AtomicU64::new(0),
@@ -22868,6 +22928,15 @@ mod tests {
             &self,
             session_id: &SessionId,
         ) -> Result<meerkat_mob::LiveDurableSourceObservation, SessionError> {
+            let fault = self
+                .observation_faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session_id)
+                .cloned();
+            if let Some(fault) = fault {
+                return Err(SessionError::Store(fault.into()));
+            }
             let scripted = self
                 .scripted_observations
                 .lock()
@@ -40185,6 +40254,212 @@ mod tests {
         assert!(
             state.handle_for(&mob_id).await.is_err(),
             "successful retry should remove bridge-session mob"
+        );
+    }
+
+    /// A state shared with its self-reference over the scripted session
+    /// service and no persistent root, the mob `upper` with one member, and
+    /// the mob `lower` made for that member's session as a mob that ends
+    /// with its owner, with one member of its own. Returns the state, the
+    /// two mobs, the session that owns `lower`, and the session of
+    /// `lower`'s member. The calls of the host's after-destroy hook are
+    /// recorded in the returned list.
+    #[allow(clippy::type_complexity)]
+    async fn upper_mob_whose_member_owns_a_lower_mob(
+        svc: &Arc<MockSessionSvc>,
+        upper: &str,
+        lower: &str,
+    ) -> (
+        Arc<MobMcpState>,
+        MobId,
+        MobId,
+        SessionId,
+        SessionId,
+        Arc<std::sync::Mutex<Vec<MobId>>>,
+    ) {
+        let state = MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
+            .expect("construct runtime authority")
+            .into_shared();
+        let released: Arc<std::sync::Mutex<Vec<MobId>>> = Arc::default();
+        let seen = Arc::clone(&released);
+        state
+            .set_after_destroy(Arc::new(move |mob: &MobId| {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(mob.clone());
+            }))
+            .expect("bind the after-destroy hook");
+        let upper = state
+            .mob_create_definition(explicit_definition(upper))
+            .await
+            .expect("create the upper mob");
+        state
+            .mob_spawn(
+                &upper,
+                ProfileName::from("worker"),
+                AgentIdentity::from("planner"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("seat the planner");
+        let owner = state
+            .handle_for(&upper)
+            .await
+            .expect("the upper mob's handle")
+            .resolve_bridge_session_id(&AgentIdentity::from("planner"))
+            .await
+            .expect("the planner's session");
+        let lower = state
+            .mob_create_definition_with_owner_bridge_session(
+                explicit_definition(lower),
+                owner.clone(),
+                true,
+                false,
+            )
+            .await
+            .expect("create the lower mob for the planner's session");
+        state
+            .mob_spawn(
+                &lower,
+                ProfileName::from("worker"),
+                AgentIdentity::from("worker-1"),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("seat a member in the lower mob");
+        let lower_member = state
+            .handle_for(&lower)
+            .await
+            .expect("the lower mob's handle")
+            .resolve_bridge_session_id(&AgentIdentity::from("worker-1"))
+            .await
+            .expect("the lower mob's member session");
+        (state, upper, lower, owner, lower_member, released)
+    }
+
+    /// THE HOST IS TOLD TO RELEASE A DESTROYED MOB WITHOUT A DATABASE ONCE
+    /// THE MOBS ITS MEMBERS MADE ARE ENDED. The lower mob's own destroy
+    /// cannot complete at first (its member's archive fails), so the upper
+    /// mob's destroy answers incomplete and the host's hook is not called
+    /// for the upper mob. The same destroy asked again, once the lower mob
+    /// can be ended, completes, and the hook is called for the upper mob:
+    /// a destroyed mob with no storage to clean up is released all the
+    /// same.
+    #[tokio::test]
+    async fn a_destroy_without_a_database_releases_its_mob_once_its_members_mobs_are_ended() {
+        let svc = Arc::new(MockSessionSvc::new());
+        let (state, upper, lower, owner, lower_member, released) =
+            upper_mob_whose_member_owns_a_lower_mob(
+                &svc,
+                "destroy-hook-upper",
+                "destroy-hook-lower",
+            )
+            .await;
+        svc.script_observation(
+            &owner,
+            Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
+        );
+        svc.fail_archive(
+            lower_member.clone(),
+            "forced archive failure of the lower mob",
+        )
+        .await;
+
+        let first = state.mob_destroy(&upper).await;
+        let after_first = released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        println!(
+            "ROW the destroy of a mob without a database beside a lower mob that cannot be ended: incomplete {}; released: {after_first:?}",
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. }))
+        );
+        assert!(
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. })),
+            "the destroy did not answer incomplete beside a lower mob that still stood: {first:?}"
+        );
+        assert!(
+            !after_first.contains(&upper),
+            "the host was told to release the upper mob while a mob its member made still stood"
+        );
+
+        svc.clear_archive_failure(&lower_member).await;
+        let retried = state.mob_destroy(&upper).await;
+        let after_retry = released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        println!(
+            "ROW the same destroy asked again once the lower mob can be ended: ok {}; released: {after_retry:?}",
+            retried.is_ok()
+        );
+        retried.expect("the destroy completes once the lower mob can be ended");
+        assert!(
+            state.handle_for(&lower).await.is_err(),
+            "the lower mob outlived the completed destroy"
+        );
+        assert!(
+            after_retry.contains(&upper),
+            "the completed destroy never told the host to release the upper mob"
+        );
+    }
+
+    /// A MOB WHOSE OWNER COULD NOT BE OBSERVED IS OBSERVED AGAIN, AND STANDS
+    /// WHEN ITS OWNER DOES NOT READ AS ARCHIVED. The first observation of
+    /// the lower mob's owner fails, so the upper mob's destroy answers
+    /// incomplete: a fault proves nothing. The same destroy asked again
+    /// observes the owner again; it reads as not archived, so the lower mob
+    /// is not owed its end, stands on, and the destroy completes. A mob is
+    /// never ended on an observation that failed.
+    #[tokio::test]
+    async fn a_mob_whose_owner_could_not_be_observed_is_observed_again_before_it_is_ended() {
+        let svc = Arc::new(MockSessionSvc::new());
+        let (state, upper, lower, owner, _lower_member, _released) =
+            upper_mob_whose_member_owns_a_lower_mob(
+                &svc,
+                "destroy-observe-upper",
+                "destroy-observe-lower",
+            )
+            .await;
+        // A fault that the owner's own archive does not end: the destroy
+        // archives the owner (the upper mob's member), and the session
+        // service still cannot be read for it afterwards.
+        svc.fault_observation(&owner, "forced observation fault");
+
+        let first = state.mob_destroy(&upper).await;
+        println!(
+            "ROW the destroy beside a lower mob whose owner could not be observed: incomplete {}",
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. }))
+        );
+        assert!(
+            matches!(first, Err(MobMcpDestroyError::Incomplete { .. })),
+            "the destroy did not answer incomplete beside an owner it could not observe: {first:?}"
+        );
+        assert!(
+            state.handle_for(&lower).await.is_ok(),
+            "the lower mob was ended on an observation that failed"
+        );
+
+        svc.clear_observation_fault(&owner);
+        svc.script_observation(
+            &owner,
+            Ok(meerkat_mob::LiveDurableSourceObservation::Absent),
+        );
+        let retried = state.mob_destroy(&upper).await;
+        println!(
+            "ROW the same destroy asked again, the owner read as not archived: ok {}; the lower mob stands: {}",
+            retried.is_ok(),
+            state.handle_for(&lower).await.is_ok()
+        );
+        retried
+            .expect("the destroy completes: a mob whose owner is not archived is not owed its end");
+        assert!(
+            state.handle_for(&lower).await.is_ok(),
+            "the lower mob was ended without an observation that reads its owner as archived"
         );
     }
 

@@ -2635,24 +2635,45 @@ mod alert_rows {
     /// rights and sees no agent: the outsider of the rows. Root is the
     /// admin.
     fn only_alice_sees_the_agents() -> AccessController {
+        access_of_the_rows(false)
+    }
+
+    /// The same people, and Bob may also read every decision and administer
+    /// them (`decisions.view`, `decisions.admin`). He still sees no agent:
+    /// what a read of decisions keeps from him, it keeps by the raising
+    /// member alone.
+    fn bob_administers_decisions_and_sees_no_agent() -> AccessController {
+        access_of_the_rows(true)
+    }
+
+    fn access_of_the_rows(bob_administers_decisions: bool) -> AccessController {
+        let mut rules = vec![
+            AccessRule {
+                id: "alice-drives-every-agent".to_string(),
+                subjects: vec![ALICE.to_string()],
+                actions: vec!["agent.*".to_string()],
+                agents: vec!["*".to_string()],
+                ..AccessRule::default()
+            },
+            AccessRule {
+                id: "alice-and-bob-read-and-decide-gating".to_string(),
+                subjects: vec![ALICE.to_string(), BOB.to_string()],
+                actions: vec!["gating.view".to_string(), "gating.decide".to_string()],
+                ..AccessRule::default()
+            },
+        ];
+        if bob_administers_decisions {
+            rules.push(AccessRule {
+                id: "bob-administers-decisions".to_string(),
+                subjects: vec![BOB.to_string()],
+                actions: vec!["decisions.view".to_string(), "decisions.admin".to_string()],
+                ..AccessRule::default()
+            });
+        }
         AccessController::new(crate::access::AccessControlConfig {
             enabled: true,
             admins: vec![ROOT.to_string()],
-            rules: vec![
-                AccessRule {
-                    id: "alice-drives-every-agent".to_string(),
-                    subjects: vec![ALICE.to_string()],
-                    actions: vec!["agent.*".to_string()],
-                    agents: vec!["*".to_string()],
-                    ..AccessRule::default()
-                },
-                AccessRule {
-                    id: "alice-and-bob-read-and-decide-gating".to_string(),
-                    subjects: vec![ALICE.to_string(), BOB.to_string()],
-                    actions: vec!["gating.view".to_string(), "gating.decide".to_string()],
-                    ..AccessRule::default()
-                },
-            ],
+            rules,
             ..crate::access::AccessControlConfig::default()
         })
         .expect("access controller")
@@ -2664,7 +2685,15 @@ mod alert_rows {
     /// rows fill the slot themselves, as a launch with one fills it; the
     /// doors read the slot's decisions and nothing else of it.
     async fn console(mob_id: &str) -> Result<(Fixture, RuntimeDecisions), BoxError> {
-        let fixture = Fixture::new(mob_id, true, Some(only_alice_sees_the_agents())).await?;
+        console_under(mob_id, only_alice_sees_the_agents()).await
+    }
+
+    /// [`console`] under the access configuration `access`.
+    async fn console_under(
+        mob_id: &str,
+        access: AccessController,
+    ) -> Result<(Fixture, RuntimeDecisions), BoxError> {
+        let fixture = Fixture::new(mob_id, true, Some(access)).await?;
         let slot = fixture.owner.ask_user_slot();
         if slot.decisions().is_none() {
             slot.fill(crate::ask_user::AskUserSurface::new(
@@ -2977,10 +3006,16 @@ mod alert_rows {
 
     /// A read of decisions judges an alert by the member that raised it, as
     /// it judges a question set by its asker, and the names with gating
-    /// records hold that member.
+    /// records hold that member. At the door the reader is one who may read
+    /// and administer every decision and sees no agent: what he is not
+    /// shown, he is not shown for the raising member's sake alone.
     #[tokio::test]
     async fn an_alert_is_its_raising_members_for_every_read_of_decisions() -> TestResult {
-        let (fixture, decisions) = console("w5-alert-asker").await?;
+        let (fixture, decisions) = console_under(
+            "w5-alert-asker",
+            bob_administers_decisions_and_sees_no_agent(),
+        )
+        .await?;
         let alert = raise(&decisions, "w5-alert-asker", "call-1");
         assert_eq!(
             question_set_asker(&stored(&decisions, &alert)),
@@ -2994,15 +3029,48 @@ mod alert_rows {
                 .collect::<Vec<_>>(),
             ["alpha".to_owned()]
         );
-        // The decisions' own list: Bob, who may not see alpha, is shown no
-        // decision; root, the admin, is shown the alert's.
         let listed = |answer: &Value| answer.to_string().contains(alert.decision_id.as_str());
         let page = json!({ "phase": "open", "limit": 50 });
+        let get = |decision_id: &str| json!({ "decision_id": decision_id });
+        // Bob reads decisions (his list is answered, with no error) and may
+        // not see alpha: the list holds neither the alert's id nor its text.
         let by_bob = rpc(&fixture.app, &bob(), "meta/decisions/list", page.clone()).await;
+        assert!(by_bob["error"].is_null(), "{by_bob:#}");
+        assert!(by_bob["result"].is_object(), "{by_bob:#}");
         assert!(!listed(&by_bob), "{by_bob:#}");
         assert!(!by_bob.to_string().contains("51c9"), "{by_bob:#}");
+        // His get of the alert's id answers as his get of an id no decision
+        // has, member for member.
+        let hidden = rpc(
+            &fixture.app,
+            &bob(),
+            "meta/decisions/get",
+            get(alert.decision_id.as_str()),
+        )
+        .await;
+        let absent = rpc(
+            &fixture.app,
+            &bob(),
+            "meta/decisions/get",
+            get(NO_SUCH_ALERT),
+        )
+        .await;
+        assert!(hidden["result"].is_null(), "{hidden:#}");
+        assert!(hidden["error"].is_object(), "{hidden:#}");
+        assert_eq!(hidden["error"], absent["error"], "{hidden:#}");
+        assert!(!hidden.to_string().contains("51c9"), "{hidden:#}");
+        // Root, the admin, is shown the alert's decision by both reads.
         let by_root = rpc(&fixture.app, &root(), "meta/decisions/list", page).await;
         assert!(listed(&by_root), "{by_root:#}");
+        let whole = rpc(
+            &fixture.app,
+            &root(),
+            "meta/decisions/get",
+            get(alert.decision_id.as_str()),
+        )
+        .await;
+        assert!(whole["error"].is_null(), "{whole:#}");
+        assert!(listed(&whole), "{whole:#}");
         fixture.stop().await;
         Ok(())
     }

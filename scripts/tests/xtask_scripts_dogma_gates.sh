@@ -338,6 +338,10 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # above) and its summary-dropped mutant to violate AuditResultFollowsSummary.
 # peer_request_maps_audit.sh requires its six witnesses reported violated,
 # and with --mutants each seeded defect's property or invariant violated.
+# peer_send_record_audit.sh requires its nineteen witnesses reported
+# violated, and with --mutants each seeded defect's property or invariant.
+# recovery_discarded_cursor_audit.sh requires its eleven witnesses reported
+# violated, and with --mutants each seeded defect's action property.
 # mob_operator_grant_audit.sh requires each of its seven reachability
 # witnesses violated, and with --mutants each seeded defect's property or
 # invariant.
@@ -705,6 +709,47 @@ printf '%s\n' \
   'echo "Error: Action property AuditRequesterStable is violated."' \
   'echo "Error: Invariant pending_peer_request_addressees_match_requests is violated."' \
   'echo "Error: Invariant inbound_peer_request_requesters_match_requests is violated."' \
+  'echo "Error: Invariant NotAuditWitnessEndKept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessEndReplaced is violated."' \
+  'echo "Error: Invariant NotAuditWitnessQueuedAfterRunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherPeerRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSecondRecordRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBothRollovers is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAgain is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedAAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedARunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedBRunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedAIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedAAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedARunning is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessObservedBRunning is violated."' \
+  'echo "Error: Action property AuditEndNotWalkedBack is violated."' \
+  'echo "Error: Action property AuditStateOnlyFromAddressee is violated."' \
+  'echo "Error: Invariant AuditOneGeneration is violated."' \
+  'echo "Error: Invariant AuditGenerationsWellFormed is violated."' \
+  'echo "Error: Action property AuditDroppedOnlyByRollover is violated."' \
+  'echo "Error: Action property AuditObservationWritesItsId is violated."' \
+  'echo "Error: Action property AuditPhaseKept is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredInitializing is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessFiredAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRepeatedRecord is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTwoOnRecord is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOtherRunRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnmarkedRefused is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTrackedRefusedIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTrackedRefusedAttached is violated."' \
+  'echo "Error: Invariant NotAuditWitnessKeptAcrossResume is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecordedThenTracked is violated."' \
+  'echo "Error: Action property AuditRecordOnlyForTheMarkedRunAndAnUntrackedInput is violated."' \
+  'echo "Error: Action property AuditRecordKeepsItsPhaseAndItsRun is violated."' \
+  'echo "Error: Action property AuditRecordAddsItsInput is violated."' \
+  'echo "Error: Action property AuditRecordOnlyGrows is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebound is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebindDroppedSpawn is violated."' \
   'echo "Error: Invariant NotAuditWitnessRebindDroppedManage is violated."' \
@@ -1726,7 +1771,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-as audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-an audits-as audits-at audits-av audits-ax audits-ay audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

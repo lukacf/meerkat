@@ -266,7 +266,8 @@ fn description(name: &str) -> String {
              agent may be needed later; identity_remove is for good.\n\n\
              An agent that still owns mobs it created is not archived: the result is \
              `refused` with `kind` `owns_mobs` and `count`, how many mobs it owns, and nothing \
-             is changed. An archive would remove those mobs. Ask that agent to destroy its \
+             is changed. An archive would remove those mobs. A mob the host has kept is \
+             not counted, and it stays. Ask that agent to destroy its \
              mobs (its mob_destroy tool) and call identity_archive again, or leave the agent \
              as it is.\n\n\
              The schedules that target the agent follow it: an archive pauses its active \
@@ -301,7 +302,8 @@ fn description(name: &str) -> String {
              when the agent may be needed later.\n\n\
              An agent that still owns mobs it created is not removed: the result is \
              `refused` with `kind` `owns_mobs` and `count`, how many mobs it owns, and nothing \
-             is changed. A removal would remove those mobs. Ask that agent to destroy its \
+             is changed. A removal would remove those mobs. A mob the host has kept is \
+             not counted, and it stays. Ask that agent to destroy its \
              mobs (its mob_destroy tool) and call identity_remove again, or leave the agent \
              as it is.\n\n\
              Every schedule that targets the agent is ended (`effect` is `ended`, `count` is \

@@ -7884,6 +7884,27 @@ impl EphemeralRuntimeDriver {
         marked
     }
 
+    /// Record that this registration's input recovery discarded `input_id`,
+    /// an input the stored cursor of the run it marked resumable (`run_id`)
+    /// names (`RecordRecoveryDiscardedCursorInput`). False, with nothing
+    /// changed, when the machine refuses it: a run it has not marked, or an
+    /// input it tracks. The recovery drive then reads the cursor as naming
+    /// an input that is not bound, and the run is committed as interrupted.
+    pub(crate) fn record_recovery_discarded_cursor_input(
+        &mut self,
+        run_id: &RunId,
+        input_id: &InputId,
+    ) -> bool {
+        self.dsl_apply(
+            mm_dsl::MeerkatMachineInput::RecordRecoveryDiscardedCursorInput {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+                input_id: Self::dsl_key(input_id),
+            },
+            "RecordRecoveryDiscardedCursorInput",
+        )
+        .is_ok()
+    }
+
     /// The machine has just marked `run_id` resumable in this registration
     /// (see `resumable_mark_clock`). A run the stamp already names keeps its
     /// stamp: a mark restored after a reset or a destroy that failed is the
@@ -11735,6 +11756,55 @@ mod tests {
             driver
                 .end_resumable_run(&run_id, &InputAbandonReason::Retired)
                 .is_err()
+        );
+    }
+
+    /// The machine records a discarded input of the stored cursor only for
+    /// the run it has marked resumable, and the record outlives the mark:
+    /// the stored cursor names the input until the continued run commits a
+    /// round of its own.
+    #[test]
+    fn a_discarded_cursor_input_is_recorded_only_for_the_marked_run() {
+        let mut driver = EphemeralRuntimeDriver::new(LogicalRuntimeId::new("discarded-input"));
+        let run_id = RunId::new();
+        let other = RunId::new();
+        let discarded = InputId::new();
+        let recorded = |driver: &EphemeralRuntimeDriver| {
+            driver.with_dsl_state(|state| {
+                state
+                    .recovery_discarded_cursor_inputs
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            !driver.record_recovery_discarded_cursor_input(&run_id, &discarded),
+            "no run is marked: the machine refuses the record"
+        );
+        assert!(driver.mark_run_resumable(&run_id));
+        assert!(
+            !driver.record_recovery_discarded_cursor_input(&other, &discarded),
+            "another run than the marked one: the machine refuses the record"
+        );
+        assert_eq!(recorded(&driver), Vec::<String>::new());
+        assert!(driver.record_recovery_discarded_cursor_input(&run_id, &discarded));
+        assert!(
+            driver.record_recovery_discarded_cursor_input(&run_id, &discarded),
+            "recording an input already recorded changes nothing"
+        );
+        assert_eq!(recorded(&driver), vec![discarded.to_string()]);
+        driver
+            .end_resumable_run(&run_id, &InputAbandonReason::Retired)
+            .expect("the marked run ends");
+        assert_eq!(
+            recorded(&driver),
+            vec![discarded.to_string()],
+            "the record is a fact of the registration: it stays when the mark clears"
+        );
+        assert!(
+            !driver.record_recovery_discarded_cursor_input(&run_id, &InputId::new()),
+            "the mark is gone: the machine refuses a further record"
         );
     }
 

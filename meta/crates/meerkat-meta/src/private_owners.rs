@@ -49,6 +49,16 @@
 //! incarnation was from Core's member history. An end seen before a
 //! follower is installed is held, in memory, and handed over at the
 //! install.
+//!
+//! A member holds its name until its retirement ends, and the turn it was
+//! running when the retirement began can still write under the name. So an
+//! end is handed over when the retirement begins and once more when it ends
+//! ([`PrivateOwners::observe_mob_event_since`]). An end whose follower
+//! answers that it is not done ([`EndFollowed::Owed`]) stays owed and is
+//! handed to that follower again, and a retirement whose member history
+//! could not be read is read again, each in the background with a growing
+//! wait until it is done. What is owed is this process's: a launch that
+//! stops while it owes an end hands it over no more.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -140,8 +150,15 @@ impl Default for MobReadsSignal {
 }
 
 /// The most ends held for a follower that is not installed yet
-/// ([`PrivateOwners::member_ended`]); the oldest is dropped past it.
+/// ([`PrivateOwners::member_ended`]); the oldest is dropped past it. Also
+/// the most ends kept until their retirement ends, and the most ends and
+/// reads one seat or the record owes.
 const HELD_ENDS_MAX: usize = 1024;
+
+/// The first wait before an owed end is handed over again, and before an
+/// owed read of a retiring member's history is asked again; each later wait
+/// is twice the one before, up to [`SEED_RETRY_MAX`].
+const OWED_END_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How often the member history is read for one retiring member before its
 /// end is left unfollowed, when the read fails with an error that can pass
@@ -162,16 +179,27 @@ fn history_read_can_pass(error: &meerkat_mob::MobError) -> bool {
     }
 }
 
+/// Why a read of a retiring member's history answered no history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryUnread {
+    /// The failure stays however often the read is asked: a store that
+    /// keeps no member history, or a refusal of the read.
+    Stays,
+    /// Every attempt failed with an error that can pass
+    /// ([`history_read_can_pass`]): a later read may answer.
+    CanPass,
+}
+
 /// The member history `read` answers for the retiring `member` of the mob
 /// `mob_id`. A read that fails with an error that can pass is asked again
 /// after a wait, [`HISTORY_READ_ATTEMPTS`] times in all; any other failure
-/// is answered at once. Without a history the answer is none, with one
-/// warning.
+/// is answered at once. Without a history the answer says whether the
+/// failure can pass, with one warning.
 async fn read_member_history<Read, Reading>(
     mob_id: &str,
     member: &str,
     mut read: Read,
-) -> Option<meerkat_mob::MemberBindingHistory>
+) -> Result<meerkat_mob::MemberBindingHistory, HistoryUnread>
 where
     Read: FnMut() -> Reading,
     Reading: Future<Output = Result<meerkat_mob::MemberBindingHistory, meerkat_mob::MobError>>,
@@ -180,11 +208,22 @@ where
     let mut attempt = 1;
     loop {
         match read().await {
-            Ok(history) => return Some(history),
+            Ok(history) => return Ok(history),
             Err(error) if attempt < HISTORY_READ_ATTEMPTS && history_read_can_pass(&error) => {
                 tokio::time::sleep(wait).await;
                 wait *= 4;
                 attempt += 1;
+            }
+            Err(error) if history_read_can_pass(&error) => {
+                tracing::warn!(
+                    %error,
+                    mob_id = %mob_id,
+                    member = %member,
+                    "the member history of a retiring member could not be read: it is read \
+                     again, and if the member was private to a person, what follows its end is \
+                     done then"
+                );
+                return Err(HistoryUnread::CanPass);
             }
             Err(error) => {
                 tracing::warn!(
@@ -194,7 +233,7 @@ where
                     "the member history of a retiring member could not be read: if the member \
                      was private to a person, what follows its end is not done"
                 );
-                return None;
+                return Err(HistoryUnread::Stays);
             }
         }
     }
@@ -212,20 +251,37 @@ pub(crate) struct EndedPrivateMember {
     pub(crate) member: String,
     /// The session the member held at its end, when it held one.
     pub(crate) session: Option<String>,
-    /// When its retirement started, as the mob's journal recorded it. What
-    /// came to be under the member's name after this moment is not the
-    /// ended member's.
+    /// When its retirement started, as the mob's journal recorded it. The
+    /// member holds its name until the retirement ends, and the turn it was
+    /// running can still write under the name meanwhile: what was made
+    /// under the name after this moment is the ended member's as long as
+    /// no other member was seated under the name before it
+    /// ([`PrivateOwners::ends_with_a_private_member`]).
     pub(crate) ended_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// What a follower answers for an end it was handed
+/// ([`PrivateMemberEndFollower::member_ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndFollowed {
+    /// What follows the end is done.
+    Done,
+    /// Some of what follows the end could not be done now. The end stays
+    /// owed: the record hands it to the follower again until it is done
+    /// ([`PrivateOwners::member_ended`]).
+    Owed,
 }
 
 /// What a composition does once a member private to a person ended
 /// ([`PrivateOwners::follow_member_ends`]).
 #[async_trait::async_trait]
 pub(crate) trait PrivateMemberEndFollower: Send + Sync {
-    /// `ended` ended. Called once per end the record sees, and again for
-    /// the same member when its end is seen again (an event delivered a
-    /// second time): a follower leaves what it already did as it is.
-    async fn member_ended(&self, ended: &EndedPrivateMember);
+    /// `ended` ended. Called once when the member's retirement begins,
+    /// once more when it ends, again for the same member when its end is
+    /// seen again (an event delivered a second time), and again while the
+    /// follower answers that the end is owed: a follower leaves what it
+    /// already did as it is.
+    async fn member_ended(&self, ended: &EndedPrivateMember) -> EndFollowed;
 }
 
 /// Which of a launch's followers of the ends of private members a follower
@@ -243,18 +299,47 @@ impl MemberEndSeat {
     const ALL: [Self; 2] = [Self::Schedules, Self::QuestionSets];
 }
 
-/// One seat's follower of the ends of members private to a person, and the
-/// ends seen while it had none.
+/// One seat's follower of the ends of members private to a person, the
+/// ends seen while it had none, and the ends it owes.
 #[derive(Default)]
 struct SeatEnds {
     follower: Option<Arc<dyn PrivateMemberEndFollower>>,
     held: Vec<EndedPrivateMember>,
+    /// The ends the seat's follower answered as owed
+    /// ([`EndFollowed::Owed`]): each is handed to it again until it is
+    /// done ([`PrivateOwners::owe_the_end`]).
+    owed: Vec<EndedPrivateMember>,
 }
 
-/// The followers of the ends of members private to a person, by seat.
+/// One incarnation of a member: (mob id, roster member id, generation).
+type IncarnationKey = (String, String, meerkat_mob::Generation);
+
+/// The followers of the ends of members private to a person, by seat, and
+/// the ends that are not finished.
 #[derive(Default)]
 struct MemberEnds {
     seats: BTreeMap<MemberEndSeat, SeatEnds>,
+    /// The ends handed over whose member's retirement has not ended: each
+    /// is handed over once more when it does
+    /// ([`PrivateOwners::retirement_ended`]), and dropped when a member is
+    /// seated under the name.
+    retiring: BTreeMap<IncarnationKey, EndedPrivateMember>,
+    /// The retirements whose member history could not be read: each is
+    /// read again until the history answers
+    /// ([`PrivateOwners::owe_the_read_of_an_end`]).
+    unread: BTreeSet<IncarnationKey>,
+}
+
+/// What Core's member history says of a retiring incarnation
+/// ([`PrivateOwners::ended_private`]).
+enum RetiringMember {
+    /// An ephemeral member private to a person: its end.
+    Ended(EndedPrivateMember),
+    /// Any other member, and one the history holds no binding of: its
+    /// retirement is no end to follow.
+    NoEndToFollow,
+    /// The history could not be read now, and a later read may answer.
+    Unread,
 }
 
 /// What one row of a mob's journal says of who holds a member's name.
@@ -589,6 +674,28 @@ pub(crate) enum HeldBy<'a> {
     HandedOver,
 }
 
+/// What the record says of the member that held a name at a moment, for a
+/// reader that decides a delivery by it ([`PrivateOwners::holder_then`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HolderThen {
+    /// A member private to a person held the name then, and it has ended
+    /// since: an ephemeral member by its retirement, a long-term agent by
+    /// the end of its identity entry.
+    EndedPrivateMember,
+    /// The record cannot say who held the name then, or what became of
+    /// that member: it has not read all that says so
+    /// ([`PrivateOwners::reads_who_held_names_in`]); the moment is the one
+    /// at which a member private to one person was seated under the name
+    /// after a member private to another; or a private member held the
+    /// name then and the name passed to a member of another person, or of
+    /// no one, with no end of the private member in the journal.
+    NotKnown,
+    /// The record says who held the name then, and it was no ended private
+    /// member: a member private to no one, a private member that has not
+    /// ended, or no member at all.
+    NoEndedPrivateMember,
+}
+
 /// Whether `at_ms` is the moment a member private to one person was seated
 /// after a member private to another person, among `seatings` (each with
 /// its time and the person its member is private to, oldest first).
@@ -832,6 +939,40 @@ impl NameHolders {
                 .is_some_and(|seated| seated.at_ms <= ended_at_ms)
     }
 
+    /// What became of the member seated at `then` ([`HolderThen`]), for a
+    /// seating private to a person. The member is followed through its own
+    /// later seatings: a respawn, a reset and a rebuild seat the same
+    /// member again, so a later seating private to the same person with no
+    /// end between is that member still, and the member has ended when its
+    /// newest seating has. Where the name passed to a member of another
+    /// person, or of no one, and the journal holds no end of the private
+    /// member between the two, the journal does not say what became of the
+    /// private member: not known. A seating private to no one is no ended
+    /// private member.
+    fn holder_since(&self, then: usize) -> HolderThen {
+        let Some(owner) = self.owner_of(then) else {
+            return HolderThen::NoEndedPrivateMember;
+        };
+        let mut newest = then;
+        for (index, noted) in self.0.iter().enumerate().skip(then + 1) {
+            if !matches!(noted.step, HolderStep::Seated { .. }) {
+                continue;
+            }
+            if self.ended(newest).is_some() {
+                break;
+            }
+            if self.owner_of(index) != Some(owner) {
+                return HolderThen::NotKnown;
+            }
+            newest = index;
+        }
+        if self.ended(newest).is_some() {
+            HolderThen::EndedPrivateMember
+        } else {
+            HolderThen::NoEndedPrivateMember
+        }
+    }
+
     /// Whether the member that held the name at `at_ms` is private to a
     /// person and its end is in the journal.
     fn held_by_an_ended_private_member(&self, at_ms: u64) -> bool {
@@ -931,6 +1072,26 @@ impl MobCreateRelease for crate::mob_schedules_release::MobSchedulesSlot {
 #[derive(Clone, Default)]
 pub(crate) struct PrivateOwners {
     inner: Arc<Inner>,
+}
+
+/// A record held weakly: what a follower installed in the record keeps of
+/// it, so that the record does not hold itself, and what a schedule host
+/// keeps of it, so that the host does not keep a stopped runtime's record.
+#[derive(Clone)]
+pub(crate) struct WeakPrivateOwners(Weak<Inner>);
+
+impl WeakPrivateOwners {
+    /// The record, while its runtime holds it.
+    pub(crate) fn upgrade(&self) -> Option<PrivateOwners> {
+        self.0.upgrade().map(|inner| PrivateOwners { inner })
+    }
+}
+
+impl PrivateOwners {
+    /// This record, held weakly ([`WeakPrivateOwners`]).
+    pub(crate) fn downgrade(&self) -> WeakPrivateOwners {
+        WeakPrivateOwners(Arc::downgrade(&self.inner))
+    }
 }
 
 /// Test builds only: a first read a test makes a record owe
@@ -1155,6 +1316,10 @@ struct Inner {
     /// Who follows the end of a member private to a person, and the ends
     /// held for it.
     ends: std::sync::Mutex<MemberEnds>,
+    /// Test builds only: how many reads of a retiring member's history
+    /// still fail ([`PrivateOwners::fail_member_history_reads_in_tests`]).
+    #[cfg(test)]
+    history_reads_to_fail: std::sync::atomic::AtomicU32,
     /// Test builds only: where the seed stands still, once a test asked for
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
@@ -2882,6 +3047,50 @@ impl PrivateOwners {
             .insert(identity.to_string());
     }
 
+    /// Test builds only: the next `reads` reads of a retiring member's
+    /// history fail with a store error that can pass, as a store that is
+    /// busy answers; the reads after them are the mob's own again.
+    #[cfg(test)]
+    pub(crate) fn fail_member_history_reads_in_tests(&self, reads: u32) {
+        self.inner
+            .history_reads_to_fail
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: how many of the reads
+    /// [`Self::fail_member_history_reads_in_tests`] set are still to fail.
+    #[cfg(test)]
+    pub(crate) fn member_history_reads_to_fail_in_tests(&self) -> u32 {
+        self.inner
+            .history_reads_to_fail
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The member history of `handle`'s mob, as its store answers it. Test
+    /// builds only: a read a test set to fail
+    /// ([`Self::fail_member_history_reads_in_tests`]) fails instead.
+    async fn member_history_of(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+    ) -> Result<meerkat_mob::MemberBindingHistory, meerkat_mob::MobError> {
+        #[cfg(test)]
+        if self
+            .inner
+            .history_reads_to_fail
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(meerkat_mob::MobError::StorageError(Box::new(
+                std::io::Error::other("the store is busy"),
+            )));
+        }
+        handle.member_binding_history().await
+    }
+
     /// Wait while an owed first read is still on its first attempt, at
     /// most `bound`. The waiters watch the reads' progress and start no
     /// read themselves. A read that fails is waited for no longer, and one
@@ -3997,8 +4206,10 @@ impl PrivateOwners {
             seat.follower = Some(Arc::clone(&follower));
             std::mem::take(&mut seat.held)
         };
-        for ended in &held {
-            follower.member_ended(ended).await;
+        for ended in held {
+            if follower.member_ended(&ended).await == EndFollowed::Owed {
+                self.owe_the_end(seat, ended);
+            }
         }
     }
 
@@ -4008,8 +4219,12 @@ impl PrivateOwners {
     /// and bounded ([`HELD_ENDS_MAX`]): a launch that installs no follower
     /// in it keeps the newest ends there. Answers whether a follower took
     /// the end; `false` for one that every seat only holds.
+    ///
+    /// An end a follower answers as owed ([`EndFollowed::Owed`]) is kept
+    /// for its seat and handed to that follower again until it is done
+    /// ([`Self::owe_the_end`]).
     pub(crate) async fn member_ended(&self, ended: EndedPrivateMember) -> bool {
-        let followers: Vec<Arc<dyn PrivateMemberEndFollower>> = {
+        let followers: Vec<(MemberEndSeat, Arc<dyn PrivateMemberEndFollower>)> = {
             let mut ends = self
                 .inner
                 .ends
@@ -4019,7 +4234,7 @@ impl PrivateOwners {
             for seat in MemberEndSeat::ALL {
                 let seat_ends = ends.seats.entry(seat).or_default();
                 match seat_ends.follower.as_ref() {
-                    Some(follower) => followers.push(Arc::clone(follower)),
+                    Some(follower) => followers.push((seat, Arc::clone(follower))),
                     None => {
                         if seat_ends.held.len() >= HELD_ENDS_MAX {
                             let dropped = seat_ends.held.remove(0);
@@ -4038,10 +4253,249 @@ impl PrivateOwners {
             }
             followers
         };
-        for follower in &followers {
-            follower.member_ended(&ended).await;
+        for (seat, follower) in &followers {
+            if follower.member_ended(&ended).await == EndFollowed::Owed {
+                self.owe_the_end(*seat, ended.clone());
+            }
         }
         !followers.is_empty()
+    }
+
+    /// Keep `ended` as owed in `seat`: the seat's follower answered that
+    /// what follows the end is not done. The end is handed to the seat's
+    /// follower again in the background, after [`OWED_END_FIRST_WAIT`] and
+    /// then after waits that double up to [`SEED_RETRY_MAX`], until the
+    /// follower answers that it is done. An end the seat already owes is
+    /// not owed twice, and a seat owes at most [`HELD_ENDS_MAX`] ends: one
+    /// past that is not kept, with a warning.
+    fn owe_the_end(&self, seat: MemberEndSeat, ended: EndedPrivateMember) {
+        {
+            let mut ends = self
+                .inner
+                .ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let owed = &mut ends.seats.entry(seat).or_default().owed;
+            if owed.contains(&ended) {
+                return;
+            }
+            if owed.len() >= HELD_ENDS_MAX {
+                tracing::warn!(
+                    mob_id = %ended.mob_id,
+                    member = %ended.member,
+                    seat = ?seat,
+                    "more ends of members private to a person are owed than the record keeps: \
+                     this one is not handed over again, and what follows it is not done"
+                );
+                return;
+            }
+            owed.push(ended.clone());
+        }
+        let record = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            let mut wait = OWED_END_FIRST_WAIT;
+            loop {
+                tokio::time::sleep(wait).await;
+                // The record is gone with its runtime: nothing is owed.
+                let Some(inner) = record.upgrade() else {
+                    return;
+                };
+                let follower = inner
+                    .ends
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .seats
+                    .get(&seat)
+                    .and_then(|seat| seat.follower.clone());
+                let done = match follower {
+                    Some(follower) => follower.member_ended(&ended).await == EndFollowed::Done,
+                    None => false,
+                };
+                if done {
+                    if let Some(seat) = inner
+                        .ends
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .seats
+                        .get_mut(&seat)
+                    {
+                        seat.owed.retain(|owed| *owed != ended);
+                    }
+                    return;
+                }
+                drop(inner);
+                wait = next_wait(wait);
+            }
+        });
+    }
+
+    /// How many ends the record owes: the ends a follower answered as
+    /// owed, and the retirements whose member history is still to be read.
+    #[cfg(test)]
+    pub(crate) fn ends_owed(&self) -> usize {
+        let ends = self
+            .inner
+            .ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ends.seats
+            .values()
+            .map(|seat| seat.owed.len())
+            .sum::<usize>()
+            + ends.unread.len()
+    }
+
+    /// Hand over the end of the incarnation `generation`, whose retirement
+    /// began ([`Self::member_ended`]), and keep it until that retirement
+    /// ends: the turn the member was running can still write under its
+    /// name, so the end is handed over once more then
+    /// ([`Self::retirement_ended`]). At most [`HELD_ENDS_MAX`] ends are
+    /// kept so; past it one is dropped, the first by mob, member and
+    /// generation, and that end is not handed over again at its
+    /// retirement's end. An end the owed read hands over after its
+    /// retirement ended stays kept until a member is seated under the name.
+    async fn end_began(
+        &self,
+        generation: meerkat_mob::Generation,
+        ended: EndedPrivateMember,
+    ) -> bool {
+        {
+            let mut ends = self
+                .inner
+                .ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if ends.retiring.len() >= HELD_ENDS_MAX {
+                ends.retiring.pop_first();
+            }
+            ends.retiring.insert(
+                (ended.mob_id.clone(), ended.member.clone(), generation),
+                ended.clone(),
+            );
+        }
+        self.member_ended(ended).await
+    }
+
+    /// The retirement of the incarnation `generation` of `member` in the
+    /// mob `mob_id` ended: when its beginning was handed over as the end of
+    /// a member private to a person ([`Self::end_began`]), the end is
+    /// handed over once more. The member's last turn is over by now, so
+    /// what it made under its name while the retirement ran is followed
+    /// too.
+    async fn retirement_ended(
+        &self,
+        mob_id: &str,
+        member: &str,
+        generation: meerkat_mob::Generation,
+    ) {
+        let ended = self
+            .inner
+            .ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retiring
+            .remove(&(mob_id.to_string(), member.to_string(), generation));
+        if let Some(ended) = ended {
+            self.member_ended(ended).await;
+        }
+    }
+
+    /// A member was seated under `member` in the mob `mob_id`: the
+    /// retirement of every earlier member of the name has ended, so no end
+    /// of the name is kept for a retirement's end any more.
+    fn name_seated_anew(&self, mob_id: &str, member: &str) {
+        self.inner
+            .ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retiring
+            .retain(|(mob, name, _), _| mob != mob_id || name != member);
+    }
+
+    /// The member history of a retiring incarnation could not be read now
+    /// ([`RetiringMember::Unread`]): the read is owed. It is asked again in
+    /// the background, after [`OWED_END_FIRST_WAIT`] and then after waits
+    /// that double up to [`SEED_RETRY_MAX`], until the history answers;
+    /// when it then says the incarnation was an ephemeral member private
+    /// to a person, its end is handed over as when the retirement began
+    /// ([`Self::end_began`]). A read already owed for the incarnation is
+    /// not owed twice, and at most [`HELD_ENDS_MAX`] reads are owed: one
+    /// past that is not kept, with a warning. The task holds an observer of
+    /// the mob, which keeps no mob open.
+    fn owe_the_read_of_an_end(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+        member: &meerkat_mob::AgentIdentity,
+        generation: meerkat_mob::Generation,
+        session: Option<&meerkat_core::types::SessionId>,
+        ended_at: chrono::DateTime<chrono::Utc>,
+        admitted_at_start: &CreatesAdmitted,
+    ) {
+        let key = (handle.mob_id().to_string(), member.to_string(), generation);
+        {
+            let mut ends = self
+                .inner
+                .ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if ends.unread.contains(&key) {
+                return;
+            }
+            if ends.unread.len() >= HELD_ENDS_MAX {
+                tracing::warn!(
+                    mob_id = %key.0,
+                    member = %key.1,
+                    "more reads of a retiring member's history are owed than the record keeps: \
+                     this one is not asked again, and if the member was private to a person, \
+                     what follows its end is not done"
+                );
+                return;
+            }
+            ends.unread.insert(key.clone());
+        }
+        let record = Arc::downgrade(&self.inner);
+        let handle = handle.observer();
+        let member = member.clone();
+        let session = session.cloned();
+        let admitted_at_start = admitted_at_start.clone();
+        tokio::spawn(async move {
+            let mut wait = OWED_END_FIRST_WAIT;
+            loop {
+                tokio::time::sleep(wait).await;
+                // The record is gone with its runtime: nothing is owed.
+                let Some(inner) = record.upgrade() else {
+                    return;
+                };
+                let owners = PrivateOwners { inner };
+                let read = owners
+                    .ended_private(&handle, &member, generation, session.as_ref(), ended_at)
+                    .await;
+                let ended = match read {
+                    RetiringMember::Unread => {
+                        drop(owners);
+                        wait = next_wait(wait);
+                        continue;
+                    }
+                    RetiringMember::Ended(ended) => Some(ended),
+                    RetiringMember::NoEndToFollow => None,
+                };
+                owners
+                    .inner
+                    .ends
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unread
+                    .remove(&key);
+                // A mob created anew under the id since the row was shown
+                // is another mob: the row's member is not its member.
+                if let Some(ended) = ended
+                    && owners.no_create_admitted_since(&key.0, &admitted_at_start)
+                {
+                    owners.end_began(generation, ended).await;
+                }
+                return;
+            }
+        });
     }
 
     /// Test builds only: [`Self::observe_mob_event_since`] for an event of
@@ -4059,9 +4513,14 @@ impl PrivateOwners {
 
     /// Show the record an event of the journal of `handle`'s mob, the
     /// runtime's own: the end of a member private to a person is handed to
-    /// the follower ([`Self::member_ended`]). Answers `true` when the event
-    /// is such an end and no follower took it: it is only held, and a
-    /// launch that installs no follower has not followed it.
+    /// the follower ([`Self::member_ended`]) when the member's retirement
+    /// begins, and once more when that retirement ends
+    /// ([`Self::retirement_ended`]). Answers `true` when the event is such
+    /// an end and no follower took it: it is only held, and a launch that
+    /// installs no follower has not followed it. A retirement whose member
+    /// history could not be read is answered `true` as well: it is not
+    /// followed yet, and its read is owed
+    /// ([`Self::owe_the_read_of_an_end`]).
     ///
     /// Only a retirement that ends the member's name is an end. A
     /// retirement start that carries a rotation (a reset, a same-session
@@ -4092,6 +4551,33 @@ impl PrivateOwners {
         if let Some(step) = MemberJournalStep::of_event(event) {
             self.follow_a_shown_journal_step(&step, event.timestamp, admitted_at_start)
                 .await;
+        }
+        // A seating under a name, and the end of a retirement, close the
+        // time a retiring member could still write under its name. Both
+        // are followed only for the mob that holds the id now.
+        match &event.kind {
+            meerkat_mob::MobEventKind::MemberSpawned(spawned) => {
+                if self.no_create_admitted_since(event.mob_id.as_str(), admitted_at_start) {
+                    self.name_seated_anew(event.mob_id.as_str(), spawned.agent_identity.as_str());
+                }
+                return false;
+            }
+            meerkat_mob::MobEventKind::MemberRetired {
+                agent_identity,
+                generation,
+                ..
+            } => {
+                if self.no_create_admitted_since(event.mob_id.as_str(), admitted_at_start) {
+                    self.retirement_ended(
+                        event.mob_id.as_str(),
+                        agent_identity.as_str(),
+                        *generation,
+                    )
+                    .await;
+                }
+                return false;
+            }
+            _ => {}
         }
         let meerkat_mob::MobEventKind::MemberRetirementStarted {
             agent_identity,
@@ -4126,8 +4612,19 @@ impl PrivateOwners {
             )
             .await
         {
-            Some(ended) => !self.member_ended(ended).await,
-            None => false,
+            RetiringMember::Ended(ended) => !self.end_began(*generation, ended).await,
+            RetiringMember::NoEndToFollow => false,
+            RetiringMember::Unread => {
+                self.owe_the_read_of_an_end(
+                    handle,
+                    agent_identity,
+                    *generation,
+                    session,
+                    event.timestamp,
+                    admitted_at_start,
+                );
+                true
+            }
         }
     }
 
@@ -4147,8 +4644,11 @@ impl PrivateOwners {
     /// again on its session by rebuilds that keep the agent (a forced
     /// compaction, a reload), and what ends with the agent is the identity
     /// family's to follow. Where the history holds no binding of that
-    /// incarnation (the mob's storage keeps no history, or every read of
-    /// it fails), the answer is none: nothing is handed over on a guess.
+    /// incarnation (the mob's storage keeps no history, or its read is
+    /// refused), the answer is no end: nothing is handed over on a guess.
+    /// Where the history could not be read now and a later read may answer
+    /// (a store error that can pass), the answer says so
+    /// ([`RetiringMember::Unread`]).
     async fn ended_private(
         &self,
         handle: &meerkat_mob::MobHandle,
@@ -4156,22 +4656,33 @@ impl PrivateOwners {
         generation: meerkat_mob::Generation,
         session: Option<&meerkat_core::types::SessionId>,
         ended_at: chrono::DateTime<chrono::Utc>,
-    ) -> Option<EndedPrivateMember> {
-        let history = read_member_history(handle.mob_id().as_str(), member.as_str(), || {
-            handle.member_binding_history()
+    ) -> RetiringMember {
+        let history = match read_member_history(handle.mob_id().as_str(), member.as_str(), || {
+            self.member_history_of(handle)
         })
-        .await?;
-        let binding = session
+        .await
+        {
+            Ok(history) => history,
+            Err(HistoryUnread::CanPass) => return RetiringMember::Unread,
+            Err(HistoryUnread::Stays) => return RetiringMember::NoEndToFollow,
+        };
+        let Some(binding) = session
             .and_then(|session| history.binding_for_session(session))
             .into_iter()
             .chain(history.last_binding(member))
-            .find(|binding| binding.identity() == member && binding.generation() == generation)?;
+            .find(|binding| binding.identity() == member && binding.generation() == generation)
+        else {
+            return RetiringMember::NoEndToFollow;
+        };
         let labels = binding.labels();
         let ephemeral = matches!(
             binding.continuity_intent(),
             meerkat_mob::SpawnContinuityIntent::Ephemeral
         ) || labels.contains_key(crate::side_chat::SIDE_CHAT_OF_LABEL);
-        (ephemeral && crate::access::private_owner(labels).is_some()).then(|| EndedPrivateMember {
+        if !ephemeral || crate::access::private_owner(labels).is_none() {
+            return RetiringMember::NoEndToFollow;
+        }
+        RetiringMember::Ended(EndedPrivateMember {
             mob_id: handle.mob_id().to_string(),
             member: member.to_string(),
             session: session.or(binding.session_id()).map(ToString::to_string),
@@ -4719,6 +5230,44 @@ impl PrivateOwners {
         })
     }
 
+    /// Whether this record has read all that says who held the member
+    /// names of the mob `mob_id` and when: every first read it owes has
+    /// succeeded ([`Self::first_read_pending`]) and it has read the mob
+    /// ([`Self::has_read_the_mob`]). Until then it cannot tell a name an
+    /// ended private member held from any other.
+    pub(crate) fn reads_who_held_names_in(&self, mob_id: &str) -> bool {
+        !self.first_read_pending() && self.has_read_the_mob(mob_id)
+    }
+
+    /// What the record says of the member that held `name` in the mob
+    /// `mob_id` at `at_ms` ([`HolderThen`]), for a reader that must not
+    /// hand what was made for an ended private member to a later holder of
+    /// the name, and must not decide where the record cannot say. The
+    /// member that held a name at a moment is the one
+    /// [`Self::private_holder_ended`] reads, followed through its own later
+    /// seatings (a respawn, a reset, a rebuild): it has ended when its
+    /// newest seating has.
+    pub(crate) fn holder_then(&self, mob_id: &str, name: &str, at_ms: u64) -> HolderThen {
+        if !self.reads_who_held_names_in(mob_id) {
+            return HolderThen::NotKnown;
+        }
+        self.with_holders(mob_id, name, |holders| {
+            // The journal is read, and it seats no member under the name.
+            let Some(holders) = holders else {
+                return HolderThen::NoEndedPrivateMember;
+            };
+            // The moment one person's member follows another's is neither's.
+            if holders.seatings().held_at(at_ms) == HeldBy::HandedOver {
+                return HolderThen::NotKnown;
+            }
+            // Before the name's first seating no member held it.
+            match holders.seating_at(at_ms) {
+                Some(then) => holders.holder_since(then),
+                None => HolderThen::NoEndedPrivateMember,
+            }
+        })
+    }
+
     /// Whether the record knows a member private to a person that has
     /// ended.
     pub(crate) fn knows_an_ended_private_member(&self) -> bool {
@@ -4811,14 +5360,15 @@ impl PrivateOwners {
             .get(&MemberEndSeat::QuestionSets)
             .and_then(|seat| seat.follower.clone());
         if let Some(follower) = follower {
-            follower
-                .member_ended(&EndedPrivateMember {
-                    mob_id: step.mob_id.clone(),
-                    member: step.member.clone(),
-                    session: None,
-                    ended_at,
-                })
-                .await;
+            let ended = EndedPrivateMember {
+                mob_id: step.mob_id.clone(),
+                member: step.member.clone(),
+                session: None,
+                ended_at,
+            };
+            if follower.member_ended(&ended).await == EndFollowed::Owed {
+                self.owe_the_end(MemberEndSeat::QuestionSets, ended);
+            }
         }
     }
 }
@@ -6341,9 +6891,89 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PrivateMemberEndFollower for KeptEnds {
-        async fn member_ended(&self, ended: &EndedPrivateMember) {
+        async fn member_ended(&self, ended: &EndedPrivateMember) -> EndFollowed {
             self.0.lock().unwrap().push(ended.clone());
+            EndFollowed::Done
         }
+    }
+
+    /// A follower that answers the first `owed` hand-overs as owed, and
+    /// keeps every end it is handed.
+    struct OwesAtFirst {
+        owed: std::sync::atomic::AtomicU32,
+        handed: std::sync::Mutex<Vec<EndedPrivateMember>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PrivateMemberEndFollower for OwesAtFirst {
+        async fn member_ended(&self, ended: &EndedPrivateMember) -> EndFollowed {
+            self.handed.lock().unwrap().push(ended.clone());
+            let owes = self
+                .owed
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |owed| owed.checked_sub(1),
+                )
+                .is_ok();
+            if owes {
+                EndFollowed::Owed
+            } else {
+                EndFollowed::Done
+            }
+        }
+    }
+
+    /// An end its follower answers as owed is kept as owed and handed to
+    /// that follower again, with a growing wait, until the follower answers
+    /// that it is done; then it is owed no more and handed over no more.
+    /// The other seat's follower, which was done at once, is handed the end
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_its_follower_owes_is_handed_to_it_again_until_it_is_done() {
+        let owners = PrivateOwners::default();
+        let schedules = Arc::new(OwesAtFirst {
+            owed: std::sync::atomic::AtomicU32::new(2),
+            handed: std::sync::Mutex::new(Vec::new()),
+        });
+        owners.follow_member_ends(schedules.clone()).await;
+        let question_sets = Arc::new(KeptEnds::default());
+        owners
+            .follow_member_ends_as(MemberEndSeat::QuestionSets, question_sets.clone())
+            .await;
+
+        assert!(owners.member_ended(ended("side")).await);
+        assert_eq!(schedules.handed.lock().unwrap().len(), 1);
+        assert_eq!(owners.ends_owed(), 1, "the end is owed");
+        // The same end handed over again while it is owed is not owed twice.
+        assert!(owners.member_ended(ended("side")).await);
+        assert_eq!(owners.ends_owed(), 1, "the end is owed once");
+        assert_eq!(schedules.handed.lock().unwrap().len(), 2);
+
+        // Both hand-overs were answered as owed. The owed end is handed
+        // over again after the first wait, and its follower is done then.
+        tokio::time::sleep(OWED_END_FIRST_WAIT + std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            *schedules.handed.lock().unwrap(),
+            vec![ended("side"), ended("side"), ended("side")],
+            "the owed end is handed to its follower again"
+        );
+        assert_eq!(
+            owners.ends_owed(),
+            0,
+            "the follower was done: nothing is owed"
+        );
+        tokio::time::sleep(SEED_RETRY_MAX * 4).await;
+        assert_eq!(
+            schedules.handed.lock().unwrap().len(),
+            3,
+            "an end that is done is handed over no more"
+        );
+        assert_eq!(
+            question_sets.0.lock().unwrap().len(),
+            2,
+            "the seat whose follower was done is handed each end once"
+        );
     }
 
     fn ended(member: &str) -> EndedPrivateMember {
@@ -6452,6 +7082,954 @@ mod tests {
             ephemeral,
             seated_as: SeatedAs::default(),
         }
+    }
+
+    /// Who held a name at a moment is read three ways: an ended private
+    /// member, no ended private member, or not known. Not known while a
+    /// first read the record owes has not succeeded, and at the moment the
+    /// name passes from one person's member to another's.
+    #[test]
+    fn who_held_a_name_at_a_moment_is_read_three_ways() {
+        use HolderThen::{EndedPrivateMember, NoEndedPrivateMember, NotKnown};
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        let owners = PrivateOwners::default();
+        owners.note_journal_step(&row("side", 1, 100, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("side", 2, 200, HolderStep::Retired));
+        owners.note_journal_step(&row("side", 3, 300, seated(None, false)));
+        owners.note_journal_step(&row("notes", 4, 400, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("passed", 5, 500, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("passed", 6, 600, seated(Some("bob"), true)));
+        owners.note_journal_step(&row("again", 7, 700, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("again", 8, 800, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("again", 9, 900, HolderStep::Retired));
+        owners.note_journal_step(&row("again", 10, 1_000, seated(None, false)));
+
+        for (name, at_ms, read) in [
+            // Before the name's first seating: no member.
+            ("side", 50, NoEndedPrivateMember),
+            // While the private member lived, and after its retirement
+            // began until the next seating under the name.
+            ("side", 150, EndedPrivateMember),
+            ("side", 250, EndedPrivateMember),
+            // Once a member private to no one holds the name.
+            ("side", 350, NoEndedPrivateMember),
+            // A private member that has not ended.
+            ("notes", 450, NoEndedPrivateMember),
+            // A name the journal seats no member under.
+            ("nobody", 450, NoEndedPrivateMember),
+            // A name that passed from one person's member to another's
+            // with no end of the first in the journal: what became of the
+            // first is not known, at the moment of the passing and before
+            // it; the second holds the name after it.
+            ("passed", 550, NotKnown),
+            ("passed", 600, NotKnown),
+            ("passed", 650, NoEndedPrivateMember),
+            // A member seated again (a respawn, a reset, a rebuild) and
+            // ended after that: what was made during its earlier seating
+            // is the ended member's too.
+            ("again", 750, EndedPrivateMember),
+            ("again", 850, EndedPrivateMember),
+            ("again", 950, EndedPrivateMember),
+            ("again", 1_050, NoEndedPrivateMember),
+        ] {
+            assert_eq!(
+                owners.holder_then("mob", name, at_ms),
+                read,
+                "{name} at {at_ms}"
+            );
+        }
+
+        // While a first read is owed the record cannot say, whatever it holds.
+        let owed = owners.owe_a_first_read_in_tests();
+        for (name, at_ms) in [("side", 150), ("side", 350), ("nobody", 450)] {
+            assert_eq!(
+                owners.holder_then("mob", name, at_ms),
+                NotKnown,
+                "{name} at {at_ms}, while a first read is owed"
+            );
+        }
+        drop(owed);
+        assert_eq!(owners.holder_then("mob", "side", 150), EndedPrivateMember);
+    }
+
+    /// A runnable host that counts the occurrences it is asked to run.
+    #[derive(Default)]
+    struct CountsRuns(std::sync::atomic::AtomicU32);
+
+    #[async_trait::async_trait]
+    impl meerkat::ScheduleRunnableHost for CountsRuns {
+        fn probe_runnable(&self, _runnable: &meerkat::HostRunnableName) -> meerkat::RunnableProbe {
+            meerkat::RunnableProbe::Registered
+        }
+
+        async fn run_occurrence(
+            &self,
+            _invocation: meerkat::HostRunnableInvocation,
+        ) -> Result<meerkat::HostRunnableOutcome, meerkat::HostRunnableError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(meerkat::HostRunnableOutcome::completed())
+        }
+    }
+
+    /// A Console caller's scheduled send is read against the record of who
+    /// held its agent's name before it is sent. A send defined for an agent
+    /// private to no one is sent. A send defined for a member private to a
+    /// person that has ended since is not sent, and its schedule is
+    /// deleted. A send defined while a member private to no one held the
+    /// name and changed while a private member held it is not sent either
+    /// once that member has ended. While the record owes a first read, no
+    /// send is sent and no schedule is deleted.
+    #[tokio::test(start_paused = true)]
+    async fn a_console_send_is_read_against_who_held_its_agents_name_before_it_is_sent() {
+        use crate::console_schedules::{
+            CONSOLE_SCHEDULE_RUNNABLE, ConsoleScheduleSender, ConsoleScheduledSend,
+        };
+        use meerkat::{
+            CreateScheduleRequest, MemoryScheduleStore, SchedulePhase, ScheduleService, TriggerSpec,
+        };
+
+        let default_mob = crate::member_key::DefaultMob::new(meerkat_mob::MobId::from("mob"));
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        // "side" was private to a person and its retirement began five
+        // seconds ago; "desk" is private to no one.
+        let owners = PrivateOwners::default();
+        owners.note_journal_step(&row(
+            "side",
+            1,
+            now_ms - 10_000,
+            seated(Some("alice"), true),
+        ));
+        owners.note_journal_step(&row("desk", 2, now_ms - 10_000, seated(None, false)));
+        owners.note_journal_step(&row("side", 3, now_ms - 5_000, HolderStep::Retired));
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let mut sends = Vec::new();
+        owners.note_journal_step(&row("moved", 4, now_ms - 5_000, seated(None, false)));
+        for agent in ["desk", "side", "moved"] {
+            let send = ConsoleScheduledSend::new(
+                &default_mob,
+                default_mob.mob_id(),
+                agent.to_owned(),
+                "A synthetic row's text.".to_owned(),
+                ConsoleScheduleSender::Anonymous,
+                0,
+            );
+            let schedule = service
+                .create(CreateScheduleRequest {
+                    name: Some(agent.to_owned()),
+                    description: None,
+                    trigger: TriggerSpec::Once {
+                        due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                    },
+                    target: send.target().unwrap(),
+                    misfire_policy: meerkat::MisfirePolicy::default(),
+                    overlap_policy: meerkat::OverlapPolicy::default(),
+                    missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                })
+                .await
+                .unwrap()
+                .schedule_id;
+            sends.push((send, schedule));
+        }
+        let mut sends = sends.into_iter();
+        let (desk, side, moved) = (
+            sends.next().unwrap(),
+            sends.next().unwrap(),
+            sends.next().unwrap(),
+        );
+        type Defined = (ConsoleScheduledSend, meerkat::ScheduleId);
+        let fire = |(send, schedule): &Defined| meerkat::HostRunnableInvocation {
+            occurrence_id: meerkat::OccurrenceId::new(),
+            schedule_id: schedule.clone(),
+            delivery_idempotency_key: format!("row:{schedule}"),
+            runnable: meerkat::HostRunnableName::parse(CONSOLE_SCHEDULE_RUNNABLE).unwrap(),
+            trigger_time: chrono::Utc::now(),
+            params: Some(
+                serde_json::value::RawValue::from_string(serde_json::to_string(send).unwrap())
+                    .unwrap(),
+            ),
+        };
+        let phase = |(_, schedule): &Defined| {
+            let (service, schedule) = (service.clone(), schedule.clone());
+            async move { service.get(&schedule).await.unwrap().phase }
+        };
+        let sent = Arc::new(CountsRuns::default());
+        let host = crate::schedule_wiring::guard_console_schedule_fires(
+            sent.clone(),
+            crate::schedule_wiring::EndedHolderFires::new(&owners, default_mob),
+            service.clone(),
+        );
+        let count = || sent.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        // The agent private to no one holds its name: its send is sent.
+        assert!(host.run_occurrence(fire(&desk)).await.is_ok());
+        assert_eq!(
+            count(),
+            1,
+            "the send to the agent that holds its name is sent"
+        );
+        assert_eq!(phase(&desk).await, SchedulePhase::Active);
+
+        // The member the send was defined for has ended: not sent, deleted.
+        let answer = host.run_occurrence(fire(&side)).await;
+        assert!(
+            matches!(answer, Err(meerkat::HostRunnableError::Failed { .. })),
+            "{:?}",
+            answer.as_ref().err()
+        );
+        assert_eq!(
+            count(),
+            1,
+            "the send defined for the ended member is not sent"
+        );
+        assert_eq!(phase(&side).await, SchedulePhase::Deleted);
+
+        // The send for "moved" was defined while a member private to no
+        // one held the name. A private member is seated under the name,
+        // the schedule is changed (paused and resumed), and that member
+        // ends: the send is the ended member's by its last change.
+        let seated_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        owners.note_journal_step(&row("moved", 5, seated_ms, seated(Some("alice"), true)));
+        service.pause(&moved.1).await.unwrap();
+        service.resume(&moved.1).await.unwrap();
+        let ended_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap() + 1;
+        owners.note_journal_step(&row("moved", 6, ended_ms, HolderStep::Retired));
+        let answer = host.run_occurrence(fire(&moved)).await;
+        assert!(
+            matches!(answer, Err(meerkat::HostRunnableError::Failed { .. })),
+            "{:?}",
+            answer.as_ref().err()
+        );
+        assert_eq!(
+            count(),
+            1,
+            "the send last changed under the ended member is not sent"
+        );
+        assert_eq!(phase(&moved).await, SchedulePhase::Deleted);
+
+        // The record owes a first read: it cannot say, so nothing is sent
+        // and nothing is deleted.
+        let _owed = owners.owe_a_first_read_in_tests();
+        let answer = host.run_occurrence(fire(&desk)).await;
+        assert!(
+            matches!(answer, Err(meerkat::HostRunnableError::Failed { .. })),
+            "{:?}",
+            answer.as_ref().err()
+        );
+        assert_eq!(count(), 1, "no send is sent while the record cannot say");
+        assert_eq!(
+            phase(&desk).await,
+            SchedulePhase::Active,
+            "the schedule is kept while the record cannot say"
+        );
+    }
+
+    /// A schedule mob host that writes down what it is asked, states that
+    /// it holds no mob, and delivers nothing.
+    #[derive(Default)]
+    struct WritesDownItsAsks(std::sync::Mutex<Vec<String>>);
+
+    impl WritesDownItsAsks {
+        fn note(&self, ask: String) {
+            self.0.lock().unwrap().push(ask);
+        }
+
+        /// What it was asked since the last read, in order.
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat::surface::SurfaceScheduleMobHost for WritesDownItsAsks {
+        async fn probe_mob_target(
+            &self,
+            _binding: &meerkat::MobTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            Ok(meerkat::TargetProbeOutcome::Ready)
+        }
+
+        async fn deliver_mob_target(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _binding: &meerkat::MobTargetBinding,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            self.note("a fresh mob delivery".to_owned());
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "the row's host delivers nothing".to_owned(),
+            })
+        }
+
+        async fn probe_identity_target(
+            &self,
+            _binding: &meerkat::IdentityTargetBinding,
+        ) -> Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError> {
+            self.note("an identity probe".to_owned());
+            Ok(None)
+        }
+
+        async fn deliver_identity_target(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _binding: &meerkat::IdentityTargetBinding,
+        ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+            self.note("a fresh identity delivery".to_owned());
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "the row's host delivers nothing".to_owned(),
+            })
+        }
+
+        async fn identity_holding(
+            &self,
+            _binding: &meerkat::IdentityTargetBinding,
+        ) -> meerkat::surface::MobIdentityHolding {
+            meerkat::surface::MobIdentityHolding::NotHeldHere
+        }
+
+        async fn deliver_owned_occurrence_with_wake(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _wake: &meerkat::surface::ScheduledWake<'_>,
+        ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+            self.note("a delivery with its wake".to_owned());
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "the row's host delivers nothing".to_owned(),
+            })
+        }
+
+        async fn deliver_existing_mob_target(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _binding: &meerkat::MobTargetBinding,
+            existing: meerkat::ExistingDelivery,
+        ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
+            self.note(format!("a mob redelivery, {existing:?}"));
+            Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline)
+        }
+
+        async fn deliver_existing_identity_target(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _binding: &meerkat::IdentityTargetBinding,
+            existing: meerkat::ExistingDelivery,
+        ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
+            self.note(format!("an identity redelivery, {existing:?}"));
+            Ok(Some(
+                meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+            ))
+        }
+    }
+
+    /// The guard of the fires addressed to a member by name hands on what
+    /// it does not judge. Whether a mob is held is the wrapped host's own
+    /// answer. A redelivery nothing proves was admitted goes to the wrapped
+    /// host unread, and the schedule of an ended private member is not
+    /// touched by it. An admitted redelivery is read as a fire is: for a
+    /// member private to no one the wrapped host's own redelivery is asked,
+    /// never a fresh delivery; for a member private to a person that has
+    /// ended the wrapped host is not asked, the schedule is deleted, and
+    /// the occurrence ends as a delivery whose target is missing, with a
+    /// sentence that is true of a redelivery (the fire was delivered and is
+    /// not delivered again); the fire of such a schedule ends the same way
+    /// with the sentence of a fire. The two kinds of redelivery a build
+    /// knows are both here; a kind added later is read, as an admitted one
+    /// is, and no row can name it.
+    #[tokio::test(start_paused = true)]
+    async fn a_redelivery_and_who_holds_a_mob_are_the_wrapped_mob_hosts_behind_the_guard() {
+        use meerkat::surface::MobIdentityHolding;
+        use meerkat::{
+            CreateScheduleRequest, ExistingDelivery, ExistingDeliveryAnswer, MemoryScheduleStore,
+            MobTargetBinding, SchedulePhase, ScheduleService, ScheduledMobAction, TargetBinding,
+            TriggerSpec,
+        };
+
+        let default_mob = crate::member_key::DefaultMob::new(meerkat_mob::MobId::from("mob"));
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        // "side" was private to a person and its retirement began five
+        // seconds ago; "desk" is private to no one.
+        let owners = PrivateOwners::default();
+        owners.note_journal_step(&row(
+            "side",
+            1,
+            now_ms - 10_000,
+            seated(Some("alice"), true),
+        ));
+        owners.note_journal_step(&row("desk", 2, now_ms - 10_000, seated(None, false)));
+        owners.note_journal_step(&row("side", 3, now_ms - 5_000, HolderStep::Retired));
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let member_target = |member: &str| MobTargetBinding::Member {
+            mob_id: "mob".to_owned(),
+            member_id: member.to_owned(),
+            action: ScheduledMobAction::Send {
+                content: meerkat_core::ContentInput::Text("Check in.".into()),
+                render_metadata: None,
+            },
+        };
+        let identity_target = |member: &str| {
+            meerkat::IdentityTargetBinding::resumable(
+                member.to_owned(),
+                meerkat::ScheduledSessionAction::Prompt {
+                    prompt: meerkat_core::ContentInput::Text("Check in.".into()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )
+        };
+        // A schedule aimed at the member, and one occurrence of it.
+        let make = |name: &'static str, member: &'static str| {
+            let service = service.clone();
+            let target = member_target(member);
+            async move {
+                let id = service
+                    .create(CreateScheduleRequest {
+                        name: Some(name.to_owned()),
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: TargetBinding::Mob(Box::new(target)),
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    })
+                    .await
+                    .unwrap()
+                    .schedule_id;
+                let schedule = service.get(&id).await.unwrap();
+                let occurrence = meerkat::Occurrence::planned_from_schedule(
+                    &schedule,
+                    meerkat::OccurrenceOrdinal(0),
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                (id, occurrence)
+            }
+        };
+        let phase = |id: &meerkat::ScheduleId| {
+            let (service, id) = (service.clone(), id.clone());
+            async move { service.get(&id).await.unwrap().phase }
+        };
+        let (desk, desk_fire) = make("desk", "desk").await;
+        let (side, side_fire) = make("side", "side").await;
+        let (side_by_identity, side_by_identity_fire) = make("side by identity", "side").await;
+        let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence;
+
+        let wrapped = Arc::new(WritesDownItsAsks::default());
+        let host = crate::schedule_wiring::guard_mob_schedule_fires(
+            wrapped.clone(),
+            crate::schedule_wiring::EndedHolderFires::new(&owners, default_mob),
+            service.clone(),
+        );
+
+        // Who holds a mob is the wrapped host's answer.
+        assert_eq!(
+            host.identity_holding(&identity_target("desk")).await,
+            MobIdentityHolding::NotHeldHere,
+            "the wrapped host's own answer to who holds the mob"
+        );
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+
+        // A redelivery nothing proves was admitted: the wrapped host's,
+        // unread, for the ended private member's schedule too.
+        for (fire, member) in [(&desk_fire, "desk"), (&side_fire, "side")] {
+            let answer = host
+                .deliver_existing_mob_target(
+                    fire,
+                    &delivery(fire),
+                    &member_target(member),
+                    ExistingDelivery::UnprovenLate,
+                )
+                .await;
+            assert!(
+                matches!(answer, Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)),
+                "{member}: {answer:?}"
+            );
+            assert_eq!(
+                wrapped.asked(),
+                vec!["a mob redelivery, UnprovenLate".to_owned()],
+                "{member}: a late redelivery of a mob target is the wrapped host's"
+            );
+            let answer = host
+                .deliver_existing_identity_target(
+                    fire,
+                    &delivery(fire),
+                    &identity_target(member),
+                    ExistingDelivery::UnprovenLate,
+                )
+                .await;
+            assert!(
+                matches!(
+                    answer,
+                    Ok(Some(ExistingDeliveryAnswer::NotAdmittedPastDeadline))
+                ),
+                "{member}: {answer:?}"
+            );
+            assert_eq!(
+                wrapped.asked(),
+                vec!["an identity redelivery, UnprovenLate".to_owned()],
+                "{member}: a late redelivery of an identity target is the wrapped host's"
+            );
+        }
+        assert_eq!(
+            phase(&side).await,
+            SchedulePhase::Active,
+            "a late redelivery reads nothing: the ended member's schedule is as it was"
+        );
+
+        // An admitted redelivery for the member private to no one: the
+        // wrapped host's own redelivery, never a fresh delivery.
+        let answer = host
+            .deliver_existing_mob_target(
+                &desk_fire,
+                &delivery(&desk_fire),
+                &member_target("desk"),
+                ExistingDelivery::Admitted,
+            )
+            .await;
+        assert!(
+            matches!(answer, Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)),
+            "{answer:?}"
+        );
+        assert_eq!(
+            wrapped.asked(),
+            vec!["a mob redelivery, Admitted".to_owned()]
+        );
+        let answer = host
+            .deliver_existing_identity_target(
+                &desk_fire,
+                &delivery(&desk_fire),
+                &identity_target("desk"),
+                ExistingDelivery::Admitted,
+            )
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Ok(Some(ExistingDeliveryAnswer::NotAdmittedPastDeadline))
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            wrapped.asked(),
+            vec!["an identity redelivery, Admitted".to_owned()]
+        );
+        assert_eq!(phase(&desk).await, SchedulePhase::Active);
+
+        // An admitted redelivery of the ended private member's schedule:
+        // the wrapped host is not asked, the schedule is deleted, and the
+        // occurrence ends as a delivery whose target is missing. Its
+        // sentence says what is true of it: the fire was delivered by an
+        // earlier attempt and is not delivered again.
+        let ended_with = |dispatch: meerkat::DeliveryDispatch| async move {
+            let terminal = dispatch.completion.await.unwrap();
+            assert!(
+                matches!(terminal.phase, meerkat::OccurrencePhase::DeliveryFailed),
+                "{:?}",
+                terminal.phase
+            );
+            assert!(
+                matches!(
+                    terminal.delivery_failure_reason,
+                    Some(meerkat::DeliveryFailureReason::TargetMissing)
+                ),
+                "{:?}",
+                terminal.delivery_failure_reason
+            );
+            terminal.detail.unwrap_or_default()
+        };
+        let redelivery_ended = "the member this schedule was made for has ended; its fire was \
+                                delivered by an earlier attempt and is not delivered again to \
+                                its name (member side)";
+        let answer = host
+            .deliver_existing_mob_target(
+                &side_fire,
+                &delivery(&side_fire),
+                &member_target("side"),
+                ExistingDelivery::Admitted,
+            )
+            .await;
+        assert!(
+            matches!(answer, Ok(ExistingDeliveryAnswer::Dispatch(_))),
+            "{answer:?}"
+        );
+        if let Ok(ExistingDeliveryAnswer::Dispatch(dispatch)) = answer {
+            assert_eq!(ended_with(dispatch).await, redelivery_ended);
+        }
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+        assert_eq!(phase(&side).await, SchedulePhase::Deleted);
+        let answer = host
+            .deliver_existing_identity_target(
+                &side_by_identity_fire,
+                &delivery(&side_by_identity_fire),
+                &identity_target("side"),
+                ExistingDelivery::Admitted,
+            )
+            .await;
+        assert!(
+            matches!(answer, Ok(Some(ExistingDeliveryAnswer::Dispatch(_)))),
+            "{answer:?}"
+        );
+        if let Ok(Some(ExistingDeliveryAnswer::Dispatch(dispatch))) = answer {
+            assert_eq!(ended_with(dispatch).await, redelivery_ended);
+        }
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+        assert_eq!(phase(&side_by_identity).await, SchedulePhase::Deleted);
+
+        // The fire of such a schedule, for comparison: the same end, and
+        // the sentence of a fire that was never delivered.
+        let (side_fresh, side_fresh_fire) = make("side fresh", "side").await;
+        let answer = host
+            .deliver_mob_target(
+                &side_fresh_fire,
+                &delivery(&side_fresh_fire),
+                &member_target("side"),
+            )
+            .await;
+        assert!(answer.is_ok(), "{answer:?}");
+        if let Ok(dispatch) = answer {
+            assert_eq!(
+                ended_with(dispatch).await,
+                "the member this schedule was made for has ended; a fire addressed to its name \
+                 is not delivered (member side)"
+            );
+        }
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+        assert_eq!(phase(&side_fresh).await, SchedulePhase::Deleted);
+    }
+
+    /// A session host for the row below: every target of it is a mob
+    /// member's, so nothing reaches it.
+    struct TakesNoSessionDelivery;
+
+    #[async_trait::async_trait]
+    impl meerkat::surface::SurfaceScheduleSessionHost for TakesNoSessionDelivery {
+        async fn probe_session_target(
+            &self,
+            _binding: &meerkat::SessionTargetBinding,
+        ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+            Ok(meerkat::TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            _occurrence: &meerkat::Occurrence,
+            _create: &meerkat::SessionMaterializationSpec,
+        ) -> Result<meerkat_core::types::SessionId, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row materializes no session".to_string(),
+            ))
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledPromptDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row delivers to no session".to_string(),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &meerkat_core::types::SessionId,
+            _occurrence: &meerkat::Occurrence,
+            _identity: &meerkat::ScheduleDeliveryIdentity,
+            _dispatch: meerkat::surface::ScheduledEventDispatch,
+        ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+            Err(meerkat::ScheduleDomainError::Internal(
+                "the row delivers to no session".to_string(),
+            ))
+        }
+    }
+
+    /// A fire the shared adapter delivers carries its wake, and the guard
+    /// of the fires addressed to a member by name hands the wake on: a fire
+    /// it lets through, of a mob target and of an identity target, reaches
+    /// the wrapped host as a delivery with its wake, never as the delivery
+    /// that carries none. A fire of an ended private member's schedule
+    /// reaches the wrapped host by no delivery: the schedule is deleted and
+    /// the occurrence ends as a delivery whose target is missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_fire_reaches_the_wrapped_mob_host_with_its_wake_behind_the_guard() {
+        use meerkat::{
+            CreateScheduleRequest, MemoryScheduleStore, MobTargetBinding, SchedulePhase,
+            ScheduleService, ScheduleTargetDelivery, ScheduledMobAction, TargetBinding,
+            TriggerSpec,
+        };
+
+        let default_mob = crate::member_key::DefaultMob::new(meerkat_mob::MobId::from("mob"));
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        // "side" was private to a person and its retirement began five
+        // seconds ago; "desk" is private to no one.
+        let owners = PrivateOwners::default();
+        owners.note_journal_step(&row(
+            "side",
+            1,
+            now_ms - 10_000,
+            seated(Some("alice"), true),
+        ));
+        owners.note_journal_step(&row("desk", 2, now_ms - 10_000, seated(None, false)));
+        owners.note_journal_step(&row("side", 3, now_ms - 5_000, HolderStep::Retired));
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        // A schedule aimed at the member, and one occurrence of it.
+        let make = |name: &'static str, member: &'static str| {
+            let service = service.clone();
+            async move {
+                let id = service
+                    .create(CreateScheduleRequest {
+                        name: Some(name.to_owned()),
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+                            mob_id: "mob".to_owned(),
+                            member_id: member.to_owned(),
+                            action: ScheduledMobAction::Send {
+                                content: meerkat_core::ContentInput::Text("Check in.".into()),
+                                render_metadata: None,
+                            },
+                        })),
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    })
+                    .await
+                    .unwrap()
+                    .schedule_id;
+                let schedule = service.get(&id).await.unwrap();
+                let occurrence = meerkat::Occurrence::planned_from_schedule(
+                    &schedule,
+                    meerkat::OccurrenceOrdinal(0),
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                (id, occurrence)
+            }
+        };
+        let (desk, desk_fire) = make("desk", "desk").await;
+        let (side, side_fire) = make("side", "side").await;
+        // The same fire of "desk" addressed by the member's identity.
+        let mut desk_by_identity_fire = desk_fire.clone();
+        desk_by_identity_fire.target_snapshot =
+            TargetBinding::Identity(Box::new(meerkat::IdentityTargetBinding::resumable(
+                "desk".to_owned(),
+                meerkat::ScheduledSessionAction::Prompt {
+                    prompt: meerkat_core::ContentInput::Text("Check in.".into()),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )));
+        let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence;
+
+        let wrapped = Arc::new(WritesDownItsAsks::default());
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service.clone(),
+            Arc::new(TakesNoSessionDelivery),
+            crate::schedule_wiring::guard_mob_schedule_fires(
+                wrapped.clone(),
+                crate::schedule_wiring::EndedHolderFires::new(&owners, default_mob),
+                service.clone(),
+            ),
+        );
+
+        // A fire the guard lets through: the wrapped host's delivery with
+        // the wake, for a mob target and for an identity target.
+        for (fire, target) in [
+            (&desk_fire, "a mob target"),
+            (&desk_by_identity_fire, "an identity target"),
+        ] {
+            let answer = adapter.deliver_occurrence(fire, &delivery(fire)).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. })
+                ),
+                "{target}: the wrapped host's own answer: {:?}",
+                answer.as_ref().err()
+            );
+            assert_eq!(
+                wrapped.asked(),
+                vec!["a delivery with its wake".to_owned()],
+                "{target}: a fire the guard lets through reaches the wrapped host with its wake"
+            );
+        }
+        assert_eq!(
+            service.get(&desk).await.unwrap().phase,
+            SchedulePhase::Active
+        );
+
+        // A fire of the ended private member's schedule: no delivery of the
+        // wrapped host is asked.
+        let answer = adapter
+            .deliver_occurrence(&side_fire, &delivery(&side_fire))
+            .await;
+        assert!(answer.is_ok(), "{:?}", answer.as_ref().err());
+        if let Ok(dispatch) = answer {
+            let terminal = dispatch.completion.await.unwrap();
+            assert!(
+                matches!(
+                    terminal.delivery_failure_reason,
+                    Some(meerkat::DeliveryFailureReason::TargetMissing)
+                ),
+                "{:?}",
+                terminal.delivery_failure_reason
+            );
+        }
+        assert_eq!(wrapped.asked(), Vec::<String>::new());
+        assert_eq!(
+            service.get(&side).await.unwrap().phase,
+            SchedulePhase::Deleted
+        );
+    }
+
+    /// A schedule that names a private member and was created after the
+    /// member's retirement began is the ended member's while no other
+    /// member was seated under the name: the schedules' follower that reads
+    /// this record deletes it. A schedule created once another member is
+    /// seated under the name is that member's, and stays.
+    #[tokio::test]
+    async fn a_schedule_made_after_a_retirement_began_follows_who_held_the_name_then() {
+        use meerkat::{
+            CreateScheduleRequest, MemoryScheduleStore, MobTargetBinding, SchedulePhase,
+            ScheduleService, ScheduledMobAction, TargetBinding, TriggerSpec,
+        };
+
+        let now_ms = || u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let row = |cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: "side".to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let make = |name: &'static str| {
+            let service = service.clone();
+            async move {
+                service
+                    .create(CreateScheduleRequest {
+                        name: Some(name.to_owned()),
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: TargetBinding::Mob(Box::new(MobTargetBinding::Member {
+                            mob_id: "mob".to_owned(),
+                            member_id: "side".to_owned(),
+                            action: ScheduledMobAction::Send {
+                                content: meerkat_core::ContentInput::Text("Check in.".into()),
+                                render_metadata: None,
+                            },
+                        })),
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    })
+                    .await
+                    .unwrap()
+                    .schedule_id
+            }
+        };
+        let phase = |id: meerkat::ScheduleId| {
+            let service = service.clone();
+            async move { service.get(&id).await.unwrap().phase }
+        };
+
+        // A private member was seated ten seconds ago, and its retirement
+        // began five seconds ago.
+        let owners = PrivateOwners::default();
+        let began_ms = now_ms() - 5_000;
+        owners.note_journal_step(&row(1, began_ms - 5_000, seated(Some("alice"), true)));
+        owners.note_journal_step(&row(2, began_ms, HolderStep::Retired));
+        let end = EndedPrivateMember {
+            mob_id: "mob".to_string(),
+            member: "side".to_string(),
+            session: None,
+            ended_at: chrono::DateTime::from_timestamp_millis(i64::try_from(began_ms).unwrap())
+                .unwrap(),
+        };
+        let following = crate::schedule_wiring::EndedPrivateMemberSchedules::new(
+            service.clone(),
+            crate::member_key::DefaultMob::new(meerkat_mob::MobId::from("mob")),
+        )
+        .reading(&owners);
+
+        // The member's last turn makes a schedule now, after the
+        // retirement began.
+        let late = make("late").await;
+        assert_eq!(following.member_ended(&end).await, EndFollowed::Done);
+        assert_eq!(
+            phase(late.clone()).await,
+            SchedulePhase::Deleted,
+            "a schedule made under the name while the ended member still held it is the \
+             ended member's"
+        );
+
+        // A member private to no one is seated under the name, and a
+        // schedule is made for it.
+        owners.note_journal_step(&row(3, now_ms(), seated(None, false)));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let later = make("later").await;
+        assert_eq!(following.member_ended(&end).await, EndFollowed::Done);
+        assert_eq!(
+            phase(later).await,
+            SchedulePhase::Active,
+            "a schedule made once another member holds the name is that member's"
+        );
     }
 
     /// An earlier holder of a name that is private to no one is read as it
@@ -7641,7 +9219,11 @@ mod tests {
         })
         .await;
         drop(logged);
-        assert!(history.is_none(), "no history, no end to follow");
+        assert_eq!(
+            history.err(),
+            Some(HistoryUnread::Stays),
+            "no history, no end to follow, and no later read answers"
+        );
         assert_eq!(
             reads, 1,
             "a store that keeps no member history is read once"
@@ -7668,7 +9250,11 @@ mod tests {
             }
         })
         .await;
-        assert!(history.is_none(), "no history, no end to follow");
+        assert_eq!(
+            history.err(),
+            Some(HistoryUnread::CanPass),
+            "no history now, and a later read may answer"
+        );
         assert_eq!(
             reads, HISTORY_READ_ATTEMPTS,
             "a store error that can pass is read again"

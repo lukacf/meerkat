@@ -41,7 +41,7 @@ fn ephemeral_prompt(text: &str) -> Input {
 
 /// Progress on a request this session sent, as the comms bridge admits it:
 /// ephemeral, on no lane of its choosing.
-fn ephemeral_response_progress() -> Input {
+pub(super) fn ephemeral_response_progress() -> Input {
     Input::Peer(crate::input::PeerInput {
         directed_interaction_id: None,
         objective_id: None,
@@ -283,7 +283,7 @@ async fn the_stored_row_of_an_ephemeral_input_is_not_bound_while_its_turn_runs_o
 type Dispatch = (Option<RuntimeExecutionKind>, Vec<InputId>);
 
 /// The dispatches the scripted runner was asked to apply.
-fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
+pub(super) fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
     rig.script
         .primitive_metadata()
         .into_iter()
@@ -297,7 +297,7 @@ fn dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
 }
 
 /// The run whose provisional tail the store holds for the session.
-async fn standing_tail_run(
+pub(super) async fn standing_tail_run(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
 ) -> Option<RunId> {
@@ -346,6 +346,9 @@ async fn committed_rows(
 struct AfterTheRestart {
     /// The run the registration keeps marked as resumable, if any.
     resumable_run: Option<RunId>,
+    /// The inputs of the stored cursor the registration recorded as
+    /// discarded: it records them only for a run it marks.
+    recorded_discards: Vec<InputId>,
     /// Whether the driver still tracks the ephemeral input.
     ephemeral_in_the_driver: bool,
     /// Whether the store still holds the ephemeral input's row.
@@ -364,6 +367,11 @@ struct AfterTheRestart {
 /// runtime's own admission and staging; only the tail is stood by the rig.
 /// The next start marks no run resumable, closes the tail as an interrupted
 /// run's, discards the ephemeral input and runs the queued prompt.
+///
+/// Every input the stored cursor names is discarded here, so the run has no
+/// input to continue on. It is the registration that decides this: it marks
+/// no run, so it records no discarded input, and the loop's resumed-run
+/// admission, which is asked only about a marked run, never meets it.
 async fn an_ephemeral_inputs_turn_killed_at_a_committed_round_is_closed_and_the_queue_runs(
     store: Arc<dyn crate::store::RuntimeStore>,
 ) {
@@ -413,6 +421,11 @@ async fn an_ephemeral_inputs_turn_killed_at_a_committed_round_is_closed_and_the_
         .await
         .expect("prepare generated runtime bindings");
     let resumable_run = next.resumable_run_id(&session_id).await;
+    let recorded_discards: Vec<InputId> = next
+        .recovery_discarded_cursor_inputs(&session_id)
+        .await
+        .into_iter()
+        .collect();
     let tail_recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
         .await
         .expect("the start's tail recovery answers");
@@ -436,6 +449,7 @@ async fn an_ephemeral_inputs_turn_killed_at_a_committed_round_is_closed_and_the_
     .await;
     let after = AfterTheRestart {
         resumable_run,
+        recorded_discards,
         ephemeral_in_the_driver: rig.stored(&ephemeral_id).await.is_some(),
         ephemeral_row_in_the_store: stored_row(&store, &session_id, &ephemeral_id)
             .await
@@ -448,6 +462,7 @@ async fn an_ephemeral_inputs_turn_killed_at_a_committed_round_is_closed_and_the_
         after,
         AfterTheRestart {
             resumable_run: None,
+            recorded_discards: Vec::new(),
             ephemeral_in_the_driver: false,
             ephemeral_row_in_the_store: false,
             closed_as_interrupted: true,
@@ -458,8 +473,9 @@ async fn an_ephemeral_inputs_turn_killed_at_a_committed_round_is_closed_and_the_
             )],
         },
         "the killed run's only input was never stored as bound to it, so the next start marks \
-         no run resumable, closes the tail as an interrupted run's, discards the ephemeral \
-         input and runs the prompt queued behind it (the tail recovery answered \
+         no run resumable and records no discarded input, closes the tail as an interrupted \
+         run's, discards the ephemeral input and runs the prompt queued behind it (the tail \
+         recovery answered \
          {tail_recovery:?})"
     );
 

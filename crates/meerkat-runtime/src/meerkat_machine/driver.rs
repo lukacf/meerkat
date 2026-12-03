@@ -5339,6 +5339,19 @@ impl DriverEntry {
         crate::meerkat_machine::dsl_authority::resumable_run_id_from_authority(&authority)
     }
 
+    /// The inputs of the stored run cursor that this registration's input
+    /// recovery discarded while it marked the cursor's run resumable. A live
+    /// fact: it is never persisted, and a new registration holds none.
+    pub(crate) fn recovery_discarded_cursor_inputs(&self) -> std::collections::HashSet<InputId> {
+        let authority = self.shared_dsl_authority();
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::meerkat_machine::dsl_authority::recovery_discarded_cursor_inputs_from_authority(
+            &authority,
+        )
+    }
+
     /// Release the resumable run `run_id` to ordinary requeue: its kept
     /// inputs return to Queued, committed durably on the persistent driver.
     /// Returns the requeued inputs; the caller wakes the loop.
@@ -9833,6 +9846,23 @@ pub(crate) async fn machine_recover_persistent_inputs_from_observed(
             machine_classify_recovered_input_durability(&bundle.state, pending_terminal_carrier)?,
             crate::meerkat_machine::dsl::RecoveredInputRecoveryDisposition::Discard
         ) {
+            // A discarded input that the stored cursor of the marked run
+            // names: the run goes on without it, and the live authority
+            // records that, because the store holds no row of it afterwards.
+            if let Some(observation) = resumable_run
+                && observation.bound_input_ids.contains(&bundle.state.input_id)
+                && !driver.record_recovery_discarded_cursor_input(
+                    &observation.run_id,
+                    &bundle.state.input_id,
+                )
+            {
+                tracing::warn!(
+                    %runtime_id,
+                    run_id = %observation.run_id,
+                    input_id = %bundle.state.input_id,
+                    "the live authority refused to record a discarded input of the stored cursor; the recovery drive will read the cursor as naming an input that is not bound"
+                );
+            }
             continue;
         }
 

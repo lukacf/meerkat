@@ -628,6 +628,22 @@ pub enum PeerTerminalDisposition {
     Failed,
 }
 
+/// What the addressee last reported for a peer input this session sent it
+/// (`peer_send_last_states_*`), mirroring [`meerkat_core::PeerSendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PeerSendState {
+    #[default]
+    Queued,
+    Running,
+    Finished,
+    RunFailed,
+    EndedWithoutRun,
+    EndedUnfinished,
+    Superseded,
+    Coalesced,
+    OutcomeUnknown,
+}
+
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).
 ///
 /// Owns whether a reserved subscriber/stream channel is still claimable
@@ -5241,6 +5257,64 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Entered where the operation is registered or recovered, left
             // where it is removed.
             op_end_told_from_record: Set<String>,
+
+            // --- A sender's record of its own peer sends ---
+            //
+            // For the plain peer messages and peer requests this session
+            // sent last: the peer each went to, when the send returned (the
+            // sending host's clock, milliseconds since the Unix epoch), and
+            // the last state that peer reported for the input, if it
+            // reported one. A later read of a send by the id its send
+            // returned finds here whom to ask and when the send happened,
+            // and what to answer when the peer cannot be asked. Recorded by
+            // `PeerSendRecorded` once the send returned its receipt or an
+            // ambiguous delivery; a state is kept
+            // only from the recorded addressee (`PeerSendStateObserved`).
+            // Two generations bound the record: sends are recorded in one
+            // generation until it holds 256, then the other is emptied and
+            // takes over. The last 256 sends are always on record and at
+            // most 512 are; a send no longer on record reads as not
+            // recorded. A fact of this process: never persisted, and empty
+            // after a restart.
+            peer_send_addressees_a: Map<PeerCorrelationId, PeerId>,
+            peer_send_addressees_b: Map<PeerCorrelationId, PeerId>,
+            peer_send_sent_at_ms_a: Map<PeerCorrelationId, u64>,
+            peer_send_sent_at_ms_b: Map<PeerCorrelationId, u64>,
+            peer_send_last_states_a: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_send_last_states_b: Map<PeerCorrelationId, Enum<PeerSendState>>,
+            peer_sends_recording_b: bool,
+            // The inputs of the stored run cursor that this registration's
+            // input recovery discarded while the cursor's run was marked
+            // resumable (RecordRecoveryDiscardedCursorInput). A restart
+            // discards an ephemeral input and deletes its stored row, so
+            // afterwards the store cannot say why the cursor names an input
+            // it holds no row of. This registration can: the recovery drive
+            // and the same-process resume read these and continue the run on
+            // the inputs the recovery kept, with a cursor that names none of
+            // them. The record arm refuses an input the machine tracks
+            // (its guard input_not_tracked). Nothing in the machine stops a
+            // recorded input from being tracked afterwards. No recovery
+            // path does that: a registration's recovery applies no recover
+            // input to a row it discards and deletes that row with the same
+            // recovery, the load of settlement rows takes terminal stored
+            // rows only, and the adoption of terminal carriers acts only on
+            // an input the driver already holds. An admission tracks an
+            // input under the id it carries, and the record does not
+            // refuse it. What follows from that: the recovery drive reads
+            // the record only for the marked run's cursor, as before, and
+            // an input admitted under a recorded id runs by its own
+            // admission. Live only: never stored, never sent, and gone with
+            // the registration. Never cleared: the stored cursor names such an
+            // input until the continued run commits a round of its own,
+            // which the machine does not see, and an entry the cursor no
+            // longer names is read by nobody. A later registration starts
+            // with none, so until that round commit it finds the cursor
+            // naming an input that is not bound and the run is committed as
+            // interrupted. The registration that follows the runtime loop's
+            // keep of the continued run for the next start (a resumed run
+            // whose executor answers that the session is unavailable) is
+            // such a later registration: this one is torn down with the keep.
+            recovery_discarded_cursor_inputs: Set<String>,
         }
 
         init(Initializing) {
@@ -5765,6 +5839,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_operator_notice = EmptyMap,
             next_operator_notice_seq = 1,
             input_acknowledged = EmptySet,
+            peer_send_addressees_a = EmptyMap,
+            peer_send_addressees_b = EmptyMap,
+            peer_send_sent_at_ms_a = EmptyMap,
+            peer_send_sent_at_ms_b = EmptyMap,
+            peer_send_last_states_a = EmptyMap,
+            peer_send_last_states_b = EmptyMap,
+            peer_sends_recording_b = false,
+            recovery_discarded_cursor_inputs = EmptySet,
         }
 
         terminal [Destroyed]
@@ -8217,6 +8299,33 @@ macro_rules! meerkat_catalog_machine_dsl {
                 generation: Option<Generation>,
                 runtime_epoch_id: Option<RuntimeEpochId>,
             },
+            // A sender's read of its own peer send. Appended after the
+            // inputs above: every input before them keeps its place.
+            //
+            // This session sent the peer message or request `corr_id` (the
+            // id its send returned) to `addressee`, and the send returned at
+            // `sent_at_ms` by the sending host's clock: the shell records
+            // it once the send returned its receipt or an ambiguous
+            // delivery (`PeerSendRecorded`).
+            PeerSendRecorded {
+                corr_id: PeerCorrelationId,
+                addressee: PeerId,
+                sent_at_ms: u64,
+            },
+            // The peer `responder`, the verified signer of the report,
+            // reported `state` for the input this session sent it as
+            // `corr_id` (`PeerSendStateObserved`). It is kept only when
+            // `responder` is the send's recorded addressee.
+            PeerSendStateObserved {
+                corr_id: PeerCorrelationId,
+                responder: PeerId,
+                state: Enum<PeerSendState>,
+            },
+            // A registration's input recovery discarded `input_id`, an
+            // input the stored cursor of the run it marked resumable
+            // (`run_id`) names. The machine records it
+            // (`recovery_discarded_cursor_inputs`) for the recovery drive.
+            RecordRecoveryDiscardedCursorInput { run_id: RunId, input_id: String },
         }
 
         surface_only [
@@ -44156,9 +44265,15 @@ macro_rules! meerkat_catalog_machine_dsl {
         // stopped. Retain needs an unregister that began with the Requeue
         // disposition and an eligible input: still queued, in the Queue lane,
         // a prompt, not directed, not bound to an objective, and durable. A
-        // staged or applied input belongs to the cancelled run and is never
-        // kept, so it cannot run twice. An objective-bound input is never
-        // kept either: its objective's owner records its outcome in the
+        // staged or applied input is not kept by this arm: it belongs to
+        // its run. The arm below keeps the staged and applied inputs of a
+        // run marked resumable, with their run
+        // (ClassifyStopInputDispositionRetainResumable): that run goes on
+        // from its committed rounds at the next registration, and one with
+        // no committed round starts again from its inputs, so its model
+        // request is sent again. The inputs of any other run end with it.
+        // A queued input that is bound to an objective is not kept
+        // either: its objective's owner records its outcome in the
         // stopping process (a mob records a member's kickoff, which is
         // objective-bound, as failed when it does not run there), so a kept
         // one would run after a restart that record already settled. Every
@@ -45722,6 +45837,147 @@ macro_rules! meerkat_catalog_machine_dsl {
                 input_id: input_id,
                 disposition: InputAcknowledgeDisposition::Closed
             }
+        }
+
+        // =====================================================================
+        // A sender's record of its own peer sends
+        // =====================================================================
+        //
+        // A session that sent a plain peer message or a peer request can
+        // read, later, what became of it, by the id the send returned. The
+        // receiving runtime answers that read from the row it keeps for the
+        // input; this machine holds only what the sender itself knows: whom
+        // the send went to, when it returned, and the last state that
+        // peer reported. The read asks the recorded addressee and nobody
+        // else, and a send not on record is never asked about.
+        //
+        // The record is bounded by two generations: one takes sends until it
+        // holds 256, then the other is emptied, with its clocks and states,
+        // and takes over. An id already on record is not recorded again.
+        transition PeerSendRecordedRecordingA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_a" { !self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_a.len() {
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_b = EmptyMap;
+                    self.peer_send_sent_at_ms_b = EmptyMap;
+                    self.peer_send_last_states_b = EmptyMap;
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = true;
+                }
+            }
+            to Idle
+        }
+
+        transition PeerSendRecordedRecordingB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendRecorded { corr_id, addressee, sent_at_ms }
+            guard "session_registered" { self.session_id != None }
+            guard "recording_b" { self.peer_sends_recording_b }
+            guard "not_recorded" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+                && !self.peer_send_addressees_b.contains_key(corr_id)
+            }
+            update {
+                if 256 > self.peer_send_addressees_b.len() {
+                    self.peer_send_addressees_b.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_b.insert(corr_id, sent_at_ms);
+                } else {
+                    self.peer_send_addressees_a = EmptyMap;
+                    self.peer_send_sent_at_ms_a = EmptyMap;
+                    self.peer_send_last_states_a = EmptyMap;
+                    self.peer_send_addressees_a.insert(corr_id, addressee);
+                    self.peer_send_sent_at_ms_a.insert(corr_id, sent_at_ms);
+                    self.peer_sends_recording_b = false;
+                }
+            }
+            to Idle
+        }
+
+        // The addressee's report of what became of a send. It is kept only
+        // when the report's verified signer is the peer the send went to; a
+        // report from any other peer, and one for a send not on record,
+        // enables no transition here and changes nothing. A later report
+        // replaces an earlier one, with one exception: an end is not walked
+        // back. Once a state other than `Queued` or `Running` is on record,
+        // a report of `Queued` or `Running` (a read answered before the end
+        // and observed after it) enables no transition; an end may still
+        // replace an end.
+        transition PeerSendStateObservedInA {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_a.contains_key(corr_id)
+                && self.peer_send_addressees_a.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_a.contains_key(corr_id)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_a.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_a.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        transition PeerSendStateObservedInB {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input PeerSendStateObserved { corr_id, responder, state }
+            guard "session_registered" { self.session_id != None }
+            guard "not_recorded_in_a" {
+                !self.peer_send_addressees_a.contains_key(corr_id)
+            }
+            guard "responder_is_addressee" {
+                self.peer_send_addressees_b.contains_key(corr_id)
+                && self.peer_send_addressees_b.get(corr_id).get("value") == responder
+            }
+            guard "an_end_is_not_walked_back" {
+                (state != PeerSendState::Queued && state != PeerSendState::Running)
+                || !self.peer_send_last_states_b.contains_key(corr_id)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Queued)
+                || self.peer_send_last_states_b.get_cloned(corr_id) == Some(PeerSendState::Running)
+            }
+            update {
+                self.peer_send_last_states_b.insert(corr_id, state);
+            }
+            to Idle
+        }
+
+        // Declared after every transition 0.9.19 published. A registration's
+        // input recovery discards an
+        // unfinished ephemeral input: it ends with its host, and its stored
+        // row is deleted. When the stored cursor of the run the registration
+        // marked resumable names that input, the run goes on without it (its
+        // content already stands in the run's committed rounds), and the
+        // registration records it here, after MarkRunResumable and in its
+        // phases: the recovery drive reads the record and continues the run
+        // on the inputs the recovery kept. Only for the marked run, and
+        // never for an input the machine tracks (a discarded input is not
+        // recovered into it). Recording an input already recorded changes
+        // nothing. The record is live only and never cleared (see
+        // `recovery_discarded_cursor_inputs`).
+        transition RecordRecoveryDiscardedCursorInput {
+            per_phase [Initializing, Idle, Attached]
+            on input RecordRecoveryDiscardedCursorInput { run_id, input_id }
+            guard "run_is_resumable" { self.resumable_run_id == Some(run_id) }
+            guard "input_not_tracked" { !self.input_phases.contains_key(input_id) }
+            update {
+                self.recovery_discarded_cursor_inputs.insert(input_id);
+            }
+            to Idle
         }
     }
         }

@@ -1345,3 +1345,201 @@ async fn workgraph_waits_reads_how_the_realms_waits_stand_through_the_router() {
     assert_eq!(code, crate::error::INVALID_PARAMS, "{words}");
     runtime.try_shutdown().await.expect("the runtime stops");
 }
+
+/// A stored session another runtime owner serves, on the RPC host: another
+/// runtime on the realm holds the session's hosting claim. This host makes
+/// no second live copy of the session, and that owner's host delivers the
+/// wake itself. The standing holds no typed fact against the session (its
+/// record is an ordinary one), so the delivery is asked, and it answers
+/// that this host does not deliver the wake: the wait is told, the wake
+/// stays owed, the session gets no turn here, and the wait's carrier is
+/// armed for the deadline plus the age at which such a wake ends.
+///
+/// The readying that refuses it answers a caller of the RPC surface what
+/// the hosting claim's typed refusal is answered as there: the same code,
+/// message and data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_a_stored_session_another_runtime_owner_serves_stays_owed_and_ages_on_the_rpc_host()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let realm = "rpc-wait-served-elsewhere";
+
+    // An earlier host made the session, ran one turn of it and stopped.
+    let earlier = realm_runtime(&temp, realm).await;
+    let earlier_item = open_item(&earlier).await;
+    let earlier_client: Arc<dyn meerkat_client::LlmClient> = answering_client(&earlier_item);
+    earlier.set_default_llm_client(Some(Arc::clone(&earlier_client)));
+    let mut build = meerkat::AgentBuildConfig::new("claude-sonnet-4-5");
+    build.llm_client_override = Some(earlier_client);
+    let session_id = earlier
+        .create_session(build, None, None, Vec::new())
+        .await
+        .expect("the session is created");
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
+    earlier
+        .start_turn_via_runtime(
+            &session_id,
+            "Say that you are here.".to_string().into(),
+            Vec::new(),
+            event_tx,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the session's turn ends");
+    earlier
+        .try_shutdown()
+        .await
+        .expect("the earlier runtime stops");
+    drop(earlier);
+
+    // This host holds the session as a stored record, and another runtime
+    // owner of the realm holds the session's hosting claim.
+    let runtime = realm_runtime(&temp, realm).await;
+    let _other_owners_claim = meerkat_runtime::SessionHostingAuthority::new(
+        runtime
+            .runtime_adapter()
+            .hosting_authority()
+            .capability()
+            .clone(),
+        meerkat_runtime::HostingOwner::mint(),
+    )
+    .grant(&session_id)
+    .expect("another runtime owner takes the session's hosting claim");
+    runtime
+        .ensure_schedule_host_started()
+        .await
+        .expect("start the schedule host");
+    let item = open_item(&runtime).await;
+    let model = answering_client(&item);
+    runtime.set_default_llm_client(Some(model.clone() as Arc<dyn meerkat_client::LlmClient>));
+    let (opened, timer) = wait_for_session(&runtime, &item, &session_id, 300).await;
+    for _ in 0..1500 {
+        let completed = runtime
+            .schedule_service()
+            .list_occurrences(&timer)
+            .await
+            .expect("the timer's occurrences")
+            .iter()
+            .any(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Completed);
+        let wake = stored_wait(&runtime, &opened)
+            .await
+            .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+        if completed && wake != meerkat::WorkWaitWakeState::NotOwed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The host's further delivery passes: read the wait until its carrier
+    // is armed, for at most twenty seconds.
+    let armed_by = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut wait = stored_wait(&runtime, &opened).await;
+    let mut due = carrier_due(&runtime, &wait).await;
+    while due.is_none() && tokio::time::Instant::now() < armed_by {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait = stored_wait(&runtime, &opened).await;
+        due = carrier_due(&runtime, &wait).await;
+    }
+    let wake = wait.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+    let age = chrono::Duration::from_std(meerkat::WORK_WAIT_OWNER_NOT_FOUND_AGE)
+        .expect("the age fits a chrono duration");
+    assert_eq!(
+        (
+            wake,
+            due.is_some_and(|due| (due - (opened.deadline_at + age)).num_seconds().abs() <= 1),
+            model.seen(|seen| seen.len()),
+        ),
+        (meerkat::WorkWaitWakeState::Owed, true, 0),
+        "the wake, the wait's carrier armed for the deadline plus the age, turns the stored \
+         session got: carrier {:?} due {due:?}, deadline {}",
+        wait.wake_carrier_schedule_id,
+        opened.deadline_at
+    );
+
+    let refused = runtime
+        .ensure_runtime_executor(&session_id)
+        .await
+        .expect_err("the readying refuses a session another runtime owner serves");
+    let typed = crate::session_runtime::session_error_to_rpc(
+        meerkat_core::service::SessionError::ServedElsewhere {
+            id: session_id.clone(),
+        },
+    );
+    assert_eq!(
+        (refused.code, &refused.message, &refused.data),
+        (typed.code, &typed.message, &typed.data),
+        "the readying answers the hosting claim's typed refusal as the RPC surface answers it"
+    );
+    runtime.try_shutdown().await.expect("the runtime stops");
+}
+
+/// What the RPC host answers a wake whose session is not ready, by the
+/// typed class of the readying's refusal. The hosting claim's refusal of a
+/// session another runtime owner serves is answered as a session this host
+/// does not deliver the wake to. Every other refusal is answered as the
+/// error it is, with the message the readying answers a caller of the RPC
+/// surface: a stored session whose durable run is withheld from resume (the
+/// wake stays owed and is asked again), and a refusal that is no session
+/// error of the claim or the cold attach. A delivery of a fired occurrence
+/// is answered that same error for every one of them, the session another
+/// runtime owner serves included.
+#[test]
+fn the_rpc_host_answers_a_wake_by_the_typed_class_of_the_readyings_refusal() {
+    use crate::session_runtime::{RuntimeExecutorUnready, session_error_to_rpc};
+    use meerkat_core::service::SessionError;
+
+    let session_id = meerkat_core::SessionId::new();
+    let served_elsewhere = || SessionError::ServedElsewhere {
+        id: session_id.clone(),
+    };
+    let held = || SessionError::DurableTailHeldForRecovery {
+        id: session_id.clone(),
+    };
+    let not_found = || SessionError::NotFound {
+        id: session_id.clone(),
+    };
+    let of_the_claim = |error: SessionError| RuntimeExecutorUnready::ColdAttach(Box::new(error));
+    let in_words = |answer: Result<WakePromptDelivery, ScheduleDomainError>| match answer {
+        Ok(WakePromptDelivery::NeverDeliveredHere { .. }) => "never delivered here".to_string(),
+        Ok(_) => "another answer".to_string(),
+        Err(ScheduleDomainError::Internal(message)) => format!("internal: {message}"),
+        Err(_) => "another error".to_string(),
+    };
+    let the_wake = |unready: RuntimeExecutorUnready| {
+        in_words(ScheduledSessionUnready::from_executor(unready).into_wake_answer(&session_id))
+    };
+    let the_fire = |unready: RuntimeExecutorUnready| {
+        in_words(Err(
+            ScheduledSessionUnready::from_executor(unready).into_error()
+        ))
+    };
+    let as_the_rpc_surface_answers =
+        |error: SessionError| format!("internal: {}", session_error_to_rpc(error).message);
+
+    assert_eq!(
+        [
+            the_wake(of_the_claim(served_elsewhere())),
+            the_wake(of_the_claim(held())),
+            the_wake(RuntimeExecutorUnready::Rpc(session_error_to_rpc(
+                not_found()
+            ))),
+            the_fire(of_the_claim(served_elsewhere())),
+            the_fire(of_the_claim(held())),
+            the_fire(RuntimeExecutorUnready::Rpc(session_error_to_rpc(
+                not_found()
+            ))),
+        ],
+        [
+            "never delivered here".to_string(),
+            as_the_rpc_surface_answers(held()),
+            as_the_rpc_surface_answers(not_found()),
+            as_the_rpc_surface_answers(served_elsewhere()),
+            as_the_rpc_surface_answers(held()),
+            as_the_rpc_surface_answers(not_found()),
+        ],
+        "a wake: another runtime owner, a durable run held from resume, another refusal; a \
+         fired occurrence: the same three"
+    );
+}

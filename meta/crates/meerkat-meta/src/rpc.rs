@@ -2163,6 +2163,30 @@ fn console_read_timeout_response(
     }
 }
 
+/// The methods of this dispatch that take `member_mob_id`, the mob a member
+/// sits in when that is a mob a member of the served mob made: the member
+/// release and the host's dispatch to a member. Sorted.
+const STDIO_METHODS_TAKING_MEMBER_MOB_ID: &[&str] = &["meta/release_member", "meta/send_message"];
+
+/// The refusal of a request that carries `member_mob_id` on a method that
+/// does not take it: invalid params, naming the field and the method, with
+/// no kind. Such a request is never read for the served mob's member of
+/// the name it carries, which is another member than the one it names.
+/// `null`, or no such member of params: not given.
+fn member_mob_id_not_taken(method: &str, params: &Value) -> Option<JsonRpcError> {
+    if STDIO_METHODS_TAKING_MEMBER_MOB_ID.contains(&method) {
+        return None;
+    }
+    match params.get("member_mob_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(JsonRpcError {
+            code: -32602,
+            message: format!("Invalid params: {method} does not take member_mob_id"),
+            data: None,
+        }),
+    }
+}
+
 /// The methods a candidate launch
 /// (`runtime_options.mob_composition.authority = "candidate"`) refuses with
 /// `-32047` `candidate_launch`, on every RPC surface that serves them. Each
@@ -2188,6 +2212,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/retire",
     "meta/identity/warm",
     "meta/retire_member",
+    "meta/release_member",
     "meta/respawn",
     "meta/respawn_member",
     "meta/reset",
@@ -2754,6 +2779,20 @@ async fn handle_unified_rpc_json_inner(
     // the mob: the id was judged above, and that judgement loads nothing.
     let stored_mob = (!for_the_launch_mob).then(|| served_mob.clone());
 
+    // The refusal of a `member_mob_id` that names a mob no member of the
+    // mob the request is served for made: the typed refusal of a mob id,
+    // with the mob the field named and the launch mob, and a sentence that
+    // names the field (the named mob can be the launch mob itself, on the
+    // door of another mob this host serves).
+    let member_mob_not_served = |member_mob: &str| {
+        let mut error = mob_addressing::foreign_mob_target(member_mob, launch_mob.as_str());
+        error.message = format!(
+            "member_mob_id names mob '{member_mob}', which no member of the mob this request \
+             is served for made"
+        );
+        error
+    };
+
     // The refusal of a request for another mob this host serves that the
     // dispatch does not serve for that mob. It is the typed refusal of a
     // mob id with both ids, and it says that the host has the mob: `hosted`
@@ -2850,6 +2889,18 @@ async fn handle_unified_rpc_json_inner(
             String::new()
         } else {
             serialize_response(&response)
+        };
+    }
+    if let Some(error) = member_mob_id_not_taken(request.method.as_str(), &request.params) {
+        return if is_notification {
+            String::new()
+        } else {
+            serialize_response(&JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id.clone(),
+                result: None,
+                error: Some(error),
+            })
         };
     }
 
@@ -3143,6 +3194,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/get_member",
                 "meta/member_health",
                 "meta/retire_member",
+                "meta/release_member",
                 "meta/respawn_member",
                 "meta/reload_member",
                 "meta/reconcile_edges",
@@ -5009,11 +5061,15 @@ async fn handle_unified_rpc_json_inner(
             // that same path, whatever its status view, so Meta's admission
             // guards and delivery preparation are not bypassed; raw roster
             // rows preserve mob-plane semantics.
-            Box::pin(mob_methods::handle_send_message(
+            // A `member_mob_id` that names a mob the launch's members did
+            // not make is refused as a mob this gateway does not serve, in
+            // the form this dispatch answers its host.
+            Box::pin(mob_methods::handle_host_send_message(
                 &mob,
                 identity_ctx.map(|ctx| ctx.runtime.runtime()),
                 response_id,
                 &request.params,
+                &member_mob_not_served,
             ))
             .await
         }
@@ -5084,6 +5140,18 @@ async fn handle_unified_rpc_json_inner(
                 response_id,
                 &request.params,
             )
+            .await
+        }
+        "meta/release_member" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            Box::pin(mob_methods::handle_release_member(
+                &mob,
+                identity_ctx.map(|ctx| ctx.runtime.runtime()),
+                response_id,
+                &request.params,
+                &member_mob_not_served,
+            ))
             .await
         }
         "meta/respawn_member" => {
@@ -15280,6 +15348,143 @@ shell = true
             ));
         }
 
+        assert!(differing.is_empty(), "{differing:#?}");
+        Ok(())
+    }
+
+    /// A request names no record of another identity, whatever that record's
+    /// stored rows hold. Both revisions of a record in another identity's
+    /// memory are given a trust tier word this build does not know; an
+    /// update and a forget by both ids (either way round), by `memory_id`
+    /// alone and by `record_id` alone, and a recall by `record_id`, are
+    /// answered with the same bytes as by two ids no record has, and no
+    /// answer holds the word. Every id and word here is made up for this
+    /// row, in stores of its own.
+    #[tokio::test]
+    async fn unified_rpc_agent_memory_names_no_record_of_another_identity_whose_rows_do_not_read()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const IDENTITY: &str = "identity:desk";
+        const OTHER: &str = "identity:other-desk";
+        const REALM: &str = "team";
+        const UNREAD: &str = "tier-of-a-later-build";
+
+        let record = || crate::memory::records::NewMemoryRecord {
+            kind: crate::memory::records::MemoryKind::Fact,
+            title: "Retro time".to_string(),
+            description: String::new(),
+            body: "The retro is on Fridays.".to_string(),
+            tags: Vec::new(),
+            evidence: Vec::new(),
+            verification: None,
+        };
+        let requests = |first: &str, second: &str| {
+            let scoped = |extra: Value| {
+                let mut params = json!({"identity": IDENTITY, "realm": REALM});
+                if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                    params.extend(extra.clone());
+                }
+                params
+            };
+            let taken = |ids: Value| {
+                let mut params = scoped(ids);
+                if let Some(params) = params.as_object_mut() {
+                    params.insert("title".to_string(), json!("Taken"));
+                    params.insert("body".to_string(), json!("Another identity's record."));
+                }
+                params
+            };
+            vec![
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": first, "record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second, "record_id": first})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"memory_id": second})),
+                ),
+                (
+                    "meta/agent_memory/update",
+                    taken(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/forget",
+                    scoped(json!({"record_id": second})),
+                ),
+                (
+                    "meta/agent_memory/recall",
+                    scoped(json!({"record_id": second})),
+                ),
+            ]
+        };
+
+        // The other identity's record, with two revisions; then both stored
+        // rows hold the unread word.
+        let with_dir = tempfile::tempdir()?;
+        let (with_runtime, with_ctx, with_provider) =
+            agent_memory_rig(&with_dir, "rpc-agent-memory-unread-rows-test", IDENTITY).await?;
+        let first = written_as(&with_provider, REALM, OTHER, record()).await?;
+        let second = with_provider
+            .supersede(
+                &crate::memory::records::MemoryScope::Identity {
+                    realm: REALM.to_string(),
+                    identity: OTHER.to_string(),
+                },
+                &first,
+                crate::memory::records::NewMemoryRecord {
+                    body: "The retro is on Thursdays.".to_string(),
+                    ..record()
+                },
+            )
+            .await?;
+        let store = with_provider
+            .as_bundled_store()
+            .ok_or("the rig's provider is the bundled store")?;
+        for id in [&first, &second] {
+            assert_eq!(
+                store.store_trust_word_for_test(REALM, id, UNREAD)?,
+                1,
+                "the row of {id} holds the unread word"
+            );
+        }
+        // A store that holds neither id.
+        let without_dir = tempfile::tempdir()?;
+        let (without_runtime, without_ctx, _without_provider) =
+            agent_memory_rig(&without_dir, "rpc-agent-memory-no-such-rows-test", IDENTITY).await?;
+
+        let mut differing: Vec<String> = Vec::new();
+        for (method, params) in requests(&first, &second) {
+            let with_the_rows =
+                agent_memory_call(&with_runtime, &with_ctx, method, params.clone()).await?;
+            let without_them =
+                agent_memory_call(&without_runtime, &without_ctx, method, params.clone()).await?;
+            if with_the_rows != without_them {
+                differing.push(format!(
+                    "{method} {params}: {with_the_rows} where ids no record has answer \
+                     {without_them}"
+                ));
+            }
+            if with_the_rows.to_string().contains(UNREAD) {
+                differing.push(format!(
+                    "{method} {params}: the answer holds the row's word"
+                ));
+            }
+        }
         assert!(differing.is_empty(), "{differing:#?}");
         Ok(())
     }

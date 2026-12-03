@@ -37,6 +37,7 @@ pub const COMMS_TOOL_NAMES: &[&str] = &[
     "send_response",
     "peers",
     "acknowledge_arrival",
+    "send_status",
 ];
 
 /// Tool names of the builtin utilities on every target: `datetime`, the

@@ -217,6 +217,7 @@ import {
   parseCallToolResult,
   parseMemberSnapshot,
   parseMemberReloadResult,
+  parseMemberReleaseResult,
   parseMemberHealth,
   parseRuntimeRouteResult,
   parseGatingEvaluateResult,
@@ -325,6 +326,7 @@ import {
   type CallToolResult,
   type MemberSnapshot,
   type MemberReloadResult,
+  type MemberReleaseResult,
   type MemberHealth,
   type RuntimeRouteResult,
   type GatingEvaluateResult,
@@ -703,6 +705,15 @@ export type BlobUploadSource = Blob | BlobUploadInput;
 export interface SendMessageOptions {
   readonly attachments?: readonly BlobUploadSource[];
   readonly handlingMode?: "queue" | "steer";
+  /**
+   * The mob the member sits in, when that is a mob a member of this mob
+   * made with its own tools (`mob_create`): the members such tools seat
+   * sit there. A mob no member of this mob made is refused
+   * (`foreign_mob_target`). It does not combine with `attachments`:
+   * the upload door takes no member's mob, so the two together throw a
+   * `TypeError` before anything is sent.
+   */
+  readonly memberMobId?: string;
 }
 
 export interface RememberAgentMemoryOptions {
@@ -944,7 +955,8 @@ export class IdentitiesHandle {
    * Stop a long-term agent and keep it: its name, record, conversation and
    * memory stay, messages to it are refused, and
    * {@link IdentitiesHandle.unarchive} brings it back. An agent that still
-   * owns mobs it created is not archived: the call is refused `owns_mobs`
+   * owns mobs it created (a mob a member release recorded as kept does not
+   * count) is not archived: the call is refused `owns_mobs`
    * (`details.count`, and `details.mobs` for the host, or
    * `details.may_be_incomplete` for a caller that is not given the mobs),
    * and nothing is
@@ -4464,7 +4476,15 @@ export class MobHandle {
     message: string | DispatchContentBlock[],
     options?: SendMessageOptions,
   ): Promise<SendMessageResult> {
+    if (options?.memberMobId !== undefined && (options.attachments?.length ?? 0) > 0) {
+      throw new TypeError(
+        "attachments and memberMobId cannot be sent together: the upload door takes no member's mob",
+      );
+    }
     const params: Record<string, unknown> = { member_id: memberId };
+    if (options?.memberMobId !== undefined) {
+      params.member_mob_id = options.memberMobId;
+    }
     if (options?.handlingMode) {
       params.handling_mode = options.handlingMode;
     }
@@ -4819,6 +4839,51 @@ export class MobHandle {
     await this._runtime._rpc("meta/retire_member", {
       member_id: memberId,
     });
+  }
+
+  /**
+   * Release a plain mob member (`meta/release_member`): the host closes the
+   * member's live session while it is idle. The member stays seated on the
+   * same session at the same generation, and its next delivery wakes it
+   * there with its history. This is how a host recovers a member whose
+   * sends are refused because the member that seated it was retired or
+   * released (`RpcError.data.kind === "member_operation_owner_ended"`):
+   * release it, then send its work again.
+   *
+   * A refusal is an `RpcError` that keeps the host's typed `data`:
+   * `mob_lifecycle_operation_pending` with `retryable: true` and
+   * `authority_retained: true` while the member has work in flight (call
+   * again when it is idle), and `release_member_long_term_agent` for a
+   * long-term agent, which is released by `retire`.
+   *
+   * `options.memberMobId` names the mob the member sits in when that is a
+   * mob a member of this mob made with its own tools (`mob_create`): the
+   * members such tools seat sit there, and no request reaches them by
+   * `mob_id`. A mob no member of this mob made is refused
+   * (`foreign_mob_target`).
+   *
+   * `options.expectedSessionId` makes the release conditional: the member
+   * is released only while it is on exactly that session. When it is not
+   * (another member holds the name now, or nobody does), the call releases
+   * nobody and does nothing else, and answers `release === "stale"`. A
+   * match is a release in its own right, not evidence of an earlier one. A
+   * refusal of such a release is never a reason to ask again without
+   * `expectedSessionId`: that would release whoever holds the name.
+   */
+  async releaseMember(
+    memberId: string,
+    options?: { memberMobId?: string; expectedSessionId?: string },
+  ): Promise<MemberReleaseResult> {
+    const params: Record<string, unknown> = { member_id: memberId };
+    if (options?.memberMobId !== undefined) {
+      params.member_mob_id = options.memberMobId;
+    }
+    if (options?.expectedSessionId !== undefined) {
+      params.expected_session_id = options.expectedSessionId;
+    }
+    return parseMemberReleaseResult(
+      await this._runtime._rpc("meta/release_member", params),
+    );
   }
 
   /**

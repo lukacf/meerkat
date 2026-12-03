@@ -816,6 +816,18 @@ pub(crate) trait AgentScheduleAudience: Send + Sync {
     /// `context`.
     async fn hides(&self, schedule: &Schedule, context: &meerkat_core::ToolDispatchContext)
     -> bool;
+
+    /// Whether the target of `schedule` names the agent whose turn
+    /// dispatches with `context`: the member that agent is, by a member
+    /// target, an identity target or a session target. An audience that
+    /// does not know which member makes a turn answers no.
+    async fn targets_the_caller(
+        &self,
+        _schedule: &Schedule,
+        _context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        false
+    }
 }
 
 /// What [`ConsoleScheduleToolGate`] does with one call.
@@ -857,6 +869,20 @@ enum GateVerdict {
 /// of the tools for its receipt and answered as the calling agent's own
 /// read of that schedule answers right after the write; where that read is
 /// not answered, with the receipt without the target.
+///
+/// A schedule can name another schedule as its successor. The gate answers
+/// that name by the same rule as the schedule itself: a whole schedule, a
+/// row of the list and a schedule's end are passed on without a successor
+/// the gate does not answer to the calling agent
+/// ([`Self::leaves_out_a_successor_it_does_not_answer`]), and a create or an
+/// update that names one is answered as the tools answer a successor that
+/// names no schedule
+/// ([`Self::stands_in_for_a_successor_it_does_not_answer`]).
+///
+/// What a schedule's wakes read (`read_at_wake`) is part of a whole
+/// schedule only for an agent the schedule's own target names
+/// ([`Self::targets_the_caller`]); every other agent reads the schedule
+/// without it.
 pub(crate) struct ConsoleScheduleToolGate {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
     service: ScheduleService,
@@ -1022,12 +1048,15 @@ impl ConsoleScheduleToolGate {
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
         if self.audience.is_none() {
-            return meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
+            let listed = meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
                 !is_console_schedule(schedule)
                     && !is_steward_schedule(schedule)
                     && !is_source_runner_schedule(schedule)
             })
-            .await;
+            .await?;
+            return self
+                .rows_naming_only_schedules_it_answers(listed, context)
+                .await;
         }
         let schedules = self.service.list().await.map_err(|error| {
             meerkat_core::ToolError::execution_failed(format!(
@@ -1044,10 +1073,12 @@ impl ConsoleScheduleToolGate {
                 visible.insert(schedule.schedule_id, schedule.revision);
             }
         }
-        meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
+        let listed = meerkat::dispatch_schedule_list_where(&self.service, call, &|schedule| {
             visible.get(&schedule.schedule_id) == Some(&schedule.revision)
         })
-        .await
+        .await?;
+        self.rows_naming_only_schedules_it_answers(listed, context)
+            .await
     }
 }
 
@@ -1129,7 +1160,35 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
             return self.list_visible_schedules(call, context).await;
         }
         // Arguments that do not parse reach the tools, which refuse them.
-        if let Ok(args) = serde_json::from_str::<Value>(call.args.get()) {
+        if let Ok(mut args) = serde_json::from_str::<Value>(call.args.get()) {
+            // A create or an update that names a successor the calling agent
+            // is not answered about is asked of the tools about a fresh id,
+            // through this same gate, and answered in the call's own words.
+            if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name)
+                && let Some(stand_in) = self
+                    .stands_in_for_a_successor_it_does_not_answer(call.name, &mut args, context)
+                    .await?
+            {
+                let asked = serde_json::value::RawValue::from_string(args.to_string()).map_err(
+                    |error| {
+                        meerkat_core::ToolError::invalid_arguments(
+                            call.name,
+                            format!("failed to encode schedule arguments: {error}"),
+                        )
+                    },
+                )?;
+                let answer = self
+                    .dispatch_with_context(
+                        meerkat_core::types::ToolCallView {
+                            id: call.id,
+                            name: call.name,
+                            args: &asked,
+                        },
+                        context,
+                    )
+                    .await;
+                return stand_in.as_the_tools_answer_the_named_id(answer);
+            }
             match self.verdict(call.name, &args, context).await {
                 GateVerdict::Refuse(refusal) => return Err(refusal),
                 GateVerdict::Absent => return self.dispatch_as_absent(call, args, context).await,
@@ -1397,7 +1456,12 @@ impl ConsoleScheduleToolGate {
                 return Err(answer_not_read("meerkat_schedule_get"));
             };
             match self.judges_the_answered_schedule(&answer, context).await {
-                AnsweredSchedule::Judged => return Ok(JudgedRead::Shown(read)),
+                AnsweredSchedule::Judged(schedule) => {
+                    return Ok(JudgedRead::Shown(
+                        self.as_the_caller_is_shown_it(read, answer, &schedule, context)
+                            .await,
+                    ));
+                }
                 AnsweredSchedule::NotAnswered => return Ok(JudgedRead::Withheld),
                 AnsweredSchedule::WrittenSince => {}
             }
@@ -1434,10 +1498,325 @@ impl ConsoleScheduleToolGate {
             .ok()
             .is_some_and(|revision| answer.get("revision") == Some(&revision));
         if at_the_answers_revision && names_the_stored_target(answer.get("target"), &schedule) {
-            AnsweredSchedule::Judged
+            AnsweredSchedule::Judged(Box::new(schedule))
         } else {
             AnsweredSchedule::WrittenSince
         }
+    }
+}
+
+/// The member of a whole schedule, of a row of the list and of a schedule's
+/// end that names another schedule by its id: the schedule that takes its
+/// place once it has expired.
+const SUCCESSOR_MEMBER: &str = "successor";
+
+/// The member of a whole schedule and of a row of the list that holds the
+/// schedule's end, which names the successor again.
+const ENDED_MEMBER: &str = "ended";
+
+/// The member of a whole schedule that holds what the schedule's wakes read
+/// for the turn they wake: work item ids and file paths, as their writer
+/// gave them.
+const READ_AT_WAKE_MEMBER: &str = "read_at_wake";
+
+/// A successor a create or an update names that this gate does not answer
+/// to the calling agent, and the fresh id no schedule holds that the tools
+/// are asked about in its place.
+struct SuccessorStandIn {
+    /// The id the call named, as the tools print an id.
+    named: String,
+    /// The id the tools are asked about.
+    stand_in: String,
+}
+
+impl SuccessorStandIn {
+    /// `text`, which the tools wrote about the stand-in, about the id the
+    /// call named.
+    fn about_the_named_id(&self, text: &str) -> String {
+        text.replace(&self.stand_in, &self.named)
+    }
+
+    /// The tools' answer about the stand-in, as they answer the id the call
+    /// named where that id names no schedule: the same refusal, with the
+    /// call's own id in it.
+    fn as_the_tools_answer_the_named_id(
+        &self,
+        answer: Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        match answer {
+            Ok(mut refused) if refused.result.is_error => {
+                let text = refused.result.text_content();
+                if text.contains(&self.stand_in) {
+                    refused.result.content =
+                        meerkat_core::types::ContentBlock::text_vec(self.about_the_named_id(&text));
+                }
+                Ok(refused)
+            }
+            Ok(taken) => Ok(taken),
+            Err(meerkat_core::ToolError::InvalidArguments { name, reason }) => {
+                Err(meerkat_core::ToolError::InvalidArguments {
+                    name,
+                    reason: self.about_the_named_id(&reason),
+                })
+            }
+            Err(meerkat_core::ToolError::ExecutionFailed { message }) => {
+                Err(meerkat_core::ToolError::ExecutionFailed {
+                    message: self.about_the_named_id(&message),
+                })
+            }
+            Err(meerkat_core::ToolError::ExecutionFailedWithData { message, data }) => {
+                let about_the_named_id =
+                    serde_json::from_str(&self.about_the_named_id(&data.to_string()));
+                Err(meerkat_core::ToolError::ExecutionFailedWithData {
+                    message: self.about_the_named_id(&message),
+                    data: about_the_named_id.unwrap_or(data),
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+impl ConsoleScheduleToolGate {
+    /// Whether `schedule` is one this gate keeps from the agent calling with
+    /// `context`: a console schedule, the host's steward schedule, a source
+    /// runner schedule, or a schedule its audience hides from that agent.
+    async fn keeps_from_the_caller(
+        &self,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        is_console_schedule(schedule)
+            || is_steward_schedule(schedule)
+            || is_source_runner_schedule(schedule)
+            || self.hides(schedule, context).await
+    }
+
+    /// Whether `named`, the id of a schedule as an answer names it, is a
+    /// schedule this gate answers to the agent calling with `context`: one
+    /// its own read holds and does not keep from that agent. An id that
+    /// does not parse, names no schedule or cannot be read now is not
+    /// answered.
+    async fn answers_the_named_schedule(
+        &self,
+        named: &Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(schedule_id) = named.as_str().and_then(|raw| ScheduleId::parse(raw).ok()) else {
+            return false;
+        };
+        match self.service.get(&schedule_id).await {
+            Ok(schedule) => !self.keeps_from_the_caller(&schedule, context).await,
+            Err(_) => false,
+        }
+    }
+
+    /// Leave the successor out of `schedule` (a whole schedule or a row of
+    /// the list) where it names a schedule this gate does not answer to the
+    /// agent calling with `context`, in the schedule itself and in its end;
+    /// whether anything was left out. The calling agent then reads the
+    /// schedule as one that names no successor: an id it is not answered
+    /// about is on no surface of its tools.
+    async fn leaves_out_a_successor_it_does_not_answer(
+        &self,
+        schedule: &mut serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let mut left_out = false;
+        if let Some(named) = schedule.get(SUCCESSOR_MEMBER).cloned()
+            && !self.answers_the_named_schedule(&named, context).await
+        {
+            schedule.remove(SUCCESSOR_MEMBER);
+            left_out = true;
+        }
+        let named_in_the_end = schedule
+            .get(ENDED_MEMBER)
+            .and_then(|ended| ended.get(SUCCESSOR_MEMBER))
+            .cloned();
+        if let Some(named) = named_in_the_end
+            && !self.answers_the_named_schedule(&named, context).await
+            && let Some(Value::Object(ended)) = schedule.get_mut(ENDED_MEMBER)
+        {
+            ended.remove(SUCCESSOR_MEMBER);
+            left_out = true;
+        }
+        left_out
+    }
+
+    /// Whether the target of `schedule` names the agent calling with
+    /// `context`: a session target that names the session whose turn makes
+    /// the call, or a target the audience answers for
+    /// ([`AgentScheduleAudience::targets_the_caller`]). A call no session's
+    /// turn makes is named by no target.
+    async fn targets_the_caller(
+        &self,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(caller) = context.origin_session_id() else {
+            return false;
+        };
+        if let TargetBinding::Session(session) = &schedule.target
+            && crate::schedule_wiring::session_target_session(session)
+                .is_some_and(|named| named == caller.to_string())
+        {
+            return true;
+        }
+        match &self.audience {
+            Some(audience) => audience.targets_the_caller(schedule, context).await,
+            None => false,
+        }
+    }
+
+    /// `read`, the tools' answer `answer` of the whole schedule `schedule`
+    /// this gate judged, as the agent calling with `context` is shown it.
+    ///
+    /// A successor is named only where this gate answers that schedule to
+    /// the agent ([`Self::leaves_out_a_successor_it_does_not_answer`]). What
+    /// the schedule's wakes read ([`READ_AT_WAKE_MEMBER`]) is shown only to
+    /// an agent the schedule's own target names
+    /// ([`Self::targets_the_caller`]), the whole list or none of it: the
+    /// list is for the turn the schedule wakes, and the ids and paths in it
+    /// are as their writer gave them. An agent that wrote the list for
+    /// another target does not read it back. A member that is left out is
+    /// absent from the answer, as it is for a schedule that has none.
+    async fn as_the_caller_is_shown_it(
+        &self,
+        mut read: meerkat_core::ToolDispatchOutcome,
+        mut answer: serde_json::Map<String, Value>,
+        schedule: &Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> meerkat_core::ToolDispatchOutcome {
+        let mut left_out = self
+            .leaves_out_a_successor_it_does_not_answer(&mut answer, context)
+            .await;
+        if answer.contains_key(READ_AT_WAKE_MEMBER)
+            && !self.targets_the_caller(schedule, context).await
+        {
+            answer.remove(READ_AT_WAKE_MEMBER);
+            left_out = true;
+        }
+        if left_out {
+            read.result.content =
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(answer).to_string());
+        }
+        read
+    }
+
+    /// `listed`, a page of `meerkat_schedule_list`, with each row naming
+    /// only a successor this gate answers to the agent calling with
+    /// `context`. A page that is no JSON object is refused: the gate passes
+    /// on no row it could not read.
+    async fn rows_naming_only_schedules_it_answers(
+        &self,
+        mut listed: meerkat_core::ToolDispatchOutcome,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        if listed.result.is_error {
+            return Ok(listed);
+        }
+        let Ok(Value::Object(mut page)) =
+            serde_json::from_str::<Value>(&listed.result.text_content())
+        else {
+            return Err(meerkat_core::ToolError::execution_failed(
+                "meerkat_schedule_list: the answer could not be read and is not passed on; list \
+                 the schedules again"
+                    .to_string(),
+            ));
+        };
+        let mut left_out = false;
+        if let Some(Value::Array(rows)) = page.get_mut("schedules") {
+            for row in rows {
+                if let Value::Object(row) = row
+                    && self
+                        .leaves_out_a_successor_it_does_not_answer(row, context)
+                        .await
+                {
+                    left_out = true;
+                }
+            }
+        }
+        if left_out {
+            listed.result.content =
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(page).to_string());
+        }
+        Ok(listed)
+    }
+
+    /// Where a create or an update names a successor this gate keeps from
+    /// the agent calling with `context`, put a fresh id no schedule holds in
+    /// its place in `args` and answer the pair. The tools then answer the
+    /// call as they answer a successor that names no schedule, and the
+    /// calling agent cannot tell a schedule it is not answered about from an
+    /// id that names nothing.
+    ///
+    /// Where the call's own `schedule_id` is the id it names as successor
+    /// and the audience hides that schedule, the same fresh id stands in at
+    /// both places: the tools then compare the two ids as the call wrote
+    /// them, and answer as they answer a call that names one absent id
+    /// twice. A console, steward or source runner schedule named as the
+    /// call's own schedule is left to the verdict, which refuses it by name
+    /// whatever successor the call names.
+    ///
+    /// An id that does not parse or names no schedule is the tools' own to
+    /// answer, and so is one the gate answers to the agent.
+    ///
+    /// # Errors
+    /// A successor this gate cannot read now is refused, as the verdict
+    /// refuses a schedule it cannot read: it may be one the agent is not
+    /// answered about, and letting the call through could say so.
+    async fn stands_in_for_a_successor_it_does_not_answer(
+        &self,
+        name: &str,
+        args: &mut Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<Option<SuccessorStandIn>, meerkat_core::ToolError> {
+        let Some(named) = args
+            .get(SUCCESSOR_MEMBER)
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return Ok(None);
+        };
+        let schedule = match self.service.get(&named).await {
+            Ok(schedule) => schedule,
+            // No schedule has the id: the tools refuse it themselves.
+            Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(meerkat_core::ToolError::execution_failed(format!(
+                    "{name} refused: the successor {named} cannot be read now ({error}); try \
+                     again"
+                )));
+            }
+        };
+        let kept_by_its_kind = is_console_schedule(&schedule)
+            || is_steward_schedule(&schedule)
+            || is_source_runner_schedule(&schedule);
+        if !kept_by_its_kind && !self.hides(&schedule, context).await {
+            return Ok(None);
+        }
+        let stand_in = ScheduleId::new().to_string();
+        let Some(written) = args.as_object_mut() else {
+            return Ok(None);
+        };
+        let names_itself = written
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+            .is_some_and(|own| own == named);
+        if names_itself && !kept_by_its_kind {
+            written.insert("schedule_id".to_string(), Value::String(stand_in.clone()));
+        }
+        written.insert(
+            SUCCESSOR_MEMBER.to_string(),
+            Value::String(stand_in.clone()),
+        );
+        Ok(Some(SuccessorStandIn {
+            named: named.to_string(),
+            stand_in,
+        }))
     }
 }
 
@@ -1459,8 +1838,8 @@ enum JudgedRead {
 /// What one read of this gate says of a whole schedule the tools answered.
 enum AnsweredSchedule {
     /// The read holds the answered schedule, and the gate answers it to the
-    /// calling agent.
-    Judged,
+    /// calling agent: the schedule as that read holds it.
+    Judged(Box<Schedule>),
     /// The gate does not answer the schedule to the calling agent, or
     /// cannot read it.
     NotAnswered,
@@ -2765,6 +3144,525 @@ mod judged_read_rows {
             assert!(
                 !answer.contains(WITHHELD),
                 "{name}: the refusal carries nothing of the answer's text: {answer}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod named_schedule_rows {
+    //! Rows of [`ConsoleScheduleToolGate`] for the schedule another schedule
+    //! names as its successor, and for what a schedule's wakes read. An
+    //! answer names only a successor the gate answers to the calling agent,
+    //! and a create or an update that names one it does not is answered as
+    //! the tools answer a successor that names no schedule. What a
+    //! schedule's wakes read is shown only to an agent the schedule's own
+    //! target names.
+    //!
+    //! Every schedule, runnable name and id here is made up; the tools under
+    //! the gate run over an in-memory store.
+
+    use super::whole_answer_rows::{
+        HidesWithheld, SHOWN, WITHHELD, aimed_at, answered, call, every_hour, object, raw,
+    };
+    use super::*;
+    use meerkat::{MemoryScheduleStore, ScheduleToolDispatcher};
+    use meerkat_core::AgentToolDispatcher;
+    use meerkat_core::types::ToolCallView;
+    use serde_json::json;
+
+    /// The gate over the schedule tools of `service`, with the audience that
+    /// hides the schedules aimed at [`WITHHELD`].
+    fn gate_over(service: &ScheduleService) -> ConsoleScheduleToolGate {
+        ConsoleScheduleToolGate::new(
+            Arc::new(ScheduleToolDispatcher::new(service.clone())),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesWithheld))
+    }
+
+    /// The answer of a call another writer makes: asked of the schedule
+    /// tools themselves, with no gate in front of them.
+    async fn by_another_writer(
+        service: &ScheduleService,
+        name: &str,
+        args: Value,
+    ) -> serde_json::Map<String, Value> {
+        let outcome = ScheduleToolDispatcher::new(service.clone())
+            .dispatch(call(name, &raw(&args)))
+            .await
+            .unwrap_or_else(|error| panic!("{name} is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "{name}: {}",
+            outcome.result.text_content()
+        );
+        object(&outcome.result.text_content())
+    }
+
+    /// The id of a schedule aimed at `runnable`, created by another writer.
+    async fn a_schedule_aimed_at(service: &ScheduleService, runnable: &str) -> String {
+        by_another_writer(
+            service,
+            "meerkat_schedule_create",
+            json!({ "trigger": every_hour(), "target": aimed_at(runnable) }),
+        )
+        .await["schedule_id"]
+            .as_str()
+            .expect("the id of the created schedule")
+            .to_string()
+    }
+
+    /// What a call through `gate` is refused with: the error, or the text of
+    /// an answer that is an error.
+    async fn refused(gate: &ConsoleScheduleToolGate, name: &str, args: Value) -> String {
+        match gate.dispatch(call(name, &raw(&args))).await {
+            Ok(outcome) => {
+                assert!(
+                    outcome.result.is_error,
+                    "{name} is refused: {}",
+                    outcome.result.text_content()
+                );
+                format!("an error answer: {}", outcome.result.text_content())
+            }
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    }
+
+    /// The row of the schedule `schedule_id` in a page of the list.
+    fn row_of(page: &serde_json::Map<String, Value>, schedule_id: &str) -> Value {
+        page["schedules"]
+            .as_array()
+            .expect("the rows of the page")
+            .iter()
+            .find(|row| row["schedule_id"] == schedule_id)
+            .unwrap_or_else(|| panic!("the page lists {schedule_id}: {page:?}"))
+            .clone()
+    }
+
+    /// Schedule tools that answer every call with one text, as a success.
+    struct Answers(String);
+
+    #[async_trait]
+    impl AgentToolDispatcher for Answers {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            Vec::new().into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(
+                meerkat_core::types::ToolResult::new(call.id.to_string(), self.0.clone(), false)
+                    .into(),
+            )
+        }
+    }
+
+    /// AN ANSWER NAMES ONLY A SUCCESSOR THE GATE ANSWERS TO THE CALLING AGENT.
+    /// A schedule the agent is answered about, whose successor is a schedule
+    /// it is not, reads through the gate as a schedule that names no
+    /// successor: in a `meerkat_schedule_get`, in the whole answer of a write
+    /// and in its row of the list. Nothing else of the answer changes, the
+    /// stored schedule keeps its successor, and a successor the agent is
+    /// answered about is named as it is stored.
+    #[tokio::test]
+    async fn an_answer_names_only_a_successor_the_gate_answers_to_the_caller() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let shown = a_schedule_aimed_at(&service, SHOWN).await;
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let names_withheld = a_schedule_aimed_at(&service, SHOWN).await;
+        let names_shown = a_schedule_aimed_at(&service, SHOWN).await;
+        by_another_writer(
+            &service,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": names_withheld, "successor": withheld }),
+        )
+        .await;
+        by_another_writer(
+            &service,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": names_shown, "successor": shown }),
+        )
+        .await;
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert_eq!(
+            stored["successor"], withheld,
+            "the stored schedule names its successor: {stored:?}"
+        );
+
+        // A read.
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert!(
+            !read.contains(&withheld),
+            "the read names no schedule the agent is not answered about: {read}"
+        );
+        let mut without_the_successor = stored;
+        without_the_successor.remove("successor");
+        assert_eq!(
+            object(&read),
+            without_the_successor,
+            "the read is the stored schedule without its successor"
+        );
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_shown }),
+        )
+        .await;
+        assert_eq!(
+            object(&read)["successor"],
+            shown,
+            "a successor the agent is answered about is named: {read}"
+        );
+
+        // The whole answer of a write.
+        for (name, args) in [
+            (
+                "meerkat_schedule_update",
+                json!({ "schedule_id": names_withheld, "name": "renamed", "answer": "full" }),
+            ),
+            (
+                "meerkat_schedule_pause",
+                json!({ "schedule_id": names_withheld, "answer": "full" }),
+            ),
+        ] {
+            let whole = answered(&gate, name, args).await;
+            assert!(
+                object(&whole).contains_key("trigger"),
+                "{name} answers the whole schedule: {whole}"
+            );
+            assert!(
+                !whole.contains(&withheld),
+                "{name}: the whole answer names no schedule the agent is not answered about: \
+                 {whole}"
+            );
+        }
+
+        // The list.
+        let listed = answered(&gate, "meerkat_schedule_list", json!({})).await;
+        assert!(
+            !listed.contains(&withheld),
+            "the list names no schedule the agent is not answered about: {listed}"
+        );
+        let page = object(&listed);
+        assert!(
+            row_of(&page, &names_withheld).get("successor").is_none(),
+            "the row names no successor: {listed}"
+        );
+        assert_eq!(
+            row_of(&page, &names_shown)["successor"],
+            shown,
+            "a row names a successor the agent is answered about: {listed}"
+        );
+
+        // The gate left the stored schedule's successor as it was.
+        let still_stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": names_withheld }),
+        )
+        .await;
+        assert_eq!(
+            still_stored["successor"], withheld,
+            "the stored schedule keeps its successor: {still_stored:?}"
+        );
+    }
+
+    /// THE END OF A SCHEDULE NAMES ONLY A SUCCESSOR THE GATE ANSWERS TO THE
+    /// CALLING AGENT. An ended schedule names its successor a second time, in
+    /// its end. The tools here answer a whole schedule that has ended and
+    /// names, in both places, a schedule the agent is not answered about:
+    /// the gate passes the schedule on without either, and with its end
+    /// otherwise as it came.
+    #[tokio::test]
+    async fn the_end_of_a_schedule_names_only_a_successor_the_gate_answers_to_the_caller() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let ended = a_schedule_aimed_at(&service, SHOWN).await;
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": ended }),
+        )
+        .await;
+        let end = json!({ "reason": "expired", "at_utc": "2026-01-01T00:00:00Z" });
+        let mut answer = stored.clone();
+        answer.insert("successor".to_string(), json!(withheld));
+        let mut names_it_again = end.clone();
+        names_it_again["successor"] = json!(withheld);
+        answer.insert("ended".to_string(), names_it_again);
+
+        let gate = ConsoleScheduleToolGate::new(
+            Arc::new(Answers(Value::Object(answer).to_string())),
+            service.clone(),
+        )
+        .with_audience(Arc::new(HidesWithheld));
+        let read = answered(
+            &gate,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": ended }),
+        )
+        .await;
+        assert!(
+            !read.contains(&withheld),
+            "the read names no schedule the agent is not answered about: {read}"
+        );
+        let mut expected = stored;
+        expected.insert("ended".to_string(), end);
+        assert_eq!(
+            object(&read),
+            expected,
+            "the schedule and its end are passed on without the successor"
+        );
+    }
+
+    /// A WRITE THAT NAMES A SUCCESSOR THE CALLING AGENT IS NOT ANSWERED ABOUT
+    /// IS ANSWERED AS A WRITE THAT NAMES AN ID NO SCHEDULE HOLDS. A create and
+    /// an update that name such a schedule as successor are refused in the
+    /// words the tools use for an id that names nothing, with the call's own
+    /// id in them, and write nothing; so is an update of a schedule the agent
+    /// is not answered about. A successor the agent is answered about is
+    /// taken.
+    #[tokio::test]
+    async fn a_write_naming_a_successor_the_caller_is_not_answered_about_is_answered_as_an_absent_id()
+     {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let other_withheld = a_schedule_aimed_at(&service, WITHHELD).await;
+        let shown = a_schedule_aimed_at(&service, SHOWN).await;
+        let own = a_schedule_aimed_at(&service, SHOWN).await;
+        let absent = ScheduleId::new().to_string();
+        let absent_schedule = ScheduleId::new().to_string();
+        let stored_before = service.list().await.expect("the stored schedules").len();
+
+        // A create.
+        let create = |successor: &str| json!({ "trigger": every_hour(), "target": aimed_at(SHOWN), "successor": successor });
+        let of_withheld = refused(&gate, "meerkat_schedule_create", create(&withheld)).await;
+        let of_absent = refused(&gate, "meerkat_schedule_create", create(&absent)).await;
+        assert!(
+            of_absent.contains(&absent),
+            "the tools' refusal of an id that names nothing names the id: {of_absent}"
+        );
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "a create naming a schedule the agent is not answered about is refused as one naming \
+             an id no schedule holds"
+        );
+        assert_eq!(
+            service.list().await.expect("the stored schedules").len(),
+            stored_before,
+            "neither create wrote a schedule"
+        );
+
+        // An update of a schedule the agent is answered about.
+        let update = |schedule_id: &str, successor: &str| json!({ "schedule_id": schedule_id, "successor": successor });
+        let of_withheld = refused(&gate, "meerkat_schedule_update", update(&own, &withheld)).await;
+        let of_absent = refused(&gate, "meerkat_schedule_update", update(&own, &absent)).await;
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "an update naming a schedule the agent is not answered about is refused as one \
+             naming an id no schedule holds"
+        );
+        let stored = by_another_writer(
+            &service,
+            "meerkat_schedule_get",
+            json!({ "schedule_id": own }),
+        )
+        .await;
+        assert!(
+            !stored.contains_key("successor"),
+            "the refused updates named no successor on the schedule: {stored:?}"
+        );
+
+        // An update of a schedule the agent is not answered about.
+        let of_withheld = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&other_withheld, &withheld),
+        )
+        .await;
+        let of_absent = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&absent_schedule, &absent),
+        )
+        .await;
+        assert_eq!(
+            of_withheld,
+            of_absent
+                .replace(&absent, &withheld)
+                .replace(&absent_schedule, &other_withheld),
+            "an update of a schedule the agent is not answered about, naming another such, is \
+             refused as an update of an id no schedule holds naming an id no schedule holds"
+        );
+
+        // An update that names its own schedule as its successor: the tools
+        // compare the two ids before they read either.
+        let of_withheld = refused(
+            &gate,
+            "meerkat_schedule_update",
+            update(&withheld, &withheld),
+        )
+        .await;
+        let of_absent = refused(&gate, "meerkat_schedule_update", update(&absent, &absent)).await;
+        assert_eq!(
+            of_withheld,
+            of_absent.replace(&absent, &withheld),
+            "an update of a schedule the agent is not answered about that names itself is \
+             refused as an update of an id no schedule holds that names itself"
+        );
+
+        // A successor the agent is answered about is taken.
+        let taken = answered(
+            &gate,
+            "meerkat_schedule_update",
+            json!({ "schedule_id": own, "successor": shown, "answer": "full" }),
+        )
+        .await;
+        assert_eq!(
+            object(&taken)["successor"],
+            shown,
+            "a successor the agent is answered about is named: {taken}"
+        );
+    }
+
+    /// A WRITE THAT NAMES A SUCCESSOR THE GATE CANNOT READ NOW IS REFUSED AND
+    /// NEVER REACHES THE TOOLS. Over a store whose reads fail, a create and an
+    /// update that name a successor are refused by the gate, as it refuses a
+    /// schedule it cannot read; the tools under the gate here would answer
+    /// every call as a success, and are not asked.
+    #[tokio::test]
+    async fn a_write_naming_a_successor_the_gate_cannot_read_now_is_refused() {
+        let service = ScheduleService::new(Arc::new(meerkat::DisabledScheduleStore));
+        let gate =
+            ConsoleScheduleToolGate::new(Arc::new(Answers("{}".to_string())), service.clone())
+                .with_audience(Arc::new(HidesWithheld));
+        let successor = ScheduleId::new().to_string();
+        for (name, args) in [
+            (
+                "meerkat_schedule_create",
+                json!({
+                    "trigger": every_hour(),
+                    "target": aimed_at(SHOWN),
+                    "successor": successor
+                }),
+            ),
+            (
+                "meerkat_schedule_update",
+                json!({ "schedule_id": ScheduleId::new().to_string(), "successor": successor }),
+            ),
+        ] {
+            let refusal = refused(&gate, name, args).await;
+            assert!(
+                refusal.contains("cannot be read now"),
+                "{name}: a successor that cannot be read now is refused: {refusal}"
+            );
+        }
+    }
+
+    /// The text of a `meerkat_schedule_get` of `schedule_id` through `gate`,
+    /// made by the turn of the session `caller`, or by no session's turn.
+    async fn read_by(
+        gate: &ConsoleScheduleToolGate,
+        schedule_id: &Value,
+        caller: Option<&meerkat_core::types::SessionId>,
+    ) -> String {
+        let context = match caller {
+            Some(caller) => meerkat_core::ToolDispatchContext::default()
+                .with_runtime_identity(caller.clone(), None),
+            None => meerkat_core::ToolDispatchContext::default(),
+        };
+        let args = raw(&json!({ "schedule_id": schedule_id }));
+        let outcome = gate
+            .dispatch_with_context(call("meerkat_schedule_get", &args), &context)
+            .await
+            .unwrap_or_else(|error| panic!("the read is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "the read is answered: {}",
+            outcome.result.text_content()
+        );
+        outcome.result.text_content()
+    }
+
+    /// WHAT A SCHEDULE'S WAKES READ IS SHOWN ONLY TO AN AGENT THE SCHEDULE'S
+    /// OWN TARGET NAMES. A schedule aimed at a session holds a list of what
+    /// its wakes read. A read made by the turn of that session answers the
+    /// list. A read made by the turn of another session, and a read no
+    /// session's turn makes, answer the schedule without the list and with
+    /// nothing of it, and otherwise as the named session reads it.
+    #[tokio::test]
+    async fn the_wake_reads_of_a_schedule_are_shown_only_to_an_agent_its_target_names() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = gate_over(&service);
+        let woken = meerkat_core::types::SessionId::new();
+        let other = meerkat_core::types::SessionId::new();
+        let wake_reads = json!([
+            { "kind": "work_item", "id": "made-up-item" },
+            { "kind": "file", "path": "made-up/notes.md" }
+        ]);
+        let stored = meerkat::handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_create",
+            &json!({
+                "trigger": every_hour(),
+                "target": {
+                    "target_kind": "session",
+                    "type": "resumable_session",
+                    "session_id": woken.to_string(),
+                    "action": { "type": "prompt", "prompt": "a made-up prompt" }
+                },
+                "read_at_wake": wake_reads,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the host's create is taken: {error:?}"));
+        assert_eq!(
+            stored["read_at_wake"], wake_reads,
+            "the stored schedule holds the list: {stored}"
+        );
+        let schedule_id = stored["schedule_id"].clone();
+
+        let by_the_woken = read_by(&gate, &schedule_id, Some(&woken)).await;
+        assert_eq!(
+            object(&by_the_woken)["read_at_wake"],
+            wake_reads,
+            "the session the schedule wakes reads the list: {by_the_woken}"
+        );
+
+        let mut without_the_list = object(&by_the_woken);
+        without_the_list.remove("read_at_wake");
+        for (who, caller) in [
+            ("the turn of another session", Some(&other)),
+            ("no session's turn", None),
+        ] {
+            let read = read_by(&gate, &schedule_id, caller).await;
+            assert!(
+                !read.contains("made-up-item") && !read.contains("made-up/notes.md"),
+                "{who} reads nothing of the list: {read}"
+            );
+            assert_eq!(
+                object(&read),
+                without_the_list,
+                "{who} reads the schedule without the list and otherwise as it is"
             );
         }
     }

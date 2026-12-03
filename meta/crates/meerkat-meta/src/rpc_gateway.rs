@@ -5645,6 +5645,44 @@ default_binding = "local"
                     .expect("write");
             }
 
+            /// A second job of the same runner in the same stores, claimed by
+            /// a worker whose lease has not run out: the reconcile offers its
+            /// attempt to the host and waits for the answer.
+            async fn a_second_job_runs(&self, key: &str) -> meerkat::JobId {
+                let receipt = self
+                    .service
+                    .submit(meerkat::JobSpec::new(
+                        crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                        meerkat_core::SessionId::new(),
+                        meerkat::ExecutionIntentId::from_string(format!("intent:{key}"))
+                            .expect("intent"),
+                        meerkat::InteractionLineageId::from_string(format!("lineage:{key}"))
+                            .expect("lineage"),
+                        meerkat::ToolIdentity::new("security_scan", "1").expect("tool"),
+                        meerkat::RunnerIdentity::new("example.security_scan", "1").expect("runner"),
+                        meerkat::RestartClass::Adoptable,
+                        meerkat::CanonicalArgumentsHash::new(format!("sha256:{}", "d".repeat(64)))
+                            .expect("arguments hash"),
+                        meerkat::JobSubmissionKey::new(format!("callback:{key}"))
+                            .expect("submission key"),
+                    ))
+                    .await
+                    .expect("submit");
+                self.service
+                    .claim_attempt(
+                        &receipt.job_id,
+                        meerkat::AttemptClaim::new(
+                            meerkat::WorkerId::new("worker-live").expect("worker"),
+                            100,
+                            u64::MAX,
+                            meerkat::RunnerHandleRef::new("external:scan-live").expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claim");
+                receipt.job_id
+            }
+
             async fn snapshot(&self) -> meerkat::JobSnapshot {
                 self.service
                     .get(&self.job_id)
@@ -5765,6 +5803,46 @@ default_binding = "local"
         #[tokio::test]
         async fn a_reconcile_ends_a_lost_job_whose_cancel_request_stands() {
             a_pass_ends_the_job(Form::RequestedLost, "reconcile-lost", Pass::Reconcile).await;
+        }
+
+        /// The reconcile ends such a job before it asks the host anything. A
+        /// second job's live attempt is offered to a host that does not
+        /// answer, so the pass has not reached the pass that starts due
+        /// jobs, and the lost job is already cancelled when the offer is
+        /// seen.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_lost_job_before_it_asks_the_host() {
+            let mut held = Held::owned(Form::RequestedLost, "before-the-host-lost").await;
+            let before = held.snapshot().await;
+            let live = held.a_second_job_runs("before-the-host-live").await;
+
+            let dispatcher = Arc::clone(&held.dispatcher);
+            let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+            let line = tokio::time::timeout(Duration::from_secs(5), held.stdout_rx.recv())
+                .await
+                .expect("the live attempt is offered to the host")
+                .expect("callback line");
+            let offer: Value = serde_json::from_str(&line).expect("callback json");
+            assert_eq!(offer["method"], "callback/job/reconcile");
+            assert_eq!(
+                offer["params"]["attempts"][0]["authority"]["job_id"],
+                json!(live.to_string()),
+                "the offer is the live attempt's"
+            );
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "the lost job is ended before the host is asked"
+            );
+            assert!(
+                !reconcile.is_finished(),
+                "the reconcile still waits for the host's answer"
+            );
+            reconcile.abort();
         }
 
         /// The reconcile ends a record that waits for a retry with its

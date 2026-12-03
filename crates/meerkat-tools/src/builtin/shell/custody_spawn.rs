@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use meerkat_core::auth::ShellSecretSlotRefusal;
 use meerkat_sandbox::{CompiledConfinement, ConfinementRefusal, ProcessChild};
 use tokio::process::Command;
 
@@ -195,18 +196,143 @@ pub(super) fn shell_arguments(program: &Path, command: &str, stdin_given: bool) 
     arguments
 }
 
-/// Resolve the existing shell environment precedence without reading ambient values.
-/// Trusted-host spawning still inherits ambient values; required spawning does not.
-pub(super) fn environment(config: &ShellConfig, directory: &Path) -> BTreeMap<OsString, OsString> {
-    let mut environment =
-        BTreeMap::from([(OsString::from("PWD"), directory.as_os_str().to_owned())]);
-    environment.extend(
+/// The environment of one launch.
+pub(super) struct LaunchEnvironment {
+    /// Every variable the launch sets.
+    pub(super) variables: BTreeMap<OsString, OsString>,
+    /// The launch starts from an empty environment: its session declares
+    /// secret slots.
+    pub(super) clear_host_environment: bool,
+    /// The slot values this launch injected, longest first. Its output and
+    /// its records never show them: each is replaced before the output is
+    /// bounded (`CapturedStream::bounded_text_redacted`), and in each line of
+    /// a stream that is read by line (`redact_line`). Exact text only.
+    pub(super) slot_values: Vec<String>,
+}
+
+/// A secret-slot refusal carried through the io error channel so the shell
+/// tool surface can recover the typed refusal. Nothing was launched.
+#[derive(Debug)]
+pub(crate) struct SecretSlotsRefused(pub(crate) ShellSecretSlotRefusal);
+
+impl SecretSlotsRefused {
+    /// The refusal as the tool result an agent reads: its kind and, where it
+    /// names one, the slot. Never a value.
+    pub(crate) fn tool_error(&self) -> meerkat_core::ToolError {
+        let mut data = serde_json::json!({
+            "kind": "shell_secret_slot_refused",
+            "refusal": self.0.kind(),
+        });
+        if let Some(slot) = self.0.slot() {
+            data["slot"] = serde_json::Value::from(slot.as_str());
+        }
+        meerkat_core::ToolError::ExecutionFailedWithData {
+            message: self.0.to_string(),
+            data,
+        }
+    }
+}
+
+impl std::fmt::Display for SecretSlotsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SecretSlotsRefused {}
+
+impl From<ShellSecretSlotRefusal> for super::config::ShellError {
+    fn from(refusal: ShellSecretSlotRefusal) -> Self {
+        Self::Io(std::io::Error::other(SecretSlotsRefused(refusal)))
+    }
+}
+
+/// A custody's refusal as the launch takes it. A slot it names must be one
+/// the launch asked for: any other name is a text the custody chose, so the
+/// refusal is taken by kind alone and that name goes no further. The slot is
+/// the only text a refusal carries today; a refusal variant that ever
+/// carries another text of a custody's needs its own place here.
+fn refusal_about_asked_slots(
+    refusal: ShellSecretSlotRefusal,
+    asked: &std::collections::BTreeSet<meerkat_core::auth::ShellSecretSlotName>,
+) -> ShellSecretSlotRefusal {
+    let names_another = refusal.slot().is_some_and(|slot| !asked.contains(slot));
+    if names_another {
+        ShellSecretSlotRefusal::Unavailable
+    } else {
+        refusal
+    }
+}
+
+/// Resolve one launch's environment: the working directory, the configured
+/// per-agent variables and, for a session that declares secret slots, each
+/// slot's value read from custody now and the host variables its host allows
+/// by name. Such a launch starts from an empty environment; a declared slot
+/// with no value refuses it before anything is spawned, and a slot's value
+/// is never a configured or a host value of the same name.
+///
+/// No confined launch reads an ambient value here, whatever its session
+/// declares: `confinement` is the launch's own, and under a required one the
+/// host variables are not read. A session that declares no slot reads no
+/// ambient value either: its trusted launch inherits the host's environment
+/// as before.
+pub(super) async fn environment(
+    config: &ShellConfig,
+    slots: &super::config::ShellSecretSlots,
+    directory: &Path,
+    confinement: &ConfinementBinding,
+) -> Result<LaunchEnvironment, ShellSecretSlotRefusal> {
+    let mut variables = BTreeMap::from([(OsString::from("PWD"), directory.as_os_str().to_owned())]);
+    let clear_host_environment = !slots.declared.is_empty();
+    let confined = matches!(confinement, ConfinementBinding::Required(_));
+    let mut slot_values = Vec::new();
+    let resolved = if clear_host_environment {
+        let custody = slots
+            .custody
+            .as_ref()
+            .ok_or(ShellSecretSlotRefusal::NoCustody)?;
+        let resolved = custody
+            .resolve(&slots.declared)
+            .await
+            .map_err(|refusal| refusal_about_asked_slots(refusal, &slots.declared))?;
+        if !confined {
+            for name in &slots.inherit {
+                if let Some(value) = std::env::var_os(name) {
+                    variables.insert(OsString::from(name.as_str()), value);
+                }
+            }
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    variables.extend(
         config
             .env_vars
             .iter()
             .map(|(key, value)| (OsString::from(key.as_str()), OsString::from(value.as_str()))),
     );
-    environment
+    if let Some(resolved) = resolved {
+        let values: BTreeMap<&str, &str> = resolved.expose().collect();
+        // Exactly the declared slots are injected, each with a value: a
+        // custody answer that lacks one does not launch.
+        for slot in &slots.declared {
+            match values.get(slot.as_str()) {
+                Some(value) if !value.is_empty() => {
+                    variables.insert(OsString::from(slot.as_str()), OsString::from(*value));
+                    slot_values.push((*value).to_owned());
+                }
+                _ => return Err(ShellSecretSlotRefusal::NotStored { slot: slot.clone() }),
+            }
+        }
+    }
+    slot_values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    slot_values.dedup();
+    Ok(LaunchEnvironment {
+        variables,
+        clear_host_environment,
+        slot_values,
+    })
 }
 
 /// The single native entry step for a reviewed shell call, run after every
@@ -242,6 +368,9 @@ pub(super) struct ShellLaunch<'a> {
     pub(super) args: &'a [OsString],
     pub(super) directory: &'a Path,
     pub(super) environment: &'a BTreeMap<OsString, OsString>,
+    /// The launch starts from an empty environment: only `environment`
+    /// reaches the process. A confined launch never inherits and ignores it.
+    pub(super) clear_host_environment: bool,
     /// Text the call gave for the command's standard input, if any.
     pub(super) stdin: Option<&'a [u8]>,
 }
@@ -273,6 +402,7 @@ pub(super) async fn spawn_in_custody(
         args,
         directory,
         environment,
+        clear_host_environment,
         stdin,
     } = launch;
     let piped_stdin = stdin.is_some();
@@ -341,7 +471,13 @@ pub(super) async fn spawn_in_custody(
                     )
                     .await
                     .map_err(std::io::Error::other)?;
-                configure_trusted(&mut command, directory, environment, piped_stdin);
+                configure_trusted(
+                    &mut command,
+                    directory,
+                    environment,
+                    clear_host_environment,
+                    piped_stdin,
+                );
                 let mut child: ProcessChild = command.spawn()?.into();
                 let pipe = stdin_pipe(&mut child, piped_stdin)?;
                 let spawned = finish_gated_spawn(gate, child, entry, make_group).await?;
@@ -351,7 +487,13 @@ pub(super) async fn spawn_in_custody(
             #[allow(clippy::disallowed_methods)]
             let mut command = Command::new(program);
             command.args(args);
-            configure_trusted(&mut command, directory, environment, piped_stdin);
+            configure_trusted(
+                &mut command,
+                directory,
+                environment,
+                clear_host_environment,
+                piped_stdin,
+            );
             enter_physical(entry)?;
             let mut child: ProcessChild = command.spawn()?.into();
             let pipe = stdin_pipe(&mut child, piped_stdin)?;
@@ -373,8 +515,12 @@ fn configure_trusted(
     command: &mut Command,
     directory: &Path,
     environment: &BTreeMap<OsString, OsString>,
+    clear_host_environment: bool,
     piped_stdin: bool,
 ) {
+    if clear_host_environment {
+        command.env_clear();
+    }
     command
         .current_dir(directory)
         .envs(environment)

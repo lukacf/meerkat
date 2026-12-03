@@ -2214,6 +2214,19 @@ included, for the moment its actor takes to answer, once every ten minutes.
   a mob's or a member's events is not work the idle unload sees: the mob
   can be unloaded under it, which ends the stream. Hold an owner lease
   (`MobHandle::acquire_owner`) for as long as a stream must stay attached.
+- **Work that has left its caller keeps its mob loaded.** The idle
+  question counts the mob's open work guards as busy: an admitted peer
+  wake ask whose wake is not in the actor's queue yet, a fork child under
+  its supervisor, a lifecycle signal waiting for room in the actor's
+  queue. A mob that runs the remote turn reconciler holds one where its
+  start recovered remote turn rows from its stores (a mob loaded again
+  with a remote turn still owed): from that start until the reconciler's
+  first scan that finds nothing owed, 100 ms after the start at the
+  earliest. It holds one again whenever a scan finds work or cannot read
+  its store. So a mob with an unread store, a live remote turn intent or a
+  recovered run that has not converged stays loaded. A mob that was just
+  created, and a mob loaded again whose stores hold no remote turn row,
+  hold none and close at once. The next pass asks again.
 - **Some reads see served mobs only.** A mob that is not served is served
   again by a request that names its mob id, by a destroy, by a delivery to
   one of its members, by a completion owed to one of its members, by a
@@ -3199,7 +3212,8 @@ created exists and is not loaded, however quiet that mob was when it was
 unloaded. Nothing kept after an unload says that a mob stood idle. For a
 mob that is not loaded to read idle, three things would have to exist,
 and none does: an idle close that decides on the standing (it decides on
-its four counts); a stored fact "closed idle at unload" that every load
+its four counts and the mob's open work guards); a stored fact "closed
+idle at unload" that every load
 of the mob and every wake of one of its member sessions clears; and every
 host answering the wake of a member session through its mob. The answer
 changes when that mob is loaded again and can be read, or is destroyed.

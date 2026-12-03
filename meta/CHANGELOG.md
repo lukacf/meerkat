@@ -736,16 +736,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   expired case. Not shown by a row: a restart across the end of a
   process, and a respawn of a member with a turn in flight.
 - The Console's member lists (`meta/list_members`, `meta/find_members`,
-  `meta/console/list_identities` and `GET /console/identities`) decide a
-  member whose spawn facts cannot be told for the request as the access
-  records decide such an agent. A request cannot tell them for the members
-  of a mob whose member lifecycle journal it could not read to its head.
-  Such a member was decided as a member no spawn registered anything for: by
-  its own row alone. It is now decided by its own row with every rule keyed
-  on a label the row does not carry, or on another agent, decided closed:
-  such a deny applies and such an allow does not reach it. An administrator,
-  and a caller no such rule concerns, see the member as before. The lists of
-  a mob whose journal is read are unchanged.
+  `meta/mob_status` called without names, `meta/console/list_identities`
+  and `GET /console/identities`) decide a member whose spawn facts cannot
+  be told for the request as the access records decide such an agent. A
+  request cannot tell them for the members of a mob whose member lifecycle
+  journal it could not read to its head. Such a member was decided as a
+  member no spawn registered anything for: by its own row alone. It is now
+  decided closed where its spawner could decide otherwise. A rule that the
+  row's own role and labels match is decided by them. Every other rule is
+  keyed on what the member's spawner may be (another role, a label the row
+  does not carry or carries with another value, another agent): such a
+  deny applies and such an allow does not reach the member. The access
+  records decide an agent recorded without its spawn facts by the same
+  rules, on every surface that asks them by the agent's name; a deny keyed
+  on a role other than the agent's own, or on a label the agent carries
+  with another value, did not apply to such an agent there before. The
+  cost: a caller with a deny on agents by role or by label is not shown
+  such a member until a request that can tell its spawn facts. An
+  administrator, and a caller no such rule concerns, see the member as
+  before. The lists of a mob whose journal is read are unchanged.
 
 ### Security
 

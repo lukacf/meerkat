@@ -3026,8 +3026,21 @@ mod spawn_evidence_rows {
         row: &BTreeMap<String, String>,
         registered: SpawnEvidence<Option<&BTreeMap<String, String>>>,
     ) -> Vec<&'static str> {
-        PEOPLE
-            .into_iter()
+        shown_among(access, &PEOPLE, row, registered)
+    }
+
+    /// The people of `people`, in that order, who are shown the member, of
+    /// the role `worker`, whose roster row carries `row`, with `registered`
+    /// as what the reading tells of what a spawn registered for it.
+    fn shown_among(
+        access: &AccessController,
+        people: &[&'static str],
+        row: &BTreeMap<String, String>,
+        registered: SpawnEvidence<Option<&BTreeMap<String, String>>>,
+    ) -> Vec<&'static str> {
+        people
+            .iter()
+            .copied()
             .filter(|person| {
                 let view = access.view_for_caller(Some(*person), Some(&own_key(person)));
                 let held = view.over_held_attributes();
@@ -3172,5 +3185,234 @@ mod spawn_evidence_rows {
                 );
             }
         }
+    }
+
+    /// Allowed every agent, and refused every agent of the role `lead`.
+    const ERIN: &str = "erin@example.test";
+    /// Allowed every agent, and refused every agent that carries
+    /// `tier: closed`.
+    const FRANK: &str = "frank@example.test";
+    /// Allowed every agent; no rule refuses this person anything.
+    const GRACE: &str = "grace@example.test";
+    /// Allowed the agents that carry `tier: closed`, and no other.
+    const HEIDI: &str = "heidi@example.test";
+    /// Allowed the agent `lead`, and no other.
+    const IVAN: &str = "ivan@example.test";
+    /// Allowed the agents of the role `lead`, and no other.
+    const JUDY: &str = "judy@example.test";
+    /// Allowed the agents that carry `org: payments`, and no other.
+    const KIM: &str = "kim@example.test";
+    /// The people a deny could keep out, and the two no deny concerns.
+    const REFUSED_BY_SELECTOR: [&str; 4] = [ROOT, ERIN, FRANK, GRACE];
+    /// The people only an allow on what the lead is could let in.
+    const ALLOWED_BY_SELECTOR: [&str; 4] = [HEIDI, IVAN, JUDY, KIM];
+
+    /// What the member's own roster row carries in the rows below: its
+    /// role is `worker`, and its tier is not the closed one.
+    fn open_row() -> BTreeMap<String, String> {
+        labels(&[("team", "blue"), ("tier", "open")])
+    }
+
+    /// The rules of the rows below, each keyed on what the lead is and the
+    /// member's own row is not (a role, a label the row carries with
+    /// another value, a label the row does not carry, the lead's name), and
+    /// `lead` recorded as the roster of its mob records a member.
+    fn selector_access() -> AccessController {
+        let rule = |id: &str, person: &str| AccessRule {
+            id: id.to_string(),
+            subjects: vec![person.to_string()],
+            actions: vec!["agent.*".to_string()],
+            ..AccessRule::default()
+        };
+        let label = |key: &str, value: &str| BTreeMap::from([(key.to_string(), value.to_string())]);
+        let mut rules: Vec<AccessRule> =
+            [ERIN, FRANK, GRACE].into_iter().map(every_agent).collect();
+        rules.push(AccessRule {
+            effect: AccessEffect::Deny,
+            roles: vec!["lead".to_string()],
+            ..rule("no-lead-role", ERIN)
+        });
+        rules.push(AccessRule {
+            effect: AccessEffect::Deny,
+            match_labels: label("tier", "closed"),
+            ..rule("no-closed-tier", FRANK)
+        });
+        rules.push(AccessRule {
+            match_labels: label("tier", "closed"),
+            ..rule("the-closed-tier", HEIDI)
+        });
+        rules.push(AccessRule {
+            agents: vec![LEAD.to_string()],
+            ..rule("the-lead", IVAN)
+        });
+        rules.push(AccessRule {
+            roles: vec!["lead".to_string()],
+            ..rule("the-lead-role", JUDY)
+        });
+        rules.push(AccessRule {
+            match_labels: label("org", "payments"),
+            ..rule("the-payments-org", KIM)
+        });
+        let access = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec![ROOT.to_string()],
+            rules,
+            ..AccessControlConfig::default()
+        })
+        .expect("the rules are valid");
+        access.record_agent_attributes(AgentResourceAttributes {
+            identity: LEAD.to_string(),
+            agent_id: Some(LEAD.to_string()),
+            role: Some("lead".to_string()),
+            labels: labels(&[("tier", "closed"), ("org", "payments")]),
+        });
+        access
+    }
+
+    /// A deny keyed on a role or on a label applies to a member whose spawn
+    /// facts are not told also where the member's own row would rule it
+    /// out: the row's role is another one, and the row carries the label
+    /// with another value. Its spawner may be what the rule selects, as it
+    /// is when the reading tells that the lead spawned it. A reading that
+    /// tells no spawn registered anything decides the member by its row.
+    #[test]
+    fn a_deny_on_a_role_or_a_held_label_applies_to_a_member_whose_spawn_facts_are_not_told() {
+        let access = selector_access();
+        let row = open_row();
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, ERIN, FRANK, GRACE],
+            "told that no spawn registered anything: neither deny selects the row"
+        );
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead);
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, GRACE],
+            "told that the lead spawned it: both denies select the lead"
+        );
+        registry.note_unread_mob(MOB);
+        assert_eq!(
+            shown_among(
+                &access,
+                &REFUSED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [ROOT, GRACE],
+            "not told what a spawn registered: neither deny can be ruled out"
+        );
+    }
+
+    /// An allow keyed on what the lead is (its role, a label it carries,
+    /// its name) reaches what the lead spawned when the reading tells so,
+    /// and reaches no member whose spawn facts are not told: an allow
+    /// applies only where what is known decides every selector.
+    #[test]
+    fn an_allow_on_what_a_spawner_may_be_does_not_reach_a_member_whose_spawn_facts_are_not_told() {
+        let access = selector_access();
+        let row = open_row();
+        let by_the_lead = labels(&[(SPAWNED_BY_LABEL, LEAD)]);
+        let mut registry = SpawnRegistry::default();
+
+        assert!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            )
+            .is_empty(),
+            "told that no spawn registered anything: no allow selects the row"
+        );
+        registry.register(MOB, MEMBER, MEMBER, by_the_lead);
+        assert_eq!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            ),
+            [HEIDI, IVAN, JUDY, KIM],
+            "told that the lead spawned it: each allow selects the lead"
+        );
+        registry.note_unread_mob(MOB);
+        assert!(
+            shown_among(
+                &access,
+                &ALLOWED_BY_SELECTOR,
+                &row,
+                registry.evidence_of_row(MOB, MEMBER)
+            )
+            .is_empty(),
+            "not told what a spawn registered: no allow is decided"
+        );
+    }
+
+    /// The access records decide a live agent recorded without its spawn
+    /// facts as the member lists decide a member that is not told: by the
+    /// same rules, on every surface that asks the records by the agent's
+    /// name.
+    #[test]
+    fn the_access_records_decide_an_agent_recorded_without_spawn_facts_the_same() {
+        let people: Vec<&'static str> = REFUSED_BY_SELECTOR
+            .into_iter()
+            .chain(ALLOWED_BY_SELECTOR)
+            .collect();
+        let member = |labels: BTreeMap<String, String>| AgentResourceAttributes {
+            identity: MEMBER.to_string(),
+            agent_id: Some(MEMBER.to_string()),
+            role: Some("worker".to_string()),
+            labels,
+        };
+        let viewers = |access: &AccessController| -> Vec<&'static str> {
+            people
+                .iter()
+                .copied()
+                .filter(|person| {
+                    access
+                        .view_for_caller(Some(*person), Some(&own_key(person)))
+                        .can_view_agent(MEMBER)
+                })
+                .collect()
+        };
+
+        let whole = selector_access();
+        whole.record_agent_attributes(member(open_row()));
+        assert_eq!(
+            viewers(&whole),
+            [ROOT, ERIN, FRANK, GRACE],
+            "recorded whole, spawned by nobody"
+        );
+
+        let spawned = selector_access();
+        let mut by_the_lead = open_row();
+        by_the_lead.insert(SPAWNED_BY_LABEL.to_string(), LEAD.to_string());
+        spawned.record_agent_attributes(member(by_the_lead));
+        assert_eq!(
+            viewers(&spawned),
+            [ROOT, GRACE, HEIDI, IVAN, JUDY, KIM],
+            "recorded whole, spawned by the lead"
+        );
+
+        let not_known = selector_access();
+        not_known.record_agent_spawn_facts_not_known(member(open_row()));
+        assert_eq!(
+            viewers(&not_known),
+            [ROOT, GRACE],
+            "recorded without its spawn facts"
+        );
     }
 }

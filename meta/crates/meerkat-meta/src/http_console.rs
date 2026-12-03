@@ -9914,9 +9914,12 @@ pub(crate) fn gating_origin_agent_viewable(
 /// the row as the access records decide a live agent whose spawn facts are
 /// not known
 /// ([`crate::access::HeldAccessView::decide_agent_spawn_facts_not_known`]):
-/// by what its own row holds, with every rule keyed on a label the row does
-/// not carry or on another agent decided closed. Missing evidence never
-/// shows a caller a member that the evidence could have kept from it.
+/// a rule the row's own role and labels match is decided by them, and
+/// every other rule (keyed on another role, on a label the row does not
+/// carry or carries with another value, or on another agent) is decided
+/// closed, since the member's spawner may be what it selects. Missing
+/// evidence never shows a caller a member that the evidence could have
+/// kept from it.
 ///
 /// No list shows a caller what the caller's view refuses: a row whose
 /// identity the access attribute cache knows is listed only if `agent.view`

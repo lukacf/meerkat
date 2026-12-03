@@ -13659,28 +13659,37 @@ Ok::<(), RuntimeDriverError>(())
             .is_some()
     }
 
-    /// Report whether `session_id`'s registration is leaving through an
-    /// unregister that has begun: its drain window is open (ingress is
-    /// refused there as not ready), or its unregister is owed
-    /// ([`Self::unregister_owed`]). `false` when the session is not
-    /// registered here.
+    /// Report whether an unregister of `session_id`'s registration is
+    /// running: the registration has a teardown coordinator installed, from
+    /// the moment the unregister takes the registration up until it has
+    /// ended (the registration is removed, or the unregister failed and let
+    /// it go). The drain window, in which ingress is refused as not ready,
+    /// lies inside that span. `false` when the session is not registered
+    /// here.
+    ///
+    /// `false` also for a registration that is leaving while nothing runs
+    /// for it: one left draining by an unregister that failed, and one whose
+    /// unregister is owed ([`Self::unregister_owed`]). Those do not end by
+    /// waiting. The next unregister, or the next registration of the
+    /// session, takes them up.
     ///
     /// A door reads it to tell a registration that will be gone in a moment
     /// (the host retires an idle session-owned registration on its own, for
     /// one) from one that serves: input for the first belongs to the
     /// registration built next.
     pub async fn unregistration_in_progress(&self, session_id: &SessionId) -> bool {
-        let draining = self.session_dsl_state(session_id).await.is_ok_and(|state| {
-            state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
-        });
-        draining || self.unregister_owed(session_id).await
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| entry.unregister_coordinator.is_some())
     }
 
-    /// Wait while `session_id`'s registration is leaving through an
-    /// unregister that has begun ([`Self::unregistration_in_progress`]), at
-    /// most `bound`. Answers `true` once no such registration stands (it is
-    /// gone, or the session was never leaving), `false` when it is still
-    /// leaving at the bound.
+    /// Wait while an unregister of `session_id`'s registration is running
+    /// ([`Self::unregistration_in_progress`]), at most `bound`. Answers
+    /// `true` once none is running (the registration is gone, the unregister
+    /// let it go, or none was running), `false` when one still runs at the
+    /// bound.
     ///
     /// The wait reads the registration every few milliseconds on the
     /// runtime's timer and holds nothing between reads, so the unregister it
@@ -13691,14 +13700,19 @@ Ok::<(), RuntimeDriverError>(())
         bound: std::time::Duration,
     ) -> bool {
         const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
-        let reads = (bound.as_millis() / READ_EVERY.as_millis()).max(1);
-        for _ in 0..reads {
+        let deadline = meerkat_core::time_compat::Instant::now() + bound;
+        loop {
             if !self.unregistration_in_progress(session_id).await {
                 return true;
             }
-            crate::tokio::time::sleep(READ_EVERY).await;
+            let left = deadline
+                .checked_duration_since(meerkat_core::time_compat::Instant::now())
+                .unwrap_or_default();
+            if left.is_zero() {
+                return false;
+            }
+            crate::tokio::time::sleep(left.min(READ_EVERY)).await;
         }
-        !self.unregistration_in_progress(session_id).await
     }
 
     /// The refusal a registration whose unregister is owed
@@ -13934,6 +13948,40 @@ Ok::<(), RuntimeDriverError>(())
             let _ = entered_tx.send(());
             let _ = release_rx.await;
         }
+    }
+
+    /// Leave `session_id`'s registration draining with no unregister
+    /// running: the unregister's opening transition is committed and no
+    /// teardown coordinator is installed. It is the registration an
+    /// unregister that failed after its opening leaves behind: ingress is
+    /// refused as not ready, [`Self::unregistration_in_progress`] answers
+    /// `false` because nothing runs for it, and the next unregister or the
+    /// next registration of the session takes it up.
+    #[cfg(feature = "test-support")]
+    pub async fn test_leave_registration_draining_without_unregister(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), String> {
+        use crate::meerkat_machine::dsl;
+        let state = self
+            .session_dsl_state(session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::BeginUnregisterSession {
+                session_id: dsl::SessionId::from_domain(session_id),
+                agent_runtime_id: state.active_runtime_id,
+                fence_token: state.active_fence_token,
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id,
+                queued_inputs: dsl::UnregisterQueuedInputsDisposition::Stop,
+                requeue_max_age_ms: 0,
+            },
+            "BeginUnregisterSession(test: a drain no unregister runs for)",
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Shorten this machine's unregister caller grace (the plain unregister's

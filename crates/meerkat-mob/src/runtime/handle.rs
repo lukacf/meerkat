@@ -3799,6 +3799,14 @@ pub struct MemberDeliveryReceipt {
     pub(crate) fence_token: FenceToken,
 }
 
+impl MemberDeliveryReceipt {
+    /// The native incarnation that accepted this delivery, independent of any
+    /// later binding of the same member name. Not part of the wire receipt.
+    pub fn runtime_id(&self) -> &AgentRuntimeId {
+        &self.agent_runtime_id
+    }
+}
+
 /// Sender for the live event stream of a single member turn.
 ///
 /// Runtime-backed members forward nonterminal events live. Terminal events

@@ -3473,6 +3473,133 @@ async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_r
     }
 }
 
+/// A first delivery seats a registered identity that had no native member at
+/// address lookup. Its receipt belongs to the incarnation that took the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_mob_receipt_follows_the_incarnation_seated_by_admission() {
+    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let target = report_desk_built(
+        target_dir.path(),
+        client.clone(),
+        DeskBuild {
+            identity: true,
+            ..DeskBuild::default()
+        },
+    )
+    .await;
+    let mut sender = self_hosted_vision_workers(sender_dir.path()).await;
+    let mob_id = target.mob_id();
+    sender.set_contact_directory(
+        crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"{mob_id}\" = \"inproc\""
+        ))
+        .unwrap(),
+    );
+    sender.register_peer_runtime(&target).await;
+    let view = target.identity_runtime().unwrap();
+    let identities = view.runtime();
+    let template = identities
+        .registered_spec(&AgentIdentity::parse("desk").unwrap())
+        .await
+        .unwrap()
+        .spec;
+    let handle = target.mob_handle();
+    let send = async |name: &str, content: serde_json::Value| {
+        let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "meta/cross_mob/send", "params": {
+            "from_member_id": "seeing-worker", "remote_mob_id": mob_id,
+            "remote_member_id": name, "content": content,
+        }});
+        let answer: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(&sender, &rpc.to_string(), WAIT, None, None).await,
+        )
+        .unwrap();
+        assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    };
+    let fields = json!({"status": "blocked", "links": [], "evidence_refs": []});
+    let mut expected = Vec::new();
+    for (name, tagged) in [("plain-desk", false), ("report-desk", true)] {
+        let identity = AgentIdentity::parse(name).unwrap();
+        let lock = identities.lifecycle_lock_for(&identity).await;
+        {
+            let _guard = lock.lock().await;
+            identities
+                .register_locked(DurableAgentSpec {
+                    identity,
+                    ..template.clone()
+                })
+                .await;
+        }
+        let member = crate::member_comms_id::roster_member_id_for_supplied_id(name);
+        assert!(handle.get_member(&member).await.unwrap().is_none());
+        let before = client.requests.lock().unwrap().len();
+        let body = format!("first message for {name}");
+        let content = if tagged {
+            json!({"kind": "report", "content": body, "sender_report": fields})
+        } else {
+            json!(body)
+        };
+        send(name, content).await;
+        let request = request_after(&client, before).await;
+        assert!(messages_holding(&request, &body) > 0);
+        // Only this first delivery can create the member in this fixture.
+        let seated = handle.get_member(&member).await.unwrap().unwrap();
+        expected.push((
+            crate::member_comms_id::runtime_event_alias(&seated.agent_runtime_id),
+            tagged,
+        ));
+    }
+    // A final ordinary receipt on the same host queue follows both sends. Once
+    // it reaches the drain, a missing earlier receipt is a failure, not a wait.
+    send("desk", json!("end of receipts")).await;
+    let desk = handle
+        .get_member(&crate::member_comms_id::mob_member_id("desk"))
+        .await
+        .unwrap()
+        .unwrap();
+    let last = crate::member_comms_id::runtime_event_alias(&desk.agent_runtime_id);
+    let receipts = tokio::time::timeout(WAIT, async {
+        loop {
+            target.drain_mob_agent_events().await.unwrap();
+            let receipts: Vec<_> = target
+                .module_events()
+                .await
+                .into_iter()
+                .filter_map(|row| match row.event {
+                    crate::types::UnifiedEvent::Agent {
+                        agent_id,
+                        event_type,
+                        payload,
+                    } if event_type == crate::cross_mob_source::REPORT_RECEIVED_EVENT => {
+                        Some((agent_id, payload.unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if receipts.iter().any(|(id, _)| id == &last) {
+                break receipts;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("B forwarded the final receipt");
+    assert_eq!(receipts.len(), 3, "B's own receipts: {receipts:?}");
+    for (id, tagged) in expected {
+        let (_, payload) = receipts
+            .iter()
+            .find(|(actual, _)| *actual == id)
+            .expect("receipt of the admitted incarnation");
+        assert_eq!(payload["source"], json!({"kind": "mob"}));
+        assert_eq!(payload.get("sender_report"), tagged.then_some(&fields));
+    }
+    sender.mob_handle().stop().await.unwrap();
+    sender.mob_runtime().stop_runtime_delivery();
+    drop(view);
+    let _report = target.shutdown().await;
+}
+
 /// The source of a peer gateway's delivery is established from the
 /// receiving host's own contact directory and the key the caller's request
 /// verified under: a mob when exactly one contact pins that key, whichever

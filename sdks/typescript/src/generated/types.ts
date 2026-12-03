@@ -2979,8 +2979,38 @@ export interface MobListMembersMatchingResult {
   members?: unknown[];
 }
 
+export interface MobReportingMember {
+  agent_identity: string;
+  mob_id: string;
+}
+
 export interface MobRetireResult {
   retired: boolean;
+}
+
+export interface MobRetireMemberResult {
+  reporting_members?: MobReportingMember[];
+  retired: boolean;
+}
+
+export interface MobReleaseMemberParams {
+  agent_identity: string;
+  expected_session_id?: string | null;
+  mob_id: string;
+}
+
+export interface MobKeepNotRecorded {
+  reason: MobKeepNotRecordedReason;
+}
+
+export interface MobReleaseMemberResult {
+  agent_identity: string;
+  keep_not_recorded?: MobKeepNotRecorded | null;
+  mob_id: string;
+  mob_kept?: boolean;
+  release: MobReleaseOutcome;
+  reporting_members?: MobReportingMember[];
+  session_id?: string | null;
 }
 
 export interface MobRespawnParams {
@@ -3554,6 +3584,11 @@ export interface MobMemberHistoryResult {
 export interface MobMemberJobParams {
   job_id: string;
   member_ref: WireMemberRef;
+}
+
+export interface MobMemberJobResult {
+  cancel_cause?: WireJobCancelCause | null;
+  job: JobSummary;
 }
 
 export interface WireMemberHistoryPageBody {
@@ -4338,7 +4373,10 @@ export interface WorkWaitStatusRow {
   created_at: string;
   deadline_at: string;
   ended_at?: string | null;
+  ended_by?: WorkWaitEndedBy | null;
+  evidence_count_at_open?: number | null;
   item_id: string;
+  on?: WorkWaitOn;
   owner_wake: WorkWaitWakeState;
   state: WorkWaitState;
   until: WorkWaitCondition;
@@ -5039,6 +5077,10 @@ export type MobSpawnManyResultStatus = "spawned" | "failed";
 
 export type MobSpawnManyResultPayload = MobSpawnManySpawnedResult | MobSpawnManyFailedResult;
 
+export type MobReleaseOutcome = "released" | "nothing_to_release" | "stale";
+
+export type MobKeepNotRecordedReason = "record_failed" | "record_outcome_unknown" | "lifecycle_quiesce_open" | "mob_not_running";
+
 export interface MobCollectionPolicyInputAll {
   type: "all";
 }
@@ -5202,6 +5244,8 @@ export type WireMobStanding = "busy" | "idle" | "finished" | "closed" | "stopped
 export type WireMobStandingReason = "completed" | "destroyed" | "idle_close" | "last_owner_released" | "stand_down" | "shutdown" | "durability_fail_stop" | "actor_lost" | "dispatch_failed" | string;
 
 export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "member_inbox_unread" | "peer_delivery_unconfirmed" | "unstable" | "member_work_unvalidated" | "detached_work_lost" | "aborted_task_left_work" | "session_exit_unread" | "live_channel_unread" | "remote_turn_intents_unread" | "previous_attachment_cleanup" | "inputs_owed_to_no_registration" | "scan_not_run" | "owned_mob_members_unread" | "member_operation_missing" | "observation_timed_out" | "observation_failed" | "members_not_visible" | string;
+
+export type WireJobCancelCause = "origin_session_archived" | string;
 
 export type WireMemberInboxCompleteness = "complete" | "may_be_incomplete" | string;
 
@@ -6098,10 +6142,16 @@ export type WorkOwnerKind = "principal" | "agent" | "session" | "mob" | "label";
 export type WorkStatus = "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
-export type WorkWaitCondition = "closed" | (string & {});
+export type WorkWaitCondition = "closed" | "evidence" | (string & {});
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
-export type WorkWaitState = "waiting" | "satisfied" | "timed_out" | (string & {});
+export type WorkWaitEndedBy = "condition_met" | "item_closed_first" | "deadline_passed" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitOn = "item" | "checklist" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitState = "waiting" | "satisfied" | "timed_out" | "item_closed" | (string & {});
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
 export type WorkWaitWakeState = "not_owed" | "owed" | "delivered" | "undeliverable" | "owner_not_found" | (string & {});
@@ -9684,7 +9734,10 @@ export function parseWorkWaitStatusRow(value: unknown): WorkWaitStatusRow {
     created_at: expectWireString(requireWireField(data, "created_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.created_at"),
     deadline_at: expectWireString(requireWireField(data, "deadline_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.deadline_at"),
     ...(data["ended_at"] === undefined || data["ended_at"] === null ? {} : { ended_at: expectWireString(data["ended_at"], "WorkWaitStatusRow.ended_at") }),
+    ...(data["ended_by"] === undefined || data["ended_by"] === null ? {} : { ended_by: parseWorkWaitEndedBy(data["ended_by"]) }),
+    ...(data["evidence_count_at_open"] === undefined || data["evidence_count_at_open"] === null ? {} : { evidence_count_at_open: expectWireInteger(data["evidence_count_at_open"], "WorkWaitStatusRow.evidence_count_at_open") }),
     item_id: expectWireString(requireWireField(data, "item_id", "WorkWaitStatusRow"), "WorkWaitStatusRow.item_id"),
+    ...(data["on"] === undefined || data["on"] === null ? {} : { on: parseWorkWaitOn(data["on"]) }),
     owner_wake: parseWorkWaitWakeState(requireWireField(data, "owner_wake", "WorkWaitStatusRow")),
     state: parseWorkWaitState(requireWireField(data, "state", "WorkWaitStatusRow")),
     until: parseWorkWaitCondition(requireWireField(data, "until", "WorkWaitStatusRow")),
@@ -9953,6 +10006,16 @@ export function parseAttentionReconciliationView(value: unknown): AttentionRecon
     reconciled_from: expectWireString(requireWireField(data, "reconciled_from", "AttentionReconciliationView"), "AttentionReconciliationView.reconciled_from"),
     starts: expectWireInteger(requireWireField(data, "starts", "AttentionReconciliationView"), "AttentionReconciliationView.starts"),
   };
+}
+
+/** Wire parser for WorkWaitEndedBy, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitEndedBy(value: unknown): WorkWaitEndedBy {
+  return expectWireString(value, "WorkWaitEndedBy");
+}
+
+/** Wire parser for WorkWaitOn, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitOn(value: unknown): WorkWaitOn {
+  return expectWireString(value, "WorkWaitOn");
 }
 
 /** Wire parser for WorkWaitWakeState, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */

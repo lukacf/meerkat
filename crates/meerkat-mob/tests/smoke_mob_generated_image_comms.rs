@@ -6,7 +6,7 @@ use meerkat_core::types::{
     AssistantBlock, ContentBlock, ContentInput, HandlingMode, Message, SystemNoticeBlock,
     text_content,
 };
-use meerkat_core::{AssistantImageRef, BlobRef};
+use meerkat_core::{AgentEvent, AssistantImageRef, BlobRef};
 use meerkat_mob::definition::{RoleWiringRule, WiringRules};
 use meerkat_mob::{
     AgentIdentity, MobBuilder, MobDefinition, MobHandle, MobId, MobRuntimeMode, MobSessionService,
@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::time::{Duration, Instant, sleep};
 
@@ -591,9 +591,58 @@ fn history_summary(messages: &[Message]) -> String {
         .join(" | ")
 }
 
+/// The failed runs of the mob's members, read from the mob's event bus.
+///
+/// A member whose run fails (its provider refuses the request, for one)
+/// writes nothing to its history and never answers, so a wait on the
+/// histories can only time out. This keeps each failure's class and message
+/// for the timeout's text. It never fails a scenario: a subscription that is
+/// refused is itself recorded as the one entry.
+struct MemberRunFailures {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl MemberRunFailures {
+    async fn watch(handle: &MobHandle) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        match handle.subscribe_mob_events().await {
+            Ok(mut router) => {
+                let sink = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    while let Some(attributed) = router.event_rx.recv().await {
+                        if let AgentEvent::RunFailed { error_report, .. } =
+                            &attributed.envelope.payload
+                        {
+                            sink.lock().unwrap().push(format!(
+                                "role {:?}: {:?}: {}",
+                                attributed.role, error_report.class, error_report.message
+                            ));
+                        }
+                    }
+                });
+            }
+            Err(error) => seen
+                .lock()
+                .unwrap()
+                .push(format!("member events could not be subscribed: {error}")),
+        }
+        Self { seen }
+    }
+
+    fn summary(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        if seen.is_empty() {
+            "none seen".to_string()
+        } else {
+            seen.join(" | ")
+        }
+    }
+}
+
 async fn wait_for_generated_image_comms_success(
     handle: &MobHandle,
     service: &dyn MobSessionService,
+    failures: &MemberRunFailures,
     timeout: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -626,9 +675,11 @@ async fn wait_for_generated_image_comms_success(
                 "timed out waiting for generated-image comms loop: maker_generated={maker_generated}, \
                  maker_sent_blob_request={maker_sent_blob_request}, reviewer_received_image={reviewer_received_image}, \
                  reviewer_generated={reviewer_generated}, reviewer_sent_blob_response={reviewer_sent_blob_response}, \
-                 maker_received_response_image={maker_received_response_image}; maker_messages={}, reviewer_messages={}",
+                 maker_received_response_image={maker_received_response_image}; maker_messages={}, reviewer_messages={}; \
+                 failed member runs: {}",
                 maker.len(),
-                reviewer.len()
+                reviewer.len(),
+                failures.summary()
             ));
         }
         sleep(Duration::from_secs(3)).await;
@@ -639,6 +690,7 @@ async fn wait_for_first_generated_image(
     handle: &MobHandle,
     service: &dyn MobSessionService,
     member: &str,
+    failures: &MemberRunFailures,
     timeout: Duration,
 ) -> Result<AssistantImageRef, String> {
     let deadline = Instant::now() + timeout;
@@ -649,9 +701,11 @@ async fn wait_for_first_generated_image(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting for {member} to generate an image; messages={}; history={}",
+                "timed out waiting for {member} to generate an image; messages={}; history={}; \
+                 failed member runs: {}",
                 messages.len(),
-                history_summary(&messages)
+                history_summary(&messages),
+                failures.summary()
             ));
         }
         sleep(Duration::from_secs(3)).await;
@@ -921,6 +975,7 @@ fn relay_forwarded_blob_to_reader(
 async fn wait_for_image_relay_readout_success(
     handle: &MobHandle,
     service: &dyn MobSessionService,
+    failures: &MemberRunFailures,
     timeout: Duration,
 ) -> Result<BlobRef, String> {
     let deadline = Instant::now() + timeout;
@@ -976,11 +1031,12 @@ async fn wait_for_image_relay_readout_success(
                  maker_sent_blob_to_relay={maker_sent_blob_to_relay}, relay_received_image={relay_received_image}, \
                  relay_sent_blob_to_reader={relay_sent_blob_to_reader}, reader_received_image={reader_received_image}, \
                  relay_received_readout={relay_received_readout}, maker_received_readout={maker_received_readout}; \
-                 maker={}; relay={}; reader={}",
+                 maker={}; relay={}; reader={}; failed member runs: {}",
                 maker_image.is_some(),
                 history_summary(&maker),
                 history_summary(&relay),
-                history_summary(&reader)
+                history_summary(&reader),
+                failures.summary()
             ));
         }
 
@@ -1004,6 +1060,7 @@ async fn e2e_smoke_mob_generated_image_comms_blob_request_response() {
     let (handle, service, _tmp) = setup_generated_image_comms_mob(api_key, &model)
         .await
         .expect("generated image comms mob setup");
+    let failures = MemberRunFailures::watch(&handle).await;
     spawn_generated_image_comms_members(&handle)
         .await
         .expect("spawn generated image comms members");
@@ -1038,10 +1095,15 @@ async fn e2e_smoke_mob_generated_image_comms_blob_request_response() {
         .await
         .expect("kick off maker image generation turn");
 
-    let maker_image =
-        wait_for_first_generated_image(&handle, service.as_ref(), "maker", Duration::from_mins(2))
-            .await
-            .expect("maker should generate an image in turn 1");
+    let maker_image = wait_for_first_generated_image(
+        &handle,
+        service.as_ref(),
+        "maker",
+        &failures,
+        Duration::from_mins(2),
+    )
+    .await
+    .expect("maker should generate an image in turn 1");
 
     maker
         .send(
@@ -1061,9 +1123,14 @@ async fn e2e_smoke_mob_generated_image_comms_blob_request_response() {
         .await
         .expect("kick off maker generated-image comms send turn");
 
-    wait_for_generated_image_comms_success(&handle, service.as_ref(), Duration::from_mins(6))
-        .await
-        .expect("generated image request/response comms loop should complete");
+    wait_for_generated_image_comms_success(
+        &handle,
+        service.as_ref(),
+        &failures,
+        Duration::from_mins(6),
+    )
+    .await
+    .expect("generated image request/response comms loop should complete");
 
     let maker_messages = member_messages(&handle, service.as_ref(), "maker").await;
     assert!(
@@ -1104,6 +1171,7 @@ async fn e2e_smoke_s86_mob_provider_image_relay_readout() {
         setup_image_relay_mob(openai_key, &maker_model, &relay_model, &reader_model)
             .await
             .expect("image relay mob setup");
+    let failures = MemberRunFailures::watch(&handle).await;
     spawn_image_relay_members(&handle)
         .await
         .expect("spawn image relay members");
@@ -1149,10 +1217,14 @@ async fn e2e_smoke_s86_mob_provider_image_relay_readout() {
         .await
         .expect("kick off image relay smoke");
 
-    let relayed_blob =
-        wait_for_image_relay_readout_success(&handle, service.as_ref(), Duration::from_mins(7))
-            .await
-            .expect("image relay readout should complete");
+    let relayed_blob = wait_for_image_relay_readout_success(
+        &handle,
+        service.as_ref(),
+        &failures,
+        Duration::from_mins(7),
+    )
+    .await
+    .expect("image relay readout should complete");
 
     let maker_messages = member_messages(&handle, service.as_ref(), "maker").await;
     let relay_messages = member_messages(&handle, service.as_ref(), "relay").await;

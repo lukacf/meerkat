@@ -55,7 +55,7 @@ fn woken_for(fx: &Fixture, wait_id: &str) -> usize {
 /// its item closed while no host runs, so the store owes that wait's wake
 /// when the host starts; the start-up pass observes the due waits and then
 /// delivers it, and the wait's record says so.
-async fn a_host_past_its_start_up_pass(
+pub(super) async fn a_host_past_its_start_up_pass(
     fx: &Fixture,
     adapter: &Arc<SharedScheduleTargetAdapter>,
 ) -> ScheduleHostHandle {

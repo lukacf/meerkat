@@ -2505,6 +2505,20 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "PeerResponseSenderVerdict",
                 &["UnknownRequest", "Addressee", "NotAddressee"],
             ),
+            NamedTypeBinding::string_enum(
+                "PeerSendState",
+                &[
+                    "Queued",
+                    "Running",
+                    "Finished",
+                    "RunFailed",
+                    "EndedWithoutRun",
+                    "EndedUnfinished",
+                    "Superseded",
+                    "Coalesced",
+                    "OutcomeUnknown",
+                ],
+            ),
             NamedTypeBinding::string_enum("PeerTerminalDisposition", &["Completed", "Failed"]),
             NamedTypeBinding::string_enum(
                 "PostAdmissionSignalKind",
@@ -3748,6 +3762,11 @@ runtime_internal_inputs!(
         AcknowledgeInput,
         RecoverOperatorNotice,
         RecoverInputAcknowledgement,
+        // A sender's record of its own peer sends and of what their
+        // addressees reported, applied by the session's comms runtime
+        // through the peer-interaction handle. No caller can ask for either.
+        PeerSendRecorded,
+        PeerSendStateObserved,
     ]
 );
 
@@ -5671,6 +5690,18 @@ runtime_internal_inputs!(
         // instructions, applied by the fork's seat and by the replay of a
         // spawn row that carries the root. Not a surface command.
         RecordMemberInstructionLineage,
+        // The host's keep of a mob past the archive of its owner session,
+        // sent by the handle for the host's explicit release. Not a surface
+        // command of its own.
+        ClearOwnerArchiveCleanup,
+        // The record of the end of a member's operation owner, its removal
+        // when that end was not applied, and the host's release of a member
+        // from its operation owner: sent by the actor around the verbs that
+        // end an owner and by the host's release. Not surface commands of
+        // their own.
+        MarkMemberOperationOwnerEnded,
+        UnmarkMemberOperationOwnerEnded,
+        ReleaseMemberOperationOwner,
     ]
 );
 
@@ -6587,7 +6618,7 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![
             NamedTypeBinding::string_enum(
                 "WorkWaitLifecycleState",
-                &["Waiting", "Satisfied", "TimedOut"],
+                &["Waiting", "Satisfied", "TimedOut", "ItemClosed"],
             ),
             NamedTypeBinding::string_enum(
                 "WorkWaitDeadlineVerdict",
@@ -6597,13 +6628,17 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "TimedOutNoOwner",
                     "AlreadySatisfied",
                     "AlreadyTimedOut",
+                    "AlreadyItemClosed",
                 ],
             ),
             NamedTypeBinding::string_enum(
                 "WorkWaitConditionVerdict",
                 &["Satisfied", "AlreadySatisfied", "AlreadyTimedOut"],
             ),
-            NamedTypeBinding::string_enum("WorkWaitWakeCause", &["DeadlinePassed", "ConditionMet"]),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeCause",
+                &["DeadlinePassed", "ConditionMet", "ItemClosedFirst"],
+            ),
             NamedTypeBinding::string_enum("WorkWaitWakeRecipient", &["Waiter", "Owner"]),
             NamedTypeBinding::string_enum(
                 "WorkWaitWakeDeliveryVerdict",
@@ -6617,6 +6652,17 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "AlreadyOwnerNotFound",
                     "OwnerNotFoundTooEarly",
                     "NeverDeliveredHereTooEarly",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitEvidenceVerdict",
+                &[
+                    "NoNewEvidence",
+                    "Satisfied",
+                    "ItemClosedFirst",
+                    "AlreadySatisfied",
+                    "AlreadyTimedOut",
+                    "AlreadyItemClosed",
                 ],
             ),
         ],

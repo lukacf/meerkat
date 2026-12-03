@@ -902,7 +902,7 @@ async fn a_member_with_a_profile_mcp_server_keeps_its_tool_list_beside_ask_user(
     // The first-turn list of this member without `ask_user`: its server's
     // tool, the comms tools, the handover tool every member that can be
     // compacted has, and the catalog's control tools.
-    const WITHOUT_ASK_USER: [&str; 10] = [
+    const WITHOUT_ASK_USER: [&str; 11] = [
         "acknowledge_arrival",
         "lookup",
         meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
@@ -911,6 +911,7 @@ async fn a_member_with_a_profile_mcp_server_keeps_its_tool_list_beside_ask_user(
         "send_message",
         "send_request",
         "send_response",
+        "send_status",
         "tool_catalog_load",
         "tool_catalog_search",
     ];
@@ -974,13 +975,14 @@ args = [{server:?}]
         .map(|tool| tool.split('=').next().unwrap_or(tool))
         .collect();
     offered.sort_unstable();
+    // Meta's two stock tools, mounted together.
     let mut expected: Vec<&str> = WITHOUT_ASK_USER.to_vec();
-    expected.push("ask_user");
+    expected.extend(["ask_user", "alert_user"]);
     expected.sort_unstable();
     assert_eq!(
         offered, expected,
-        "the member is offered its own tool list and ask_user, the catalog's control tools \
-         included: {first:?}"
+        "the member is offered its own tool list, ask_user and alert_user, the catalog's \
+         control tools included: {first:?}"
     );
     let lookup = format!("{LOOKUP}=Mcp:{LISTING}");
     assert!(

@@ -217,6 +217,9 @@ function words(value: unknown, limit: number): { text: string; cut: boolean } | 
   const kept = characters.slice(0, limit).join("");
   return shows(kept) ? { text: kept, cut: true } : undefined;
 }
+/** The reader of a text a person reads, for the other lists of the host an
+ * agent writes into (an alert's words). */
+export { words as readableText };
 
 function normalizeQuestion(value: unknown): { question: Question; cut: boolean } | null {
   const raw = record(value);

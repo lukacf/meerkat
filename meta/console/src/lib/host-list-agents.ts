@@ -1,9 +1,10 @@
 import type { ConsoleAttentionSnapshot } from "../../../packages/console-core/src/console-attention";
+import type { Alert, AlertSnapshot } from "../../../packages/console-core/src/pending-alerts";
 import type { PendingApproval } from "../../../packages/console-core/src/pending-approvals";
 import type { QuestionSet, QuestionSetSnapshot } from "../../../packages/console-core/src/pending-questions";
 
 // The host's lists name an agent in their entries: the questions agents
-// asked, the approvals, the person's replies. The contract says an entry
+// asked, the alerts they raised, the approvals, the person's replies. The contract says an entry
 // names its agent by the pair of a frame: the mob beside the name (absent
 // for the launch mob's door). The console places an entry both ways,
 // fail-safe:
@@ -117,6 +118,28 @@ export function questionSetsWithPlacedAgents<V extends { snapshot: QuestionSetSn
     return { ...entry, set: placed };
   });
   return changed ? { ...view, snapshot: { ...view.snapshot, sets, closed } } : view;
+}
+
+function placedAlert(alert: Alert, place: PlaceHostListAgent): Alert {
+  const identity = place(alert.origin.identity, alert.origin.mobId);
+  return identity === alert.origin.identity ? alert : { ...alert, origin: { ...alert.origin, identity } };
+}
+
+/** The alerts with each raising agent as the console hands it on. */
+export function alertsWithPlacedAgents<V extends { snapshot: AlertSnapshot }>(view: V, place: PlaceHostListAgent): V {
+  let changed = false;
+  const alerts = view.snapshot.alerts.map((alert) => {
+    const placed = placedAlert(alert, place);
+    if (placed !== alert) changed = true;
+    return placed;
+  });
+  const closed = view.snapshot.closed.map((entry) => {
+    const placed = placedAlert(entry.alert, place);
+    if (placed === entry.alert) return entry;
+    changed = true;
+    return { ...entry, alert: placed };
+  });
+  return changed ? { ...view, snapshot: { ...view.snapshot, alerts, closed } } : view;
 }
 
 /** The person's replies with each agent as the console hands it on. */

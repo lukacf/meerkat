@@ -883,7 +883,7 @@ const fn test_client_shim_requested() -> bool {
 pub struct AgentBuildConfig {
     /// Whole-table fallback override. None inherits the host policy.
     pub model_fallback: Option<meerkat_core::config::ModelFallbackConfig>,
-    /// Model name (e.g. "claude-sonnet-4-5").
+    /// Model name (e.g. "claude-sonnet-5-5").
     pub model: String,
     /// Explicit provider. If `None`, inferred from the model name.
     pub provider: Option<Provider>,

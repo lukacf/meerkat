@@ -19,11 +19,12 @@ import type {
   MobStatus,
   SpawnManySpec,
   SpawnSpec,
+  MobRetireMemberResult,
+  MobReleaseMemberResult,
 } from "./types.js";
 import type {
   BridgeLiveControlOutcome,
   BridgeLiveControlVerb,
-  JobsGetResult,
   LiveCloseResult,
   LiveOpenResult,
   LiveStatusResult,
@@ -31,6 +32,7 @@ import type {
   MobForkMemberResult,
   MobHostStatus,
   MobMemberHistoryResult,
+  MobMemberJobResult,
   MobRevokeHostResult,
   MobRouteInstallsResult,
   MobSpawnManyResultEntry,
@@ -411,6 +413,33 @@ export class Mob {
     await this.client.retireMobMember(this.mobId, agentIdentity);
   }
 
+  /**
+   * Retire a member and resolve the answer. `retire` makes the same call
+   * and resolves nothing. `reporting_members` of the answer names the
+   * members that reported their work to it: each is refused until the host
+   * releases it (`releaseMember`).
+   */
+  async retireWithResult(agentIdentity: string): Promise<MobRetireMemberResult> {
+    return this.client.retireMobMemberWithResult(this.mobId, agentIdentity);
+  }
+
+  /**
+   * Release an idle member's live session in the host process. The member
+   * stays seated on its session and its next delivery wakes it. A member
+   * with work in flight is refused and nothing is interrupted.
+   * With `expectedSessionId` the member is released only while it is on
+   * that session; otherwise nobody is released (`release` is `"stale"`).
+   * `reporting_members` of the answer names the members that reported their
+   * work to it: each is refused until the host releases it too, after this
+   * member.
+   */
+  async releaseMember(
+    agentIdentity: string,
+    expectedSessionId?: string,
+  ): Promise<MobReleaseMemberResult> {
+    return this.client.releaseMobMember(this.mobId, agentIdentity, expectedSessionId);
+  }
+
   /** Record (full-replace) a principal's control-scope grant. */
   async grantScopes(
     principal: string,
@@ -452,11 +481,13 @@ export class Mob {
    *
    * `memberRef` is the opaque handle returned by spawn and member-list
    * responses; the server resolves the mob from it. The call reads a
-   * member's background shell job, also after the member is retired. Every
-   * miss rejects with the same error `jobsGet` rejects with for an unknown
-   * job id.
+   * member's background shell job, also after the member is retired. The
+   * answer holds `job` and `cancel_cause` (why the job's cancel was
+   * requested, where the request named a cause; a word this SDK does not
+   * know is kept as it came). Every miss rejects with the same error
+   * `jobsGet` rejects with for an unknown job id.
    */
-  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<MobMemberJobResult> {
     return this.client.mobMemberJob(memberRef, jobId);
   }
 

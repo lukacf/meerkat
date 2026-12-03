@@ -719,8 +719,10 @@ first four rows of the table are answered as an invalid request, for a model
 only the account defines and for a catalog model alike:
 
 - a new `rkat run` exits 2, and its failure document says `INVALID_PARAMS`;
-- REST answers `POST /sessions` with HTTP 400 `INVALID_PARAMS`;
-- the MCP server answers `meerkat_run` with a tool error of code -32602;
+- REST answers `POST /sessions`, and a message that rebuilds a stored
+  session, with HTTP 400 `INVALID_PARAMS`;
+- the MCP server answers `meerkat_run`, and a `meerkat_resume` that rebuilds
+  a stored session, with a tool error of code -32602;
 - JSON-RPC answers `INVALID_PARAMS` (-32602) to the request that admitted
   the turn which builds the session (a create stages the session; its first
   turn builds it).

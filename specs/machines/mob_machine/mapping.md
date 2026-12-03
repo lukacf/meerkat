@@ -10,7 +10,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 ### Code Anchors
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
 - `mob_actor_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding
-- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner and implicit delegation requires owner invariants
+- `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup
 - `mob_coordination_board_authority` (machine `MobMachine`): `crates/meerkat-mob/src/coordination.rs` — MobMachine coordination board authority: record work intent, record resource claim, update coordination work intent status planned active blocked completed cancelled, update coordination resource claim status active released expired cancelled, observe coordination resource claim overlap, and the recorded/status-changed/overlap-observed coordination effects
 - `mob_operator_admission_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/agent_tools.rs` — MobMachine operator-admission authority for the mob tool surface: resolve create mob admission from the create-mobs capability observation and resolve profile mutation admission from the mutate-profiles capability observation, emitting the create-mob and profile-mutation admission resolved verdicts the surface mirrors (denied -> access denied)
 - `mob_membership_classifier_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine membership and runtime-incarnation classifiers owned by the actor: probe member admission duplicate, admitted or refused as an identity entry's name without entry custody from machine-owned binding, pending-spawn and entry state; compute respawn generation successor; reconcile desired workers to spawn retain or retire against current bindings, never an identity entry, emitting member spawn required, member retain required, and member retire required; set and observe external member rebind capability available or unavailable; classify turn timeout disposition detached canceled or retryable; and seed orphan budget once at startup, emitting the member admission probed, respawn generation computed, external member rebind capability, and turn timeout disposition classified effects
@@ -37,7 +37,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices
 - `orchestrator-coordinator-cleanup` — initialize, stop, resume, and destroy orchestrator; bind or unbind coordinator; begin and finish cleanup; notify coordinator and escalate supervisor
-- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup
+- `owner-bridge-cleanup` — bind owner bridge session, owner bridge cleanup requires owner, implicit delegation requires owner, and recover owner bridge session authority for archive cleanup; clear owner archive cleanup by the host, owner archive cleanup cleared requires owed cleanup, and recover owner archive cleanup cleared
 - `operator-provenance-and-peer-input` — record operator action provenance, trust operation peer, admit peer input, append failure ledger, surface peer-exposed member inputs, and resolve operator create mob admission and profile mutation admission verdicts the tool surface mirrors
 - `membership-admission-respawn-reconcile-rebind-timeout` — probe member admission duplicate or admitted, compute respawn generation, reconcile desired members to spawn retain or retire emitting member spawn required member retain required and member retire required, set and observe external member rebind capability available or unavailable, classify turn timeout disposition detached canceled or retryable, and seed orphan budget
 - `flow-fault-topology-supervisor-escalation` — classify step output fault retry or terminal malformed json into a step fault disposition, evaluate topology edge rule allow deny or default into a policy decision verdict resolved, and escalate to supervisor target found with eligible supervisor identity or no eligible target emitting supervisor escalation requested or failed
@@ -6214,6 +6214,117 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `EndMemberReleaseCloseDestroyed`
   - anchors: `mob_member_release_close_authority`
   - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupNothingToClear`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverOwnerArchiveCleanupClearedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClearOwnerArchiveCleanupLifecycleQuiescing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChange`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChange`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberReleasedFromOperationOwnerRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndNotAppliedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingFreshOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingReplacingOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSeatBeganRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyMemberLiveMaterializationOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `WakeMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecordedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecordedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MarkMemberOperationOwnerEndedNoChangeCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `UnmarkMemberOperationOwnerEndedNoChangeCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerRecordedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseMemberOperationOwnerNothingRecordedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberReleasedFromOperationOwnerCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberOperationOwnerEndNotAppliedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AuthorizeExplicitResumeMemberOperationOwnerEndedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AuthorizeExplicitResumeMemberOperationOwnerEndedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecoverMemberSeatBeganCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `HoldMemberRunStarts`
@@ -6837,6 +6948,30 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerWakeAdmissionResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `OwnerArchiveCleanupCleared`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberOperationOwnerEndedMarked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberOperationOwnerEndedUnmarked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberReleasedFromOperationOwner`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SessionProvisionOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberLiveMaterializationOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberWakeRefusedOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ExplicitResumeMemberOperationOwnerEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `stopped_mob_holds_member_run_starts`
@@ -6915,6 +7050,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `mob_owner_bridge_cleanup_authority`
   - scenarios: `owner-bridge-cleanup`
 - `implicit_delegation_requires_cleanup`
+  - anchors: `mob_owner_bridge_cleanup_authority`
+  - scenarios: `owner-bridge-cleanup`
+- `owner_archive_cleanup_cleared_requires_owed_cleanup`
   - anchors: `mob_owner_bridge_cleanup_authority`
   - scenarios: `owner-bridge-cleanup`
 - `placement_never_targets_half_bound_host`

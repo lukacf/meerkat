@@ -298,7 +298,7 @@ pub use job_composition::{
     ScheduledJobTemplate,
 };
 mod job_surface;
-pub use job_surface::{project_job_description, project_job_receipt};
+pub use job_surface::{project_job_cancel_cause, project_job_description, project_job_receipt};
 #[cfg(feature = "schedule")]
 mod predicate_schedule;
 #[cfg(feature = "schedule")]
@@ -449,15 +449,16 @@ pub use meerkat_workgraph::{
     CurrentSessionWorkGraphToolDispatcher, ObserveWaitDeadlineRequest, OpenWorkWaitRequest,
     RecordWaitWakeDeliveredRequest, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphHostedToolContract,
     WorkWait, WorkWaitCondition, WorkWaitConditionOutcome, WorkWaitDeadlineObservation,
-    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitHost, WorkWaitId, WorkWaitMachine,
-    WorkWaitMachineState, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor,
-    WorkWaitReceipt, WorkWaitState, WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest,
-    WorkWaitStatusRow, WorkWaitSweep, WorkWaitSweepFailure, WorkWaitSweepFailureCause,
-    WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot,
-    WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome,
-    WorkWaitWakePage, WorkWaitWakeReason, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
-    WorkWaitWakeState, WorkWaitWakeTargetKind, offered_unscoped_workgraph_tools_list,
-    offered_workgraph_tools_list, workgraph_hosted_tool_names,
+    WorkWaitDeadlineOutcome, WorkWaitDescriptor, WorkWaitEndedBy, WorkWaitEvidenceOutcome,
+    WorkWaitHost, WorkWaitId, WorkWaitMachine, WorkWaitMachineState, WorkWaitOn, WorkWaitOpenError,
+    WorkWaitOwedWake, WorkWaitPage, WorkWaitPageCursor, WorkWaitReceipt, WorkWaitState,
+    WorkWaitStatus, WorkWaitStatusPage, WorkWaitStatusRequest, WorkWaitStatusRow, WorkWaitSweep,
+    WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer, WorkWaitTimerArmed,
+    WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitUnreadable, WorkWaitWake,
+    WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakePage, WorkWaitWakeReason,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeState, WorkWaitWakeTargetKind,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    workgraph_hosted_tool_names,
 };
 pub use meerkat_workgraph::{
     WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
@@ -682,13 +683,13 @@ pub use meerkat_jobs::SqliteDetachedJobStore;
 pub use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
     CheckpointRef, DetachedJobError, DetachedJobService, DetachedJobStore, ExecutionIntentId,
-    FenceToken, InteractionLineageId, JobDeliveryKind, JobDescription, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot, JobId,
-    JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress, JobProgressKind,
-    JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec, JobSubmissionKey,
-    JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind, JobTerminalResult,
-    MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef, RunnerIdentity,
-    RunnerSpecificationRef, ToolIdentity, WorkerId,
+    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDescription,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
+    JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress,
+    JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
+    JobTerminalResult, MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef,
+    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 pub use meerkat_runtime::{InMemoryRuntimeStore, Input, PromptInput, RuntimeStore};
 #[cfg(feature = "session-compaction")]

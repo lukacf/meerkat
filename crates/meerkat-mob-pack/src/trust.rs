@@ -1,8 +1,7 @@
 use crate::digest::{MobpackDigest, canonical_digest_from_map};
-use crate::signing::PackSignature;
+use crate::signing::{PackSignature, verify_digest_signature};
 use crate::validate::PackValidationError;
 use crate::vocabulary::{Ed25519PublicKeyHex, SignerId};
-use ed25519_dalek::Verifier;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -99,24 +98,21 @@ pub fn verify_pack_trust(
     if pack_signature.digest != digest {
         return Err(PackValidationError::SignatureDigestMismatch);
     }
-    let embedded_key = pack_signature.public_key.verifying_key();
-    let sig = pack_signature.signature.signature();
+    let embedded_key = &pack_signature.public_key;
+    let sig = &pack_signature.signature;
 
     if let Some(trusted_key) = trusted_signers.lookup(&pack_signature.signer_id) {
-        if trusted_key.verifying_key().to_bytes() != embedded_key.to_bytes() {
+        if trusted_key.to_bytes() != embedded_key.to_bytes() {
             return Err(PackValidationError::SignerKeyMismatch(
                 pack_signature.signer_id.into_string(),
             ));
         }
-        trusted_key
-            .verifying_key()
-            .verify(digest.as_bytes(), sig)
+        verify_digest_signature(trusted_key, digest, sig)
             .map_err(|err| PackValidationError::InvalidSignature(err.to_string()))?;
         return Ok(warnings);
     }
 
-    embedded_key
-        .verify(digest.as_bytes(), sig)
+    verify_digest_signature(embedded_key, digest, sig)
         .map_err(|err| PackValidationError::InvalidSignature(err.to_string()))?;
 
     if trust_policy == TrustPolicy::Strict {
@@ -143,7 +139,7 @@ mod tests {
     }
 
     fn pubkey(key: &SigningKey) -> Ed25519PublicKeyHex {
-        Ed25519PublicKeyHex::from_verifying_key(key.verifying_key())
+        Ed25519PublicKeyHex::from_bytes(key.verifying_key().to_bytes()).unwrap()
     }
 
     /// Build a serialized `signature.toml` for the given key/digest with raw
@@ -157,9 +153,7 @@ mod tests {
             signer_id: signer("ci"),
             public_key: pubkey(signing_key),
             digest,
-            signature: Ed25519SignatureHex::from_signature(ed25519_dalek::Signature::from_bytes(
-                &signature_bytes,
-            )),
+            signature: Ed25519SignatureHex::from_bytes(signature_bytes),
             timestamp: Rfc3339Timestamp::from_str("2026-02-24T00:00:00Z").unwrap(),
         })
         .unwrap()

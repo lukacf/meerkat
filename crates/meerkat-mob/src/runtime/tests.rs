@@ -13,6 +13,8 @@ mod ensure_convergence_rows;
 mod event_log_reads;
 #[cfg(feature = "openai-live")]
 mod existing_live_delegation;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod forked_and_adopted_member_work_in_flight;
 mod historical_metadata;
 mod host_human_input;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -69,9 +71,15 @@ mod seat_lineage_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod shared_transport_key_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod spawned_member_turn_in_flight;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod startup_binding_release;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod store_owned_identity_rows;
+/// Per dispatch door: what a member that another session seated answers
+/// before and after that session's end, as this tree behaves today.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod survivor_dispatch_doors_today;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
 use crate::definition::{
@@ -7883,6 +7891,17 @@ impl MobEventStore for SqliteWriteThenErrorMobEventStore {
         self.inner.replay_all().await
     }
 
+    async fn append_record(
+        &self,
+        record: crate::event::NewMobJournalRecord,
+    ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+        self.inner.append_record(record).await
+    }
+
+    async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+        self.inner.replay_journal().await
+    }
+
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
         self.inner.latest_cursor().await
     }
@@ -8362,6 +8381,22 @@ impl MobEventStore for FaultInjectedMobEventStore {
             released.await;
         }
         Ok(self.events.read().await.clone())
+    }
+
+    async fn append_record(
+        &self,
+        _record: crate::event::NewMobJournalRecord,
+    ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+        Err(MobStoreError::Internal(
+            "this test store keeps no host records".to_string(),
+        ))
+    }
+
+    /// The whole journal, read as `replay_all` reads it (counted and
+    /// stalled with it): this store holds events only.
+    async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+        let events = self.replay_all().await?;
+        Ok(crate::event::MobJournal::new(events, Vec::new()))
     }
 
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
@@ -55048,6 +55083,357 @@ async fn test_sqlite_members_unwired_lost_ack_reconciles_across_bounded_pages() 
     assert_eq!(reconciled.cursor, written_without_ack_cursor);
 }
 
+/// The reconcile of an append whose acknowledgement was lost scans the
+/// events after its cursor floor, up to the journal's latest cursor as it
+/// stood when the scan began. A host's record takes a cursor of the journal
+/// and is no event. With a record as the journal's last row above the floor
+/// and no event after it, the scan's page of events is empty below that
+/// ceiling: the journal holds no event there, so the answer is "not found".
+/// A record between the floor and the event the scan looks for is passed
+/// over, and the event is found.
+#[tokio::test]
+#[cfg(not(target_arch = "wasm32"))]
+async fn an_exact_event_reconcile_over_a_journal_that_ends_in_a_host_record_answers_not_found() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sqlite: Arc<dyn MobEventStore> = Arc::new(
+        crate::store::SqliteMobStores::open(dir.path().join("mob.db"))
+            .expect("open the store")
+            .event_store(),
+    );
+    let in_memory: Arc<dyn MobEventStore> = Arc::new(InMemoryMobEventStore::new());
+    let mut wrong = Vec::new();
+    for (store, events) in [("SQLite", sqlite), ("in-memory", in_memory)] {
+        let mob_id = MobId::from("reconcile-over-a-host-record");
+        let desired = MobEventKind::MembersUnwired {
+            a: AgentIdentity::from("a"),
+            b: AgentIdentity::from("b"),
+        };
+        let keep = || crate::event::NewMobJournalRecord {
+            mob_id: mob_id.clone(),
+            timestamp: None,
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        };
+        let floor = events
+            .append(NewMobEvent {
+                mob_id: mob_id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MobCompleted,
+            })
+            .await
+            .expect("an event before the floor");
+        let cursor_floor = events.latest_cursor().await.expect("cursor floor");
+        assert_eq!(cursor_floor, floor.cursor);
+
+        // The journal's last row above the floor is a record; no event
+        // follows it.
+        let record = events.append_record(keep()).await.expect("the record");
+        assert_eq!(
+            events.latest_cursor().await.expect("latest cursor"),
+            record.cursor,
+            "the journal's latest cursor is the record's"
+        );
+        let nothing = super::actor::reconcile_exact_mob_event_after_cursor(
+            events.as_ref(),
+            &mob_id,
+            cursor_floor,
+            &desired,
+        )
+        .await;
+        println!(
+            "{store}: floor {cursor_floor}, a record at cursor {}, no event after it: the \
+             reconcile answers {}",
+            record.cursor,
+            match &nothing {
+                Ok(None) => "not found".to_string(),
+                Ok(Some(event)) => format!("an event at cursor {}", event.cursor),
+                Err(error) => format!("ERROR: {error}"),
+            }
+        );
+        if !matches!(nothing, Ok(None)) {
+            wrong.push(format!(
+                "{store}: a journal that ends in a record holds no event after the floor: \
+                 {nothing:?}"
+            ));
+        }
+
+        // The event the scan looks for, after the record: found, at its
+        // cursor; and a second record after it changes nothing.
+        let wanted = events
+            .append(NewMobEvent {
+                mob_id: mob_id.clone(),
+                timestamp: None,
+                kind: desired.clone(),
+            })
+            .await
+            .expect("the event");
+        let last = events.append_record(keep()).await.expect("a second record");
+        let found = super::actor::reconcile_exact_mob_event_after_cursor(
+            events.as_ref(),
+            &mob_id,
+            cursor_floor,
+            &desired,
+        )
+        .await
+        .expect("the reconcile")
+        .expect("the event after the record is found");
+        println!(
+            "{store}: floor {cursor_floor}, records at cursors {} and {}, the event at cursor \
+             {}: the reconcile answers the event at cursor {}",
+            record.cursor, last.cursor, wanted.cursor, found.cursor
+        );
+        assert_eq!(found.cursor, wanted.cursor);
+
+        // Past the event, with the second record as the last row: not found.
+        let past = super::actor::reconcile_exact_mob_event_after_cursor(
+            events.as_ref(),
+            &mob_id,
+            wanted.cursor,
+            &desired,
+        )
+        .await;
+        if !matches!(past, Ok(None)) {
+            wrong.push(format!(
+                "{store}: past the event, with a record as the last row: {past:?}"
+            ));
+        }
+    }
+
+    // The scan's ceiling is a record, and an event lands after it between
+    // the scan's read of the ceiling and its read of the page: the page's
+    // only event lies past the ceiling, and no event lies below it. In both
+    // stores, and for two events: another mob's, and one of this mob and of
+    // the kind the scan looks for. The second is not the scan's event
+    // either: the ceiling is frozen after the append whose acknowledgement
+    // was lost, so that append's event cannot lie past it.
+    let race_dir = tempfile::tempdir().expect("temp dir");
+    let mob_id = MobId::from("reconcile-over-a-host-record");
+    let desired = MobEventKind::MembersUnwired {
+        a: AgentIdentity::from("a"),
+        b: AgentIdentity::from("b"),
+    };
+    let landings = [
+        (
+            "another mob's event",
+            NewMobEvent {
+                mob_id: MobId::from("another-mob-of-the-store"),
+                timestamp: None,
+                kind: MobEventKind::MobCompleted,
+            },
+        ),
+        (
+            "this mob's event of the wanted kind",
+            NewMobEvent {
+                mob_id: mob_id.clone(),
+                timestamp: None,
+                kind: desired.clone(),
+            },
+        ),
+    ];
+    for (store, file) in [("SQLite", Some("race")), ("in-memory", None)] {
+        for (index, (landing, event)) in landings.iter().enumerate() {
+            let inner: Arc<dyn MobEventStore> = match file {
+                Some(file) => Arc::new(
+                    crate::store::SqliteMobStores::open(
+                        race_dir.path().join(format!("{file}-{index}.db")),
+                    )
+                    .expect("open the store")
+                    .event_store(),
+                ),
+                None => Arc::new(InMemoryMobEventStore::new()),
+            };
+            let floor = inner
+                .append(NewMobEvent {
+                    mob_id: mob_id.clone(),
+                    timestamp: None,
+                    kind: MobEventKind::MobCompleted,
+                })
+                .await
+                .expect("an event before the floor");
+            let record = inner
+                .append_record(crate::event::NewMobJournalRecord {
+                    mob_id: mob_id.clone(),
+                    timestamp: None,
+                    kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+                })
+                .await
+                .expect("the record");
+            let racing = EventLandsBeforeTheNextPoll {
+                inner: inner.clone(),
+                lands: std::sync::Mutex::new(Some(event.clone())),
+                lands_after_latest: std::sync::Mutex::new(None),
+                landed_after: std::sync::Mutex::new(None),
+            };
+            let raced = super::actor::reconcile_exact_mob_event_after_cursor(
+                &racing,
+                &mob_id,
+                floor.cursor,
+                &desired,
+            )
+            .await;
+            let landed = inner.latest_cursor().await.expect("latest cursor");
+            println!(
+                "{store}: floor {}, a record at cursor {} (the scan's ceiling), {landing} landed \
+                 at cursor {landed} before the scan's page read: the reconcile answers {}",
+                floor.cursor,
+                record.cursor,
+                match &raced {
+                    Ok(None) => "not found".to_string(),
+                    Ok(Some(event)) => format!("an event at cursor {}", event.cursor),
+                    Err(error) => format!("ERROR: {error}"),
+                }
+            );
+            assert!(landed > record.cursor, "the event landed past the ceiling");
+            if !matches!(raced, Ok(None)) {
+                wrong.push(format!(
+                    "{store}, {landing}: no event lies between the floor and a ceiling that is \
+                     a record: {raced:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A journal in which another writer of the store lands one event between
+/// two reads of a caller: just before the next page read (`lands`), or just
+/// after a read of the journal's latest cursor has its answer
+/// (`lands_after_latest`). The second landing follows only a read made by
+/// the task a row marks ([`LANDING_FOLLOWS_THIS_TASKS_READ`]): a mob's own
+/// background work reads the latest cursor too, and a read of its would
+/// otherwise take the landing. `landed_after` is the latest cursor that
+/// read answered.
+#[cfg(not(target_arch = "wasm32"))]
+struct EventLandsBeforeTheNextPoll {
+    inner: Arc<dyn MobEventStore>,
+    lands: std::sync::Mutex<Option<NewMobEvent>>,
+    lands_after_latest: std::sync::Mutex<Option<NewMobEvent>>,
+    landed_after: std::sync::Mutex<Option<u64>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    /// Set by a row around the one read of the journal's latest cursor that
+    /// the landing of [`EventLandsBeforeTheNextPoll`] is to follow.
+    static LANDING_FOLLOWS_THIS_TASKS_READ: ();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait]
+impl private::MobEventStoreSealed for EventLandsBeforeTheNextPoll {
+    async fn creation_record(
+        &self,
+    ) -> Result<Option<crate::store::MobCreationRecord>, MobStoreError> {
+        private::MobEventStoreSealed::creation_record(self.inner.as_ref()).await
+    }
+
+    async fn append_creation(
+        &self,
+        event: NewMobEvent,
+        incarnation: meerkat_core::service::MobIncarnationId,
+        provenance: &crate::MobProvenance,
+    ) -> Result<MobEvent, MobStoreError> {
+        private::MobEventStoreSealed::append_creation(
+            self.inner.as_ref(),
+            event,
+            incarnation,
+            provenance,
+        )
+        .await
+    }
+
+    async fn assign_legacy_incarnation(
+        &self,
+        mob_id: &MobId,
+        incarnation: meerkat_core::service::MobIncarnationId,
+    ) -> Result<crate::store::MobCreationRecord, MobStoreError> {
+        private::MobEventStoreSealed::assign_legacy_incarnation(
+            self.inner.as_ref(),
+            mob_id,
+            incarnation,
+        )
+        .await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait]
+impl MobEventStore for EventLandsBeforeTheNextPoll {
+    async fn append(&self, event: NewMobEvent) -> Result<MobEvent, MobStoreError> {
+        self.inner.append(event).await
+    }
+
+    async fn append_terminal_event_if_absent(
+        &self,
+        event: NewMobEvent,
+    ) -> Result<Option<MobEvent>, MobStoreError> {
+        self.inner.append_terminal_event_if_absent(event).await
+    }
+
+    async fn append_batch(&self, events: Vec<NewMobEvent>) -> Result<Vec<MobEvent>, MobStoreError> {
+        self.inner.append_batch(events).await
+    }
+
+    async fn poll(&self, after_cursor: u64, limit: usize) -> Result<Vec<MobEvent>, MobStoreError> {
+        let lands = self
+            .lands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(event) = lands {
+            self.inner.append(event).await?;
+        }
+        self.inner.poll(after_cursor, limit).await
+    }
+
+    async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
+        self.inner.replay_all().await
+    }
+
+    async fn append_record(
+        &self,
+        record: crate::event::NewMobJournalRecord,
+    ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+        self.inner.append_record(record).await
+    }
+
+    async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+        self.inner.replay_journal().await
+    }
+
+    async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
+        let latest = self.inner.latest_cursor().await?;
+        if LANDING_FOLLOWS_THIS_TASKS_READ.try_with(|()| ()).is_err() {
+            // Not the read the row marked: nothing lands after it.
+            return Ok(latest);
+        }
+        let lands = self
+            .lands_after_latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(event) = lands {
+            self.inner.append(event).await?;
+            *self
+                .landed_after
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latest);
+        }
+        Ok(latest)
+    }
+
+    fn subscribe(&self) -> Result<crate::store::MobEventReceiver, MobStoreError> {
+        self.inner.subscribe()
+    }
+
+    async fn clear(&self) -> Result<(), MobStoreError> {
+        self.inner.clear().await
+    }
+
+    async fn prune(&self, older_than: chrono::DateTime<Utc>) -> Result<u64, MobStoreError> {
+        self.inner.prune(older_than).await
+    }
+}
+
 #[tokio::test]
 async fn test_retire_all_start_append_failure_does_not_cancel_other_pending_spawn() {
     let events = Arc::new(FaultInjectedMobEventStore::new());
@@ -83262,6 +83648,205 @@ async fn test_retire_updates_peers_and_sends_retired_notifications() {
     );
 }
 
+/// After a wired member is retired, the notice of the retirement has taken
+/// the retired member out of its peer's trust (the notice is a request the
+/// peer's runtime answers, so nothing of it stays in the peer's inbox), and
+/// a comms send from that peer to the retired member, on the route it held
+/// before the retire, is refused at the sender as a peer that is not found.
+/// Nothing is accepted or dropped silently.
+#[tokio::test]
+async fn test_a_send_to_a_retired_peer_is_answered_at_the_sender() {
+    let _serial = lock_real_comms_tests();
+    let (handle, service) = create_test_mob_with_real_comms(sample_definition()).await;
+
+    let sid_a = handle
+        .spawn(
+            ProfileName::from("worker"),
+            AgentIdentity::from("w-1"),
+            None,
+        )
+        .await
+        .expect("spawn w-1")
+        .bridge_session_id()
+        .expect("session-backed")
+        .clone();
+    let sid_b = handle
+        .spawn(
+            ProfileName::from("worker"),
+            AgentIdentity::from("w-2"),
+            None,
+        )
+        .await
+        .expect("spawn w-2")
+        .bridge_session_id()
+        .expect("session-backed")
+        .clone();
+    handle
+        .wire(AgentIdentity::from("w-1"), AgentIdentity::from("w-2"))
+        .await
+        .expect("wire");
+
+    let comms_a = service.real_comms(&sid_a).await.expect("comms for w-1");
+    let comms_b = service.real_comms(&sid_b).await.expect("comms for w-2");
+    CoreCommsRuntime::handoff_volatile_peer_input_candidates(&*comms_a)
+        .await
+        .expect("exact first-worker volatile handoff");
+    CoreCommsRuntime::handoff_volatile_peer_input_candidates(&*comms_b)
+        .await
+        .expect("exact second-worker volatile handoff");
+    // The route w-2 holds to w-1 while they are wired.
+    let to_retired = test_peer_route(&*comms_b, &test_comms_name("worker", "w-1")).await;
+
+    handle
+        .retire(AgentIdentity::from("w-1"))
+        .await
+        .expect("retire");
+
+    let held = CoreCommsRuntime::handoff_volatile_peer_input_candidates(&*comms_b)
+        .await
+        .expect("the peer's inbox is read");
+    let held = format!("{held:?}");
+    let sent = CoreCommsRuntime::send(
+        &*comms_b,
+        CommsCommand::PeerMessage {
+            objective_id: None,
+            content_taint: None,
+            to: to_retired,
+            body: "a result for the retired member".to_string(),
+            blocks: None,
+            handling_mode: meerkat_core::types::HandlingMode::Queue,
+            in_reply_to: None,
+        },
+    )
+    .await;
+    println!("RETIRED PEER | the peer holds: {held} | its send to the retired member: {sent:?}");
+    let peers_w2 = CoreCommsRuntime::peers(&*comms_b).await;
+    assert!(
+        !peers_w2
+            .iter()
+            .any(|entry| entry.name.as_str() == test_comms_name("worker", "w-1")),
+        "the retirement took the retired member out of its peer's trust"
+    );
+    assert_eq!(held, "[]", "the peer's inbox holds nothing of the notice");
+    assert!(
+        matches!(sent, Err(SendError::PeerNotFound(_))),
+        "a send to the retired member is refused at the sender, typed: {sent:?}"
+    );
+}
+
+/// A running mob that owes the owner-archive cleanup takes no keep while a
+/// lifecycle quiesce is open: the keep asked of it answers that it was not
+/// recorded, with that reason, writes nothing, and the mob's actor goes on.
+#[tokio::test]
+async fn test_a_keep_asked_while_a_lifecycle_quiesce_is_open_answers_that_it_was_not_recorded() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let events = storage.events.clone();
+    let handle = MobBuilder::new(sample_definition(), storage)
+        .with_session_service(service)
+        .with_owner_bridge_session_create_authority(SessionId::new(), true, false)
+        .create()
+        .await
+        .expect("create a mob that is destroyed with its owner session");
+    let quiesce = handle
+        .enqueue_actor_command_for_test(|reply_tx| MobCommand::BeginStopQuiesceForTest { reply_tx })
+        .await
+        .expect("quiesce enqueue");
+    tokio::time::timeout(Duration::from_secs(10), quiesce)
+        .await
+        .expect("quiesce answered")
+        .expect("quiesce reply")
+        .expect("begin the Stop quiesce");
+    let status = handle.status().await;
+
+    let answer = handle.clear_owner_archive_cleanup().await;
+    let keeps = events
+        .replay_journal()
+        .await
+        .expect("the journal is read")
+        .records
+        .iter()
+        .filter(|record| {
+            record.kind == crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared
+        })
+        .count();
+    let still_owed = handle
+        .owner_bridge_session_lifecycle()
+        .map(|lifecycle| lifecycle.destroys_at_owner_archive());
+    let status_after = handle.status().await;
+    println!(
+        "KEEP ASKED WHILE A LIFECYCLE QUIESCE IS OPEN | mob status: {status:?} | the keep \
+         answered: {answer:?} | keep records in the journal: {keeps} | cleanup still owed: \
+         {still_owed:?} | mob status after: {status_after:?}"
+    );
+    assert!(
+        matches!(status, Ok(MobState::Running)),
+        "setup: the mob is running with its lifecycle quiesce open: {status:?}"
+    );
+    assert!(
+        matches!(
+            answer,
+            Ok(crate::runtime::OwnerArchiveCleanupClear::NotRecorded(
+                meerkat_contracts::MobKeepNotRecordedReason::LifecycleQuiesceOpen
+            ))
+        ),
+        "the keep answers that it was not recorded because a lifecycle quiesce is open: {answer:?}"
+    );
+    assert_eq!(keeps, 0, "nothing was written");
+    assert_eq!(still_owed, Some(true), "the cleanup stays owed");
+    assert!(
+        matches!(status_after, Ok(MobState::Running)),
+        "the mob's actor goes on: {status_after:?}"
+    );
+}
+
+/// What the keep answers when MobMachine took it without clearing the
+/// cleanup, for each reading of the two facts it is decided from. Nothing
+/// owed: nothing to clear, whatever the quiesce says. Owed and the
+/// lifecycle quiesce open: not recorded, for that reason. Owed and no
+/// quiesce (no arm of the machine does that): an internal error, never
+/// cleared and never a quiesce the machine does not say is open.
+#[test]
+fn test_a_keep_taken_without_clearing_answers_from_what_the_machine_says() {
+    use crate::runtime::OwnerArchiveCleanupClear as Clear;
+    use meerkat_contracts::MobKeepNotRecordedReason as Reason;
+
+    let asked = |owed: bool, lifecycle_quiesce_open: bool| {
+        let answer = super::actor::keep_taken_without_clearing(owed, lifecycle_quiesce_open);
+        println!(
+            "KEEP TAKEN WITHOUT CLEARING | cleanup owed={owed} lifecycle quiesce \
+             open={lifecycle_quiesce_open} | answered: {answer:?}"
+        );
+        answer
+    };
+    assert!(matches!(asked(false, false), Ok(Clear::NothingToClear)));
+    assert!(matches!(asked(false, true), Ok(Clear::NothingToClear)));
+    assert!(matches!(
+        asked(true, true),
+        Ok(Clear::NotRecorded(Reason::LifecycleQuiesceOpen))
+    ));
+    let unknown = asked(true, false);
+    assert!(
+        !matches!(unknown, Ok(Clear::Cleared)),
+        "owed with no quiesce is never answered as cleared"
+    );
+    assert!(
+        !matches!(
+            unknown,
+            Ok(Clear::NotRecorded(Reason::LifecycleQuiesceOpen))
+        ),
+        "owed with no quiesce is never answered as a quiesce that is open: {unknown:?}"
+    );
+    match unknown {
+        Err(MobError::Internal(text)) => assert_eq!(
+            text,
+            "the machine took the keep without clearing it for a reason this actor does not know"
+        ),
+        other => panic!("owed with no quiesce is answered as the internal error: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn test_unwire_sends_required_peer_unwired_notifications() {
     let (handle, service) = create_test_mob(sample_definition()).await;
@@ -94919,6 +95504,7 @@ struct MobRuntimeParitySnapshotSummary {
     flow_authority_schema_version: u64,
     owner_bridge_session_id: Option<String>,
     owner_bridge_destroy_on_archive: bool,
+    owner_archive_cleanup_cleared: bool,
     implicit_delegation_mob: bool,
     live_runtime_ids: BTreeSet<String>,
     externally_addressable_runtime_ids: BTreeSet<String>,
@@ -95781,6 +96367,9 @@ async fn mob_runtime_parity_snapshot_summary(
     let owner_bridge_destroy_on_archive = dsl_t2
         .as_ref()
         .is_some_and(|snapshot| snapshot.owner_bridge_destroy_on_archive);
+    let owner_archive_cleanup_cleared = dsl_t2
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.owner_archive_cleanup_cleared);
     let implicit_delegation_mob = dsl_t2
         .as_ref()
         .is_some_and(|snapshot| snapshot.implicit_delegation_mob);
@@ -96870,6 +97459,7 @@ async fn mob_runtime_parity_snapshot_summary(
         flow_authority_schema_version,
         owner_bridge_session_id,
         owner_bridge_destroy_on_archive,
+        owner_archive_cleanup_cleared,
         implicit_delegation_mob,
         live_runtime_ids,
         externally_addressable_runtime_ids,
@@ -97064,6 +97654,9 @@ fn mob_runtime_parity_field_value(
         ),
         "owner_bridge_destroy_on_archive" => Some(MobRuntimeParityExprValue::Bool(
             snapshot.owner_bridge_destroy_on_archive,
+        )),
+        "owner_archive_cleanup_cleared" => Some(MobRuntimeParityExprValue::Bool(
+            snapshot.owner_archive_cleanup_cleared,
         )),
         "implicit_delegation_mob" => Some(MobRuntimeParityExprValue::Bool(
             snapshot.implicit_delegation_mob,
@@ -97265,6 +97858,12 @@ fn mob_runtime_parity_field_value(
         // The fork lineage for operator instructions: the parity probes seat
         // no fork.
         "member_instruction_lineage" => Some(MobRuntimeParityExprValue::Map(BTreeMap::new())),
+        // The members whose operation owner ended, and the members their
+        // host released from their owner: the parity probes end no owner
+        // and release no member.
+        "member_operation_owner_ended" | "member_released_from_owner" => {
+            Some(MobRuntimeParityExprValue::Set(BTreeSet::new()))
+        }
         "member_wake_attempt_sequence" | "member_materialization_drift_count" => {
             Some(MobRuntimeParityExprValue::U64(0))
         }
@@ -98306,6 +98905,7 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
             profile, bundle, ..
         } => format!("tool_bundle_not_offered:{profile}:{bundle}"),
         MobError::Internal(reason) => format!("internal:{reason}"),
+        MobError::MemberOperationOwnerEnded => "member_operation_owner_ended".to_string(),
         MobError::ScopeDenied(denial) => format!("scope_denied:{:?}", denial.required),
         MobError::FlowStepDispatchRejected { kind, .. } => {
             format!("flow_step_dispatch_rejected:{kind}")
@@ -107880,6 +108480,10 @@ mod retirement_isolation;
 /// take the lease a concurrent raw unregister holds into its cleanup.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rollback_boundary_order;
+/// A sender reads, by the envelope id its send returned, when it sent, how
+/// long the message has been queued at the peer, and what became of it.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod sender_send_status;
 /// A local member's runtime mob operator tools admit against the session's
 /// final sealed authority, which the agent factory binds.
 #[cfg(not(target_arch = "wasm32"))]

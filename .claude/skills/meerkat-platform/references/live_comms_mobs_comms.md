@@ -91,9 +91,11 @@ require_peer_auth = true                     # default true
 | `send_request` | Typed request with a correlated reply. Intent is `checksum_token` or `supervisor.bridge` only |
 | `send_response` | Answer a request: `in_reply_to`, `status` (`accepted`, `completed` or `failed`), optional `result` |
 | `acknowledge_arrival` | Record that an arrival was seen when no reply is needed: `delivery_id` (the notice's `Delivery ID`) and nothing else; sends nothing. Offered only where the host attached the session's acknowledgement authority (the runtime-backed surfaces do) |
+| `send_status` | Read what became of a message or request this agent sent: `envelope_id` (the id its send returned); nothing reaches the peer's agent |
 
 - `send_request` and `send_response` need runtime command authority and are
-  marked unavailable without it.
+  marked unavailable without it. `send_status` reads through the session's
+  comms runtime and is marked unavailable when none is bound.
 - There is no await-reply tool. Replies arrive as later turns. For an answer
   inside the same turn, use `delegate`; for host sequencing, use a mob flow.
 - `queue` delivers at the target's next turn boundary. `steer` reaches a

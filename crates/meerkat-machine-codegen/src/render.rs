@@ -1107,6 +1107,28 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+    // A sender's record of its own peer sends and of what their addressees
+    // reported: appended after every variant already listed here.
+    "PeerSendRecordedRecordingAIdle",
+    "PeerSendRecordedRecordingAAttached",
+    "PeerSendRecordedRecordingARunning",
+    "PeerSendRecordedRecordingARetired",
+    "PeerSendRecordedRecordingAStopped",
+    "PeerSendRecordedRecordingBIdle",
+    "PeerSendRecordedRecordingBAttached",
+    "PeerSendRecordedRecordingBRunning",
+    "PeerSendRecordedRecordingBRetired",
+    "PeerSendRecordedRecordingBStopped",
+    "PeerSendStateObservedInAIdle",
+    "PeerSendStateObservedInAAttached",
+    "PeerSendStateObservedInARunning",
+    "PeerSendStateObservedInARetired",
+    "PeerSendStateObservedInAStopped",
+    "PeerSendStateObservedInBIdle",
+    "PeerSendStateObservedInBAttached",
+    "PeerSendStateObservedInBRunning",
+    "PeerSendStateObservedInBRetired",
+    "PeerSendStateObservedInBStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -1809,6 +1831,64 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "EndMemberReleaseCloseStopped",
             "EndMemberReleaseCloseCompleted",
             "EndMemberReleaseCloseDestroyed",
+            // The host's keep of a mob past the archive of its owner
+            // session and its replay: after every variant 0.9.19 published
+            // and after the arm above.
+            "ClearOwnerArchiveCleanupRunning",
+            "ClearOwnerArchiveCleanupNothingToClear",
+            "RecoverOwnerArchiveCleanupClearedRunning",
+            // The keep asked while a lifecycle quiesce is open: after the
+            // three above.
+            "ClearOwnerArchiveCleanupLifecycleQuiescing",
+            // The end of a member's operation owner, its removal, the
+            // host's release of a member from its owner, their three
+            // replays, and the three twins of the session binding recovery
+            // that authorize no operation owner: after the arm above, in
+            // this order.
+            "MarkMemberOperationOwnerEndedRunning",
+            "MarkMemberOperationOwnerEndedNoChange",
+            "UnmarkMemberOperationOwnerEndedRunning",
+            "UnmarkMemberOperationOwnerEndedNoChange",
+            "ReleaseMemberOperationOwnerRecorded",
+            "ReleaseMemberOperationOwnerNothingRecorded",
+            "RecoverMemberOperationOwnerEndedRunning",
+            "RecoverMemberReleasedFromOperationOwnerRunning",
+            "RecoverMemberOperationOwnerEndNotAppliedRunning",
+            "RecoverMemberSessionBindingFreshOwnerEndedRunning",
+            "RecoverMemberSessionBindingReplacingOwnerEndedRunning",
+            "RecoverMemberSessionBindingAlreadyCurrentOwnerEndedRunning",
+            // The replay of a seat that wrote a new seat record, and the
+            // twin of the drift arm for a member marked as one whose
+            // operation owner ended: after the arm above, in this order.
+            "RecoverMemberSeatBeganRunning",
+            "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning",
+            // The wake refused for a member whose operation owner ended,
+            // the three operation owner inputs in a stopped and in a
+            // completed mob, and the replay of their records in a
+            // completed mob: after the arm above, in this order.
+            "WakeMemberOperationOwnerEndedRunning",
+            "MarkMemberOperationOwnerEndedStopped",
+            "MarkMemberOperationOwnerEndedNoChangeStopped",
+            "UnmarkMemberOperationOwnerEndedStopped",
+            "UnmarkMemberOperationOwnerEndedNoChangeStopped",
+            "ReleaseMemberOperationOwnerRecordedStopped",
+            "ReleaseMemberOperationOwnerNothingRecordedStopped",
+            "MarkMemberOperationOwnerEndedCompleted",
+            "MarkMemberOperationOwnerEndedNoChangeCompleted",
+            "UnmarkMemberOperationOwnerEndedCompleted",
+            "UnmarkMemberOperationOwnerEndedNoChangeCompleted",
+            "ReleaseMemberOperationOwnerRecordedCompleted",
+            "ReleaseMemberOperationOwnerNothingRecordedCompleted",
+            "RecoverMemberOperationOwnerEndedCompleted",
+            "RecoverMemberReleasedFromOperationOwnerCompleted",
+            "RecoverMemberOperationOwnerEndNotAppliedCompleted",
+            // The explicit resume's member authorization for a member
+            // whose operation owner ended, in a running and in a stopped
+            // mob, and the replay of a seat row in a completed mob: after
+            // the arm above, in this order.
+            "AuthorizeExplicitResumeMemberOperationOwnerEndedRunning",
+            "AuthorizeExplicitResumeMemberOperationOwnerEndedStopped",
+            "RecoverMemberSeatBeganCompleted",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

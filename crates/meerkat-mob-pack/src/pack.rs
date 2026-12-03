@@ -1,11 +1,9 @@
 use crate::digest::{MobpackDigest, canonical_digest_from_map};
 use crate::manifest::MobpackManifest;
-use crate::signing::{PackSignature, sign_digest};
+use crate::signing::{PackSignature, sign_digest_with_seed};
 use crate::targz::{create_targz, extract_targz_safe, normalize_for_archive};
 use crate::validate::PackValidationError;
-use crate::vocabulary::{
-    ArchiveSection, Ed25519PublicKeyHex, Ed25519SignatureHex, Rfc3339Timestamp, SignerId,
-};
+use crate::vocabulary::{ArchiveSection, Ed25519PublicKeyHex, Rfc3339Timestamp, SignerId};
 use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::SigningKey;
 use meerkat_contracts::capability::{
@@ -89,7 +87,8 @@ pub fn pack_directory_with_excludes(
         let unsigned_archive = create_targz(&files)?;
         let digest = compute_archive_digest(&unsigned_archive)?;
         let signing_key = key.signing_key()?;
-        let signature = sign_digest(&signing_key, digest);
+        let seed = signing_key.as_bytes();
+        let signature = sign_digest_with_seed(seed, digest);
         let signer_id = SignerId::from_str(signer_id).map_err(|err| {
             PackValidationError::InvalidSignature(format!("invalid signer id: {err}"))
         })?;
@@ -98,9 +97,9 @@ pub fn pack_directory_with_excludes(
                 .map_err(|err| PackValidationError::InvalidSignature(err.to_string()))?;
         let signature_toml = toml::to_string(&PackSignature {
             signer_id,
-            public_key: Ed25519PublicKeyHex::from_verifying_key(signing_key.verifying_key()),
+            public_key: Ed25519PublicKeyHex::from_signing_seed(seed),
             digest,
-            signature: Ed25519SignatureHex::from_signature(signature),
+            signature,
             timestamp,
         })
         .map_err(|err| PackValidationError::Archive(err.to_string()))?;
@@ -900,7 +899,7 @@ fn parse_signing_key(text: &str) -> Result<SigningKey, PackValidationError> {
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::signing::verify_digest;
+    use crate::signing::verify_digest_signature;
     use tempfile::TempDir;
 
     #[test]
@@ -1814,11 +1813,14 @@ mod tests {
         assert_eq!(files, extract_targz_safe(&unsigned.archive_bytes).unwrap());
         assert_eq!(packed.digest, unsigned.digest);
         assert_eq!(signature.digest, unsigned.digest);
-        assert_eq!(*signature.public_key.verifying_key(), key.verifying_key());
-        verify_digest(
-            &key.verifying_key(),
+        assert_eq!(
+            signature.public_key.to_bytes(),
+            key.verifying_key().to_bytes()
+        );
+        verify_digest_signature(
+            &Ed25519PublicKeyHex::from_bytes(key.verifying_key().to_bytes()).unwrap(),
             unsigned.digest,
-            signature.signature.signature(),
+            &signature.signature,
         )
         .unwrap();
     }
@@ -1850,12 +1852,60 @@ mod tests {
         assert_eq!(signature.digest, packed.digest);
         assert_eq!(signature.signer_id.as_str(), "test-signer");
 
-        verify_digest(
-            signature.public_key.verifying_key(),
+        verify_digest_signature(
+            &signature.public_key,
             signature.digest,
-            signature.signature.signature(),
+            &signature.signature,
         )
         .unwrap();
+    }
+
+    /// A key file as the released version reads it (the 64 hex characters of
+    /// the seed) gives, through the byte forms, the public key and the
+    /// signature the replaced items give for that seed.
+    #[test]
+    #[allow(deprecated)]
+    fn test_pack_signed_from_a_key_file_carries_the_seeds_public_key_and_signature() {
+        let temp = fixture_mob_dir();
+        let key_path = temp.path().join("signing.key");
+        let seed = [7u8; 32];
+        std::fs::write(&key_path, hex::encode(seed)).unwrap();
+
+        let packed = pack_directory(
+            temp.path(),
+            Some(SigningRequest {
+                signer_id: "test-signer",
+                key_path: &key_path,
+            }),
+        )
+        .unwrap();
+        let extracted = extract_targz_safe(&packed.archive_bytes).unwrap();
+        let signature_toml = extracted.get("signature.toml").expect("signature.toml");
+        let signature: PackSignature =
+            toml::from_str(std::str::from_utf8(signature_toml).unwrap()).unwrap();
+
+        assert_eq!(
+            signature.public_key.as_hex(),
+            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+        assert_eq!(
+            signature.public_key,
+            Ed25519PublicKeyHex::from_signing_seed(&seed)
+        );
+        assert_eq!(
+            signature.signature,
+            sign_digest_with_seed(&seed, signature.digest)
+        );
+
+        let replaced_key = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            signature.public_key.to_bytes(),
+            replaced_key.verifying_key().to_bytes()
+        );
+        assert_eq!(
+            signature.signature.to_bytes(),
+            crate::signing::sign_digest(&replaced_key, signature.digest).to_bytes()
+        );
     }
 
     #[test]

@@ -193,6 +193,7 @@ from .types import (
     MobMemberInboxParams,
     MobMemberInboxResult,
     MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -213,6 +214,8 @@ from .types import (
     MobProfileUpdateParams,
     MobReconcileParams,
     MobReconcileResult,
+    MobReleaseMemberParams,
+    MobReleaseMemberResult,
     MobResolveIdentityConvergenceBlockParams,
     MobResolveIdentityConvergenceBlockResult,
     MobRespawnParams,
@@ -1951,7 +1954,7 @@ class RpcRequest(Protocol):
         method: Literal["mob/member_job"],
         params: MobMemberJobParams,
         /,
-    ) -> Awaitable[JobsGetResult]: ...
+    ) -> Awaitable[MobMemberJobResult]: ...
 
     @overload
     def __call__(
@@ -1960,3 +1963,11 @@ class RpcRequest(Protocol):
         params: WorkWaitStatusRequest,
         /,
     ) -> Awaitable[WorkWaitStatusPage]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/release_member"],
+        params: MobReleaseMemberParams,
+        /,
+    ) -> Awaitable[MobReleaseMemberResult]: ...

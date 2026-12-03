@@ -105,6 +105,7 @@ pub(crate) struct MobDslT2Snapshot {
     pub flow_authority_schema_version: u64,
     pub owner_bridge_session_id: Option<crate::machines::mob_machine::SessionId>,
     pub owner_bridge_destroy_on_archive: bool,
+    pub owner_archive_cleanup_cleared: bool,
     pub implicit_delegation_mob: bool,
     pub supervisor_authority_peer_id: Option<crate::machines::mob_machine::PeerId>,
     pub supervisor_authority_signing_key: Option<crate::machines::mob_machine::PeerSigningKey>,
@@ -1050,6 +1051,11 @@ pub(super) enum MobCommand {
         agent_identity: AgentIdentity,
         session_id: SessionId,
     },
+    /// The host keeps the mob past the archive of its owner session
+    /// ([`super::handle::MobHandle::clear_owner_archive_cleanup`]).
+    ClearOwnerArchiveCleanup {
+        reply_tx: oneshot::Sender<Result<super::handle::OwnerArchiveCleanupClear, MobError>>,
+    },
     /// Release a live member's materialization, keeping it seated
     /// ([`super::handle::MobHandle::release_member`]). With a scope
     /// ([`super::handle::MobHandle::release_member_at_scope`]) only the
@@ -1058,7 +1064,7 @@ pub(super) enum MobCommand {
     ReleaseMember {
         agent_identity: AgentIdentity,
         scope: Option<Box<super::MemberDeliveryScope>>,
-        reply_tx: oneshot::Sender<Result<super::ReleaseOutcome, MobError>>,
+        reply_tx: oneshot::Sender<Result<super::handle::MemberReleaseDetail, MobError>>,
     },
     /// Internal re-entry carrying the settled recovery, and the readiness
     /// step, of one member a Running start left out (a stopped registration
@@ -1533,12 +1539,13 @@ pub(super) enum MobCommand {
         release_rx: oneshot::Receiver<()>,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
-    /// Test-only: whether `agent_identity`'s owed-boot wake retry timer is
-    /// armed now.
+    /// Test-only: `agent_identity`'s owed-boot wake retry state now: whether
+    /// its retry timer is armed and the backoff step it has reached, or
+    /// `None` when the owner holds no retry state for the member.
     #[cfg(test)]
     OwedMemberWakeRetryArmedForTest {
         agent_identity: AgentIdentity,
-        reply_tx: oneshot::Sender<Result<bool, MobError>>,
+        reply_tx: oneshot::Sender<Result<Option<(bool, u32)>, MobError>>,
     },
     /// Test-only: realize one kickoff notice of `agent_identity`, as the
     /// actor does for MobMachine's `EmitKickoffLifecycleNotice`. It stands
@@ -2568,6 +2575,7 @@ impl MobCommand {
             Self::ProjectMemberStatus { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ReleaseMemberRunStarts { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ResolveMemberBuildPreparation { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::ClearOwnerArchiveCleanup { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanDormantSeats { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::StartMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2707,6 +2715,7 @@ impl MobCommand {
             Self::RepairOwedEdge { .. } => "RepairOwedEdge",
             Self::ReleaseHeldMember { .. } => "ReleaseHeldMember",
             Self::ReleaseMember { .. } => "ReleaseMember",
+            Self::ClearOwnerArchiveCleanup { .. } => "ClearOwnerArchiveCleanup",
             Self::StartupMemberRecovered { .. } => "StartupMemberRecovered",
             Self::ReloadMemberRegistration { .. } => "ReloadMemberRegistration",
             Self::ResumeLifecycleReadinessResolved { .. } => "ResumeLifecycleReadinessResolved",

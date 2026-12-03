@@ -156,6 +156,10 @@ from .generated.types import (
     MobCompactMemberParams,
     MobCompactMemberResult,
     MobMemberInboxResult,
+    MobKeepNotRecorded,
+    MobReleaseMemberResult,
+    MobReportingMember,
+    MobRetireMemberResult,
     MobHostStatus,
     MobIdParams,
     MobIngressInteractionParams,
@@ -169,6 +173,7 @@ from .generated.types import (
     MobMemberHistoryParams,
     MobMemberHistoryResult,
     MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -2718,6 +2723,21 @@ class MeerkatClient:
             job=MeerkatClient._parse_job_summary(result.get("job"), context)
         )
 
+    @staticmethod
+    def _parse_mob_member_job_result(raw: Any, context: str) -> MobMemberJobResult:
+        result = MeerkatClient._require_dict(raw, "result", context)
+        cancel_cause = result.get("cancel_cause")
+        # The cause vocabulary may grow: any word is kept as it came.
+        if cancel_cause is not None and not isinstance(cancel_cause, str):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: cancel_cause must be a string",
+            )
+        return MobMemberJobResult(
+            job=MeerkatClient._parse_job_summary(result.get("job"), context),
+            cancel_cause=cancel_cause,
+        )
+
     async def jobs_get(self, params: JobsGetParams) -> JobsGetResult:
         return self._parse_job_get_result(
             await self._request("jobs/get", _wire_params(params)),
@@ -4387,6 +4407,104 @@ class MeerkatClient:
             "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
         )
 
+    async def retire_mob_member_with_result(
+        self, mob_id: str, agent_identity: str
+    ) -> MobRetireMemberResult:
+        """Retire a mob member (`mob/retire`) and return the answer.
+
+        :meth:`retire_mob_member` makes the same call and returns nothing.
+
+        ``reporting_members`` of the answer names the members whose
+        dispatched work reported to the retired member's session (members it
+        seated with its member tools). Their dispatches are refused until the
+        host releases each (:meth:`release_mob_member`); the retire released
+        none of them. Only members of mobs the caller may list are named.
+        """
+        result = await self._request(
+            "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
+        )
+        context = "Invalid mob/retire response"
+        retired = result.get("retired")
+        if not isinstance(retired, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: missing retired")
+        return MobRetireMemberResult(
+            retired=retired,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+        )
+
+    async def release_mob_member(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        expected_session_id: str | None = None,
+    ) -> MobReleaseMemberResult:
+        """Release an idle member's live session in the host process
+        (`mob/release_member`).
+
+        The member stays seated on its session, generation and fence, and
+        its next delivery wakes it on that session, as its own operation
+        owner. The member must be idle: one with work in flight is refused
+        with a retryable error and nothing is interrupted.
+
+        Without ``expected_session_id`` the call is the ordinary release of
+        the member that holds the seat. With it the member is released only
+        while it is on that session; otherwise the call releases nobody and
+        does nothing else (``release`` is ``"stale"``).
+
+        ``release`` of the answer says what the call did to the member:
+        ``"released"`` (its live session was closed, or the release set out
+        to close it and found it already gone or being closed by another
+        call), ``"nothing_to_release"`` (it held nothing live, or the host
+        closes no member) or ``"stale"``.
+        ``session_id`` is that member's session, absent for ``"stale"`` and
+        for a caller that may not list the mob.
+
+        ``reporting_members`` names the members whose dispatched work
+        reported to the released member's session. Their dispatches are
+        refused until the host releases each of them too, after this member;
+        this release released none of them. Only members of mobs the caller
+        may list are named.
+
+        ``mob_kept`` is true when this release recorded that the member's mob
+        stands although the session of the member that created it is
+        archived; such a mob is otherwise destroyed at the host's next start.
+        ``keep_not_recorded`` is present when the call went on to that record
+        and did not make it, with why (``reason``). It says what this call
+        did not record, nothing of what a later start does. On a mob that is
+        running the ordinary release made again records it.
+
+        The words are read as the host sent them: a word this SDK does not
+        know is passed on, never read as released or as kept.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if expected_session_id is not None:
+            params["expected_session_id"] = expected_session_id
+        result = await self._request("mob/release_member", params)
+        context = "Invalid mob/release_member response"
+        mob_kept = result.get("mob_kept", False)
+        if not isinstance(mob_kept, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: mob_kept is not a boolean")
+        session_id = result.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: session_id is not a string")
+        keep_not_recorded = None
+        raw_keep = result.get("keep_not_recorded")
+        if raw_keep is not None:
+            if not isinstance(raw_keep, dict) or not isinstance(raw_keep.get("reason"), str):
+                raise MeerkatError(
+                    "INVALID_RESPONSE", f"{context}: keep_not_recorded carries no reason"
+                )
+            keep_not_recorded = MobKeepNotRecorded(reason=raw_keep["reason"])
+        return MobReleaseMemberResult(
+            mob_id=self._require_string_field(result, "mob_id", context),
+            agent_identity=self._require_string_field(result, "agent_identity", context),
+            release=self._require_string_field(result, "release", context),
+            session_id=session_id,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+            mob_kept=mob_kept,
+            keep_not_recorded=keep_not_recorded,
+        )
+
     async def respawn_mob_member(
         self,
         mob_id: str,
@@ -4607,7 +4725,7 @@ class MeerkatClient:
 
     async def mob_member_job(
         self, member_ref: MobMemberRef, job_id: str
-    ) -> JobsGetResult:
+    ) -> MobMemberJobResult:
         """Read one durable job of a mob member by member.
 
         ``member_ref`` is the opaque handle returned by spawn and member-list
@@ -4621,10 +4739,18 @@ class MeerkatClient:
         ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
         The caller's principal must hold the mob's ``ReadHistory`` and
         ``SubscribeEvents`` scopes.
+        The answer holds ``job``, as :meth:`jobs_get` answers it, and
+        ``cancel_cause``: why the job's cancel was requested, where the
+        request named a cause (``"origin_session_archived"`` where the
+        archive of the session that started the job was the first to ask
+        it to end, from that request on, before the job has ended as well
+        as after), else ``None``. The
+        vocabulary may grow; a word this SDK does not know is kept as it
+        came.
         A server of an earlier release answers it as an unknown method.
         """
         params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
-        return self._parse_job_get_result(
+        return self._parse_mob_member_job_result(
             await self._request("mob/member_job", _wire_params(params)),
             "Invalid mob/member_job response",
         )
@@ -7697,6 +7823,28 @@ class MeerkatClient:
                 "condition_not_met": condition_not_met,
             },
         )
+
+    @staticmethod
+    def _parse_mob_reporting_members(
+        raw: dict[str, Any],
+        context: str,
+    ) -> list[MobReportingMember]:
+        """The ``reporting_members`` rows of a retire or a release answer.
+        A host that does not send the field answers no rows."""
+        rows = MeerkatClient._require_list_field(raw, "reporting_members", context)
+        members: list[MobReportingMember] = []
+        for index, row in enumerate(rows):
+            row_context = f"{context}: reporting_members[{index}]"
+            entry = MeerkatClient._require_dict(row, "row", row_context)
+            members.append(
+                MobReportingMember(
+                    mob_id=MeerkatClient._require_string_field(entry, "mob_id", row_context),
+                    agent_identity=MeerkatClient._require_string_field(
+                        entry, "agent_identity", row_context
+                    ),
+                )
+            )
+        return members
 
     @staticmethod
     def _parse_mob_grant_record(

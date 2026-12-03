@@ -1109,9 +1109,16 @@ pub struct MemberLifecycleRecord {
 pub struct MemberLifecyclePage {
     /// The page's member lifecycle facts, in journal order.
     pub records: Vec<MemberLifecycleRecord>,
-    /// The cursor to read the next page after: the last journal event this
-    /// page read, a lifecycle fact or not. The page is the last one for now
-    /// when it read nothing (`next` is the cursor it was asked for).
+    /// The cursor to read the next page after. A page that filled its limit
+    /// answers its last journal event, a lifecycle fact or not. A page that
+    /// read every event after its cursor answers the larger of the page's
+    /// own next (its last event, or the cursor it was asked for when it
+    /// read none) and the journal's latest cursor as it was read before the
+    /// page's events (a host's record's, when records are the journal's
+    /// last rows): an event that lands between those two reads is in the
+    /// page, and `next` is then that event's cursor. With nothing after the
+    /// cursor it was asked for, `next` is that cursor: the last page for
+    /// now.
     pub next: MobJournalCursor,
 }
 

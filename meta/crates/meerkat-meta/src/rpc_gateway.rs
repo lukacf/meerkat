@@ -5413,6 +5413,525 @@ default_binding = "local"
         assert_eq!(sent[0]["params"]["arguments"], json!({"target": "build-8"}));
     }
 
+    /// A cancel request stands until the job ends. These rows hold a
+    /// detached callback job that no worker holds (waiting for a retry, or
+    /// lost) while its cancel request is set, and ask what the gateway's
+    /// start and its two passes do with it. A queued job has no such form:
+    /// it is queued only by its submission, and a cancel request ends it.
+    mod a_cancel_request_that_stands_on_a_job_no_worker_holds {
+        use super::*;
+        use crate::mob_composition_manifest::CompositionAuthority;
+
+        /// One detached `security_scan` job of runner version 1 in stores
+        /// of its own, and the gateway dispatcher that reads those stores.
+        struct Held {
+            jobs: Arc<meerkat::MemoryDetachedJobStore>,
+            service: meerkat::DetachedJobService,
+            dispatcher: Arc<CallbackToolDispatcher>,
+            bridge: StdioCallbackBridge,
+            stdout_rx: mpsc::Receiver<GatewayStdoutLine>,
+            job_id: meerkat::JobId,
+        }
+
+        /// The form a job is brought to before the gateway acts.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Form {
+            /// Waiting for a retry that is due, with its cancel request set.
+            RequestedDueRetry,
+            /// Waiting for a retry that is due in an hour, with its cancel
+            /// request set.
+            RequestedLaterRetry,
+            /// Lost (its worker's lease ran out) after a cancel was
+            /// requested of the running attempt.
+            RequestedLost,
+            /// Lost, with no cancel request.
+            PlainLost,
+            /// Waiting for a retry that is due in an hour, with no cancel
+            /// request.
+            PlainLaterRetry,
+        }
+
+        impl Held {
+            /// A queued job, read by a dispatcher that declares the tool on
+            /// runner `declared_runner_version` as a launch of `authority`.
+            async fn queued(
+                key: &str,
+                declared_runner_version: &str,
+                authority: CompositionAuthority,
+            ) -> Self {
+                use base64::Engine as _;
+                let jobs = Arc::new(meerkat::MemoryDetachedJobStore::new());
+                let store: Arc<dyn meerkat::DetachedJobStore> = jobs.clone();
+                let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
+                let blobs: Arc<dyn meerkat_core::BlobStore> =
+                    Arc::new(Base64BlobStoreAdapter::new(binary));
+                let specification = blobs
+                    .put_artifact(
+                        CALLBACK_ARGUMENTS_MEDIA_TYPE,
+                        &base64::engine::general_purpose::STANDARD
+                            .encode(br#"{"target":"build-9"}"#),
+                    )
+                    .await
+                    .expect("callback arguments");
+                let service = meerkat::DetachedJobService::new(Arc::clone(&store));
+                let receipt = service
+                    .submit(
+                        meerkat::JobSpec::new(
+                            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                            meerkat_core::SessionId::new(),
+                            meerkat::ExecutionIntentId::from_string(format!("intent:{key}"))
+                                .expect("intent"),
+                            meerkat::InteractionLineageId::from_string(format!("lineage:{key}"))
+                                .expect("lineage"),
+                            meerkat::ToolIdentity::new("security_scan", "1").expect("tool"),
+                            meerkat::RunnerIdentity::new("example.security_scan", "1")
+                                .expect("runner"),
+                            meerkat::RestartClass::Adoptable,
+                            meerkat::CanonicalArgumentsHash::new(format!(
+                                "sha256:{}",
+                                "c".repeat(64)
+                            ))
+                            .expect("arguments hash"),
+                            meerkat::JobSubmissionKey::new(format!("callback:{key}"))
+                                .expect("submission key"),
+                        )
+                        .with_runner_specification_ref(
+                            meerkat::RunnerSpecificationRef::new(specification.blob_id.to_string())
+                                .expect("specification ref"),
+                        ),
+                    )
+                    .await
+                    .expect("submit");
+                let (stdout_tx, stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+                let bridge = StdioCallbackBridge::new(stdout_tx);
+                let dispatcher = Arc::new(CallbackToolDispatcher::new(
+                    bridge.clone(),
+                    "build-1".to_string(),
+                    vec![
+                        CallbackToolSpec::parse(&detached_security_scan(declared_runner_version))
+                            .expect("tool spec"),
+                    ],
+                    Some(
+                        DetachedCallbackJobRuntime::new(
+                            crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                            store,
+                            blobs,
+                        )
+                        .with_launch_authority(authority),
+                    ),
+                ));
+                Self {
+                    jobs,
+                    service,
+                    dispatcher,
+                    bridge,
+                    stdout_rx,
+                    job_id: receipt.job_id,
+                }
+            }
+
+            /// A job in `form`, read by the authoritative launch of the
+            /// dispatcher that owns it.
+            async fn owned(form: Form, key: &str) -> Self {
+                Self::in_form(form, key, "1", CompositionAuthority::Authoritative).await
+            }
+
+            async fn in_form(
+                form: Form,
+                key: &str,
+                declared_runner_version: &str,
+                authority: CompositionAuthority,
+            ) -> Self {
+                let held = Self::queued(key, declared_runner_version, authority).await;
+                match form {
+                    Form::RequestedDueRetry => {
+                        held.lose_the_worker(false).await;
+                        held.service
+                            .schedule_retry(&held.job_id, 4)
+                            .await
+                            .expect("retry");
+                        held.write_the_cancel_request().await;
+                    }
+                    Form::RequestedLaterRetry => {
+                        held.lose_the_worker(false).await;
+                        held.schedule_a_retry_in_an_hour().await;
+                        held.write_the_cancel_request().await;
+                    }
+                    Form::RequestedLost => held.lose_the_worker(true).await,
+                    Form::PlainLost => held.lose_the_worker(false).await,
+                    Form::PlainLaterRetry => {
+                        held.lose_the_worker(false).await;
+                        held.schedule_a_retry_in_an_hour().await;
+                    }
+                }
+                let now = held.snapshot().await;
+                let (phase, cancel_requested) = match form {
+                    Form::RequestedDueRetry | Form::RequestedLaterRetry => {
+                        (meerkat::JobPhase::RetryScheduled, true)
+                    }
+                    Form::RequestedLost => (meerkat::JobPhase::LossObserved, true),
+                    Form::PlainLost => (meerkat::JobPhase::LossObserved, false),
+                    Form::PlainLaterRetry => (meerkat::JobPhase::RetryScheduled, false),
+                };
+                assert_eq!(
+                    (now.phase, now.cancel_requested, now.terminal_result.clone()),
+                    (phase, cancel_requested, None),
+                    "{form:?} is the form the row starts from"
+                );
+                held
+            }
+
+            async fn schedule_a_retry_in_an_hour(&self) {
+                let in_an_hour = callback_unix_time_ms()
+                    .expect("clock")
+                    .saturating_add(3_600_000);
+                self.service
+                    .schedule_retry(&self.job_id, in_an_hour)
+                    .await
+                    .expect("retry");
+            }
+
+            /// A worker claims the job at 1 with a lease until 2, a cancel is
+            /// requested of that attempt where `cancel_first`, and the lease
+            /// is observed expired at 3.
+            async fn lose_the_worker(&self, cancel_first: bool) {
+                let claim = self
+                    .service
+                    .claim_attempt(
+                        &self.job_id,
+                        meerkat::AttemptClaim::new(
+                            meerkat::WorkerId::new("worker-original").expect("worker"),
+                            1,
+                            2,
+                            meerkat::RunnerHandleRef::new("external:scan-original")
+                                .expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claim");
+                if cancel_first {
+                    self.service
+                        .request_cancel(&self.job_id)
+                        .await
+                        .expect("cancel request");
+                }
+                self.service
+                    .observe_lease_expired(
+                        &self.job_id,
+                        meerkat::AttemptWriteAuthority {
+                            attempt_id: claim.attempt_id.clone(),
+                            fence: claim.fence,
+                        },
+                        3,
+                    )
+                    .await
+                    .expect("lease expiry");
+            }
+
+            /// Set the cancel request on the stored record. A retry is
+            /// refused to a job whose cancel was requested, so only a
+            /// record written before that refusal existed waits for a
+            /// retry with its request set: it is written here through the
+            /// store.
+            async fn write_the_cancel_request(&self) {
+                let mut stored = meerkat::DetachedJobStore::get(&*self.jobs, &self.job_id)
+                    .await
+                    .expect("read")
+                    .expect("job");
+                stored.machine_state.cancel_requested = true;
+                let revision = stored.revision;
+                meerkat::DetachedJobStore::compare_and_swap(&*self.jobs, revision, stored)
+                    .await
+                    .expect("write");
+            }
+
+            /// A second job of the same runner in the same stores, claimed by
+            /// a worker whose lease has not run out: the reconcile offers its
+            /// attempt to the host and waits for the answer.
+            async fn a_second_job_runs(&self, key: &str) -> meerkat::JobId {
+                let receipt = self
+                    .service
+                    .submit(meerkat::JobSpec::new(
+                        crate::storage_provider::DEFAULT_MEERKAT_LEVEL_REALM_ID,
+                        meerkat_core::SessionId::new(),
+                        meerkat::ExecutionIntentId::from_string(format!("intent:{key}"))
+                            .expect("intent"),
+                        meerkat::InteractionLineageId::from_string(format!("lineage:{key}"))
+                            .expect("lineage"),
+                        meerkat::ToolIdentity::new("security_scan", "1").expect("tool"),
+                        meerkat::RunnerIdentity::new("example.security_scan", "1").expect("runner"),
+                        meerkat::RestartClass::Adoptable,
+                        meerkat::CanonicalArgumentsHash::new(format!("sha256:{}", "d".repeat(64)))
+                            .expect("arguments hash"),
+                        meerkat::JobSubmissionKey::new(format!("callback:{key}"))
+                            .expect("submission key"),
+                    ))
+                    .await
+                    .expect("submit");
+                self.service
+                    .claim_attempt(
+                        &receipt.job_id,
+                        meerkat::AttemptClaim::new(
+                            meerkat::WorkerId::new("worker-live").expect("worker"),
+                            100,
+                            u64::MAX,
+                            meerkat::RunnerHandleRef::new("external:scan-live").expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claim");
+                receipt.job_id
+            }
+
+            async fn snapshot(&self) -> meerkat::JobSnapshot {
+                self.service
+                    .get(&self.job_id)
+                    .await
+                    .expect("read")
+                    .expect("job")
+            }
+
+            /// The method of the next line the gateway has already written
+            /// to its host, if it wrote one.
+            fn asked_of_the_host(&mut self) -> Option<Value> {
+                self.stdout_rx.try_recv().ok().map(|line| {
+                    serde_json::from_str::<Value>(&line).expect("callback json")["method"].clone()
+                })
+            }
+        }
+
+        /// How a job ended: its phase, its terminal result, and the count
+        /// of its attempts.
+        fn ending(
+            job: &meerkat::JobSnapshot,
+        ) -> (meerkat::JobPhase, Option<meerkat::JobTerminalResult>, u64) {
+            (job.phase, job.terminal_result.clone(), job.attempt_count)
+        }
+
+        /// Start a callback attempt for a job in `form` and require that the
+        /// start ended it cancelled and claimed nothing: no attempt is
+        /// added and the host is not asked to start the job.
+        async fn a_start_ends_and_claims_nothing(form: Form, key: &str) {
+            let mut held = Held::owned(form, key).await;
+            let before = held.snapshot().await;
+            let runtime = held
+                .dispatcher
+                .detached_jobs
+                .clone()
+                .expect("the dispatcher's job runtime");
+
+            let mut start = tokio::spawn(start_detached_callback_attempt(
+                runtime,
+                held.bridge.clone(),
+                held.job_id.clone(),
+            ));
+            let asked = tokio::select! {
+                ended = &mut start => {
+                    ended.expect("the start task").expect("the start");
+                    None
+                }
+                line = held.stdout_rx.recv() => line.map(|line| {
+                    serde_json::from_str::<Value>(&line).expect("callback json")["method"]
+                        .clone()
+                }),
+            };
+            start.abort();
+            assert_eq!(asked, None, "the host is not asked to start the job");
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "the start ends the job cancelled, on the attempts it had"
+            );
+        }
+
+        /// The start of a callback attempt ends a record that waits for a
+        /// retry with its cancel request set, and does not claim it. The
+        /// retry is due, so the claim was open to it.
+        #[tokio::test]
+        async fn a_start_ends_a_job_whose_due_retry_waits_with_its_cancel_request_set() {
+            a_start_ends_and_claims_nothing(Form::RequestedDueRetry, "start-due-retry").await;
+        }
+
+        /// The same for a retry that is not yet due: the start ends the
+        /// record at once and does not leave it waiting.
+        #[tokio::test]
+        async fn a_start_ends_a_job_whose_later_retry_waits_with_its_cancel_request_set() {
+            a_start_ends_and_claims_nothing(Form::RequestedLaterRetry, "start-later-retry").await;
+        }
+
+        /// One of the gateway's two passes over its callback jobs.
+        #[derive(Clone, Copy, Debug)]
+        enum Pass {
+            /// `reconcile_detached_jobs`.
+            Reconcile,
+            /// `start_due_detached_jobs`.
+            StartDue,
+        }
+
+        /// Run `pass` over a job in `form` and require that the job is
+        /// cancelled when the pass returns, on the attempts it had, and
+        /// that the host was asked nothing.
+        async fn a_pass_ends_the_job(form: Form, key: &str, pass: Pass) {
+            let mut held = Held::owned(form, key).await;
+            let before = held.snapshot().await;
+
+            match pass {
+                Pass::Reconcile => held.dispatcher.reconcile_detached_jobs().await,
+                Pass::StartDue => held.dispatcher.start_due_detached_jobs().await,
+            }
+            .expect("the pass");
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "{pass:?} ends the job cancelled, on the attempts it had"
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(held.asked_of_the_host(), None, "no host is asked");
+        }
+
+        /// The reconcile ends a lost job whose cancel request stands (a
+        /// loss an earlier pass observed and ended nothing for). It has no
+        /// live attempt, so no host is asked.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_lost_job_whose_cancel_request_stands() {
+            a_pass_ends_the_job(Form::RequestedLost, "reconcile-lost", Pass::Reconcile).await;
+        }
+
+        /// The reconcile ends such a job before it asks the host anything. A
+        /// second job's live attempt is offered to a host that does not
+        /// answer, so the pass has not reached the pass that starts due
+        /// jobs, and the lost job is already cancelled when the offer is
+        /// seen.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_lost_job_before_it_asks_the_host() {
+            let mut held = Held::owned(Form::RequestedLost, "before-the-host-lost").await;
+            let before = held.snapshot().await;
+            let live = held.a_second_job_runs("before-the-host-live").await;
+
+            let dispatcher = Arc::clone(&held.dispatcher);
+            let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+            let line = tokio::time::timeout(Duration::from_secs(5), held.stdout_rx.recv())
+                .await
+                .expect("the live attempt is offered to the host")
+                .expect("callback line");
+            let offer: Value = serde_json::from_str(&line).expect("callback json");
+            assert_eq!(offer["method"], "callback/job/reconcile");
+            assert_eq!(
+                offer["params"]["attempts"][0]["authority"]["job_id"],
+                json!(live.to_string()),
+                "the offer is the live attempt's"
+            );
+            assert_eq!(
+                ending(&held.snapshot().await),
+                (
+                    meerkat::JobPhase::Cancelled,
+                    Some(meerkat::JobTerminalResult::Cancelled),
+                    before.attempt_count
+                ),
+                "the lost job is ended before the host is asked"
+            );
+            assert!(
+                !reconcile.is_finished(),
+                "the reconcile still waits for the host's answer"
+            );
+            reconcile.abort();
+        }
+
+        /// The reconcile ends a record that waits for a retry with its
+        /// cancel request set before it starts a job: a retry that is due
+        /// in an hour is cancelled when the pass returns.
+        #[tokio::test]
+        async fn a_reconcile_ends_a_job_whose_retry_waits_with_its_cancel_request_set() {
+            a_pass_ends_the_job(
+                Form::RequestedLaterRetry,
+                "reconcile-later-retry",
+                Pass::Reconcile,
+            )
+            .await;
+        }
+
+        /// The pass that starts due jobs ends such a record itself and
+        /// spawns no start for it.
+        #[tokio::test]
+        async fn the_start_pass_ends_a_job_whose_retry_waits_with_its_cancel_request_set() {
+            a_pass_ends_the_job(
+                Form::RequestedLaterRetry,
+                "pass-later-retry",
+                Pass::StartDue,
+            )
+            .await;
+        }
+
+        /// What the passes end is only that. Left exactly as it is: a lost
+        /// job and a waiting job with no cancel request, and a job with a
+        /// standing request that this dispatcher does not own (it declares
+        /// another runner version) or that it reads as a candidate launch.
+        #[tokio::test]
+        async fn a_reconcile_leaves_every_other_job_as_it_is() {
+            for (form, key, declared_runner_version, authority) in [
+                (
+                    Form::PlainLost,
+                    "left-lost-no-request",
+                    "1",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::PlainLaterRetry,
+                    "left-waiting-no-request",
+                    "1",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLost,
+                    "left-other-runner-lost",
+                    "2",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLaterRetry,
+                    "left-other-runner-waiting",
+                    "2",
+                    CompositionAuthority::Authoritative,
+                ),
+                (
+                    Form::RequestedLost,
+                    "left-candidate-lost",
+                    "1",
+                    CompositionAuthority::NonAuthoritative,
+                ),
+                (
+                    Form::RequestedLaterRetry,
+                    "left-candidate-waiting",
+                    "1",
+                    CompositionAuthority::NonAuthoritative,
+                ),
+            ] {
+                let mut held = Held::in_form(form, key, declared_runner_version, authority).await;
+                let before = held.snapshot().await;
+
+                held.dispatcher
+                    .reconcile_detached_jobs()
+                    .await
+                    .expect("reconcile");
+                assert_eq!(
+                    held.snapshot().await,
+                    before,
+                    "{key}: the job is left exactly as it is"
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(held.asked_of_the_host(), None, "{key}: no host is asked");
+            }
+        }
+    }
+
     /// A person in an OIDC issuer's trust domain, as the console names a
     /// signed-in person.
     fn callback_test_person(subject: &str) -> meerkat_core::PrincipalRef {
@@ -15284,6 +15803,11 @@ impl CallbackToolDispatcher {
 
     /// Rehydrate exact committed authority. Offering an attempt to the host
     /// never claims, retries, or advances its fence.
+    ///
+    /// A cancel request stands until the job ends: a job of this dispatcher
+    /// that is lost, or that waits for a retry, with its request standing
+    /// is ended cancelled first, before the host is asked anything and
+    /// before a job is started.
     async fn reconcile_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
@@ -15294,6 +15818,8 @@ impl CallbackToolDispatcher {
         if runtime.launch_is_candidate() {
             return Ok(());
         }
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for reconciliation: {error}")
         })?;
@@ -15461,10 +15987,18 @@ impl CallbackToolDispatcher {
         self.start_due_detached_jobs().await
     }
 
+    /// Start the queued and the retry-scheduled callback jobs this
+    /// dispatcher owns, each at its due time. A job whose cancel request
+    /// stands is ended first and gets no start: the reconcile that calls
+    /// this pass may have waited for the host's answer since its own
+    /// ending, and a record that came to that form meanwhile is not left
+    /// waiting for its due time.
     async fn start_due_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
         };
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let now_ms = callback_unix_time_ms()?;
         let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for runnable work: {error}")
@@ -15492,6 +16026,48 @@ impl CallbackToolDispatcher {
                     tracing::warn!(%error, "runnable detached callback start did not complete");
                 }
             });
+        }
+        Ok(())
+    }
+
+    /// End this dispatcher's own callback jobs whose cancel request stands
+    /// and that no worker holds: a lost job, and a job that waits for a
+    /// retry. A retry is refused to a job whose cancel was requested, so
+    /// only a record written before that refusal existed waits for one with
+    /// its request set. Neither has a live attempt to ask and neither is
+    /// offered to the host, so no callback is sent: the plain cancel request
+    /// ends it. Called by an authoritative launch's passes only (a candidate
+    /// launch returns before them and ends nothing).
+    async fn end_detached_jobs_whose_cancel_request_stands(
+        &self,
+        runtime: &DetachedCallbackJobRuntime,
+    ) -> Result<(), String> {
+        let jobs = runtime.store.list_all(usize::MAX).await.map_err(|error| {
+            format!(
+                "failed to enumerate detached callbacks with a standing cancel request: {error}"
+            )
+        })?;
+        for job in jobs.iter().filter(|job| {
+            job.spec.realm_id == runtime.realm_id
+                && self.owns_detached_callback_spec(&job.spec)
+                && job.machine_state.cancel_requested
+                && matches!(
+                    job.machine_state.lifecycle_phase,
+                    meerkat::JobPhase::LossObserved | meerkat::JobPhase::RetryScheduled
+                )
+        }) {
+            match runtime.service.request_cancel(&job.job_id).await {
+                Ok(_) => {}
+                // The machine does not take the stored record: it is left
+                // as it is and named by its id, and the pass goes on.
+                Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {
+                    tracing::warn!(
+                        job_id = %job.job_id,
+                        "a detached callback job whose cancel request stands was not ended"
+                    );
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         }
         Ok(())
     }
@@ -16040,6 +16616,22 @@ async fn start_detached_callback_attempt(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("detached callback job {job_id} disappeared after submission"))?;
+    // A cancel request stands until the job ends. A record that waits for a
+    // retry with its request set is ended by that request and is not
+    // claimed: the claim would start an attempt with the request cleared.
+    // Every start of a callback attempt passes here (after a submit, from
+    // the start pass, from the lease tracker after it scheduled a retry,
+    // and from `jobs/retry`), before anything else is read for the attempt.
+    if stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
+        && stored.machine_state.cancel_requested
+    {
+        return runtime
+            .service
+            .request_cancel(&job_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
     let claimed_at_ms = callback_unix_time_ms()?;
     let runnable = stored.machine_state.lifecycle_phase == meerkat::JobPhase::Queued
         || (stored.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled
@@ -20458,15 +21050,13 @@ external_addressable = true
                 }
             };
         // The launch's store, and beside it one store for each mob this
-        // host creates, below the state directory: the session service, the
-        // runtime machine and the job runtime are all given this one face,
-        // which answers a mob's own store for that mob's members.
-        let host_blob_stores = crate::host_blob_stores::HostBlobStores::over_directory(
-            Arc::new(Base64BlobStoreAdapter::new(binary_blob_store.clone())),
-            storage_layout
-                .state_dir()
-                .join(crate::memory::sqlite_store::HOSTED_MOBS_DIR),
-        );
+        // host creates, in the directory the launch keeps for that mob: the
+        // session service, the runtime machine and the job runtime are all
+        // given this one face, which answers a mob's own store for that
+        // mob's members.
+        let host_blob_stores = crate::host_blob_stores::HostBlobStores::over_directory(Arc::new(
+            Base64BlobStoreAdapter::new(binary_blob_store.clone()),
+        ));
         let blob_store: Arc<dyn meerkat_core::BlobStore> = host_blob_stores.core();
         // The typed source of the repair commands in a session repair hold:
         // the exact database this launch opened.

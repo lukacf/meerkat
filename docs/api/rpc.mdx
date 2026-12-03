@@ -212,7 +212,8 @@ of this full catalog.
 | `mob/resolve_identity_convergence_block` | Mob | `MobResolveIdentityConvergenceBlockParams` | `MobResolveIdentityConvergenceBlockResult` | Resume or cancel blocked identity replacement under exact desired and active revisions (mob feature) |
 | `mob/spawn` | Mob | `MobSpawnParams` | `MobSpawnResult` | Spawn a member into a mob (mob feature) |
 | `mob/spawn_many` | Mob | `MobSpawnManyParams` | `MobSpawnManyResult` | Spawn multiple members into a mob (mob feature) |
-| `mob/retire` | Mob | `MobMemberParams` | `MobRetireResult` | Retire a mob member (mob feature) |
+| `mob/retire` | Mob | `MobMemberParams` | `MobRetireResult` | Retire a mob member. The typed result is the released `MobRetireResult` (`retired`); the answer also carries `reporting_members`, the members that reported their work to it, which `MobRetireMemberResult` types and the SDKs' `with_result` retire methods answer (mob feature) |
+| `mob/release_member` | Mob | `MobReleaseMemberParams` | `MobReleaseMemberResult` | Release an idle mob member's live session in this process; its next delivery wakes it on the same session. With `expected_session_id` the member is released only while it is on that session, and otherwise the call releases nobody and does nothing else (`release: stale`). The answer's `release` says what the call did to the member (`released`, `nothing_to_release`, `stale`); `reporting_members` names the members that reported their work to it; `mob_kept` is true when the release recorded that the member's mob stands although the session of the member that created it is archived, and `keep_not_recorded` says why when the call went on to the keep and did not record it (mob feature) |
 | `mob/respawn` | Mob | `MobRespawnParams` | `MobRespawnResult` | Respawn a mob member (mob feature) |
 | `mob/wire` | Mob | `MobWireParams` | `MobWireResult` | Wire two mob members for comms (mob feature) |
 | `mob/wire_members_batch` | Mob | `MobWireMembersBatchParams` | `MobWireMembersBatchResult` | Wire multiple local mob member edges in one batch (mob feature) |
@@ -264,7 +265,7 @@ of this full catalog.
 | `mob/revoke_scopes` | Mob | `MobRevokeScopesParams` | `MobRevokeScopesResult` | Revoke control scopes from a principal's grant; omit scopes to revoke the entire grant (mob feature) |
 | `mob/grants` | Mob | `MobIdParams` | `MobGrantsResult` | List raw control-scope grant records; expired rows appear verbatim (mob feature) |
 | `mob/member_history` | Mob | `MobMemberHistoryParams` | `MobMemberHistoryResult` | Read a mob member transcript page by identity; one shape local and remote (mob feature) |
-| `mob/member_job` | Mob | `MobMemberJobParams` | `JobsGetResult` | Read one durable job of a mob member by member; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
+| `mob/member_job` | Mob | `MobMemberJobParams` | `MobMemberJobResult` | Read one durable job of a mob member by member, with why its cancel was requested; every miss is answered as `jobs/get` answers an unknown job id (mob feature) |
 | `mob/hosts` | Mob | `MobIdParams` | `MobHostsResult` | List tracked member hosts with bind phase and declared capabilities (mob feature) |
 | `mob/route_installs` | Mob | `MobIdParams` | `MobRouteInstallsResult` | Outstanding cross-host route-install obligations (mob feature) |
 | `mob/bind_host` | Mob | `MobBindHostParams` | `MobBindHostResult` | Bind a member-host daemon to a mob from its binding descriptor (mob feature) |
@@ -2566,8 +2567,15 @@ record/notification/event delivery.
 
 A mob member's background shell jobs are recorded under its mob's realm tag,
 which `jobs/get` does not read. `mob/member_job` reads one such job by member:
-it takes the member's `member_ref` and the `job_id`, returns the same
-`JobsGetResult` as `jobs/get`, and still answers after the member is retired.
+it takes the member's `member_ref` and the `job_id`, returns the job as
+`jobs/get` answers it (`MobMemberJobResult`: `job`, and `cancel_cause` where
+the job's cancel request named a cause), and still answers after the member is
+retired. The cancel request sets `cancel_cause`: it is
+`origin_session_archived` where the archive of the session that started the
+job was the first to ask the job to end, from that request on (before the job
+has ended as well as after); a caller's own cancel names none and the member
+is absent. The vocabulary may grow: a reader keeps a word it does not
+know.
 It answers only a job whose origin session the mob's own records hold for that
 member. Every other case (an unknown job, a job of another member or another
 mob, a member or a mob that does not exist, a caller the mob does not let read
@@ -4107,10 +4115,19 @@ are still waiting and the waits that owe a wake, newest first.
 ```
 
 A row holds the wait's own facts and nothing else: no waiter, no owner and no
-text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
-is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+text of the item. `until` is `closed` or `evidence`. Two members appear only
+on the waits they describe: `on` (`checklist`) on a wait judged over the
+item's direct entries, and `evidence_count_at_open` (an integer) on a wait
+for evidence; the row of a wait for the close of the item itself carries
+neither. `state` is `waiting`, `satisfied`, `timed_out` or `item_closed`
+(a wait for evidence whose item closed first); `ended_at`
+is absent while the wait is waiting. `ended_by` (`condition_met`,
+`item_closed_first` or `deadline_passed`) says what ended a wait for evidence
+or a wait on a checklist; it is absent while the wait is waiting and on a
+wait for the close of the item itself. `waiter_wake` and `owner_wake` are each
 `not_owed`, `owed`, `delivered`, `undeliverable` or `owner_not_found`.
-These three vocabularies, and `until`, may grow: a client keeps a word it
+These vocabularies (`until`, `on`, `state`, `ended_by` and the two wake
+words) may grow: a client keeps a word it
 does not know and does not fail the read for it.
 `truncated` is `true` when there are more waits than the limit, or more waits
 in the namespace than one read looks at (2000 in each of its two lists).

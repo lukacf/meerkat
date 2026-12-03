@@ -8,7 +8,11 @@
 //! event on the session's stream, the input's public status and the
 //! transcript.
 
-#![cfg(all(feature = "anthropic", not(target_arch = "wasm32")))]
+#![cfg(all(
+    feature = "anthropic",
+    feature = "memory-store",
+    not(target_arch = "wasm32")
+))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;

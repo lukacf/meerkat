@@ -307,10 +307,42 @@ async fn prepare_new_mcp_actor_materialization(
         .map_err(ToolCallError::from)
 }
 
+/// The runtime's refusal of the claim of `session_id`, as a failed step of
+/// a materialization: the tool error this step has always answered, and the
+/// typed fact behind the refusal where the runtime gave one, read from the
+/// bindings error's variant and never from its text. Another owner holds
+/// the claim, the session's hosting refused it, or a teardown of the
+/// session's runtime is still in progress; any other refusal carries no
+/// typed fact.
+pub(crate) fn materialization_claim_refusal(
+    session_id: &meerkat::SessionId,
+    error: meerkat_runtime::RuntimeBindingsError,
+) -> McpActorMaterializationError {
+    let tool_error = ToolCallError::internal(format!(
+        "failed to prepare exact actor materialization for {session_id}: {error}"
+    ));
+    let refusal = match error {
+        meerkat_runtime::RuntimeBindingsError::RegistrationOwned(_) => {
+            Some(McpActorMaterializationRefusal::ClaimOwned)
+        }
+        meerkat_runtime::RuntimeBindingsError::Hosting(_, cause) => {
+            Some(McpActorMaterializationRefusal::Hosting(cause))
+        }
+        meerkat_runtime::RuntimeBindingsError::TeardownInProgress(..) => {
+            Some(McpActorMaterializationRefusal::TeardownInProgress)
+        }
+        _ => None,
+    };
+    McpActorMaterializationError {
+        tool_error,
+        refusal,
+    }
+}
+
 /// Take the runtime's claim of `session_id` for one materialization. The
 /// tool error of a refused claim is the one this step has always answered;
-/// the runtime's typed refusal (another owner holds the claim, or the
-/// session's hosting refused it) is carried beside it.
+/// the runtime's typed refusal is carried beside it
+/// ([`materialization_claim_refusal`]).
 async fn prepare_mcp_actor_materialization_claim(
     service: &Arc<PersistentSessionService<FactoryAgentBuilder>>,
     runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
@@ -320,24 +352,7 @@ async fn prepare_mcp_actor_materialization_claim(
     let mut prepared = runtime_adapter
         .prepare_session_materialization(session_id.clone())
         .await
-        .map_err(|error| {
-            let tool_error = ToolCallError::internal(format!(
-                "failed to prepare exact actor materialization for {session_id}: {error}"
-            ));
-            let refusal = match error {
-                meerkat_runtime::RuntimeBindingsError::RegistrationOwned(_) => {
-                    Some(McpActorMaterializationRefusal::ClaimOwned)
-                }
-                meerkat_runtime::RuntimeBindingsError::Hosting(_, cause) => {
-                    Some(McpActorMaterializationRefusal::Hosting(cause))
-                }
-                _ => None,
-            };
-            McpActorMaterializationError {
-                tool_error,
-                refusal,
-            }
-        })?;
+        .map_err(|error| materialization_claim_refusal(session_id, error))?;
     let actor_witness_slot = meerkat::LiveSessionActorWitnessSlot::default();
     if let Err(error) = install_prepared_runtime_interrupt_handle_for_actor_slot(
         service,
@@ -3177,9 +3192,10 @@ fn post_commit_session_created_error(
         );
     }
 
-    // A refused reasoning effort level, and a build that provider
-    // authentication prevented, keep their typed form; the data also names
-    // the session this call created, as its other failures do.
+    // A refused reasoning effort level, a model the account behind the
+    // route does not serve, and a build that provider authentication
+    // prevented keep their typed form; the data also names the session
+    // this call created, as its other failures do.
     if let Some(mut typed) = typed_session_tool_error(err) {
         if let Some(Value::Object(data)) = typed.data.as_mut() {
             data.insert("session_id".to_string(), json!(session_id.to_string()));

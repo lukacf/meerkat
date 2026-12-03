@@ -16,7 +16,7 @@ use meerkat::{AgentFactory, Config, FactoryAgentBuilder};
 use meerkat_mob::{MobDefinition, MobId, MobProvenance};
 
 use super::super::mob_entries_tests::{
-    Sessions, definition, second_mob, set_of, shut_down, transcript_showing,
+    Sessions, definition, second_mob, set_of, shut_down, transcript, transcript_showing,
 };
 use super::super::{HostedMobPhase, MobResolveError, UnifiedRuntime};
 use crate::blob_store::{Base64BlobStoreAdapter, ObjectStoreBlobStore};
@@ -2406,6 +2406,562 @@ async fn a_wake_by_session_loads_the_members_mob_and_a_candidate_launch_answers_
         after.not_loaded
     );
     shut_down(&candidate, &[]).await;
+}
+
+/// A launch over a stored host with the gateway's schedule composition (the
+/// schedule tools attached, the mob targets adopted, the schedule host
+/// spawned) and a second mob of the host.
+struct ScheduledHost {
+    host: UnifiedRuntime,
+    sessions: Sessions,
+    attached: crate::schedule_wiring::AttachedScheduleTools,
+    schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
+    watchdog: tokio::task::JoinHandle<()>,
+    second: MobId,
+}
+
+impl ScheduledHost {
+    async fn over(stored: &StoredHost, tag: &str) -> Self {
+        use crate::gateway_composition::{
+            GatewayScheduleHostInputs, ScheduleFiringRole, adopt_schedule_mob_targets,
+            attach_gateway_schedule_tools, spawn_gateway_schedule_host,
+        };
+
+        let schedule_state = stored.state_dir().join("schedule-state");
+        std::fs::create_dir_all(&schedule_state).expect("the schedule state directory");
+        let (host, sessions, machine, attached) = stored
+            .launch_over(|builder| {
+                attach_gateway_schedule_tools(
+                    builder,
+                    &schedule_state,
+                    ScheduleFiringRole::Executor,
+                )
+                .expect("the schedule tools attach")
+            })
+            .await;
+        let second = second_mob(&host, definition(tag)).await;
+        // A request that names the mob makes the runtime's entry of it,
+        // whose pump shows the mob's journal to the launch's record.
+        assert!(
+            host.mob_resolver().resolve(Some(&second)).await.is_ok(),
+            "the second mob resolves"
+        );
+        let mob_state =
+            adopt_schedule_mob_targets(&host, &attached.service, &attached.mob_target_registry)
+                .await;
+        let (schedule_host, watchdog) = spawn_gateway_schedule_host(
+            &host,
+            mob_state,
+            GatewayScheduleHostInputs {
+                schedule_service: attached.service.clone(),
+                session_service: Arc::clone(&sessions),
+                runtime_adapter: machine,
+                schedule_store_path: schedule_state
+                    .join(crate::schedule_wiring::SCHEDULE_STORE_FILE),
+                firing_host_binding: attached.firing_host_binding.clone(),
+                runnable_host: None,
+                workgraph_service: None,
+                owner_id: format!("lazy-start-{}", uuid::Uuid::new_v4().simple()),
+            },
+        )
+        .await;
+        assert!(
+            schedule_host.is_some(),
+            "the schedule host spawns over the launch"
+        );
+        Self {
+            host,
+            sessions,
+            attached,
+            schedule_host,
+            watchdog,
+            second,
+        }
+    }
+
+    /// The second mob's handle.
+    async fn second_mob(&self) -> meerkat_mob::MobHandle {
+        set_of(&self.host)
+            .handle_for(&self.second)
+            .await
+            .expect("the second mob")
+    }
+
+    /// A member of the second mob under `name`, private to no one, seated
+    /// turn-driven: its session.
+    async fn seat(&self, name: &meerkat_mob::AgentIdentity) -> meerkat_core::types::SessionId {
+        set_of(&self.host)
+            .mob_spawn(
+                &self.second,
+                meerkat_mob::ProfileName::from("worker"),
+                name.clone(),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("a member of the second mob is seated");
+        self.second_mob()
+            .await
+            .resolve_bridge_session_id(name)
+            .await
+            .expect("the member's session")
+    }
+
+    /// A member of the second mob under `name`, private to a person, seated
+    /// by the host through the mob's own spawn, and then retired: the
+    /// launch's record comes to hold its end.
+    async fn an_ended_private_member(&self, name: &meerkat_mob::AgentIdentity) {
+        let handle = self.second_mob().await;
+        let mut private = meerkat_mob::SpawnMemberSpec::new("worker", name.clone()).with_labels(
+            std::collections::BTreeMap::from([(
+                crate::access::PRIVATE_TO_LABEL.to_string(),
+                crate::personal_accounts::private_owner_key(
+                    "https://issuer.example.test",
+                    "oidc-sub-a-person",
+                ),
+            )]),
+        );
+        private.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+        handle
+            .spawn_spec(private)
+            .await
+            .expect("the host seats a member private to a person");
+        if let Err(error) = handle.retire(name.clone()).await {
+            assert!(
+                matches!(
+                    error,
+                    meerkat_mob::MobError::MemberRetirementInProgress { .. }
+                        | meerkat_mob::MobError::RetirementInProgress { .. }
+                ),
+                "the private member is retired: {error}"
+            );
+        }
+        let owners = self.host.mob_runtime().private_owners().clone();
+        let deadline = tokio::time::Instant::now() + SETTLES_WITHIN;
+        loop {
+            let gone = handle
+                .get_member(name)
+                .await
+                .expect("the roster is read")
+                .is_none();
+            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            let recorded = owners
+                .private_holder_ended(self.second.as_str(), name.as_str(), now_ms)
+                .is_some();
+            if gone && recorded {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the private member ends and the record holds its end (gone: {gone}, \
+                 recorded: {recorded})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A schedule that fires once, `due_in` from now, at the member `name`
+    /// of the second mob with `word`.
+    async fn schedule_for(
+        &self,
+        name: &meerkat_mob::AgentIdentity,
+        word: &str,
+        due_in: chrono::Duration,
+    ) -> meerkat::ScheduleId {
+        self.attached
+            .service
+            .create(meerkat::CreateScheduleRequest {
+                name: Some("a word for a member of a mob of the host".to_string()),
+                description: None,
+                trigger: meerkat::TriggerSpec::Once {
+                    due_at_utc: chrono::Utc::now() + due_in,
+                },
+                target: meerkat::TargetBinding::Mob(Box::new(meerkat::MobTargetBinding::Member {
+                    mob_id: self.second.to_string(),
+                    member_id: name.to_string(),
+                    action: meerkat::ScheduledMobAction::Send {
+                        content: meerkat_core::ContentInput::Text(word.to_string()),
+                        render_metadata: None,
+                    },
+                })),
+                misfire_policy: meerkat::MisfirePolicy::default(),
+                overlap_policy: meerkat::OverlapPolicy::default(),
+                missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                labels: std::collections::BTreeMap::new(),
+                planning_horizon_days: None,
+                planning_horizon_occurrences: None,
+            })
+            .await
+            .expect("the schedule is created")
+            .schedule_id
+    }
+
+    /// The phase of the schedule's first occurrence once it is terminal,
+    /// or what it is `within` from now.
+    async fn first_occurrence(
+        &self,
+        schedule: &meerkat::ScheduleId,
+        within: Duration,
+    ) -> Option<String> {
+        use meerkat::OccurrencePhase;
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let occurrence = self
+                .attached
+                .service
+                .list_occurrences(schedule)
+                .await
+                .expect("the occurrences are listed")
+                .into_iter()
+                .next();
+            let terminal = occurrence.as_ref().is_some_and(|occurrence| {
+                matches!(
+                    occurrence.phase,
+                    OccurrencePhase::Completed
+                        | OccurrencePhase::Skipped
+                        | OccurrencePhase::Misfired
+                        | OccurrencePhase::Superseded
+                        | OccurrencePhase::DeliveryFailed
+                )
+            });
+            if terminal || tokio::time::Instant::now() >= deadline {
+                return occurrence.map(|occurrence| format!("{:?}", occurrence.phase));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The phase of the schedule's first occurrence once its dispatch has
+    /// started and the guard's wait for the record's read of a mob has
+    /// passed: the occurrence is waited for until it is dispatching or
+    /// terminal, a minute at most, then read again after that wait.
+    async fn occurrence_dispatching(&self, schedule: &meerkat::ScheduleId) -> Option<String> {
+        use meerkat::OccurrencePhase;
+        let read = || async move {
+            self.attached
+                .service
+                .list_occurrences(schedule)
+                .await
+                .expect("the occurrences are listed")
+                .into_iter()
+                .next()
+                .map(|occurrence| occurrence.phase)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
+        loop {
+            let started = read().await.is_some_and(|phase| {
+                !matches!(phase, OccurrencePhase::Pending | OccurrencePhase::Claimed)
+            });
+            if started || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(crate::private_owners::FIRST_READ_WAIT + Duration::from_secs(2)).await;
+        read().await.map(|phase| format!("{phase:?}"))
+    }
+
+    /// The phase the store holds the schedule in.
+    async fn phase(&self, schedule: &meerkat::ScheduleId) -> meerkat::SchedulePhase {
+        self.attached
+            .service
+            .get(schedule)
+            .await
+            .expect("the schedule is read")
+            .phase
+    }
+
+    async fn stop(self) {
+        if let Some(schedule_host) = self.schedule_host {
+            schedule_host.shutdown().await;
+        }
+        self.watchdog.abort();
+        let _ = self.watchdog.await;
+        shut_down(&self.host, &[&self.second]).await;
+    }
+}
+
+/// In a mob the host serves beside its launch mob, a member private to a
+/// person ends, and a schedule is made for its name while no member holds
+/// it. Then a member private to no one is seated under the name. The
+/// schedule's fire is not delivered to that member and ends the schedule,
+/// whether the mob is loaded at the fire or the fire loads it.
+async fn a_fire_for_an_ended_private_members_name_in_a_mob_of_the_host(asleep_at_the_fire: bool) {
+    const WORD: &str = "a synthetic word made for an ended member of a mob of the host";
+    let stored = StoredHost::new();
+    let rig = ScheduledHost::over(&stored, "ended-private-name").await;
+    let name = crate::member_comms_id::mob_member_id("notes");
+    rig.an_ended_private_member(&name).await;
+
+    let schedule = rig
+        .schedule_for(&name, WORD, chrono::Duration::seconds(15))
+        .await;
+    let later = rig.seat(&name).await;
+    if asleep_at_the_fire {
+        asleep(&rig.host, &[&rig.second]).await;
+    }
+    let fired = rig
+        .first_occurrence(&schedule, Duration::from_mins(1))
+        .await;
+    println!(
+        "ROW: asleep at the fire: {asleep_at_the_fire}; the occurrence is {fired:?}; the \
+         schedule is {:?}",
+        rig.phase(&schedule).await
+    );
+    assert!(
+        matches!(fired.as_deref(), Some("DeliveryFailed" | "Superseded")),
+        "the fire made for the ended member's name is not delivered: {fired:?}"
+    );
+    assert_eq!(
+        rig.phase(&schedule).await,
+        meerkat::SchedulePhase::Deleted,
+        "the schedule made for the ended member's name is ended by its fire"
+    );
+    assert!(
+        !transcript(&rig.sessions, &later).await.contains(WORD),
+        "the later holder of the name holds nothing of the schedule"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_for_an_ended_private_members_name_reaches_no_later_holder_in_a_loaded_mob_of_the_host()
+ {
+    a_fire_for_an_ended_private_members_name_in_a_mob_of_the_host(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_for_an_ended_private_members_name_reaches_no_later_holder_in_a_mob_the_fire_loads()
+{
+    a_fire_for_an_ended_private_members_name_in_a_mob_of_the_host(true).await;
+}
+
+/// In a mob the host serves beside its launch mob whose record holds an
+/// ended private member, a schedule for a member that holds its name is
+/// delivered to that member, whether the mob is loaded at the fire or the
+/// fire loads it.
+async fn a_fire_for_a_member_that_holds_its_name_in_a_mob_of_the_host(asleep_at_the_fire: bool) {
+    const WORD: &str = "a synthetic word for a member that holds its name in a mob of the host";
+    let stored = StoredHost::new();
+    let rig = ScheduledHost::over(&stored, "holds-its-name").await;
+    rig.an_ended_private_member(&crate::member_comms_id::mob_member_id("notes"))
+        .await;
+    let desk = crate::member_comms_id::mob_member_id("desk");
+    let desk_session = rig.seat(&desk).await;
+    if asleep_at_the_fire {
+        asleep(&rig.host, &[&rig.second]).await;
+    }
+    let schedule = rig
+        .schedule_for(&desk, WORD, chrono::Duration::seconds(1))
+        .await;
+    let fired = rig.first_occurrence(&schedule, SETTLES_WITHIN).await;
+    println!("ROW: asleep at the fire: {asleep_at_the_fire}; the occurrence is {fired:?}");
+    assert_eq!(
+        fired.as_deref(),
+        Some("Completed"),
+        "the fire for a member that holds its name completes at its delivery"
+    );
+    assert!(
+        transcript_showing(&rig.sessions, &desk_session, WORD)
+            .await
+            .contains(WORD),
+        "the member that holds its name holds the scheduled word"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_holds_its_name_in_a_loaded_mob_of_the_host_gets_its_fire_beside_an_ended_private_member()
+ {
+    a_fire_for_a_member_that_holds_its_name_in_a_mob_of_the_host(false).await;
+}
+
+/// A fire addressed to a member of a mob the host has and cannot serve
+/// at that moment (its store does not load) is kept: the fire's lane
+/// resolves the mob again, and what the launch's record would say of the
+/// name cannot be read now, so the fire is not delivered and nothing is
+/// deleted. A fire addressed to a mob the host does not have is not read
+/// and is delivered as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_for_a_member_of_a_mob_the_host_cannot_serve_now_is_kept() {
+    const WORD: &str = "a synthetic word for a member of a mob that cannot be served";
+    let stored = StoredHost::new();
+    let rig = ScheduledHost::over(&stored, "cannot-be-served").await;
+    let desk = crate::member_comms_id::mob_member_id("desk");
+    rig.seat(&desk).await;
+    // A schedule that does not come due in this row: its fire is read by
+    // the guard alone.
+    let schedule = rig
+        .schedule_for(&desk, WORD, chrono::Duration::minutes(30))
+        .await;
+    let occurrence = rig
+        .attached
+        .service
+        .list_occurrences(&schedule)
+        .await
+        .expect("the occurrences are listed")
+        .into_iter()
+        .next()
+        .expect("the schedule has its one occurrence")
+        .occurrence_id;
+    asleep(&rig.host, &[&rig.second]).await;
+    damage_the_store_of(&stored, &rig.second);
+    let refused = rig
+        .host
+        .mob_resolver()
+        .resolve(Some(&rig.second))
+        .await
+        .err();
+    assert!(
+        matches!(refused, Some(MobResolveError::Unavailable { .. })),
+        "the host has the mob and cannot serve it: {refused:?}"
+    );
+
+    let fires = crate::schedule_wiring::EndedHolderFires::new(
+        rig.host.mob_runtime().private_owners(),
+        crate::member_key::DefaultMob::new(rig.host.mob_runtime().handle().mob_id().clone()),
+    )
+    .over_host_mobs(rig.host.mob_resolver());
+    let of_the_mob = fires
+        .read_in_tests(
+            &rig.attached.service,
+            &schedule,
+            &occurrence,
+            rig.second.as_str(),
+            desk.as_str(),
+        )
+        .await;
+    let of_no_mob = fires
+        .read_in_tests(
+            &rig.attached.service,
+            &schedule,
+            &occurrence,
+            "a-mob-no-host-has",
+            desk.as_str(),
+        )
+        .await;
+    println!(
+        "ROW: a fire for a member of a mob the host cannot serve now reads {of_the_mob:?}; one \
+         for a mob the host does not have reads {of_no_mob:?}; the schedule is {:?}",
+        rig.phase(&schedule).await
+    );
+    assert_eq!(
+        of_the_mob, "kept",
+        "a fire for a member of a mob the host has and cannot serve now is kept"
+    );
+    assert_eq!(
+        of_no_mob, "deliver",
+        "a fire for a mob the host does not have is delivered as before"
+    );
+    assert_eq!(
+        rig.phase(&schedule).await,
+        meerkat::SchedulePhase::Active,
+        "the kept schedule is as it was"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_holds_its_name_in_a_mob_the_fire_loads_gets_its_fire_beside_an_ended_private_member()
+ {
+    a_fire_for_a_member_that_holds_its_name_in_a_mob_of_the_host(true).await;
+}
+
+/// While the launch's record owes the read of a mob the host serves beside
+/// its launch mob, a fire addressed to a member of that mob is not
+/// delivered and its schedule is kept: the occurrence stays short of a
+/// terminal phase. Once the record has read the mob, a fire made for the
+/// member is delivered. The kept fire is delivered to no one: its
+/// occurrence ends misfired when its claim lapses, past the default misfire
+/// window, and its schedule is not deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_for_a_member_of_a_mob_of_the_host_is_kept_while_the_records_read_of_the_mob_is_owed()
+ {
+    const WORD: &str = "a synthetic word kept while the read of a mob of the host is owed";
+    const NEXT: &str = "a synthetic word sent once the read of a mob of the host has landed";
+    let stored = StoredHost::new();
+    let rig = ScheduledHost::over(&stored, "read-owed").await;
+    let desk = crate::member_comms_id::mob_member_id("desk");
+    let desk_session = rig.seat(&desk).await;
+    let owners = rig.host.mob_runtime().private_owners().clone();
+
+    let owed = owners.owe_the_read_of_in_tests(rig.second.as_str());
+    let schedule = rig
+        .schedule_for(&desk, WORD, chrono::Duration::seconds(1))
+        .await;
+    // The guard waits for the read at most five seconds, then keeps the
+    // fire: the occurrence is waited for until it is claimed and its
+    // dispatch has started, and then for the guard's wait.
+    let kept = rig.occurrence_dispatching(&schedule).await;
+    println!(
+        "ROW: while the read of the mob is owed the occurrence is {kept:?} and the schedule is \
+         {:?}",
+        rig.phase(&schedule).await
+    );
+    assert_eq!(
+        kept.as_deref(),
+        Some("Dispatching"),
+        "the fire is kept, short of a terminal phase, while the read of the mob is owed"
+    );
+    assert_eq!(
+        rig.phase(&schedule).await,
+        meerkat::SchedulePhase::Active,
+        "the schedule is kept as it is"
+    );
+    assert!(
+        !transcript(&rig.sessions, &desk_session)
+            .await
+            .contains(WORD),
+        "nothing is delivered while the read of the mob is owed"
+    );
+
+    // The record has read the mob: a fire made for the member now is
+    // delivered.
+    drop(owed);
+    let next = rig
+        .schedule_for(&desk, NEXT, chrono::Duration::seconds(1))
+        .await;
+    let fired = rig.first_occurrence(&next, SETTLES_WITHIN).await;
+    println!("ROW: a fire made once the record read the mob is {fired:?}");
+    assert_eq!(
+        fired.as_deref(),
+        Some("Completed"),
+        "a fire made once the record has read the mob is delivered"
+    );
+    assert!(
+        transcript_showing(&rig.sessions, &desk_session, NEXT)
+            .await
+            .contains(NEXT),
+        "the member holds the word scheduled once the mob was read"
+    );
+
+    // The kept fire is not delivered later: its claim lapses (a minute)
+    // past the default misfire window, and its occurrence ends misfired.
+    let ended = rig
+        .first_occurrence(&schedule, Duration::from_secs(100))
+        .await;
+    println!(
+        "ROW: the kept occurrence is then {ended:?} and its schedule is {:?}",
+        rig.phase(&schedule).await
+    );
+    assert_eq!(
+        ended.as_deref(),
+        Some("Misfired"),
+        "the kept fire ends misfired when its claim lapses past the misfire window"
+    );
+    assert_ne!(
+        rig.phase(&schedule).await,
+        meerkat::SchedulePhase::Deleted,
+        "the kept schedule is not deleted"
+    );
+    assert!(
+        !transcript(&rig.sessions, &desk_session)
+            .await
+            .contains(WORD),
+        "the kept fire is delivered to no one"
+    );
+    rig.stop().await;
 }
 
 /// What a wake of a member's session answered, as the row below reads it.

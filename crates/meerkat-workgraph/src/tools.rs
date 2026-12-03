@@ -236,8 +236,9 @@ impl WorkGraphToolContract {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum WorkGraphHostedToolContract {
-    /// `workgraph_wait`: wait for an item to close, until a deadline. Served
-    /// by a host that fires wait deadlines.
+    /// `workgraph_wait`: wait on an item for a condition (its close, or new
+    /// evidence; over the item or over its direct entries), until a
+    /// deadline. Served by a host that fires wait deadlines.
     Wait,
     /// `workgraph_wait_status`: how a waiter's waits stand and how their
     /// wakes stand. A read, served wherever the store keeps waits.
@@ -255,10 +256,10 @@ impl WorkGraphHostedToolContract {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Wait => {
-                "Wait for a WorkGraph item to close, until a deadline. The waiter is woken once when the item closes; if `deadline_at` passes first, the waiter and the item's owner are each woken once. Returns the wait at once and never blocks the turn. The deadline is armed as a schedule the caller can see in its schedule list; deleting or pausing that schedule does not cancel the wait."
+                "Wait on a WorkGraph item for a condition, until a deadline. `until: \"closed\"` waits for the item to close. `until: \"evidence\"` waits for the first evidence record added to the item after the wait was opened. With `on: \"checklist\"` the condition is judged over the item's direct entries (the items with a `parent` edge to it) instead of the item: `closed` is met when the item's child join over them is satisfied, and with `on: \"checklist\"`, `until: \"evidence\"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened. A wait for evidence, and a wait on a checklist, also end when the item itself closes with the condition not met: the wake then says the item closed first, and a wait for evidence reads `item_closed`, not `satisfied`. When the condition is met and the item is closed at once, the condition counts. The waiter is woken once when the wait ends; if `deadline_at` passes first, the waiter and the item's owner are each woken once. Returns the wait at once and never blocks the turn. The deadline is armed as a schedule the caller can see in its schedule list; deleting or pausing that schedule does not cancel the wait."
             }
             Self::WaitStatus => {
-                "Read how a waiter's waits stand. Per wait: its item, its deadline, its state (`waiting`, `satisfied`, `timed_out`) and how each of its two wakes stands (`not_owed`, `owed`, `delivered`, `undeliverable`, `owner_not_found`), the waiter's and the item owner's. Lists the waits that are still waiting and the waits that owe a wake, newest first; a wait that ended and owes nothing is read with `wait_id`. A wait of another waiter is answered as a wait that does not exist. A wake stays `owed` until a host delivers it."
+                "Read how a waiter's waits stand. Per wait: its item, what it waits for (`until`, and `on` for a wait on a checklist), its deadline, its state (`waiting`, `satisfied`, `timed_out`, or `item_closed` for a wait for evidence whose item closed first) and how each of its two wakes stands (`not_owed`, `owed`, `delivered`, `undeliverable`, `owner_not_found`), the waiter's and the item owner's. An ended wait for evidence or on a checklist also says what ended it, `ended_by`: `condition_met`, `item_closed_first` or `deadline_passed`. Lists the waits that are still waiting and the waits that owe a wake, newest first; a wait that ended and owes nothing is read with `wait_id`. A wait of another waiter is answered as a wait that does not exist. A wake stays `owed` until a host delivers it."
             }
         }
     }
@@ -1518,7 +1519,19 @@ fn wait_schema() -> Value {
         ("id".to_string(), json!({ "type": "string" })),
         (
             "until".to_string(),
-            json!({ "type": "string", "enum": ["closed"] }),
+            json!({
+                "type": "string",
+                "enum": ["closed", "evidence"],
+                "description": "The condition the wait waits for. `closed`: the item closes or, with `on: \"checklist\"`, its checklist is complete as the item's child join counts it. `evidence`: the first evidence record added to the item after the wait was opened; with `on: \"checklist\"`, `until: \"evidence\"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened.",
+            }),
+        ),
+        (
+            "on".to_string(),
+            json!({
+                "type": "string",
+                "enum": ["item", "checklist"],
+                "description": "What `until` is judged over: `item` (the default), or `checklist`, the item's direct entries (the items with a `parent` edge to it). The evidence counted over a checklist never falls: nothing unlinks an entry and nothing removes an evidence record. On a store that keeps named audiences, a wait on a checklist is for a reader of every audience of the namespace; any other caller is refused it and can still wait on an item it is given.",
+            }),
         ),
         (
             "deadline_at".to_string(),

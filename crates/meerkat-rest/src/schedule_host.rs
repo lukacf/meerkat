@@ -64,11 +64,16 @@ struct HeldRegistrationLock {
 
 /// Why the session of a due delivery is not ready for it.
 enum ScheduledSessionUnready {
-    /// This host does not make the stored session live: another runtime owner
-    /// serves it, or its durable run is withheld from resume. The delivery
-    /// fails as a target that could not be materialized, with the reason in
-    /// words, and no input is admitted.
+    /// This host does not make the stored session live, and no later pass
+    /// of it mends that by itself: another runtime owner serves the session.
+    /// The delivery fails as a target that could not be materialized, with
+    /// the reason in words, and no input is admitted.
     NotMadeLive { detail: String },
+    /// This host does not make the stored session live while its durable
+    /// run is withheld from resume. The hold is a fact of the stored session
+    /// that an operator lifts. A fired occurrence ends as it does for
+    /// [`Self::NotMadeLive`]; a wake no occurrence fired stays owed.
+    HeldFromResume { detail: String },
     /// The session cannot be readied now and may be later: the occurrence
     /// stays owed and is driven again with the same identity.
     NotNow { detail: String },
@@ -91,33 +96,38 @@ impl ScheduledSessionUnready {
         materialized_session_id: Option<SessionId>,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         match self {
-            Self::NotMadeLive { detail } => Ok(meerkat::surface::immediate_delivery_failure(
-                occurrence,
-                detail,
-                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
-                Some(identity.correlation_id.clone()),
-                materialized_session_id,
-            )),
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                Ok(meerkat::surface::immediate_delivery_failure(
+                    occurrence,
+                    detail,
+                    meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+                    Some(identity.correlation_id.clone()),
+                    materialized_session_id,
+                ))
+            }
             Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
             Self::Failed(error) => Err(error),
         }
     }
 
     /// What a wake no occurrence fired is answered where its session is not
-    /// ready: nothing was admitted. A session this host does not make live
-    /// (another runtime owner serves it, or its durable run is withheld
-    /// from resume) is answered as one this host does not deliver the wake
-    /// to, with the reason in words: the wake stays owed, is asked for
-    /// again at every pass and ends as undeliverable once the wait's
-    /// deadline plus its fixed age has passed, unless the owner let go of
-    /// the session or the hold was lifted before. One that cannot be readied
-    /// now is answered as not deliverable now, so the wake stays owed and
-    /// is asked again under its key; any other failure is answered as it
-    /// is.
+    /// ready: nothing was admitted. A cause no later pass of this host
+    /// mends (another runtime owner serves the session, and that owner's
+    /// host delivers the wake) is answered as a session this host does not
+    /// deliver the wake to, with the reason in words: the wait is told, and
+    /// the wake ends as undeliverable once the wait's deadline plus its
+    /// fixed age has passed, unless the owner let go of the session before.
+    /// A cause that can be mended is answered as not deliverable now, so
+    /// the wake stays owed, is asked again under its key and does not age
+    /// out: a stored session whose durable run is withheld from resume
+    /// until an operator lifts the hold, and a session that cannot be
+    /// readied now. Any other failure is answered as it is.
     fn into_wake_answer(self) -> Result<WakePromptDelivery, ScheduleDomainError> {
         match self {
             Self::NotMadeLive { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
-            Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
+            Self::HeldFromResume { detail } | Self::NotNow { detail } => {
+                Err(ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
             Self::Failed(error) => Err(error),
         }
     }
@@ -127,7 +137,9 @@ impl ScheduledSessionUnready {
     /// live now, in words. It fails no wake.
     fn into_make_live_refusal(self) -> ScheduleDomainError {
         match self {
-            Self::NotMadeLive { detail } => ScheduleDomainError::Internal(detail),
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                ScheduleDomainError::Internal(detail)
+            }
             Self::NotNow { detail } => ScheduleDomainError::DeliveryRepairDeferred { detail },
             Self::Failed(error) => error,
         }
@@ -145,7 +157,7 @@ impl ScheduledSessionUnready {
             };
         }
         if error.durable_resume_hold().is_some() {
-            return Self::NotMadeLive {
+            return Self::HeldFromResume {
                 detail: format!(
                     "the stored session {session_id} is not made live for a scheduled delivery: its durable run is withheld from resume: {error}"
                 ),
@@ -1096,44 +1108,70 @@ mod tests {
     }
 
     /// What a wake no occurrence fired is answered for a session that is
-    /// not ready, by the three ways it is not. A session this host does not
-    /// make live (another runtime owner serves it, or its durable run is
-    /// withheld from resume) is answered as one this host does not deliver
-    /// the wake to, with the reason in words; one that cannot be readied now
-    /// is answered as the deferral; any other failure as it is.
+    /// not ready, by the typed fact of the session error that says why.
+    ///
+    /// A stored session whose durable run is withheld from resume is
+    /// answered as the deferral: the hold is a fact of the stored session
+    /// that an operator lifts, so the wake stays owed and is asked again,
+    /// and it does not end at the wait's deadline plus its fixed age. A
+    /// session another runtime owner serves is answered as one this host
+    /// does not deliver the wake to: that owner's host delivers it, and no
+    /// later pass of this host changes that. A runtime that is being torn
+    /// down and a session that is busy are the deferral; a session the store
+    /// does not hold is not found.
     #[test]
-    fn a_wake_for_a_session_this_host_does_not_make_live_is_answered_as_not_delivered_here() {
-        let said = |unready: ScheduledSessionUnready| match unready.into_wake_answer() {
-            Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => {
-                format!("never delivered here: {detail}")
-            }
-            Ok(other) => format!("another answer: {other:?}"),
-            Err(ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
-                format!("deferred: {detail}")
-            }
-            Err(ScheduleDomainError::InvalidSchedule(detail)) => {
-                format!("invalid schedule: {detail}")
-            }
-            Err(other) => format!("another error: {other}"),
+    fn a_wake_for_a_session_that_is_not_ready_is_answered_by_its_cause() {
+        let session_id = SessionId::new();
+        let said = |error: SessionError| match ScheduledSessionUnready::from_session_error(
+            &session_id,
+            &error,
+        )
+        .into_wake_answer()
+        {
+            Ok(WakePromptDelivery::NeverDeliveredHere { .. }) => "never delivered here",
+            Ok(_) => "another answer",
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. }) => "deferred",
+            Err(ScheduleDomainError::InvalidSchedule(_)) => "invalid schedule",
+            Err(_) => "another error",
         };
         assert_eq!(
             [
-                said(ScheduledSessionUnready::NotMadeLive {
-                    detail: "served by another runtime owner".to_string(),
+                said(SessionError::DurableTailHeldForRecovery {
+                    id: session_id.clone(),
                 }),
-                said(ScheduledSessionUnready::NotNow {
-                    detail: "being torn down".to_string(),
+                said(SessionError::DurableTailRecoveryRefused {
+                    id: session_id.clone(),
                 }),
-                said(ScheduledSessionUnready::Failed(
-                    ScheduleDomainError::InvalidSchedule("session not found".to_string()),
+                said(SessionError::DurableEvidenceQuarantined {
+                    id: session_id.clone(),
+                }),
+                said(SessionError::ServedElsewhere {
+                    id: session_id.clone(),
+                }),
+                said(SessionError::runtime_teardown_in_progress(
+                    "runtime stop is still in progress",
+                    "runtime-of-the-row",
+                    "stop",
                 )),
+                said(SessionError::Busy {
+                    id: session_id.clone(),
+                }),
+                said(SessionError::NotFound {
+                    id: session_id.clone(),
+                }),
             ],
             [
-                "never delivered here: served by another runtime owner",
-                "deferred: being torn down",
-                "invalid schedule: session not found",
+                "deferred",
+                "deferred",
+                "deferred",
+                "never delivered here",
+                "deferred",
+                "deferred",
+                "invalid schedule",
             ],
-            "a session not made live, one not ready now, another failure"
+            "a durable run held for recovery, one whose recovery was refused, quarantined \
+             evidence, another runtime owner, a teardown in progress, a busy session, a \
+             session the store does not hold"
         );
     }
 

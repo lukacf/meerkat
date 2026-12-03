@@ -4153,6 +4153,20 @@ enum MobCommands {
         /// Agent identity of the member to cancel
         agent_identity: String,
     },
+    /// Release an idle member's live session in this process. The member
+    /// stays seated on its session and its next delivery wakes it. A
+    /// one-shot command holds no member live, so it has nothing to release;
+    /// a long-running host carries the same verb as `mob/release_member`.
+    Release {
+        /// Mob ID
+        mob_id: String,
+        /// Agent identity of the member to release
+        agent_identity: String,
+        /// Release the member only while it is on this session; otherwise
+        /// release nobody and do nothing else
+        #[arg(long = "expected-session", value_name = "SESSION_ID")]
+        expected_session: Option<String>,
+    },
     /// Record (full-replace) a principal's control-scope grant.
     Grant {
         /// Mob ID
@@ -12130,7 +12144,9 @@ fn print_workgraph_attention(
 /// `--json` prints the page as the service returns it: the rows and
 /// `truncated`. The text is one line per wait, with the wait's own facts
 /// and nothing else: its id, how it stands, its deadline, how its waiter's
-/// wake and its owner's wake stand, and its item.
+/// wake and its owner's wake stand, and its item. After the item the line
+/// says what the wait is for when that is not the close of the item itself
+/// ([`workgraph_wait_subject_note`]).
 fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(page)?);
@@ -12147,13 +12163,14 @@ fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyh
     println!("{}", "-".repeat(130));
     for row in &page.waits {
         println!(
-            "{:<44} {:<10} {:<17} {:<16} {:<16} {}",
+            "{:<44} {:<10} {:<17} {:<16} {:<16} {}{}",
             row.wait_id,
             wire_word(&row.state)?,
             row.deadline_at.format("%Y-%m-%d %H:%M"),
             wire_word(&row.waiter_wake)?,
             wire_word(&row.owner_wake)?,
-            row.item_id
+            row.item_id,
+            workgraph_wait_subject_note(row)?
         );
     }
     if page.truncated {
@@ -12163,6 +12180,36 @@ fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyh
         );
     }
     Ok(())
+}
+
+/// What a wait is for, written after its item in the text of
+/// `rkat workgraph waits`, from the row's typed members. A wait for the
+/// close of the item itself adds nothing, so its line is what it was. Any
+/// other wait names its subject and condition by their wire words, a wait
+/// for evidence the evidence count it was opened at, and an ended one what
+/// ended it: ` (on checklist)`, ` (until evidence, above 2)`,
+/// ` (on checklist, until evidence, above 1, ended by condition_met)`.
+fn workgraph_wait_subject_note(row: &meerkat::WorkWaitStatusRow) -> anyhow::Result<String> {
+    let on = wire_word(&row.on)?;
+    let until = wire_word(&row.until)?;
+    let mut parts = Vec::new();
+    if on != "item" {
+        parts.push(format!("on {on}"));
+    }
+    if until != "closed" {
+        parts.push(format!("until {until}"));
+    }
+    if let Some(count) = row.evidence_count_at_open {
+        parts.push(format!("above {count}"));
+    }
+    if let Some(ended_by) = &row.ended_by {
+        parts.push(format!("ended by {}", wire_word(ended_by)?));
+    }
+    if parts.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!(" ({})", parts.join(", ")))
+    }
 }
 
 /// The word a closed wire value serializes as.
@@ -18968,8 +19015,14 @@ impl CliHostResumedSessions {
 enum CliScheduledSessionUnready {
     /// The realm's store holds no committed record of the session.
     NotStored,
-    /// The session is stored and this host cannot make it live.
+    /// The session is stored and this host cannot make it live: its record
+    /// is one this host does not resume. No later pass mends that.
     NotResumable { detail: String },
+    /// The session's record loaded and its build failed afterwards: the
+    /// configuration, the skills, the composition or the start. A stored
+    /// session whose durable run is withheld from resume fails here. A
+    /// later pass may build it.
+    NotBuilt { detail: String },
     /// Another runtime owner serves the session: another process on the
     /// realm, or another runtime of this one. The realm's hosting claim says
     /// so, and this host builds no second live copy.
@@ -19010,7 +19063,7 @@ impl CliScheduledSessionUnready {
                 format!("session not found: {session_id}"),
                 meerkat::DeliveryFailureReason::TargetMissing,
             ),
-            Self::NotResumable { detail } => (
+            Self::NotResumable { detail } | Self::NotBuilt { detail } => (
                 detail,
                 meerkat::DeliveryFailureReason::TargetMaterializationFailed,
             ),
@@ -19040,19 +19093,61 @@ impl CliScheduledSessionUnready {
         ))
     }
 
-    /// What a wake no occurrence fired is left as when its session cannot be
-    /// readied: owed, with the reason in words. A stored session this host
-    /// does not make live (it cannot, or the realm's store cannot say
-    /// whether another process serves it) is one it delivers no wake to;
-    /// every other reason may pass, and the same wake is delivered again.
+    /// What a wake no occurrence fired is answered when its session cannot
+    /// be readied: nothing was admitted. A cause no later pass of this host
+    /// mends is answered as a session this host does not deliver the wake
+    /// to, with the reason in words, so the wait is told and the wake ends
+    /// as undeliverable once the wait's deadline plus its fixed age has
+    /// passed: a record this host does not resume, a session another
+    /// runtime owner serves (that owner's host delivers the wake itself),
+    /// and a realm whose store has no hosting claims (the store's
+    /// capability, read when it is opened). A cause that can be mended is
+    /// answered as not deliverable now, and the same wake is asked again
+    /// and does not age out: a session the store does not hold yet, one
+    /// that cannot be readied now, and one whose build failed after its
+    /// record loaded (a durable run withheld from resume fails there).
     /// Whether the session is durably gone is not judged here: the host
     /// states that in `wake_session_standing`.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+        use meerkat::surface::WakePromptDelivery;
+        match self {
+            Self::NotStored => Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("session not found: {session_id}"),
+            }),
+            Self::NotResumable { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
+            Self::NotBuilt { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::ServedElsewhere => Ok(WakePromptDelivery::never_delivered_here(format!(
+                "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+            ))),
+            Self::NoHostingClaims => Ok(WakePromptDelivery::never_delivered_here(
+                Self::no_hosting_claims_for_a_wake(session_id),
+            )),
+            Self::NotNow { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What the reader of a wake's work item is told when the session
+    /// cannot be readied for it: this host's refusal to make the session
+    /// live, with the reason in words. It fails no wake and admits nothing.
+    /// It stands beside [`Self::into_wake_answer`] because the wake's
+    /// delivery answers for itself there, by its own rule.
     fn into_wake_refusal(self, session_id: &SessionId) -> meerkat::ScheduleDomainError {
         match self {
             Self::NotStored => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
                 detail: format!("session not found: {session_id}"),
             },
             Self::NotResumable { detail } => meerkat::ScheduleDomainError::InvalidSchedule(detail),
+            Self::NotBuilt { detail } => {
+                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }
+            }
             Self::ServedElsewhere => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
                 detail: format!(
                     "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
@@ -19079,12 +19174,17 @@ impl CliScheduledSessionUnready {
     /// record it does not resume, or a store without hosting claims. `None`
     /// for a reason that may pass. Asked only of what the hosting capability
     /// and the record's load answer: a session found unbuildable at the
-    /// build is not such a fact.
+    /// build is not such a fact, and the standing, which builds nothing,
+    /// never holds it.
     fn never_made_live_here(self, session_id: &SessionId) -> Option<String> {
         match self {
             Self::NotResumable { detail } => Some(detail),
             Self::NoHostingClaims => Some(Self::no_hosting_claims_for_a_wake(session_id)),
-            Self::NotStored | Self::ServedElsewhere | Self::NotNow { .. } | Self::Failed(_) => None,
+            Self::NotStored
+            | Self::NotBuilt { .. }
+            | Self::ServedElsewhere
+            | Self::NotNow { .. }
+            | Self::Failed(_) => None,
         }
     }
 }
@@ -19235,7 +19335,7 @@ async fn resume_stored_cli_session(
     let session = loaded
         .map_err(|refusal| CliScheduledSessionUnready::from_load_refusal(refusal, session_id))?;
 
-    let not_built = |what: &str, error: anyhow::Error| CliScheduledSessionUnready::NotResumable {
+    let not_built = |what: &str, error: anyhow::Error| CliScheduledSessionUnready::NotBuilt {
         detail: format!("the stored session {session_id} could not be {what}: {error:#}"),
     };
     let (config, config_base_dir) = load_config(scope)
@@ -19896,10 +19996,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
-        let runtime_adapter = self
-            .ready_session_for_delivery(session_id)
-            .await
-            .map_err(|unready| unready.into_wake_refusal(session_id))?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_wake_answer(session_id),
+        };
         meerkat::surface::admit_wake_prompt(identity, dispatch, |input| {
             runtime_adapter.accept_input_with_completion(session_id, input)
         })
@@ -23993,6 +24093,47 @@ where
     anyhow::Error::new(err)
 }
 
+/// The lines `rkat mob release` prints for a release answer, in order. A
+/// stale expectation (the seat's occupant is not on the expected session,
+/// or the seat is empty: nobody was released and nothing else done) prints
+/// one line and nothing else.
+#[cfg(feature = "mob")]
+fn mob_release_lines(answer: &meerkat_contracts::MobReleaseMemberResult) -> Vec<String> {
+    if answer.release == meerkat_contracts::MobReleaseOutcome::Stale {
+        return vec!["not released: the member is not on the expected session".to_string()];
+    }
+    // The release was not refused. What it did to the member: closed its
+    // live session here, or found nothing live to release.
+    let mut lines = vec![
+        "ok".to_string(),
+        format!("release: {}", answer.release.as_str()),
+    ];
+    if let Some(session) = &answer.session_id {
+        lines.push(format!("session: {session}"));
+    }
+    // The release recorded that the mob stands although the session of the
+    // member that created it is archived.
+    if answer.mob_kept {
+        lines.push(format!("mob kept: {}", answer.mob_id));
+    }
+    // The call went on to the keep and did not record it: why.
+    if let Some(not_recorded) = &answer.keep_not_recorded {
+        lines.push(format!(
+            "keep not recorded: {}",
+            not_recorded.reason.as_str()
+        ));
+    }
+    // The members that reported their work to the released member: each is
+    // refused until it is released too.
+    for member in &answer.reporting_members {
+        lines.push(format!(
+            "refused until released: {} {}",
+            member.mob_id, member.agent_identity
+        ));
+    }
+    lines
+}
+
 /// Human host-roster row (grants-verb rendering precedent): the wire enum
 /// owns the snake_case phase spelling — rendered via serde, never a
 /// CLI-local vocabulary copy.
@@ -25428,6 +25569,24 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
                 .await
                 .map_err(mob_anyhow)?;
             println!("cancelled");
+            Ok(())
+        }
+        MobCommands::Release {
+            mob_id,
+            agent_identity,
+            expected_session,
+        } => {
+            let released = state
+                .mob_release_member_expecting_wire(
+                    &meerkat_mob::MobId::from(mob_id.clone()),
+                    &meerkat_mob::AgentIdentity::from(agent_identity.clone()),
+                    expected_session.as_deref(),
+                )
+                .await
+                .map_err(mob_anyhow)?;
+            for line in mob_release_lines(&released.into_wire(mob_id, agent_identity)) {
+                println!("{line}");
+            }
             Ok(())
         }
         MobCommands::Respawn {
@@ -35002,6 +35161,153 @@ default_model = "gemma"
                 assert_eq!(initial_message.as_deref(), Some("- leading message"));
             }
             _ => unreachable!("expected mob respawn command"),
+        }
+    }
+
+    /// The lines `rkat mob release` prints for each release answer
+    /// ([`mob_release_lines`]), and their order: a stale expectation prints
+    /// one line and nothing else; every other answer prints `ok`, the
+    /// release word, the session when it is answered, `mob kept` when the
+    /// keep was recorded, `keep not recorded` with its reason when it was
+    /// not, then one line per member that is refused until it is released.
+    #[cfg(feature = "mob")]
+    #[test]
+    fn test_mob_release_prints_what_the_release_answered() {
+        use meerkat_contracts::{
+            MobKeepNotRecorded, MobKeepNotRecordedReason as Reason, MobReleaseMemberResult,
+            MobReleaseOutcome as Word, MobReportingMember,
+        };
+
+        let answer = |release: Word, session: Option<&str>| MobReleaseMemberResult {
+            mob_id: "mob-1".to_string(),
+            agent_identity: "agent-1".to_string(),
+            release,
+            session_id: session.map(str::to_string),
+            reporting_members: Vec::new(),
+            mob_kept: false,
+            keep_not_recorded: None,
+        };
+        let shown = |case: &str, answer: &MobReleaseMemberResult| {
+            let lines = mob_release_lines(answer);
+            println!("MOB RELEASE LINES | {case} | {}", lines.join(" / "));
+            lines
+        };
+        let member = |mob: &str, member: &str| MobReportingMember {
+            mob_id: mob.to_string(),
+            agent_identity: member.to_string(),
+        };
+
+        // A stale expectation: one line, whatever else the answer holds.
+        let mut stale = answer(Word::Stale, Some("session-1"));
+        stale.mob_kept = true;
+        stale.reporting_members = vec![member("mob-1", "agent-2")];
+        assert_eq!(
+            shown("stale", &stale),
+            ["not released: the member is not on the expected session"]
+        );
+
+        assert_eq!(
+            shown(
+                "released, with a session",
+                &answer(Word::Released, Some("session-1"))
+            ),
+            ["ok", "release: released", "session: session-1"]
+        );
+        assert_eq!(
+            shown(
+                "released, no session answered",
+                &answer(Word::Released, None)
+            ),
+            ["ok", "release: released"]
+        );
+        assert_eq!(
+            shown(
+                "nothing to release",
+                &answer(Word::NothingToRelease, Some("session-1"))
+            ),
+            ["ok", "release: nothing_to_release", "session: session-1"]
+        );
+
+        let mut kept = answer(Word::Released, Some("session-1"));
+        kept.mob_kept = true;
+        kept.reporting_members = vec![member("mob-1", "agent-2"), member("mob-2", "agent-3")];
+        assert_eq!(
+            shown("released, mob kept, two reporting members", &kept),
+            [
+                "ok",
+                "release: released",
+                "session: session-1",
+                "mob kept: mob-1",
+                "refused until released: mob-1 agent-2",
+                "refused until released: mob-2 agent-3"
+            ]
+        );
+
+        for (reason, word) in [
+            (Reason::RecordFailed, "record_failed"),
+            (Reason::RecordOutcomeUnknown, "record_outcome_unknown"),
+            (Reason::LifecycleQuiesceOpen, "lifecycle_quiesce_open"),
+            (Reason::MobNotRunning, "mob_not_running"),
+        ] {
+            let mut not_recorded = answer(Word::Released, Some("session-1"));
+            not_recorded.keep_not_recorded = Some(MobKeepNotRecorded { reason });
+            not_recorded.reporting_members = vec![member("mob-1", "agent-2")];
+            assert_eq!(
+                shown(
+                    &format!("released, keep not recorded: {word}"),
+                    &not_recorded
+                ),
+                [
+                    "ok".to_string(),
+                    "release: released".to_string(),
+                    "session: session-1".to_string(),
+                    format!("keep not recorded: {word}"),
+                    "refused until released: mob-1 agent-2".to_string()
+                ]
+            );
+        }
+    }
+
+    /// `rkat mob release <MOB_ID> <AGENT_IDENTITY>` parses to the release
+    /// command, whose arm calls the shared mob state's release.
+    #[cfg(feature = "mob")]
+    #[test]
+    fn test_mob_release_parses_its_mob_and_member() {
+        let cli = Cli::try_parse_from(["rkat", "mob", "release", "mob-1", "agent-1"])
+            .expect("mob release takes a mob and a member");
+        match cli.command {
+            Some(Commands::Mob {
+                command:
+                    MobCommands::Release {
+                        mob_id,
+                        agent_identity,
+                        expected_session,
+                    },
+            }) => {
+                assert_eq!(mob_id, "mob-1");
+                assert_eq!(agent_identity, "agent-1");
+                assert_eq!(expected_session, None, "no expectation unless one is given");
+            }
+            _ => unreachable!("expected mob release command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rkat",
+            "mob",
+            "release",
+            "mob-1",
+            "agent-1",
+            "--expected-session",
+            "session-1",
+        ])
+        .expect("mob release takes the session the caller expects");
+        match cli.command {
+            Some(Commands::Mob {
+                command:
+                    MobCommands::Release {
+                        expected_session, ..
+                    },
+            }) => assert_eq!(expected_session.as_deref(), Some("session-1")),
+            _ => unreachable!("expected mob release command"),
         }
     }
 

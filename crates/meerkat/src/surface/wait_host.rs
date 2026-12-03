@@ -27,8 +27,9 @@
 //! its owner was found and another host may still have delivered it until
 //! then. A wake whose delivery, when asked, answers the same of this host
 //! ([`WakePromptDelivery::NeverDeliveredHere`]) takes the same path from
-//! there, and its delivery is asked again at every pass until the wake
-//! ends. An owner a host
+//! there, and while it stays owed the pass asks for a redrive: the host's
+//! own task asks its delivery again after its pause, until the delivery
+//! admits the wake or the wake ends. An owner a host
 //! holds and cannot wake now is never told so and stays owed, and so does a
 //! member whose mob no host answered for (a mob host that cannot say which
 //! mobs it holds, and whose delivery takes nothing for the member): such a
@@ -106,10 +107,10 @@ use meerkat_schedule::{
 };
 use meerkat_workgraph::{
     GoalAttentionTarget, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphStore, WorkNamespace,
-    WorkOwnerKey, WorkOwnerKind, WorkWaitHost, WorkWaitId, WorkWaitOwedWake, WorkWaitTimer,
-    WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot,
-    WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakeReason, WorkWaitWakeRecipient,
-    WorkWaitWakeRecipientKind, WorkWaitWakeTargetKind,
+    WorkOwnerKey, WorkOwnerKind, WorkWaitCondition, WorkWaitHost, WorkWaitId, WorkWaitOn,
+    WorkWaitOwedWake, WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest,
+    WorkWaitTimerSlot, WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakeReason,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeTargetKind,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
@@ -345,19 +346,29 @@ pub(crate) struct WorkWaitDeliveryPass {
     /// later pass may observe that wait; a row the store cannot read is not
     /// counted here.
     observation_failed: bool,
+    /// A delivery this pass asked answered that this host does not deliver
+    /// the wake to its session, and the wake is still owed after the wait
+    /// was told. The delivery is asked again by a later pass: a host that
+    /// delivers after all delivers the wake before it ends. A wake the
+    /// session host states so about before a delivery is asked is not
+    /// counted here: no delivery is asked for it, and no pass mends it.
+    delivery_answered_not_here: bool,
 }
 
 impl WorkWaitDeliveryPass {
     /// Whether this pass left something that a later pass, with nothing
     /// else changed, may still do: a wake whose recipient cannot be woken
-    /// right now, a list that could not be read, a due wait whose
-    /// observation failed, a carrier that could not be armed, or a carrier
-    /// left as it was while an occurrence of it ran. A single wait row the
-    /// store cannot read is not such a thing, and neither is a carrier that
-    /// could not be deleted: each is reported and left.
+    /// right now, a wake whose delivery answered that this host does not
+    /// deliver it and that is still owed, a list that could not be read, a
+    /// due wait whose observation failed, a carrier that could not be
+    /// armed, or a carrier left as it was while an occurrence of it ran. A
+    /// single wait row the store cannot read is not such a thing, and
+    /// neither is a carrier that could not be deleted, nor a wake the
+    /// session host states it never delivers: each is reported and left.
     pub(crate) fn owes_a_redrive(&self) -> bool {
         self.carriers_running > 0
             || self.observation_failed
+            || self.delivery_answered_not_here
             || self.failures.iter().any(|failure| {
                 !matches!(
                     failure,
@@ -461,8 +472,9 @@ pub(crate) enum WorkWaitWakeOwedReason {
     /// ([`WakeSessionStanding::NeverDeliveredHere`]), and then no delivery
     /// is asked; or the delivery answers so when it is asked
     /// ([`WakePromptDelivery::NeverDeliveredHere`]), and then it is asked
-    /// again at every pass, so a host that delivers after all delivers the
-    /// wake before it ends. Either way the wait is told at every pass, and
+    /// again after the host's pause while the wake is owed, so a host that
+    /// delivers after all delivers the wake before it ends. Either way the
+    /// wait is told at every pass, and
     /// ends the wake as undeliverable once its deadline plus the fixed age
     /// has passed. A host whose schedule mandate gate refuses the wake
     /// leaves it owed for that refusal instead, and tells the wait nothing.
@@ -1943,6 +1955,10 @@ impl WorkGraphWaitHost {
         // wake that a pass outside an occurrence leaves as an earlier
         // occurrence found it was not asked for now.
         let mut answered_now = true;
+        // Whether this pass asked the session host's delivery for the wake.
+        // A wake the standing states this host never delivers is resolved
+        // as owed and asks no delivery.
+        let mut delivery_asked = false;
         let identity = ScheduleDeliveryIdentity {
             idempotency_key: wake.wake_key.clone(),
             correlation_id: wake_correlation_id(&wake.wake_key),
@@ -1967,6 +1983,7 @@ impl WorkGraphWaitHost {
         }
         let outcome = match resolution {
             RecipientResolution::Session(session_id) => {
+                delivery_asked = true;
                 self.deliver_to_session(&session_id, owed, &identity).await
             }
             RecipientResolution::Member {
@@ -2091,15 +2108,22 @@ impl WorkGraphWaitHost {
                     ),
                 }
             }
-            // The session host states that this host never delivers the
-            // wake: the wait is told, with the time of this pass, and
-            // decides whether the wake has been owed long enough to end.
+            // This host never delivers the wake: the session host states so,
+            // or the delivery this pass asked answered so. The wait is told,
+            // with the time of this pass, and decides whether the wake has
+            // been owed long enough to end. Where the delivery answered it
+            // and the wake is still owed, the pass asks for a redrive: the
+            // delivery is asked again after the host's pause.
             WakeOutcome::Owed {
                 reason: WorkWaitWakeOwedReason::NeverDeliveredHere,
                 detail,
             } => {
-                self.report_never_delivered_here(owed, detail, observed_at, pass)
+                let still_owed = self
+                    .report_never_delivered_here(owed, detail, observed_at, pass)
                     .await;
+                if delivery_asked && still_owed {
+                    pass.delivery_answered_not_here = true;
+                }
             }
             // No host this pass asked can find the owner at all: the wait
             // is told, with the time of this pass, and decides whether the
@@ -2234,15 +2258,16 @@ impl WorkGraphWaitHost {
     /// owed, and the wait's carrier is armed for that time; from then on it
     /// ends as undeliverable, which is its cause: its owner was found. The
     /// two ways differ in one thing, and not here: a wake whose delivery
-    /// answered so is asked for again at the next pass, while one the
-    /// standing states is asked of nobody.
+    /// answered so is asked for again after the host's pause, while one the
+    /// standing states is asked of nobody. Answers whether the wake is still
+    /// owed after the report.
     async fn report_never_delivered_here(
         &self,
         owed: &WorkWaitOwedWake,
         detail: String,
         observed_at: DateTime<Utc>,
         pass: &mut WorkWaitDeliveryPass,
-    ) {
+    ) -> bool {
         let wake = &owed.wake;
         let reason = WorkWaitWakeOwedReason::NeverDeliveredHere;
         match self
@@ -2265,17 +2290,20 @@ impl WorkGraphWaitHost {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
                 pass.ended_undeliverable.push(wake.wake_key.clone());
+                false
             }
             Ok(WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly) => {
                 // The wake ends at the first pass that asks at or after the
                 // time it may end at: the wait's carrier is armed for it.
                 pass.note_awaiting_the_age(owed);
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
             // Another report ended the wake meanwhile: it is not owed.
             Ok(_) => {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
+                false
             }
             Err(error) => {
                 tracing::warn!(
@@ -2284,6 +2312,7 @@ impl WorkGraphWaitHost {
                     "the wait could not be told that this host never delivers its wake"
                 );
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
         }
     }
@@ -2313,8 +2342,8 @@ impl WorkGraphWaitHost {
                 to: format!("session {session_id}"),
             },
             // Asked, the delivery answers that this host does not deliver
-            // the wake to the session. Nothing was admitted; the next pass
-            // asks again.
+            // the wake to the session. Nothing was admitted; the delivery is
+            // asked again after the host's pause while the wake is owed.
             Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => {
                 WakeOutcome::owed(WorkWaitWakeOwedReason::NeverDeliveredHere, detail)
             }
@@ -2563,22 +2592,83 @@ fn wake_not_written(error: &ScheduleDomainError) -> WakeOutcome {
     )
 }
 
-/// The words of a wake's prompt: which item, that the wait ended and why.
+/// The words of a wake's prompt: which item, or the checklist of which
+/// item, the wait was on, that the wait ended and why. Why is read from the
+/// wake's typed reason together with what the wait waited for and over
+/// what: the condition was met, the item itself closed first, or the
+/// deadline passed. "The item closed" is said only of a wait for the close
+/// of the item itself; a wait whose item closed first is told what did not
+/// come before that close.
+///
+/// The words state no evidence count, no number of entries and no entry:
+/// they name the wait's item, and a wait for evidence or on a checklist is
+/// told to read it. The prompt of a wait for the close of the item itself
+/// is the words it had.
 fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     let wake = &owed.wake;
-    let ended = match wake.reason {
-        WorkWaitWakeReason::ConditionMet => "the item closed",
-        WorkWaitWakeReason::DeadlinePassed => "its deadline passed and the item is still open",
+    let ended = match (wake.reason, owed.until, owed.on) {
+        (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Closed, WorkWaitOn::Item) => {
+            "the item closed"
+        }
+        (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Closed, WorkWaitOn::Checklist) => {
+            "the checklist is complete"
+        }
+        (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Evidence, WorkWaitOn::Item) => {
+            "new evidence was added to the item"
+        }
+        (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Evidence, WorkWaitOn::Checklist) => {
+            "an entry gained evidence"
+        }
+        (WorkWaitWakeReason::ItemClosedFirst, WorkWaitCondition::Evidence, WorkWaitOn::Item) => {
+            "no new evidence was added before the item was closed"
+        }
+        (WorkWaitWakeReason::ItemClosedFirst, WorkWaitCondition::Closed, WorkWaitOn::Checklist) => {
+            "the item itself was closed before the checklist was complete"
+        }
+        (
+            WorkWaitWakeReason::ItemClosedFirst,
+            WorkWaitCondition::Evidence,
+            WorkWaitOn::Checklist,
+        ) => "no entry gained evidence before the item itself was closed",
+        (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Closed, WorkWaitOn::Item) => {
+            "its deadline passed and the item is still open"
+        }
+        (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Closed, WorkWaitOn::Checklist) => {
+            "its deadline passed and the checklist is not complete"
+        }
+        (WorkWaitWakeReason::DeadlinePassed, WorkWaitCondition::Evidence, WorkWaitOn::Item) => {
+            "its deadline passed and the item has no new evidence"
+        }
+        (
+            WorkWaitWakeReason::DeadlinePassed,
+            WorkWaitCondition::Evidence,
+            WorkWaitOn::Checklist,
+        ) => "its deadline passed and no entry gained evidence",
+        // A reason, condition or subject this build does not know, and a
+        // close-first wake of a wait for the close of the item itself,
+        // which no wait owes.
         _ => "the wait ended",
     };
+    let subject = match owed.on {
+        WorkWaitOn::Checklist => format!("the checklist of work item {}", wake.item_id),
+        _ => format!("work item {}", wake.item_id),
+    };
+    let read_the_item = match (owed.until, owed.on) {
+        (WorkWaitCondition::Closed, WorkWaitOn::Item) => "",
+        _ => READ_THE_ITEM,
+    };
     match wake.recipient.kind() {
-        WorkWaitWakeRecipientKind::Owner => format!(
-            "A wait on work item {}, which you hold, ended: {ended}.",
-            wake.item_id
-        ),
-        _ => format!("Your wait on work item {} ended: {ended}.", wake.item_id),
+        WorkWaitWakeRecipientKind::Owner => {
+            format!("A wait on {subject}, which you hold, ended: {ended}.{read_the_item}")
+        }
+        _ => format!("Your wait on {subject} ended: {ended}.{read_the_item}"),
     }
 }
+
+/// What the prompt of a wait for evidence, and of a wait on a checklist,
+/// ends with: the words say what ended the wait and not what the item now
+/// holds.
+const READ_THE_ITEM: &str = " Read the item before you act on it.";
 
 fn wake_action(owed: &WorkWaitOwedWake) -> ScheduledSessionAction {
     ScheduledSessionAction::Prompt {
@@ -2739,6 +2829,12 @@ impl RedrivePause {
 /// later pass may do. It sleeps while nothing is owed that it can deliver;
 /// it never polls an idle store.
 ///
+/// A wake whose delivery answered that this host does not deliver it is
+/// such a thing while it is owed: the delivery is asked again after the
+/// pause, which grows to its cap and stays there, until the delivery admits
+/// the wake or the wake ends at its age. A wake the session host states it
+/// never delivers, before any delivery is asked, causes no further pass.
+///
 /// The start-up pass observes the due waits, and so does every pass after
 /// one that could not: a pass of this task or a run of a reserved runnable
 /// that could not read the list of due waits, or whose observation of a
@@ -2832,6 +2928,535 @@ impl RunningWorkGraphWaits {
             && let Err(error) = join.await
         {
             tracing::error!(%error, "workgraph wait host task terminated");
+        }
+    }
+}
+
+/// The words of a wake's prompt for each wait and each way it ends, read
+/// from the wakes a store owes.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod wake_prompt_rows {
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+    use meerkat_workgraph::{
+        AddEvidenceRequest, ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest,
+        LinkWorkItemsRequest, MemoryWorkGraphStore, ObserveWaitDeadlineRequest,
+        OpenWorkWaitRequest, WorkGraphService, WorkGraphStore, WorkItem, WorkNamespace, WorkStatus,
+        WorkWait, WorkWaitHost, WorkWaitWakeRecipientKind,
+    };
+    use serde_json::json;
+
+    use super::{READ_THE_ITEM, wake_prompt};
+
+    struct Rows {
+        store: Arc<dyn WorkGraphStore>,
+        service: WorkGraphService,
+    }
+
+    impl Rows {
+        fn new() -> Self {
+            let store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+            let service = WorkGraphService::with_scope(
+                Arc::clone(&store),
+                "prompt-realm",
+                WorkNamespace::default(),
+            );
+            Self { store, service }
+        }
+
+        async fn current(&self, item: &WorkItem) -> WorkItem {
+            self.service
+                .get(None, None, item.id.clone())
+                .await
+                .expect("read the item")
+        }
+
+        /// A new item that `owning-worker` holds.
+        async fn held_item(&self, title: &str) -> WorkItem {
+            let request: CreateWorkItemRequest =
+                serde_json::from_value(json!({ "title": title })).expect("create request");
+            let item = self.service.create(request).await.expect("create the item");
+            let claim: ClaimWorkItemRequest = serde_json::from_value(json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "owner": { "key": { "kind": "label", "id": "owning-worker" } },
+            }))
+            .expect("claim request");
+            self.service.claim(claim).await.expect("claim the item")
+        }
+
+        /// A held item with one open entry linked to it.
+        async fn held_checklist(&self, title: &str) -> (WorkItem, WorkItem) {
+            let parent = self.held_item(title).await;
+            let request: CreateWorkItemRequest =
+                serde_json::from_value(json!({ "title": format!("entry of {title}") }))
+                    .expect("create request");
+            let entry = self
+                .service
+                .create(request)
+                .await
+                .expect("create the entry");
+            let link: LinkWorkItemsRequest = serde_json::from_value(json!({
+                "kind": "parent",
+                "from_id": entry.id,
+                "to_id": parent.id,
+            }))
+            .expect("link request");
+            self.service.link(link).await.expect("link the entry");
+            (parent, entry)
+        }
+
+        async fn wait(&self, item: &WorkItem, until: &str, on: Option<&str>) -> WorkWait {
+            let mut request = json!({
+                "id": item.id,
+                "until": until,
+                "deadline_at": Utc::now() + Duration::hours(1),
+                "waiter": { "kind": "owner", "owner_key": { "kind": "label", "id": "waiting-worker" } },
+            });
+            if let Some(on) = on {
+                request["on"] = json!(on);
+            }
+            let request: OpenWorkWaitRequest =
+                serde_json::from_value(request).expect("wait request");
+            self.service
+                .open_wait(request)
+                .await
+                .expect("open the wait")
+        }
+
+        async fn add_evidence(&self, item: &WorkItem) {
+            self.add_evidence_named(item, "source").await;
+        }
+
+        /// Append one evidence record with `id` to the item.
+        async fn add_evidence_named(&self, item: &WorkItem, id: &str) {
+            let current = self.current(item).await;
+            let request: AddEvidenceRequest = serde_json::from_value(json!({
+                "id": current.id,
+                "expected_revision": current.revision,
+                "evidence": { "kind": "note", "id": id },
+            }))
+            .expect("evidence request");
+            self.service
+                .add_evidence(request)
+                .await
+                .expect("add the evidence");
+        }
+
+        async fn close(&self, item: &WorkItem) {
+            let current = self.current(item).await;
+            self.service
+                .close(CloseWorkItemRequest {
+                    id: current.id,
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: current.revision,
+                    status: WorkStatus::Completed,
+                })
+                .await
+                .expect("close the item");
+        }
+
+        async fn time_out(&self, wait: &WorkWait) {
+            let request: ObserveWaitDeadlineRequest = serde_json::from_value(json!({
+                "wait_id": wait.wait_id,
+                "observed_at": wait.deadline_at + Duration::seconds(1),
+            }))
+            .expect("observation request");
+            self.service
+                .observe_wait_deadline(request)
+                .await
+                .expect("observe the deadline");
+        }
+
+        /// The prompts of the wakes the wait owes: the waiter's, and the
+        /// owner's when the wait owes one.
+        async fn prompts(&self, wait: &WorkWait) -> (String, Option<String>) {
+            let page = WorkWaitHost::new(Arc::clone(&self.store))
+                .owed_wakes(None, 64)
+                .await
+                .expect("the wakes the store owes");
+            let prompt_for = |recipient: WorkWaitWakeRecipientKind| {
+                page.wakes
+                    .iter()
+                    .find(|owed| {
+                        owed.wake.wait_id == wait.wait_id && owed.wake.recipient.kind() == recipient
+                    })
+                    .map(wake_prompt)
+            };
+            (
+                prompt_for(WorkWaitWakeRecipientKind::Waiter)
+                    .expect("a wait that ended owes its waiter a wake"),
+                prompt_for(WorkWaitWakeRecipientKind::Owner),
+            )
+        }
+    }
+
+    /// A wait for the close of an item keeps the words it had: the close,
+    /// and the deadline with the item still open.
+    #[tokio::test]
+    async fn the_prompt_of_a_wait_for_a_close_keeps_its_words() {
+        let rows = Rows::new();
+
+        let closed = rows.held_item("report closed in time").await;
+        let wait = rows.wait(&closed, "closed", None).await;
+        rows.close(&closed).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                format!(
+                    "Your wait on work item {} ended: the item closed.",
+                    closed.id
+                ),
+                None
+            )
+        );
+
+        let late = rows.held_item("report that ran late").await;
+        let wait = rows.wait(&late, "closed", None).await;
+        rows.time_out(&wait).await;
+        let ended = "its deadline passed and the item is still open";
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                format!("Your wait on work item {} ended: {ended}.", late.id),
+                Some(format!(
+                    "A wait on work item {}, which you hold, ended: {ended}.",
+                    late.id
+                )),
+            )
+        );
+    }
+
+    /// A wait for evidence on an item says which of its three endings came:
+    /// new evidence, the close before any was added, or the deadline. It is
+    /// never told "the item closed", the words of a wait for that close.
+    #[tokio::test]
+    async fn the_prompt_of_a_wait_for_evidence_says_how_it_ended() {
+        let rows = Rows::new();
+
+        let met = rows.held_item("report that got its source").await;
+        let wait = rows.wait(&met, "evidence", None).await;
+        rows.add_evidence(&met).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                format!(
+                    "Your wait on work item {} ended: new evidence was added to the item.{READ_THE_ITEM}",
+                    met.id
+                ),
+                None
+            )
+        );
+
+        let closed = rows.held_item("report closed without a source").await;
+        let wait = rows.wait(&closed, "evidence", None).await;
+        rows.close(&closed).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                format!(
+                    "Your wait on work item {} ended: no new evidence was added before the item was closed.{READ_THE_ITEM}",
+                    closed.id
+                ),
+                None
+            )
+        );
+
+        let late = rows.held_item("report whose source never came").await;
+        let wait = rows.wait(&late, "evidence", None).await;
+        rows.time_out(&wait).await;
+        let ended = "its deadline passed and the item has no new evidence";
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                format!(
+                    "Your wait on work item {} ended: {ended}.{READ_THE_ITEM}",
+                    late.id
+                ),
+                Some(format!(
+                    "A wait on work item {}, which you hold, ended: {ended}.{READ_THE_ITEM}",
+                    late.id
+                )),
+            )
+        );
+    }
+
+    /// A wait on a checklist names the checklist, and says how it ended in
+    /// the words of what it waited for. It says either that the checklist
+    /// met the condition or what did not come before the item itself was
+    /// closed, never both.
+    #[tokio::test]
+    async fn the_prompt_of_a_wait_on_a_checklist_says_how_it_ended() {
+        let rows = Rows::new();
+        let checklist = Some("checklist");
+        let waiters = |item: &WorkItem, ended: &str| {
+            format!(
+                "Your wait on the checklist of work item {} ended: {ended}.{READ_THE_ITEM}",
+                item.id
+            )
+        };
+        let owners = |item: &WorkItem, ended: &str| {
+            format!(
+                "A wait on the checklist of work item {}, which you hold, ended: {ended}.{READ_THE_ITEM}",
+                item.id
+            )
+        };
+
+        let (parent, entry) = rows.held_checklist("checklist that is completed").await;
+        let wait = rows.wait(&parent, "closed", checklist).await;
+        rows.close(&entry).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (waiters(&parent, "the checklist is complete"), None)
+        );
+
+        let (parent, _entry) = rows
+            .held_checklist("checklist that is closed as a whole")
+            .await;
+        let wait = rows.wait(&parent, "closed", checklist).await;
+        rows.close(&parent).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                waiters(
+                    &parent,
+                    "the item itself was closed before the checklist was complete"
+                ),
+                None
+            )
+        );
+
+        let (parent, _entry) = rows.held_checklist("checklist that runs late").await;
+        let wait = rows.wait(&parent, "closed", checklist).await;
+        rows.time_out(&wait).await;
+        let ended = "its deadline passed and the checklist is not complete";
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (waiters(&parent, ended), Some(owners(&parent, ended)))
+        );
+
+        let (parent, entry) = rows.held_checklist("checklist that gets a source").await;
+        let wait = rows.wait(&parent, "evidence", checklist).await;
+        rows.add_evidence(&entry).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (waiters(&parent, "an entry gained evidence"), None)
+        );
+
+        let (parent, _entry) = rows
+            .held_checklist("checklist closed without a source")
+            .await;
+        let wait = rows.wait(&parent, "evidence", checklist).await;
+        rows.close(&parent).await;
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (
+                waiters(
+                    &parent,
+                    "no entry gained evidence before the item itself was closed"
+                ),
+                None
+            )
+        );
+
+        let (parent, _entry) = rows
+            .held_checklist("checklist whose source never came")
+            .await;
+        let wait = rows.wait(&parent, "evidence", checklist).await;
+        rows.time_out(&wait).await;
+        let ended = "its deadline passed and no entry gained evidence";
+        assert_eq!(
+            rows.prompts(&wait).await,
+            (waiters(&parent, ended), Some(owners(&parent, ended)))
+        );
+    }
+
+    /// The prompt of a wait on a checklist names the item whose checklist it
+    /// is and nothing of the checklist: no entry's id or title and no
+    /// evidence record, whether an entry met the wait or the deadline came.
+    #[tokio::test]
+    async fn the_prompt_of_a_wait_on_a_checklist_names_no_entry() {
+        let rows = Rows::new();
+
+        let (parent, entry) = rows
+            .held_checklist("checklist whose entry is sourced")
+            .await;
+        let met = rows.wait(&parent, "evidence", Some("checklist")).await;
+        rows.add_evidence(&entry).await;
+        let (late_parent, late_entry) = rows.held_checklist("checklist that runs late").await;
+        let timed_out = rows.wait(&late_parent, "closed", Some("checklist")).await;
+        rows.time_out(&timed_out).await;
+
+        for (wait, parent, entry) in [
+            (&met, &parent, &entry),
+            (&timed_out, &late_parent, &late_entry),
+        ] {
+            let (waiter, owner) = rows.prompts(wait).await;
+            for prompt in std::iter::once(waiter).chain(owner) {
+                assert!(prompt.contains(parent.id.as_str()), "{prompt}");
+                for named in [entry.id.as_str(), entry.title.as_str(), "source"] {
+                    assert!(
+                        !prompt.contains(named),
+                        "the prompt of a wait on a checklist names `{named}`: {prompt}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A wait that its condition ended says the condition, and the close of
+    /// its item afterwards changes nothing of what it is told: a wait for
+    /// evidence whose item is closed after its evidence came, and a wait on
+    /// a checklist whose item is closed after its last entry.
+    #[tokio::test]
+    async fn the_prompt_of_a_wait_its_condition_ended_keeps_its_words_when_the_item_is_closed() {
+        let rows = Rows::new();
+
+        let item = rows
+            .held_item("report that gets its source and is closed")
+            .await;
+        let wait = rows.wait(&item, "evidence", None).await;
+        rows.add_evidence(&item).await;
+        rows.close(&item).await;
+        let (waiter, owner) = rows.prompts(&wait).await;
+        assert_eq!(
+            waiter,
+            format!(
+                "Your wait on work item {} ended: new evidence was added to the item.{READ_THE_ITEM}",
+                item.id
+            )
+        );
+        assert_eq!(owner, None);
+
+        let (parent, entry) = rows.held_checklist("checklist completed and closed").await;
+        let wait = rows.wait(&parent, "closed", Some("checklist")).await;
+        rows.close(&entry).await;
+        rows.close(&parent).await;
+        let (waiter, owner) = rows.prompts(&wait).await;
+        assert_eq!(
+            waiter,
+            format!(
+                "Your wait on the checklist of work item {} ended: the checklist is complete.{READ_THE_ITEM}",
+                parent.id
+            )
+        );
+        assert_eq!(owner, None);
+    }
+
+    /// No prompt states a count. An item that holds two evidence records
+    /// and a checklist of three entries that hold four are waited on in
+    /// each kind and ended in each way; with the item's id taken out, no
+    /// prompt holds a digit: not the count the wait was opened at, not the
+    /// count that met it, not the number of entries. A wait that is not for
+    /// the close of the item itself is told to read the item.
+    #[tokio::test]
+    async fn no_prompt_states_an_evidence_count_or_a_number_of_entries() {
+        let rows = Rows::new();
+        let checklist = Some("checklist");
+
+        async fn sourced_item(rows: &Rows, title: &str) -> WorkItem {
+            let item = rows.held_item(title).await;
+            for id in ["held-a", "held-b"] {
+                rows.add_evidence_named(&item, id).await;
+            }
+            item
+        }
+        async fn sourced_checklist(rows: &Rows, title: &str) -> (WorkItem, Vec<WorkItem>) {
+            let parent = rows.held_item(title).await;
+            let mut entries = Vec::new();
+            for (n, records) in [2, 2, 0].into_iter().enumerate() {
+                let request: CreateWorkItemRequest =
+                    serde_json::from_value(json!({ "title": format!("entry {n} of {title}") }))
+                        .expect("create request");
+                let entry = rows
+                    .service
+                    .create(request)
+                    .await
+                    .expect("create the entry");
+                let link: LinkWorkItemsRequest = serde_json::from_value(json!({
+                    "kind": "parent",
+                    "from_id": entry.id,
+                    "to_id": parent.id,
+                }))
+                .expect("link request");
+                rows.service.link(link).await.expect("link the entry");
+                for record in 0..records {
+                    rows.add_evidence_named(&entry, &format!("held-{n}-{record}"))
+                        .await;
+                }
+                entries.push(entry);
+            }
+            (parent, entries)
+        }
+
+        // (the item the wait is on, the wait, whether it is told to read the item)
+        let mut ended: Vec<(WorkItem, WorkWait, bool)> = Vec::new();
+
+        // A wait for the close of the item itself: closed, and timed out.
+        let item = sourced_item(&rows, "report closed in time").await;
+        let wait = rows.wait(&item, "closed", None).await;
+        rows.close(&item).await;
+        ended.push((item, wait, false));
+        let item = sourced_item(&rows, "report that ran late").await;
+        let wait = rows.wait(&item, "closed", None).await;
+        rows.time_out(&wait).await;
+        ended.push((item, wait, false));
+
+        // A wait for evidence on the item: met, closed first, timed out.
+        let item = sourced_item(&rows, "report that got another source").await;
+        let wait = rows.wait(&item, "evidence", None).await;
+        rows.add_evidence_named(&item, "new").await;
+        ended.push((item, wait, true));
+        let item = sourced_item(&rows, "report closed without another source").await;
+        let wait = rows.wait(&item, "evidence", None).await;
+        rows.close(&item).await;
+        ended.push((item, wait, true));
+        let item = sourced_item(&rows, "report whose next source never came").await;
+        let wait = rows.wait(&item, "evidence", None).await;
+        rows.time_out(&wait).await;
+        ended.push((item, wait, true));
+
+        // A wait on a checklist, for its close and for evidence: met,
+        // closed first, timed out.
+        for until in ["closed", "evidence"] {
+            let (parent, entries) = sourced_checklist(&rows, "checklist that is met").await;
+            let wait = rows.wait(&parent, until, checklist).await;
+            if until == "closed" {
+                for entry in &entries {
+                    rows.close(entry).await;
+                }
+            } else {
+                rows.add_evidence_named(&entries[2], "new").await;
+            }
+            ended.push((parent, wait, true));
+            let (parent, _entries) = sourced_checklist(&rows, "checklist closed as a whole").await;
+            let wait = rows.wait(&parent, until, checklist).await;
+            rows.close(&parent).await;
+            ended.push((parent, wait, true));
+            let (parent, _entries) = sourced_checklist(&rows, "checklist that runs late").await;
+            let wait = rows.wait(&parent, until, checklist).await;
+            rows.time_out(&wait).await;
+            ended.push((parent, wait, true));
+        }
+
+        assert_eq!(ended.len(), 11);
+        for (item, wait, told_to_read) in &ended {
+            let (waiter, owner) = rows.prompts(wait).await;
+            for prompt in std::iter::once(waiter).chain(owner) {
+                let words = prompt.replace(item.id.as_str(), "");
+                assert!(
+                    !words.chars().any(|c| c.is_ascii_digit()),
+                    "a prompt states a number: {prompt}"
+                );
+                assert_eq!(
+                    prompt.ends_with(READ_THE_ITEM),
+                    *told_to_read,
+                    "whether the prompt tells its reader to read the item: {prompt}"
+                );
+            }
         }
     }
 }

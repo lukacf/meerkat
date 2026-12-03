@@ -295,7 +295,7 @@ export interface MobDefinition {
  * Note: there is NO `system_prompt` field — prompts are built from skills.
  */
 export interface Profile {
-  /** LLM model name (e.g. "claude-sonnet-4-5"). */
+  /** LLM model name (e.g. "claude-sonnet-5-5"). */
   model: string;
   /** Explicit typed provider for the profile model. */
   provider?: ProviderName;

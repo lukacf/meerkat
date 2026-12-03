@@ -323,6 +323,8 @@ export type {
   WorkItemRef,
   WorkItemView,
   WorkWaitCondition,
+  WorkWaitEndedBy,
+  WorkWaitOn,
   WorkWaitState,
   WorkWaitStatusPage,
   WorkWaitStatusRequest,

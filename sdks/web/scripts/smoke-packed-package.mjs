@@ -148,11 +148,11 @@ async function main(argv) {
     const runtime = await web.MeerkatRuntime.init(wasm, {
       anthropicApiKey: "sk-test",
       anthropicBaseUrl: "https://example.test/anthropic",
-      model: "claude-sonnet-4-5",
+      model: "claude-sonnet-4-6",
     });
     try {
       const session = await runtime.createSession({
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-4-6",
         apiKey: "sk-test",
         anthropicBaseUrl: "https://example.test/anthropic",
       });

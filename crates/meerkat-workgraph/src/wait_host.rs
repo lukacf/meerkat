@@ -24,8 +24,9 @@ use crate::WorkGraphError;
 use crate::store::WorkGraphStore;
 use crate::types::{GoalAttentionTarget, WorkItemId, WorkNamespace, WorkOwnerKey, WorkOwnerKind};
 use crate::wait::{
-    WorkWait, WorkWaitDeadlineObservation, WorkWaitId, WorkWaitPageCursor, WorkWaitUnreadable,
-    WorkWaitWake, WorkWaitWakeDeliveryOutcome, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
+    WorkWait, WorkWaitCondition, WorkWaitDeadlineObservation, WorkWaitId, WorkWaitOn,
+    WorkWaitPageCursor, WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDeliveryOutcome,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
 };
 
 /// What a wake is addressed to, as a host tells recipients apart when it
@@ -356,6 +357,10 @@ pub struct WorkWaitOwedWake {
     /// the wait's record holds it
     /// ([`WorkWait::wake_carrier_schedule_id`]).
     pub carrier_schedule_id: Option<String>,
+    /// What the wait waited for.
+    pub until: WorkWaitCondition,
+    /// What that condition was judged over: the item, or its checklist.
+    pub on: WorkWaitOn,
 }
 
 /// One page of the wakes a store owes. `next` continues after the last wait
@@ -471,6 +476,8 @@ impl WorkWaitHost {
                     deadline_at: wait.deadline_at,
                     ended_at,
                     carrier_schedule_id: wait.wake_carrier_schedule_id.clone(),
+                    until: wait.until,
+                    on: wait.on,
                 });
             }
         }

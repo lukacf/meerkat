@@ -6074,6 +6074,9 @@ fn create_session_error_to_api(err: SessionError) -> ApiError {
     if let Some(refused) = reasoning_effort_refused_api_error(&err) {
         return refused;
     }
+    if let Some(refused) = account_model_refused_api_error(&err) {
+        return refused;
+    }
     let message = err.to_string();
     // A build that provider authentication prevented keeps the answer it
     // had (HTTP 500 `AGENT_ERROR` and the error's text) and carries the
@@ -7901,15 +7904,18 @@ async fn continue_session_inner(
             Ok(v) => v,
             Err(e) => {
                 // A level the rebuilt session's route refuses is the
-                // caller's request, answered as the create answers it. A
+                // caller's request, answered as the create answers it; so
+                // is a model the account behind the route does not serve. A
                 // rebuild that provider authentication prevented keeps the
                 // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
                 // typed failure as details.
-                let rebuild_error = reasoning_effort_refused_api_error(&e).unwrap_or_else(|| {
-                    let message = format!("Failed to rebuild session: {e}");
-                    provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
-                        .unwrap_or(ApiError::Internal(message))
-                });
+                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                    .or_else(|| account_model_refused_api_error(&e))
+                    .unwrap_or_else(|| {
+                        let message = format!("Failed to rebuild session: {e}");
+                        provider_auth_api_error(&e, "INTERNAL_ERROR", message.clone())
+                            .unwrap_or(ApiError::Internal(message))
+                    });
                 let error = unregister_rest_runtime_after_api_error_locked(
                     state,
                     &session_id,
@@ -9581,6 +9587,26 @@ fn reasoning_effort_refused_api_error(error: &SessionError) -> Option<ApiError> 
         message: error.to_string(),
         code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
         details: error.structured_data()?,
+    })
+}
+
+/// `ApiError::BadRequestWithData` for a session build refused because the
+/// account behind its route does not serve the model the caller named
+/// (`SessionError::account_model_refused`): HTTP 400 with the session
+/// transport's code (`INVALID_PARAMS`) and the error's typed data as
+/// details, `{"kind": "account_model_refused", "retryable": false,
+/// "account_model_refusal": {...}, "agent_build_failure_cause":
+/// "LlmIdentityUnresolvable"}`, as `rkat run` prints it. A client reads the
+/// refusal from the details and never from the text. `None` for any other
+/// error.
+fn account_model_refused_api_error(error: &SessionError) -> Option<ApiError> {
+    if !error.is_account_model_refused() {
+        return None;
+    }
+    Some(ApiError::BadRequestWithData {
+        message: error.to_string(),
+        code: meerkat_contracts::error::session_transport_error_code(error).to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
     })
 }
 

@@ -448,6 +448,8 @@ from .types import (
     WorkItemOwner,
     WorkItemView,
     WorkWaitCondition,
+    WorkWaitEndedBy,
+    WorkWaitOn,
     WorkWaitState,
     WorkWaitStatusPage,
     WorkWaitStatusRequest,

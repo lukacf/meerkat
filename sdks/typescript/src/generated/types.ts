@@ -4338,7 +4338,10 @@ export interface WorkWaitStatusRow {
   created_at: string;
   deadline_at: string;
   ended_at?: string | null;
+  ended_by?: WorkWaitEndedBy | null;
+  evidence_count_at_open?: number | null;
   item_id: string;
+  on?: WorkWaitOn;
   owner_wake: WorkWaitWakeState;
   state: WorkWaitState;
   until: WorkWaitCondition;
@@ -6098,10 +6101,16 @@ export type WorkOwnerKind = "principal" | "agent" | "session" | "mob" | "label";
 export type WorkStatus = "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
-export type WorkWaitCondition = "closed" | (string & {});
+export type WorkWaitCondition = "closed" | "evidence" | (string & {});
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
-export type WorkWaitState = "waiting" | "satisfied" | "timed_out" | (string & {});
+export type WorkWaitEndedBy = "condition_met" | "item_closed_first" | "deadline_passed" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitOn = "item" | "checklist" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitState = "waiting" | "satisfied" | "timed_out" | "item_closed" | (string & {});
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
 export type WorkWaitWakeState = "not_owed" | "owed" | "delivered" | "undeliverable" | "owner_not_found" | (string & {});
@@ -9684,7 +9693,10 @@ export function parseWorkWaitStatusRow(value: unknown): WorkWaitStatusRow {
     created_at: expectWireString(requireWireField(data, "created_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.created_at"),
     deadline_at: expectWireString(requireWireField(data, "deadline_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.deadline_at"),
     ...(data["ended_at"] === undefined || data["ended_at"] === null ? {} : { ended_at: expectWireString(data["ended_at"], "WorkWaitStatusRow.ended_at") }),
+    ...(data["ended_by"] === undefined || data["ended_by"] === null ? {} : { ended_by: parseWorkWaitEndedBy(data["ended_by"]) }),
+    ...(data["evidence_count_at_open"] === undefined || data["evidence_count_at_open"] === null ? {} : { evidence_count_at_open: expectWireInteger(data["evidence_count_at_open"], "WorkWaitStatusRow.evidence_count_at_open") }),
     item_id: expectWireString(requireWireField(data, "item_id", "WorkWaitStatusRow"), "WorkWaitStatusRow.item_id"),
+    ...(data["on"] === undefined || data["on"] === null ? {} : { on: parseWorkWaitOn(data["on"]) }),
     owner_wake: parseWorkWaitWakeState(requireWireField(data, "owner_wake", "WorkWaitStatusRow")),
     state: parseWorkWaitState(requireWireField(data, "state", "WorkWaitStatusRow")),
     until: parseWorkWaitCondition(requireWireField(data, "until", "WorkWaitStatusRow")),
@@ -9953,6 +9965,16 @@ export function parseAttentionReconciliationView(value: unknown): AttentionRecon
     reconciled_from: expectWireString(requireWireField(data, "reconciled_from", "AttentionReconciliationView"), "AttentionReconciliationView.reconciled_from"),
     starts: expectWireInteger(requireWireField(data, "starts", "AttentionReconciliationView"), "AttentionReconciliationView.starts"),
   };
+}
+
+/** Wire parser for WorkWaitEndedBy, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitEndedBy(value: unknown): WorkWaitEndedBy {
+  return expectWireString(value, "WorkWaitEndedBy");
+}
+
+/** Wire parser for WorkWaitOn, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitOn(value: unknown): WorkWaitOn {
+  return expectWireString(value, "WorkWaitOn");
 }
 
 /** Wire parser for WorkWaitWakeState, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */

@@ -468,8 +468,10 @@ impl GovernedHelperAdmissionFence {
     ///
     /// # Errors
     /// The answered attempt's error as `create_idempotent_with_fence`
-    /// returns it: `WorkGraphError::Conflict` for a refusal, typed by
-    /// [`Self::refusal`].
+    /// returns it: a `WorkGraphError::Conflict` the fence itself refused is
+    /// typed by [`Self::refusal`], and a `Conflict` answered with nothing
+    /// refused by the fence is returned as the answer, with
+    /// [`Self::refusal`] `None` for it.
     pub async fn create_idempotent_after_owner_change(
         &self,
         service: &WorkGraphService,

@@ -447,6 +447,11 @@ pub use meerkat_workgraph::{
     offered_workgraph_tools_list, workgraph_hosted_tool_names,
 };
 pub use meerkat_workgraph::{
+    WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
+    WorkAudienceMembershipMarker, WorkAudienceReach, WorkGraphAudienceGrant,
+    WorkGraphAudienceMembership, WorkGraphToolRefusal, answer_unscoped_workgraph_tools_call,
+};
+pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 // The attention weighing read's view types, in a statement of their own:

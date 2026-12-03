@@ -39,6 +39,10 @@ const EXEMPT_BINARIES: &[(&str, &str)] = &[
         "surface build test fixture, never shipped",
     ),
     ("voice_fixtures", "integration-test tool, never shipped"),
+    (
+        "workgraph_audience_scene",
+        "surface build test fixture, never shipped",
+    ),
     ("xtask", "repository tooling, never shipped"),
 ];
 

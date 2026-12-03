@@ -647,6 +647,28 @@ projection and a dispatch, with every job's `if:` evaluated: the gate must
 pass when every lane the plan selected ran and passed, and fail when a lane
 that ran fails or is skipped instead (its allowlist names, with the reason,
 the lanes a dispatch's gate does not require).
+`scripts/ci-sdk-workgraph-audience-rows-selftest.mjs`, in the same target,
+holds every job that runs the Python and TypeScript SDK suites (`sdk-host`
+in `ci.yml`, `nightly.yml` and `cargo.yml`) to three things: it builds
+`rkat-rpc` and the `workgraph_audience_scene` fixture in one Cargo
+invocation, names both binaries to the suites
+(`MEERKAT_WORKGRAPH_AUDIENCE_RPC`, `MEERKAT_WORKGRAPH_AUDIENCE_SCENE`), and
+sets `MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS=1`. The suites' WorkGraph named
+audiences rows take the two binaries by those names only and are skipped
+where one is not named; with the switch they fail instead, so such a lane
+cannot pass without running them. The names are the rows' own: a lane never
+sets `MEERKAT_BIN_PATH` for a whole suite, because the client under test
+reads it in every row that gives it no binary. Each lane's job and steps run
+on the conditions the self-test writes down, and the job does not continue on
+an error. The release workflow's validation job runs the suites without those
+rows, and the self-test names it with the reason. A new job that runs a suite
+through the Make targets (`test-sdk-python`, `test-sdk-typescript`,
+`test-sdk-suites`), or with pytest or `npm test` in an SDK directory, and is
+in neither list fails the self-test; a suite started some other way, through
+a script a step calls, is outside that search. The two scripts that run the
+Make targets outside a workflow's own steps (`scripts/buildbuddy-ci-full` and
+the plan of `scripts/affected-tests.mjs`) name no binary, so the rows are
+skipped there; the self-test names them, and a third fails it.
 
 PR CI runs the directly changed packages, not their dependents: measured on
 a 4-vCPU runner, compiling the reverse-dependency closure of `meerkat-core`

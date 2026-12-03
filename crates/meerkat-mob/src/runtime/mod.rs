@@ -475,7 +475,12 @@ pub fn mob_scoped_workgraph_service(
         Arc::clone(host_service.store()),
         realm.as_str(),
         host_service.default_namespace().clone(),
-    );
+    )
+    // The members' tools run on this value. It takes the host's membership
+    // source, bound to no caller, and never a grant the host set for its
+    // own reads: a host's standing is not a member's. Bound to no caller it
+    // belongs to no audience; a copy bound to a member asks the source.
+    .with_audience_membership_of(host_service);
     // The host's session-to-member resolver (if any) keeps `Session` attention
     // targets under the same realm rule as `Owner` targets on the rescoped copy.
     Ok(Some(match host_service.attention_realm_resolver() {

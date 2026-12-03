@@ -2516,7 +2516,9 @@ impl std::fmt::Debug for InstalledJobEndDeliveryLedger {
 /// records of its scope, so a question is put to each in turn, and the one
 /// that holds a record of an operation answers for it. A ledger that holds
 /// none answers `NoRecord`, which decides nothing while another is still to
-/// be asked.
+/// be asked. A ledger that answers for fewer operations than it was asked
+/// said nothing of the rest: they read as `Unreadable` and are claimed as
+/// `Unknown`, never as `NoRecord`, unless another ledger holds their record.
 struct JobEndDeliveryLedgers(Vec<Arc<dyn meerkat_core::ops_lifecycle::JobEndDeliveryLedger>>);
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -2546,12 +2548,15 @@ impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for JobEndDeliveryLedgers
                 .iter()
                 .map(|&index| operations[index].clone())
                 .collect();
-            for (index, answer) in open
-                .into_iter()
-                .zip(ledger.durable_jobs_behind(&asked).await)
-            {
-                if !matches!(answer, DurableJobBehind::NoRecord) {
-                    answers[index] = answer;
+            let mut answered = ledger.durable_jobs_behind(&asked).await.into_iter();
+            for index in open {
+                match answered.next() {
+                    Some(DurableJobBehind::NoRecord) => {}
+                    Some(answer) => answers[index] = answer,
+                    // The ledger answered for fewer operations than it was
+                    // asked: it said nothing of this one, which is not "no
+                    // record".
+                    None => answers[index] = DurableJobBehind::Unreadable,
                 }
             }
         }
@@ -2584,12 +2589,15 @@ impl meerkat_core::ops_lifecycle::JobEndDeliveryLedger for JobEndDeliveryLedgers
                 .iter()
                 .map(|&index| operations[index].clone())
                 .collect();
-            for (index, claim) in open
-                .into_iter()
-                .zip(ledger.claim_end_host_events(&asked).await)
-            {
-                if !matches!(claim, EndHostEventClaim::NoRecord) {
-                    claims[index] = claim;
+            let mut answered = ledger.claim_end_host_events(&asked).await.into_iter();
+            for index in open {
+                match answered.next() {
+                    Some(EndHostEventClaim::NoRecord) => {}
+                    Some(claim) => claims[index] = claim,
+                    // The ledger answered for fewer operations than it was
+                    // asked: nothing is known of this one's event, and
+                    // `NoRecord` would emit it.
+                    None => claims[index] = EndHostEventClaim::Unknown,
                 }
             }
         }
@@ -7042,6 +7050,18 @@ mod tests {
         assert!(!outstanding(), "the carrying run's commit settles the end");
     }
 
+    /// How a [`ScopedJobEndLedger`] answers what it is asked.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LedgerAnswers {
+        /// One answer per operation, from its table of records.
+        FromItsRecords,
+        /// It cannot read its records: `Unreadable` to the read, `Unknown`
+        /// to the claim, and no take is written.
+        CannotRead,
+        /// From its records, but one answer fewer than it was asked.
+        OneShort,
+    }
+
     /// A ledger of job end delivery over a table of records under one
     /// record scope. It keeps what it was asked, claimed and told.
     struct ScopedJobEndLedger {
@@ -7049,6 +7069,7 @@ mod tests {
         /// The job id it answers for every operation it holds a record of.
         job: &'static str,
         records: Vec<OperationId>,
+        answers: LedgerAnswers,
         asked: std::sync::Mutex<Vec<Vec<OperationId>>>,
         claimed: std::sync::Mutex<Vec<OperationId>>,
         taken: std::sync::Mutex<Vec<OperationId>>,
@@ -7056,10 +7077,20 @@ mod tests {
 
     impl ScopedJobEndLedger {
         fn new(scope: &'static str, job: &'static str, records: &[OperationId]) -> Arc<Self> {
+            Self::answering(scope, job, records, LedgerAnswers::FromItsRecords)
+        }
+
+        fn answering(
+            scope: &'static str,
+            job: &'static str,
+            records: &[OperationId],
+            answers: LedgerAnswers,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 scope,
                 job,
                 records: records.to_vec(),
+                answers,
                 asked: std::sync::Mutex::new(Vec::new()),
                 claimed: std::sync::Mutex::new(Vec::new()),
                 taken: std::sync::Mutex::new(Vec::new()),
@@ -7087,20 +7118,27 @@ mod tests {
             &self,
             operations: &[OperationId],
         ) -> Vec<meerkat_core::ops_lifecycle::DurableJobBehind> {
+            use meerkat_core::ops_lifecycle::DurableJobBehind;
             self.asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(operations.to_vec());
-            operations
+            let mut answers: Vec<DurableJobBehind> = operations
                 .iter()
                 .map(|operation| {
-                    if self.records.contains(operation) {
-                        meerkat_core::ops_lifecycle::DurableJobBehind::Job(self.job.to_string())
+                    if self.answers == LedgerAnswers::CannotRead {
+                        DurableJobBehind::Unreadable
+                    } else if self.records.contains(operation) {
+                        DurableJobBehind::Job(self.job.to_string())
                     } else {
-                        meerkat_core::ops_lifecycle::DurableJobBehind::NoRecord
+                        DurableJobBehind::NoRecord
                     }
                 })
-                .collect()
+                .collect();
+            if self.answers == LedgerAnswers::OneShort {
+                answers.pop();
+            }
+            answers
         }
 
         async fn claim_end_host_events(
@@ -7112,10 +7150,12 @@ mod tests {
                 .claimed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            operations
+            let mut claims: Vec<EndHostEventClaim> = operations
                 .iter()
                 .map(|operation| {
-                    if !self.records.contains(operation) {
+                    if self.answers == LedgerAnswers::CannotRead {
+                        EndHostEventClaim::Unknown
+                    } else if !self.records.contains(operation) {
                         EndHostEventClaim::NoRecord
                     } else if claimed.contains(operation) {
                         EndHostEventClaim::RecordedBefore
@@ -7124,10 +7164,17 @@ mod tests {
                         EndHostEventClaim::RecordedNow
                     }
                 })
-                .collect()
+                .collect();
+            if self.answers == LedgerAnswers::OneShort {
+                claims.pop();
+            }
+            claims
         }
 
         async fn record_ends_taken(&self, operations: &[OperationId]) {
+            if self.answers == LedgerAnswers::CannotRead {
+                return;
+            }
             self.taken
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7277,6 +7324,130 @@ mod tests {
             later.asked()
         );
         assert!(earlier.asked().is_empty());
+    }
+
+    /// One of two ledgers on a registry cannot read its records. An end
+    /// whose record the other holds is still answered, claimed and taken
+    /// there, whichever of the two is asked first; and the holder, asked
+    /// first, leaves the other unasked. An end neither can show to hold
+    /// (the readable one holds no record of it, the other cannot say) reads
+    /// as unreadable and is claimed as unknown: its event is not emitted on
+    /// a guess, and no take is written for it.
+    #[tokio::test]
+    async fn a_ledger_that_cannot_read_leaves_an_end_to_the_ledger_that_holds_its_record() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let held = OperationId::new();
+        let held_by_none = OperationId::new();
+        let operations = [held.clone(), held_by_none];
+
+        // The ledger that cannot read is asked first.
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let blind = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &[],
+            LedgerAnswers::CannotRead,
+        );
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&held));
+        registry.install_job_end_delivery_ledger(blind.clone());
+        registry.install_job_end_delivery_ledger(route.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("route-job".to_string()),
+                DurableJobBehind::Unreadable,
+            ],
+            "the holder answers its end after a ledger that could not read; an end no ledger shows to hold stays unreadable"
+        );
+        let claims = ledger.claim_end_host_events(&operations).await;
+        assert_eq!(
+            claims,
+            vec![EndHostEventClaim::RecordedNow, EndHostEventClaim::Unknown],
+            "the holder claims its end's event after a ledger that could not read; the other end's event stays unknown"
+        );
+        assert!(
+            !claims[1].emits(),
+            "an event no ledger could account for would be emitted on a guess"
+        );
+        ledger.record_ends_taken(&operations).await;
+        assert_eq!(route.taken(), vec![held.clone()]);
+        assert!(
+            blind.taken().is_empty(),
+            "a ledger that cannot read wrote a take"
+        );
+
+        // The holder is asked first: the other is not asked for its end.
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", std::slice::from_ref(&held));
+        let blind = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &[],
+            LedgerAnswers::CannotRead,
+        );
+        registry.install_job_end_delivery_ledger(route.clone());
+        registry.install_job_end_delivery_ledger(blind.clone());
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger
+                .durable_jobs_behind(std::slice::from_ref(&held))
+                .await,
+            vec![DurableJobBehind::Job("route-job".to_string())]
+        );
+        assert!(
+            blind.asked().is_empty(),
+            "an end its holder answered was put to a second ledger: {:?}",
+            blind.asked()
+        );
+    }
+
+    /// A ledger answers for one operation fewer than it was asked. The
+    /// combined ledger does not read the missing answer as "no record",
+    /// which would emit the end's event: the end reads as unreadable and
+    /// its event is claimed as unknown. The operations it did answer for
+    /// keep their answers.
+    #[tokio::test]
+    async fn a_ledger_that_answers_for_fewer_operations_than_asked_is_not_read_as_no_record() {
+        use meerkat_core::ops_lifecycle::{DurableJobBehind, EndHostEventClaim};
+        let answered = OperationId::new();
+        let unanswered = OperationId::new();
+        let operations = [answered.clone(), unanswered.clone()];
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let short = ScopedJobEndLedger::answering(
+            "member-realm",
+            "session-job",
+            &operations,
+            LedgerAnswers::OneShort,
+        );
+        let route = ScopedJobEndLedger::new("host-realm", "route-job", &[]);
+        registry.install_job_end_delivery_ledger(short);
+        registry.install_job_end_delivery_ledger(route);
+        let ledger = registry
+            .job_end_delivery_ledger()
+            .expect("the registry holds the installed ledgers");
+        assert_eq!(
+            ledger.durable_jobs_behind(&operations).await,
+            vec![
+                DurableJobBehind::Job("session-job".to_string()),
+                DurableJobBehind::Unreadable,
+            ],
+            "an operation a ledger gave no answer for was read as holding no record"
+        );
+        let claims = ledger.claim_end_host_events(&operations).await;
+        assert_eq!(
+            claims,
+            vec![EndHostEventClaim::RecordedNow, EndHostEventClaim::Unknown],
+            "an operation a ledger gave no claim for was claimed as holding no record"
+        );
+        assert!(
+            !claims[1].emits(),
+            "the event of an end a ledger said nothing of would be emitted"
+        );
     }
 
     /// A ledger of job end delivery that records what it is told was taken.

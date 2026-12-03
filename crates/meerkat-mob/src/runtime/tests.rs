@@ -95699,6 +95699,13 @@ async fn mob_runtime_parity_snapshot_summary(
                 "identity_entry_constructions_activating",
                 serde_json::to_value(&resume.identity_entry_constructions_activating),
             ),
+            // The close of a member's release, from the runtime's formal
+            // state: each marked member, keyed by the plain identity, with
+            // the runtime id its release is closing.
+            (
+                "member_release_closing",
+                serde_json::to_value(&resume.member_release_closing),
+            ),
         ] {
             formal_available_fields.insert(
                 name.to_string(),

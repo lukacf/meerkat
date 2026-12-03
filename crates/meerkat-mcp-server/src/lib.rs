@@ -11566,6 +11566,10 @@ mod tests {
                 message: format!("workgraph {tool_code:?}"),
             });
             assert_eq!(err.code, rpc_code, "tool code {tool_code:?}");
+            // The answer's text is the tool error's own message and nothing
+            // of this server's; it carries no data.
+            assert_eq!(err.message, format!("workgraph {tool_code:?}"));
+            assert!(err.data.is_none(), "tool code {tool_code:?}");
         }
     }
 

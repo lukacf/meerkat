@@ -1467,11 +1467,17 @@ mod tests {
     /// serde form, and a store failure keeps the store error's code.
     #[test]
     fn marked_write_answers_keep_a_tool_error_code_each() {
-        let not_made = map_error(WorkGraphError::AttentionMarkNotMade {
-            binding_id: Some("binding".to_string()),
-            detail: "the record does not read".to_string(),
-        });
+        let service_answer = WorkGraphError::AttentionMarkNotMade {
+            binding_id: None,
+            detail: "one fixed sentence".to_string(),
+        };
+        let service_text = service_answer.to_string();
+        let not_made = map_error(service_answer);
         assert_eq!(not_made.code, WorkGraphToolErrorCode::AttentionMarkNotMade);
+        assert_eq!(
+            not_made.message, service_text,
+            "the tool error's text is the service's answer and nothing more"
+        );
         let not_known = map_error(WorkGraphError::CommitNotKnown {
             detail: "the commit call failed".to_string(),
         });

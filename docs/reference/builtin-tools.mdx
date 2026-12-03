@@ -1532,7 +1532,14 @@ After a restart the session does not have to call a shell job tool to learn
 that a job was lost. Its next model call finds the job: the job ends as
 `worker_lost`, and the request of that call carries the end as a background
 job notice (a failed job, `non-resumable shell worker was lost`), once, with
-one `background_job_completed` event. The end starts no run of its own. A job
+one `background_job_completed` event. The end starts no run of its own. After
+a host was killed while the job's process was still running, recovery
+terminates the process and the transcript holds the recovery notice that
+names the job: the agent is then told of the job once, by that notice, with no
+background job notice beside it, and the job's record stays readable under its
+id (`shell_job_status`). A monitor that is not run again (a `non_resumable`
+monitor) whose process recovery terminated is told once in the same way, by
+the recovery notice. A job
 is found once its lease has run out. A running job renews its lease every 10
 seconds, each time to its `timeout_secs` plus 60 seconds from then: with the
 default timeout of 30 seconds a lost job is found by a model call more than

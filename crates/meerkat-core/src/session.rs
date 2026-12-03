@@ -6301,6 +6301,71 @@ impl Session {
         Ok(staged)
     }
 
+    /// The background jobs whose synthetic end notice sits inside this
+    /// transcript's store-witnessed committed row boundary. Such a notice is
+    /// durable: [`Self::replace_synthetic_notices`] retains it in place, so
+    /// every later request holds it. A refresh that pushed a notice for the
+    /// same job again would put that end in one request twice.
+    #[must_use]
+    pub(crate) fn retained_background_job_notice_ids(&self) -> std::collections::HashSet<String> {
+        let committed_boundary_len = self
+            .messages
+            .committed_row_prefix_count()
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+            .unwrap_or(0)
+            .min(self.messages.len());
+        self.messages[..committed_boundary_len]
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice)
+                    if notice.kind == crate::types::SystemNoticeKind::BackgroundJob
+                        && notice.is_synthetic_refresh_projection() =>
+                {
+                    Some(notice)
+                }
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                crate::types::SystemNoticeBlock::BackgroundJob {
+                    job_id,
+                    persisted: false,
+                    ..
+                } => Some(job_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The jobs that this transcript's recovery notices name as killed by
+    /// the host's process-custody recovery: a `ToolProcessInterrupted` block
+    /// whose spawner is a background job or a monitor and whose cessation is
+    /// `KilledByRecovery`. Such a notice tells the model that the job or the
+    /// monitor was still running when the host stopped and that recovery
+    /// terminated it. The id is the job's durable id, the one its record is
+    /// stored under; a monitor is a job of the same store.
+    #[must_use]
+    pub(crate) fn recovery_killed_job_ids(&self) -> std::collections::HashSet<String> {
+        self.messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) => Some(notice),
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                crate::types::SystemNoticeBlock::ToolProcessInterrupted {
+                    spawner:
+                        crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                        | crate::tool_process::ToolProcessSpawner::Monitor { job_id },
+                    cessation: crate::tool_process::ToolProcessCessation::KilledByRecovery { .. },
+                    ..
+                } => Some(job_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Atomically refresh the synthetic runtime notices of one kind.
     ///
     /// This is the ONE transcript authority operation for synthetic-notice
@@ -6607,6 +6672,21 @@ impl Session {
         // not yet durable and must recompute its exact normalized prefix.
         self.messages.finish_in_place_scan(Some(0));
         result
+    }
+
+    /// Give the store `to` every image this not-yet-persisted durable fork
+    /// refers to that it does not hold, read from the store `from`.
+    ///
+    /// For a fork child whose session reads another blob store than its
+    /// source's: call it after [`Self::preflight_durable_fork_blobs`] on the
+    /// source's store and before committing the child session boundary. It
+    /// rewrites no message and takes nothing out of `from`.
+    pub async fn copy_durable_fork_blobs(
+        &self,
+        from: &dyn crate::BlobStore,
+        to: &dyn crate::BlobStore,
+    ) -> Result<(), crate::ImageBlobIntegrityError> {
+        crate::image_content::copy_messages_blobs_for_durable_fork(from, to, self.messages()).await
     }
 
     /// Hydrate user-message images in-place for a realtime provider replay,

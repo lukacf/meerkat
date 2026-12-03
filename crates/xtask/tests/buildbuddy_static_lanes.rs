@@ -209,7 +209,7 @@ fn buildbuddy_machine_authority_lane_runs_tlc_machine_verify() {
         "xtask BUILD must declare machine_verify_all_tlc_test"
     );
     // The lane is split so each part fits a CI job limit: the machine-verify
-    // sweep and forty-five hand-written audit shards, run in parallel;
+    // sweep and forty-six hand-written audit shards, run in parallel;
     // together they are exactly `make machine-verify` (`--part all`).
     for (target, part) in [
         ("machine_verify_audits_a_tlc_test", "audits-a"),
@@ -250,6 +250,7 @@ fn buildbuddy_machine_authority_lane_runs_tlc_machine_verify() {
         ("machine_verify_audits_ak_tlc_test", "audits-ak"),
         ("machine_verify_audits_al_tlc_test", "audits-al"),
         ("machine_verify_audits_am_tlc_test", "audits-am"),
+        ("machine_verify_audits_as_tlc_test", "audits-as"),
         ("machine_verify_audits_at_tlc_test", "audits-at"),
         ("machine_verify_audits_av_tlc_test", "audits-av"),
         ("machine_verify_audits_az_tlc_test", "audits-az"),

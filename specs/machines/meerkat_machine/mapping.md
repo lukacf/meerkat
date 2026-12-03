@@ -956,6 +956,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `KeepEmptyResumeForStarterJobStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForCarriedJobEndStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClaimCompositionResidencyIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4647,6 +4662,126 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `AdvanceAgentCompletionCursorStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughCarriedByThisRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorSameRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CarryAgentCompletionCursorNewRunStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsCarriedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CommitAgentCarriedCompletionsNothingCarriedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyAgentCompletionCarryOutstandingSettledStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `AdvanceRuntimeObservedCompletionCursorIdle`
@@ -10268,6 +10403,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CompletedOpEvictionHeld`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionToldThrough`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionCursorCarried`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AgentCompletionCarryOutstandingClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

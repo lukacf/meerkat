@@ -389,7 +389,37 @@ need the unbounded verification set.
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
-(4 vCPU). A pull request runs what fits the owner's cap of 20 minutes from
+(4 vCPU).
+
+Only a release candidate runs its lanes, and starts Meta CI
+(`.github/workflows/meta-ci.yml`). A change is a candidate when it changes one
+of two files:
+
+- `artifacts/schemas/version.json`, the version stamp, which only the release
+  hook moves: the release pull request and its merge start both workflows.
+- `ci/release-candidate`, one line, which a change edits only to declare its
+  head a candidate: a head that lands after the release commit and is to be
+  tagged, or a release's parent that is to get a whole-workspace run. The
+  line names the release and a running number (`X.Y.Z candidate N`; `none`
+  until the first declaration).
+
+A push that changes neither file starts no run of either workflow: the push
+triggers of both carry one `paths` filter with the two files, and so does
+Meta CI's pull-request trigger. A pull request always starts `ci.yml`, so
+that the required `CI gate` check reports on every pull request by a job of
+its own (a workflow a filter leaves out reports nothing, it does not pass).
+For a pull request that changes neither file the change classification plans
+no lane (the planner's `--candidate-only`): only the jobs that run on every
+event run (the classification, the stagger wait, Format + governance, the two
+planner self-tests, the ratchets job, whose checks are all conditional, and
+the gate), and local validation carries the change. A candidate's pull request gets the
+pull-request plan. A manual dispatch is not filtered. A candidate's
+push on `main` plans every change since the last green, attested main commit
+(the whole workspace when there is none among its 100 newest ancestors), so
+the run at the commit a tag names covers what landed without a run before
+it.
+
+A pull request runs what fits the owner's cap of 20 minutes from
 the start of the pre-push hook to a green `CI gate`, and the gate also
 enforces 1080 s of lane execution and a 1200 s push-to-terminal ceiling on
 it, runner queue excluded; the push runs every lane.
@@ -416,7 +446,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance` | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
-| `tlc-audits`: the forty-five hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-am`, `audits-at`, `audits-av`, `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
+| `tlc-audits`: the forty-six hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-am`, `audits-as` through `audits-at`, `audits-av`, `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
 | `clippy` per shard of every changed package: `--no-deps --all-features -D warnings` over every target; a pull request lints the meerkat-mob chain's lib and bin targets only, and one that invalidates meerkat-mob's build (workspace mode, or a change to meerkat-mob or a crate its library compiles) leaves the Clippy of rkat, meerkat-integration-tests and meerkat-rpc to the push | yes | yes | whole workspace (`make lint`) | Bazel clippy lanes |
 | `unit` per shard: `nextest --lib --bins --profile ci-pr` (a row names only the target kinds its packages have: the binary-only rkat and surface-build-fixtures run `--bins`) for changed packages outside the meerkat-mob compile chain, plus their feature-gated suites (`FEATURE_UNIT_SUITES`; a pull request skips those marked `pullRequest: false`; a suite with known reds runs without them, then needs each one that fails every time to still fail); meerkat-runtime's lane runs as two rows that each build it and run one `--partition hash:k/2` of its tests (`PARTITIONED_UNIT_PACKAGES`); a push runs these rows in `main-unit`, verbatim (`unit_rows_on_main`) | yes | in `main-unit` | `make test-unit` | Bazel unit lanes |
 | `main-unit` per shard: `nextest --lib --bins` over the whole workspace, including the meerkat-mob chain (mob, mob-adaptive, mob-mcp, mob-pack, rpc, rest, mcp-server, rkat, web-runtime, integration-tests, machine-codegen: the crates whose unit-lane build graph contains mob); the `unit` rows a push would have run are its first rows, the same shards (Cargo unifies features across the packages of one run) and suites, and the rest of the workspace is packed around them | deferred | yes | `make test-unit` | Bazel unit lanes |

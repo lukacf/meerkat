@@ -508,6 +508,156 @@ fn main_pushes_diff_against_the_last_green_attested_main_commit() {
     );
 }
 
+/// Only a release candidate runs the lanes of ci.yml and starts meta-ci.yml.
+/// A change is a candidate when it changes one of two files: the version
+/// stamp the release hook moves, or the one-line file a change edits to
+/// declare its head a candidate. A push starts either workflow only when it
+/// changes one of them (one paths filter), and so does a pull request for
+/// meta-ci.yml. ci.yml starts on every pull request, so that the required
+/// `CI gate` check reports by a job of its own, and its change
+/// classification plans no lane for a pull request that changes neither file
+/// (the planner's --candidate-only, which knows the same two files). What
+/// the release workflows need of the candidate stays: the push still runs on
+/// main and on release/**, and the gate still writes the exact-tree
+/// attestation there. Dropping a path, the main branch, the planner's flag
+/// or an attestation condition fails here; so does a paths filter on
+/// ci.yml's pull request, which would leave the required check without a
+/// report.
+#[test]
+fn only_a_release_candidate_starts_ci_and_meta_ci() {
+    let candidate_paths = ["artifacts/schemas/version.json", "ci/release-candidate"];
+    for path in candidate_paths {
+        assert!(
+            repository_path(path).is_file(),
+            "the trigger filter names {path}, which is no file of the repository"
+        );
+    }
+    let declaration = std::fs::read_to_string(repository_path("ci/release-candidate"))
+        .expect("read ci/release-candidate");
+    assert!(
+        declaration.ends_with('\n')
+            && declaration.lines().count() == 1
+            && !declaration.trim().is_empty(),
+        "ci/release-candidate is one line: {declaration:?}"
+    );
+
+    for name in ["ci.yml", "meta-ci.yml"] {
+        let path = workflow_yml_path(name);
+        let doc = read_workflow(&path);
+        // (Read as YAML 1.2, the bare `on` key is the string "on".)
+        let triggers = doc
+            .get("on")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or_else(|| panic!("{name} must have a triggers mapping"));
+        let mut events: Vec<&str> = triggers.keys().map(String::as_str).collect();
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            ["pull_request", "push", "workflow_dispatch"],
+            "{name} starts on a candidate's pull request and push, and on a dispatch"
+        );
+        assert_eq!(
+            triggers.get("push"),
+            Some(&serde_json::json!({
+                "branches": ["main", "release/**"],
+                "paths": candidate_paths,
+            })),
+            "{name}: a push starts a run only on main or a release branch, and only \
+             when it changes the version stamp or the candidate declaration"
+        );
+        let pull_request = if name == "ci.yml" {
+            serde_json::json!({
+                "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            })
+        } else {
+            serde_json::json!({
+                "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+                "paths": candidate_paths,
+            })
+        };
+        assert_eq!(
+            triggers.get("pull_request"),
+            Some(&pull_request),
+            "{name}: every pull request starts ci.yml (the required check must report), \
+             and only one that changes the version stamp or the candidate declaration \
+             starts meta-ci.yml"
+        );
+        assert_eq!(
+            triggers.get("workflow_dispatch"),
+            Some(&serde_json::json!({})),
+            "{name}: a dispatch takes no input and no filter"
+        );
+    }
+
+    // ci.yml plans no lane for a pull request that is no candidate: its
+    // change classification passes the planner's flag, and the planner
+    // judges by the same two files as the filters.
+    let ci_yml = workflow_yml_path("ci.yml");
+    let ci = std::fs::read_to_string(&ci_yml)
+        .unwrap_or_else(|e| panic!("read {}: {e}", ci_yml.display()));
+    assert!(
+        ci.contains(
+            "node scripts/ci-cargo-lanes.mjs --format github --event \"${EVENT_NAME}\" --candidate-only \\"
+        ),
+        "the change classification must pass --candidate-only to the planner"
+    );
+    let planner = std::fs::read_to_string(repository_path("scripts/ci-cargo-lanes.mjs"))
+        .expect("read scripts/ci-cargo-lanes.mjs");
+    assert!(
+        planner.contains(
+            "export const RELEASE_CANDIDATE_PATHS = [\"artifacts/schemas/version.json\", \"ci/release-candidate\"];"
+        ),
+        "the planner must judge a candidate by the two files of the trigger filters"
+    );
+
+    // The candidate's push on main (or its release branch) still writes the
+    // exact-tree attestation a release tag requires.
+    let doc = read_workflow(&ci_yml);
+    let steps = doc
+        .get("jobs")
+        .and_then(|jobs| jobs.get("gate"))
+        .and_then(|gate| gate.get("steps"))
+        .and_then(serde_json::Value::as_array)
+        .expect("the gate job's steps");
+    let attested_push = "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))";
+    for (step_name, condition) in [
+        (
+            "Checkout attested source tree",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Record each job's product",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Build exact-tree CI attestation",
+            format!("${{{{ !cancelled() && {attested_push} }}}}"),
+        ),
+        (
+            "Upload exact-tree CI attestation",
+            format!(
+                "${{{{ !cancelled() && steps.attestation.outcome == 'success' && {attested_push} }}}}"
+            ),
+        ),
+    ] {
+        let mut matching = steps
+            .iter()
+            .filter(|step| step.get("name").and_then(serde_json::Value::as_str) == Some(step_name));
+        let step = matching
+            .next()
+            .unwrap_or_else(|| panic!("the gate has no step named `{step_name}`"));
+        assert!(
+            matching.next().is_none(),
+            "the gate has one step named `{step_name}`"
+        );
+        assert_eq!(
+            step.get("if").and_then(serde_json::Value::as_str),
+            Some(condition.as_str()),
+            "`{step_name}` runs on every push to main or a release branch that is not cancelled"
+        );
+    }
+}
+
 #[test]
 fn machine_authority_classifier_protects_required_gate_owners() {
     let classifier_path = repository_path("scripts/machine-authority-changed");
@@ -1166,6 +1316,7 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-ak",
             "audits-al",
             "audits-am",
+            "audits-as",
             "audits-at",
             "audits-av",
             "audits-az",

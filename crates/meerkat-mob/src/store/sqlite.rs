@@ -766,9 +766,11 @@ where
 /// operation guard), with the count of that work behind it.
 ///
 /// The fields drop in this order: the hold first, the count after. Where
-/// the task that awaited the work was aborted, the runtime drops this
-/// answer on the blocking thread, so the hold is released before the
-/// work's owner stops counting it. A caller that is still there takes the
+/// the task that awaited the work was aborted, nobody takes this answer:
+/// the runtime drops it on the blocking thread, or, where the work had
+/// already returned, whoever drops the join handle does. On either thread
+/// the hold is released before the work's owner stops counting it. A
+/// caller that is still there takes the
 /// hold ([`Self::take`]) and the count falls then: the hold is the
 /// caller's from there on.
 struct HeldAnswer<T> {
@@ -3450,8 +3452,8 @@ mod store_open_hold {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A hold armed by [`arm`]. Dropping it lets the held door go on, and
-    /// disarms the seam when no door reached it.
+    /// A hold armed by `hold_next_store_open_for_test`. Dropping it lets the
+    /// held door go on, and disarms the seam when no door reached it.
     #[derive(Debug)]
     pub struct HeldStoreOpen {
         key: PathBuf,

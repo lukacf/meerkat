@@ -6542,6 +6542,298 @@ async fn no_pending_runtime_loop_keeps_serving_when_other_input_is_queued() {
     );
 }
 
+/// A no-pending terminal (a notice-only wake of an idle session) must not
+/// retire a registration whose operation registry holds a job end that a run
+/// carried and no completed run took: the unregister deletes the registry's
+/// state, and the end would be told to no later run by the carry. Once the
+/// carrying run's completed commit has taken the end, the next no-pending
+/// terminal retires the registration as before.
+#[tokio::test]
+async fn no_pending_runtime_loop_keeps_serving_while_a_carried_job_end_is_untaken() {
+    struct NoPendingExecutor {
+        apply_calls: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for NoPendingExecutor {
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            self.apply_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CoreApplyOutput::with_untyped_snapshot(
+                RunBoundaryReceiptDraft {
+                    run_id,
+                    boundary: RunApplyBoundary::RunStart,
+                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                    conversation_digest: None,
+                    message_count: 0,
+                },
+                None,
+                Some(CoreApplyTerminal::NoPendingBoundary),
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Whether the registration is gone within `bound`.
+    async fn retired_within(
+        machine: &MeerkatMachine,
+        session_id: &SessionId,
+        bound: Duration,
+    ) -> bool {
+        tokio::time::timeout(bound, async {
+            while machine.contains_session(session_id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let apply_calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(NoPendingExecutor {
+                apply_calls: Arc::clone(&apply_calls),
+                stop_calls: Arc::clone(&stop_calls),
+            }),
+        )
+        .await
+        .expect("runtime executor registration should succeed");
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registered runtime must expose an exact registration witness");
+
+    // A run's boundary placed a job end in a request; that run did not
+    // commit as completed.
+    let registry = machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the registration has an operation registry");
+    let carrying = RunId::new();
+    OpsLifecycleRegistry::carry_completion_cursor(registry.as_ref(), &carrying, 1)
+        .expect("the boundary carries the end");
+
+    let (outcome, completion) = machine
+        .accept_input_with_completion(&session_id, make_prompt("notice-only wake"))
+        .await
+        .expect("the wake should be admitted");
+    assert!(outcome.is_accepted());
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(2),
+        completion.expect("the wake must carry a completion").wait(),
+    )
+    .await
+    .expect("the no-pending batch must resolve")
+    .expect("the no-pending batch must resolve with an outcome");
+    assert!(
+        !matches!(resolved, CompletionOutcome::RuntimeTerminated { .. }),
+        "the no-pending batch must commit normally: {resolved:?}"
+    );
+    assert!(
+        !retired_within(&machine, &session_id, Duration::from_secs(1)).await,
+        "the registration that holds a carried, untaken job end was retired"
+    );
+    assert_eq!(
+        stop_calls.load(Ordering::SeqCst),
+        0,
+        "no executor stop may run while a carried job end is untaken"
+    );
+    let after = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registration must survive the no-pending batch");
+    assert_eq!(after.epoch_id(), registration.epoch_id());
+    let live_state = machine
+        .session_dsl_state(&session_id)
+        .await
+        .expect("generated registration must remain live");
+    assert_eq!(
+        live_state.registration_phase,
+        mm_dsl::RegistrationPhase::Active,
+        "no BeginUnregister may be staged while a carried job end is untaken"
+    );
+
+    // The carrying run commits as completed: the end is taken, nothing is
+    // owed, and the next no-pending terminal retires the registration.
+    assert_eq!(
+        OpsLifecycleRegistry::commit_carried_completions(registry.as_ref(), &carrying, None)
+            .expect("the commit is answered"),
+        Some(1)
+    );
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, make_prompt("a later notice-only wake"))
+        .await
+        .expect("the later wake should be admitted");
+    assert!(outcome.is_accepted());
+    assert!(
+        retired_within(&machine, &session_id, Duration::from_secs(5)).await,
+        "with the end taken the registration must retire as before"
+    );
+    assert_eq!(apply_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A failed run that requires teardown ends the registration whatever its
+/// operation registry holds. The executor's session cannot go on in this
+/// registration (the failure is an ownership handoff, never a retryable
+/// batch), so a job end that a run carried and no completed run took does
+/// not keep it: there is no verdict to ask. The unregister deletes the
+/// registration's operation state, and the registration built next starts
+/// with none of it, so the carry tells the end to no run there. What tells
+/// it then lies outside this machine: the session's transcript and the
+/// shell's recovery pass (the composition rows R22 and R23).
+#[tokio::test]
+async fn a_teardown_required_failure_retires_a_registration_that_holds_a_carried_job_end() {
+    struct TeardownRequiredExecutor;
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for TeardownRequiredExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::teardown_required(
+                meerkat_core::lifecycle::core_executor::CoreExecutorTeardownReason::SessionUnavailable,
+                "the session is unavailable to this executor",
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    struct NextRegistrationExecutor;
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for NextRegistrationExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::Internal(
+                "the next registration's executor was not expected to run".to_string(),
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session_with_executor(session_id.clone(), Box::new(TeardownRequiredExecutor))
+        .await
+        .expect("runtime executor registration should succeed");
+
+    // A run's boundary placed a job end in a request; that run did not
+    // commit as completed.
+    let registry = machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the registration has an operation registry");
+    let carrying = RunId::new();
+    OpsLifecycleRegistry::carry_completion_cursor(registry.as_ref(), &carrying, 1)
+        .expect("the boundary carries the end");
+    assert!(
+        registry
+            .carried_completion_outstanding()
+            .expect("the registry answers"),
+        "the row's registration holds a carried, untaken end"
+    );
+
+    let (outcome, _completion) = machine
+        .accept_input_with_completion(&session_id, make_prompt("a run that requires teardown"))
+        .await
+        .expect("the input should be admitted before apply");
+    assert!(outcome.is_accepted());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while machine.contains_session(&session_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a teardown-required failure must retire the registration, carried end or not");
+
+    // The registration built next holds nothing of the carry.
+    machine
+        .ensure_session_with_executor(session_id.clone(), Box::new(NextRegistrationExecutor))
+        .await
+        .expect("the session registers again after the teardown");
+    let next = machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the next registration has an operation registry");
+    assert!(
+        !Arc::ptr_eq(&next, &registry),
+        "the next registration reuses the retired registry"
+    );
+    assert!(
+        !next
+            .carried_completion_outstanding()
+            .expect("the next registry answers"),
+        "the next registration holds the carry of the one that was torn down"
+    );
+    assert_eq!(
+        next.completion_cursor_snapshot().agent_applied_cursor,
+        0,
+        "the next registration holds a cursor of the one that was torn down"
+    );
+}
+
 #[tokio::test]
 async fn no_pending_runtime_loop_exit_persists_unregister_and_ensure_joins_settlement() {
     struct NoPendingExecutor {
@@ -13666,6 +13958,12 @@ async fn seed_terminal_keyed_prompt_store() -> (
     InputId,
     RunId,
 ) {
+    // A hang guard only. Both waits below end on a fact (the completion's
+    // terminal outcome, the stored terminal state with its run id); how long
+    // a loaded host takes to run one prompt through a SQLite-backed machine
+    // is not something the rows that seed here assert.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     struct CompletingExecutor;
 
     #[async_trait::async_trait]
@@ -13731,13 +14029,13 @@ async fn seed_terminal_keyed_prompt_store() -> (
         .expect("keyed prompt should be accepted");
     assert!(outcome.is_accepted());
     let completion = completion.expect("queued prompt should register completion");
-    tokio::time::timeout(Duration::from_secs(2), completion.wait_authorized())
+    tokio::time::timeout(HANG_GUARD, completion.wait_authorized())
         .await
         .expect("keyed prompt should reach a terminal outcome before restart");
 
     // Wait until the terminal state (with its resolving run id) is visible
     // through the machine seam before simulating the restart.
-    let run_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let run_id = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let stored =
                 <MeerkatMachine as SessionServiceRuntimeExt>::input_state_by_idempotency_key(

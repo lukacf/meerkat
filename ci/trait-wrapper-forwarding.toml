@@ -28,11 +28,18 @@
 #   wrapper exists in the source, and no path of a shipped host was found
 #   that reaches it. "rank C": no call on the wrapper was found. A note is
 #   an aid to whoever judges the line, not a judgment: the gate ignores it.
+# - also_default_in (optional, on a keeps_default line): the self type, as
+#   written, of the implementor the wrapper hands its calls to. Use it when
+#   the reason is that this implementor keeps the method at the default
+#   too, so a forward would answer the same. The gate reads that fact: the
+#   line fails once a production impl of the trait for that type defines
+#   the method, where a written reason alone would go stale unseen.
 #
 # The gate fails on an impl missing from this file, on an entry whose impl
 # is gone, on a wrapper method neither defined nor listed, on a line whose
-# method is now defined or no longer in the trait, and on an unused type
-# that production code names.
+# method is now defined or no longer in the trait, on an also_default_in
+# line whose named implementor defines the method or is not read, and on an
+# unused type that production code names.
 
 scan_roots = ["crates", "connect"]
 
@@ -73,6 +80,14 @@ min_methods = 48
 name = "GatewayHostComposition"
 file = "meta/crates/meerkat-meta/src/rpc_gateway.rs"
 min_methods = 24
+
+# The work graph's store. Its three production implementors are stores of
+# their own; the entries are here so that a production wrapper of a store,
+# when one appears, forwards each provided method or gives its reason.
+[[trait]]
+name = "WorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+min_methods = 76
 
 [[impl]]
 trait = "CommsRuntime"
@@ -397,4 +412,92 @@ keeps_default = [
 trait = "GatewayHostComposition"
 target = "InstalledWorkflowHost"
 file = "connect/crates/meerkat-connect/src/application_acquisition/workflow/installed.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "DisabledWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the store that stands where the work graph is disabled, a unit type: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "MemoryWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the in-memory store itself, over its own state: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "WorkGraphStore"
+target = "SqliteWorkGraphStore"
+file = "crates/meerkat-workgraph/src/store.rs"
+role = "base"
+reason = "the SQLite store itself, over its own file: it holds no other implementor of the trait"
+
+[[trait]]
+name = "CoreExecutor"
+file = "crates/meerkat-core/src/lifecycle/core_executor.rs"
+min_methods = 21
+
+[[impl]]
+trait = "CoreExecutor"
+target = "CliRuntimeExecutor"
+file = "crates/meerkat-cli/src/main.rs"
+role = "base"
+reason = "the CLI's executor over its session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "McpSessionRuntimeExecutor"
+file = "crates/meerkat-mcp-server/src/runtime_ingress.rs"
+role = "base"
+reason = "the MCP server's executor over its ingress context and attachment state: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MobSessionRuntimeExecutor"
+file = "crates/meerkat-mob/src/runtime/provisioner.rs"
+role = "base"
+reason = "a mob member's executor over the mob session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "RestSessionRuntimeExecutor"
+file = "crates/meerkat-rest/src/lib.rs"
+role = "base"
+reason = "the REST server's executor over its executor context: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "SessionRuntimeExecutor"
+file = "crates/meerkat-rpc/src/session_executor.rs"
+role = "base"
+reason = "the RPC server's executor over its session runtime: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MobRpcRuntimeExecutor"
+file = "crates/meerkat-rpc/src/session_executor.rs"
+role = "base"
+reason = "the RPC server's executor of a mob member's session, over the mob session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "EphemeralRuntimeExecutor<B>"
+file = "crates/meerkat/src/surface/ephemeral_runtime.rs"
+role = "base"
+reason = "the facade's executor over the ephemeral session service's handles: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "PersistentRuntimeExecutor<B>"
+file = "crates/meerkat/src/surface/runtime_backed.rs"
+role = "base"
+reason = "the facade's executor over the persistent session service and the runtime machine: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CoreExecutor"
+target = "MachineManagedPostStopExecutor"
+file = "crates/meerkat-runtime/src/meerkat_machine/session_management.rs"
 role = "wrapper"

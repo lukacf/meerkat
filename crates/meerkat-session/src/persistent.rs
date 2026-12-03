@@ -8792,7 +8792,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // The child's prefix was cut without its source's session metadata,
         // so the store is resolved from the source's own member binding:
         // the references it verifies are the source's, in the source's
-        // store.
+        // store. A source with no canonical session metadata has no member
+        // binding, and neither has its child: both read the service's own
+        // store. A replacement's inline images are stored here too, so they
+        // are written to the source's store first and reach a child of
+        // another store by the copy
+        // ([`Self::copy_fork_blobs_to_child_store`]): the source's store
+        // then holds an image none of its sessions refers to.
         let blobs = self.blob_store_of_member(source_member)?;
         forked
             .preflight_durable_fork_blobs(blobs.as_ref())
@@ -8810,6 +8816,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     ///
     /// Call it once `forked` holds its own member binding and before the
     /// child is committed, after [`Self::preflight_transcript_fork_blobs`].
+    /// A copy that fails part way refuses the fork and leaves the images it
+    /// had stored in the child's store, which no session refers to: they
+    /// are stored by their content's address, and a later fork of the same
+    /// prefix finds them there.
     ///
     /// The future is boxed here, at its definition: the fork's own future
     /// then holds a pointer to it and not its state.
@@ -44986,6 +44996,92 @@ mod tests {
                 .exists(&blob_id)
                 .await
                 .expect("read the service's store"),
+            "the fork takes nothing out of the source's store"
+        );
+    }
+
+    /// A second payload the fork preflight accepts as a PNG.
+    const FORK_PNG_OF_THE_REPLACEMENT: &str = "iVBORw0KGgoA";
+
+    /// A fork with a replacement out of a mob the service's store keeps
+    /// apart: the prefix's image is read and verified in the source's
+    /// store, the replacement's inline image is stored by the preflight, and
+    /// the child, a session of no member, holds both in the service's own
+    /// store. The source's store keeps the prefix's image.
+    #[tokio::test]
+    async fn a_replacing_fork_out_of_a_mob_kept_apart_holds_both_images_in_the_childs_blob_store() {
+        let blobs = MobRoutingBlobStore::new();
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            ImagePreservingBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            blobs.clone(),
+        );
+        let (source_id, of_the_prefix) = run_one_png_turn(
+            &service,
+            runtime_store.as_ref(),
+            with_a_build_state(create_request_of_a_mob_member(MobRoutingBlobStore::APART)),
+        )
+        .await;
+        committed_content_turn(&service, runtime_store.as_ref(), &source_id, "follow up").await;
+        let of_the_replacement =
+            meerkat_core::blob::content_blob_id("image/png", FORK_PNG_OF_THE_REPLACEMENT);
+
+        let forked = service
+            .fork_session_replace(
+                &source_id,
+                SessionForkReplaceRequest {
+                    message_index: 2,
+                    replacement: meerkat_core::TranscriptReplacement::Message {
+                        message: Message::User(UserMessage::with_blocks(vec![
+                            ContentBlock::Image {
+                                media_type: "image/png".to_string(),
+                                data: ImageData::Inline {
+                                    data: FORK_PNG_OF_THE_REPLACEMENT.to_string(),
+                                },
+                            },
+                        ])),
+                    },
+                    running_behavior: TranscriptEditRunningBehavior::Reject,
+                    tool_access_policy: None,
+                    inherited_instructions: None,
+                },
+            )
+            .await
+            .expect("the fork with a replacement commits a child");
+
+        let childs = service
+            .blob_store_of_session_id(&forked.session_id)
+            .await
+            .expect("the child has a store");
+        for (blob_id, what) in [
+            (&of_the_prefix, "the prefix's image"),
+            (&of_the_replacement, "the replacement's image"),
+        ] {
+            assert!(
+                childs
+                    .exists(blob_id)
+                    .await
+                    .expect("read the child's store"),
+                "the child's store must hold {what}"
+            );
+            assert!(
+                blobs
+                    .own
+                    .exists(blob_id)
+                    .await
+                    .expect("read the service's store"),
+                "a child that is no member's reads the service's own store: {what}"
+            );
+        }
+        assert!(
+            blobs
+                .of_the_mob_apart
+                .exists(&of_the_prefix)
+                .await
+                .expect("read the mob's own store"),
             "the fork takes nothing out of the source's store"
         );
     }

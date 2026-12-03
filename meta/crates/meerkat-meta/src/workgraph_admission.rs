@@ -1701,7 +1701,19 @@ mod tests {
             None,
         );
         let mob_id = admission.mob_handle().definition().id.as_str().to_string();
+        // One target takes one active binding: the first is paused, with no
+        // deadline, before the second is written. The hold names both.
         let open = a_goal_onto(&assigning, &mob_id, PRIVATE, "a goal every reader is given").await;
+        assigning
+            .pause_attention(AttentionPauseRequest {
+                binding_id: open.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: open.machine_state.revision,
+                until: None,
+            })
+            .await
+            .expect("the pause");
         let confidential = a_goal_onto(&assigning, &mob_id, PRIVATE, "a confidential goal").await;
         into_the_audience(&assigning, &confidential, &finance).await;
 

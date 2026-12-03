@@ -1026,8 +1026,10 @@ async fn monitor_read(
         &["ROW_SLOT"],
         Some(HeldValues::holding(&[("ROW_SLOT", value)])),
     ));
-    let mut options = MonitorStartOptions::default();
-    options.protocol = protocol;
+    let options = MonitorStartOptions {
+        protocol,
+        ..MonitorStartOptions::default()
+    };
     let job_id = manager
         .spawn_monitor_for_call(command, None, 30, label, options)
         .await

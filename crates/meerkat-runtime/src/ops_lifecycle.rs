@@ -5222,6 +5222,89 @@ mod tests {
         );
     }
 
+    /// The whole form of a stored snapshot, as a registry that owes nothing
+    /// leaves it at its retirement, holds the end the teardown gave a shell
+    /// job's operation while the job ran on. Whatever verdict keeps that
+    /// snapshot, its recovery restores nothing of an ended operation its
+    /// job's record tells: no record and no feed row, for the end of the
+    /// teardown and for an end of the job alike. A background operation
+    /// with no such source that ended beside them comes back with its feed
+    /// row, and so does a wait on a job.
+    #[test]
+    fn a_recovery_restores_nothing_of_an_ended_operation_its_job_record_tells() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let plain = running(&registry, "plain-ended");
+        registry.complete_operation(&plain, done(&plain)).unwrap();
+        let wait = waiting_on_a_job(&registry, "job-awaited");
+        registry.complete_operation(&wait, done(&wait)).unwrap();
+        let ended_job = running_with_a_record(&registry, "job-ended");
+        registry
+            .complete_operation(&ended_job, done(&ended_job))
+            .unwrap();
+        let running_job = running_with_a_record(&registry, "job-running-on");
+        registry
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        assert_eq!(
+            registry.snapshot(&running_job).unwrap().unwrap().status,
+            OperationStatus::Terminated,
+            "staging: the teardown ends the live operation in the retired registry"
+        );
+
+        // The whole form, with the teardown's end of the running job in it.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let whole = registry
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        for job in [&ended_job, &running_job] {
+            assert!(
+                whole.authority_state.operations.contains_key(job),
+                "staging: the whole form holds the shell job's operation"
+            );
+        }
+
+        let next = RuntimeOpsLifecycleRegistry::from_recovered(whole).unwrap();
+        for job in [&ended_job, &running_job] {
+            assert!(
+                next.snapshot(job).unwrap().is_none(),
+                "the recovery restored the record of an operation its job's record tells"
+            );
+        }
+        let told: HashSet<OperationId> = next
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .into_iter()
+            .map(|entry| entry.operation_id)
+            .collect();
+        assert_eq!(
+            told,
+            HashSet::from([plain.clone(), wait.clone()]),
+            "the recovered feed holds another set of ends than the two with no job record"
+        );
+        for kept in [&plain, &wait] {
+            assert!(
+                next.snapshot(kept).unwrap().is_some(),
+                "the recovery dropped an ended operation that has no job record"
+            );
+        }
+
+        // A stored whole form that holds only the teardown's end of a shell
+        // job's operation holds no work for a recovery.
+        let only_job = RuntimeOpsLifecycleRegistry::new();
+        running_with_a_record(&only_job, "job-running-on");
+        only_job
+            .retire_owner_for_unregister("the registration ends".into())
+            .unwrap();
+        let stored = only_job
+            .capture_persistence_snapshot(meerkat_core::RuntimeEpochId::new(), &cursor_state)
+            .unwrap();
+        assert!(
+            !stored.holds_recovery_work(),
+            "the teardown's end of a shell job's operation was counted as recovery work"
+        );
+    }
+
     #[test]
     fn an_end_its_live_attempt_observed_continues_the_starter_of_a_declared_operation() {
         let registry = RuntimeOpsLifecycleRegistry::new();

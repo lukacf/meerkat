@@ -8363,11 +8363,80 @@ mod durable_tests {
         }
     }
 
-    /// What the boundary costs a session that has no running job: one read
-    /// of its own jobs at the first model call a dispatcher serves, and no
-    /// read at any later one. The session here has one job, long ended.
+    /// What the boundary costs a session that has no running job and no end
+    /// to tell: one read of its own jobs at the first model call a
+    /// dispatcher serves, and no read at any later one. The session here
+    /// has one job, long ended, whose end a completed run took.
     #[tokio::test]
     async fn a_session_without_a_running_job_costs_one_list_read_and_then_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let ended =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let claimed = service.get(&ended).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                &ended,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                20_000,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(&ended, 20_001)
+            .await
+            .expect("classify loss");
+        service
+            .record_end_taken_by_completed_run(&ended)
+            .await
+            .expect("a completed run took the end");
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "the first model call reads the session's jobs once"
+        );
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "later model calls read nothing"
+        );
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty(),
+            "an end a completed run took is not told by the boundary"
+        );
+    }
+
+    /// An ended job whose end no completed run took, in a registry that
+    /// holds no operation for it: the session's present registration was
+    /// not given that end (the job ended while the session was not loaded,
+    /// or its worker belongs to an earlier registration). The first model
+    /// call a dispatcher serves runs the pass, which puts the record's end
+    /// on the feed once; no later model call reads again or tells it again.
+    #[tokio::test]
+    async fn the_first_model_call_tells_an_ended_job_no_completed_run_took() {
         let temp = TempDir::new().expect("tempdir");
         let session_id = SessionId::new();
         let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
@@ -8401,26 +8470,37 @@ mod durable_tests {
         let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
 
         dispatcher.poll_external_updates().await;
+        let told = registry.completion_feed_handle().list_since(0).entries;
         assert_eq!(
-            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            told.len(),
             1,
-            "the first model call reads the session's jobs once"
+            "the first model call puts the ended job's end on the feed: {told:?}"
+        );
+        let reads_after_first = store.origin_list_reads.load(Ordering::SeqCst);
+        // What that one call costs: the read that finds the end owed, the
+        // reads of the pass it then runs, and the read that says when the
+        // next boundary reads. It is paid once.
+        assert_eq!(
+            reads_after_first - reads_before,
+            6,
+            "the first model call that tells an end reads the session's jobs six times"
         );
         for _ in 0..3 {
             dispatcher.poll_external_updates().await;
         }
         assert_eq!(
-            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
-            1,
+            store.origin_list_reads.load(Ordering::SeqCst),
+            reads_after_first,
             "later model calls read nothing"
         );
-        assert!(
+        assert_eq!(
             registry
                 .completion_feed_handle()
                 .list_since(0)
                 .entries
-                .is_empty(),
-            "a job that ended before is not told by the boundary"
+                .len(),
+            1,
+            "the end is told once"
         );
     }
 

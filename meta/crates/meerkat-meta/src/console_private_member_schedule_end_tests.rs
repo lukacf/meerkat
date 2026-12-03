@@ -517,7 +517,9 @@ pub(super) async fn leaves_the_roster(
 /// retirement that Core admitted and that outlasts Core's bound for its
 /// caller (thirty seconds) as an error: with Core's typed kind where the
 /// Console carries it, else as an internal error with a message only. No
-/// row rests on that answer. Only that answer is read further
+/// row rests on that answer, and it is taken whenever it comes: when Core
+/// may give it to a retirement's first caller is the pin of the row that
+/// holds a member's cleanup, not of a close. Only that answer is read further
 /// ([`answers_a_retirement_in_progress`]): any other error is the row's
 /// failure at once. After it the row reads the mob's own typed record of
 /// that member's retirement ([`retirement_watch`]) and waits for the
@@ -620,7 +622,9 @@ where
 
 /// The host retires `identity`'s member of `mob`, and the retirement ends: a
 /// retirement Core answers as still in progress is waited for
-/// ([`retirement_end`]).
+/// ([`retirement_end`]). That answer is taken whenever it comes, and how
+/// long after the ask it came is printed; when Core may give it is the pin
+/// of the row that holds a member's cleanup.
 pub(super) async fn retire_to_its_end(
     mob: &meerkat_mob::MobHandle,
     identity: &AgentIdentity,

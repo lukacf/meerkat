@@ -3158,8 +3158,10 @@ async fn listed_to_the_viewer(app: &axum::Router, mob_id: &str) -> Vec<String> {
 
 /// The standing of the members a caller is shown does not follow the load
 /// of their mob: the caller reads the same status and the same bytes while
-/// a member it is kept from works, after that member went quiet, after the
-/// host unloaded the mob, and after the host started again.
+/// a member it is kept from works, after that member went quiet and after
+/// the host unloaded the mob. After the host started again the caller is
+/// shown no member of the mob until the mob has been loaded once, and from
+/// then on reads the same bytes again, loaded or not.
 ///
 /// A host that keeps its mobs in stores, with a Console that has a sign-in
 /// and access rules: the second person views the agents of a second mob,
@@ -3176,12 +3178,19 @@ async fn listed_to_the_viewer(app: &axum::Router, mob_id: &str) -> Vec<String> {
 ///   caller cannot tell from its answer that the members it is kept from
 ///   went quiet and the host unloaded their mob.
 /// - The host ended and started again over the same stores, the mob not
-///   loaded: the same.
+///   loaded since: the withheld word alone. The launch's record of whom
+///   each mob is private to reads a mob when it is loaded, and the members
+///   of a mob beside the launch mob whose owner it cannot tell are withheld
+///   from everyone but an administrator. The read loads nothing.
+/// - The mob loaded once: the bytes of the first scene, once the record has
+///   read it.
+/// - The mob unloaded again: the same.
 ///
 /// The row does not compare the answers' headers, and it does not compare
 /// how long each answer took.
 #[tokio::test]
-async fn the_standing_of_the_members_shown_is_the_same_loaded_unloaded_and_after_a_restart() {
+async fn the_standing_of_the_members_shown_is_the_same_loaded_or_not_and_after_a_restart_once_loaded()
+ {
     const OWNER: &str = "person:owner@example.test";
     let temp = tempfile::tempdir().expect("tempdir");
     let launch_mob = id("m");
@@ -3304,25 +3313,71 @@ async fn the_standing_of_the_members_shown_is_the_same_loaded_unloaded_and_after
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let after_the_restart =
-        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await;
-    println!(
-        "ROW after a restart, not loaded: {} {}",
-        after_the_restart.0,
-        String::from_utf8_lossy(&after_the_restart.1)
-    );
-    assert_eq!(
-        after_the_restart, quiet,
-        "after a restart of the host: the same status and bytes"
-    );
-    assert!(
+    // Not loaded since the host started: the launch's record of whom each
+    // mob is private to has not read the second mob, so its members are
+    // withheld from everyone but an administrator, and the second person is
+    // shown none.
+    let to_the_viewer = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+    let not_loaded = || async {
         set.mob_inventory()
             .await
             .expect("the inventory reads")
             .dormant
-            .contains(&second_id),
+            .contains(&second_id)
+    };
+    let after_the_restart = to_the_viewer().await;
+    println!(
+        "ROW after a restart, not loaded since: {} {}",
+        after_the_restart.0,
+        String::from_utf8_lossy(&after_the_restart.1)
+    );
+    assert_eq!(
+        result_of(&after_the_restart),
+        Some(withheld(&second)),
+        "after a restart, the mob not loaded since: the withheld word and no member's standing"
+    );
+    assert!(
+        not_loaded().await,
         "the standing read after the restart loaded nothing"
     );
+
+    // Loaded once: the record reads the mob, and the answer is the one from
+    // before the restart.
+    drop(handle_of(&host, &second_id).await);
+    let read_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let answered = to_the_viewer().await;
+        if answered == quiet {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < read_by,
+            "after the mob's first load since the restart the answer is the one from before: {} {}",
+            answered.0,
+            String::from_utf8_lossy(&answered.1)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // And not loaded again: the same.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        not_loaded().await,
+        "the mob is not loaded again after its first load since the restart"
+    );
+    let unloaded_again = to_the_viewer().await;
+    println!(
+        "ROW after a restart, loaded once and not loaded again: {} {}",
+        unloaded_again.0,
+        String::from_utf8_lossy(&unloaded_again.1)
+    );
+    assert_eq!(
+        unloaded_again, quiet,
+        "loaded once since the restart and not loaded again: the same status and bytes"
+    );
+    assert!(not_loaded().await, "the standing read loaded nothing");
     drop(set);
     drop(app);
     end(host).await;
@@ -3827,6 +3882,40 @@ fn the_roster_record_decides_each_kind_of_seat() {
     assert!(
         shown(vec![allows("views-front", &["front"])], &roster).is_empty(),
         "an allow by a role does not reach through a creator whose role the record does not hold"
+    );
+
+    // A member that carries a private owner, its own or the one its mob
+    // gave it, is kept from every other caller; so is a member of a mob
+    // whose owner cannot be told, which is withheld from all but
+    // administrators.
+    let mut undecided = std::collections::BTreeMap::new();
+    crate::private_owners::withhold_from_all_but_admins(&mut undecided);
+    let undecided: Vec<(&str, &str)> = undecided
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let roster = [
+        member("open", "worker", &[], SeatedBy::Nobody),
+        member(
+            "anothers",
+            "worker",
+            &[(
+                crate::access::PRIVATE_TO_LABEL,
+                "person:another@example.test",
+            )],
+            SeatedBy::Nobody,
+        ),
+        member(
+            "of-a-mob-nobody-can-tell",
+            "worker",
+            &undecided,
+            SeatedBy::Nobody,
+        ),
+    ];
+    assert_eq!(
+        shown(vec![allows("views", &[])], &roster),
+        ["open"],
+        "a member private to another person, and one whose mob's owner cannot be told"
     );
 }
 

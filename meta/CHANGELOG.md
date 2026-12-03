@@ -159,7 +159,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   role, the row's labels, and who seated the member as the mob's journal
   records it), which a loaded mob and the store of a mob that is not loaded
   answer alike: `members_standing` is the same whether the mob is loaded or
-  not and across a restart of the host, and nothing is loaded to read it.
+  not, and nothing is loaded to read it. Three limits of that: after a
+  restart of the host a mob beside the launch mob shows a caller who is no
+  administrator no `members_standing` until the mob has been loaded once
+  (the Console's record of whom each mob is private to reads a mob when it
+  is loaded, and a mob whose owner it cannot tell is withheld from everyone
+  but an administrator); a load or unload of the mob that lasts longer than
+  five seconds shows as an answer without it; and where a restore bound a
+  member's session again without a row in the mob's journal, the loaded and
+  the stored record can differ on whether a member it spawned follows it.
   Who the record shows: a member the host itself (a long-term agent,
   whoever asked for its identity), the mob's definition or a schedule
   seated, by its own identity, role and labels; a member another member of
@@ -179,20 +187,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   or an agent is not given the standing of a member the host spawned with
   `meta/spawn_member`. Who a member is private to is read as the member
   list reads it: a member of a mob beside the launch mob with no private
-  owner of its own takes its mob's, and a mob whose owner the Console
-  cannot tell (it has not read the mob since the host started) is withheld
-  from everyone but an administrator until it has, a case in which
-  the answer changes with a restart. This is not always the member list,
+  owner of its own takes its mob's. This is not always the member list,
   which also reads what the Console holds in memory: a member the list
   hides by its spawn registry or by a generated runtime alias that is not
   current is not read here, and for a member an agent spawned the list
   follows that registry where this read follows the seat record, so
-  `members_read` can count a member the list does not show. Two things the
-  answer does tell: a member's waiting inbox entry counts as its work
-  whoever sent it, so a viewer of a member learns that it has work slightly
-  before `meta/member_status` would show the run; and a load or unload of
-  the mob that lasts longer than five seconds shows as an answer without
-  `members_standing`. The read of
+  `members_read` can count a member the list does not show. One thing the
+  answer does tell beside the limits above: a member's waiting inbox entry
+  counts as its work whoever sent it, so a viewer of a member learns that
+  it has work slightly before `meta/member_status` would show the run. The
+  read of
   the record and the read of the members each have the five second bound of
   a standing's answer, so one answer can take two in turn. The host, an
   administrator and a caller shown no member are not given it. Python:

@@ -6793,7 +6793,9 @@ export interface MobStandingComposed {
  *
  * Nothing of any other member, of a mob those members own or of the mob's
  * own work is part of it, and it is the same whether the mob is loaded or
- * not and across a restart of the host. The members are judged on the
+ * not, within the limits the RPC reference names (after a restart of the
+ * host a mob beside the launch mob is read for such a caller only once it
+ * has been loaded). The members are judged on the
  * roster's record alone (identity, role, the row's labels and who seated
  * the member): a member of which the record does not say who seated it is
  * decided closed, so a caller under a deny keyed on a role, a label or an

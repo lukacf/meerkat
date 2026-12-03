@@ -1247,9 +1247,10 @@ them, and who seated it as the mob's journal records it. A loaded mob and
 the store of a mob that is not loaded answer the same record, so
 `members_standing` is the same whether the mob is loaded or not, before a
 restart of the host and after it: a caller cannot tell from it that the
-host unloaded an idle mob (two limits are named below: a mob beside the
-launch mob whose owner the Console has not read since it started, and a
-load or unload that lasts longer than five seconds). Each member is read
+host unloaded an idle mob (three limits are named below: a mob beside the
+launch mob whose owner the Console has not read since it started, a load
+or unload that lasts longer than five seconds, and a member's session that
+a restore bound again). Each member is read
 from its own session, one after another and once:
 
 | `members_standing.standing` | Meaning |
@@ -1274,7 +1275,8 @@ Which members the record shows a caller:
   mob's definition seated or a schedule seated is decided by its own
   identity, role and labels. An identity's member is the host's whoever
   asked for the identity, and a member the host adopted as an identity is
-  the host's from then on.
+  the host's from then on: both are judged without lineage, so a rule keyed
+  on a spawner (a deny on a spawner's role, for one) does not reach them.
 - A member another member of the same mob spawned (`spawn_member`,
   `spawn_many_members`, `fork_off`) follows that member, as in every agent
   check, while the roster holds the spawner as it was then (on the same
@@ -1315,11 +1317,18 @@ private owner of its own takes its mob's: the person a mob is private to
 owns every member of it. A mob whose owner the Console cannot tell (its
 record of whom each mob is private to has not read the mob since the host
 started, or the mob's creation leaves it undecided) is withheld from
-everyone but an administrator: such a caller reads no `members_standing` of
-it until the record has read the mob, which a load of the mob brings about.
-This is the one fact beside the roster's record that the read takes from
-the Console, and a case in which the answer can differ after a restart of
-the host.
+everyone but an administrator. That record reads a mob when the mob is
+loaded. So after a restart of the host a mob beside the launch mob shows a
+caller who is no administrator no `members_standing` until the mob has been
+loaded once, and from then on the answer is the same whether the mob is
+loaded or not. This is the one fact beside the roster's record that the
+read takes from the Console.
+
+One more limit of "the same whether the mob is loaded or not": a member is
+followed to the member that spawned it by the session the spawner sat on.
+Where a restore of the mob bound a member's session again without a row in
+the mob's journal, the loaded mob's record and the stored one can differ on
+that link, and the answer for a member it spawned with them.
 
 This is not always the member list. `meta/list_members` also reads what the
 Console holds in memory: its spawn registry (who spawned a member with a
@@ -1338,6 +1347,8 @@ What it does tell, beyond what the member list shows the same caller:
   `meta/member_status` would show the run.
 - A load or an unload of the mob that lasts longer than five seconds shows
   as an answer without `members_standing`.
+- After a restart of the host, whether a mob beside the launch mob has been
+  loaded since: the answer has `members_standing` only from then on.
 
 The answer has no `members_standing` for the host, for an administrator
 (both read the mob's verdict), for a caller the record shows no member of

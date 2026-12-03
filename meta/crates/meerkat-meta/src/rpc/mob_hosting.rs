@@ -167,7 +167,9 @@ const ROSTER_READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(
 /// that is loaded and for one that is not: what a loaded mob's roster entry
 /// holds of these fields is what a start of the mob reads for them from its
 /// store (`meerkat_mob::StoredSeatedMember`). Nothing here is a fact of a
-/// running mob, of a Console or of this process.
+/// running mob, of a Console or of this process, with one limit: a restore
+/// can bind a member's session again without a row in the mob's journal,
+/// and the loaded entry then holds a session the stored row does not.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RecordedMember {
     /// The member's name on the roster.

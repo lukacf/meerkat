@@ -3084,9 +3084,9 @@ async fn console_mob_hosting_rpc(
 /// for the mob as the door hands it to every request of that mob, decided
 /// on the record the family read ([`members_shown_by_the_roster_record`]).
 /// It reads no mob, no spawn registry and no access cache, and it records
-/// nothing (the mob's owner comes with the record, given by the family): it
-/// is the same for a mob that is loaded and for one that is not, before a
-/// restart of the host and after it.
+/// nothing (the mob's owner comes with the record, given by the family):
+/// on the same record its answer is the same for a mob that is loaded and
+/// for one that is not, before a restart of the host and after it.
 ///
 /// It is not the judgment of `meta/list_members`, which also reads what
 /// this Console holds in memory. See [`members_shown_by_the_roster_record`]

@@ -55,7 +55,9 @@ All notable changes to the Python SDK are documented here.
   `causes`, `members_read`, and the property `is_idle`): the standing of the
   members a Console caller's rules show it by the roster's own record, which
   a caller who is no administrator reads beside the mob's word, for a mob
-  that is loaded and for one that is not, with the same answer. `busy` when
+  that is loaded and for one that is not, with the same answer (after a
+  restart of the host, for a mob beside the launch mob, only once the mob
+  has been loaded; the RPC reference names the limits). `busy` when
   one of them has work of its own, `idle` when each of them was read quiet
   in turn, `unknown` with `causes` when one could not be read. A member of
   which the record does not say who seated it is decided closed, so a

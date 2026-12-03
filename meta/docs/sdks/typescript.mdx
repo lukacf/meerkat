@@ -1138,7 +1138,12 @@ the roster's own record: `busy` when one of them has work of its own, `idle`
 when one could not be read, and `membersRead`, how many were read. It is
 read from those members' own sessions and from nothing else, so it is the
 same whatever the members the caller is not shown are doing, and it is the
-same whether the mob is loaded or not and across a restart of the host. The
+same whether the mob is loaded or not, with three limits: after a restart
+of the host a mob beside the launch mob shows such a caller no
+`membersStanding` until the mob has been loaded once, a load or unload
+that lasts longer than five seconds shows as none, and a member's session
+that a restore bound again can change whether a member it spawned follows
+it. The
 members are judged on the roster's record alone: a member the host itself,
 the mob's definition or a schedule seated by its own identity, role and
 labels, and a member another member of the same mob spawned as its spawner

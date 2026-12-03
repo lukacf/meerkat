@@ -3286,6 +3286,62 @@ async fn a_start_seats_a_store_owned_identitys_row_labels_on_its_roster_entry() 
     }
 }
 
+/// Row (RED): the STORED roster reads the row's labels where a start
+/// would. The rows of `quiet` and `built` moved past their seats in an
+/// update's commit, which recorded the restamp as owed; the journal's seat
+/// rows are as they were. A cold read of the store's roster
+/// (`MobStorage::stored_roster`), which builds nothing and asks no mob,
+/// gives each member the labels its loaded roster entry reads: the row's.
+/// So a host that judges a member by its labels judges the same member the
+/// same way whether its mob is loaded or not.
+///
+/// RED on the old tree: the cold row carries the labels of the journal's
+/// seat row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stored_roster_reads_the_rows_labels_of_a_seat_owed_its_restamp() {
+    let preparer = ScriptedPreparer::new();
+    let mob = seat_composing_mob("stored-roster-row-labels", &preparer).await;
+    let names = ["quiet", "built"];
+    committed(mob.create(host_create("create-desks", &names), ALLOW).await);
+    wake(&mob, "built")
+        .await
+        .expect("the first wake builds the member");
+    for name in names {
+        mob.commit_update_transaction(
+            &format!("relabel-{name}"),
+            spec(name, "worker").with_labels(moved_team(name)),
+        )
+        .await;
+    }
+    let stored = mob
+        .storage
+        .stored_roster(mob.handle.mob_id())
+        .await
+        .expect("the stored roster");
+    for name in names {
+        assert!(
+            label_restamp_owed(&mob, name).await,
+            "{name}: the row records the restamp as owed"
+        );
+        assert_eq!(
+            mob.spawn_row(name).await.labels,
+            spec(name, "worker").labels,
+            "{name}: the journal's seat row is as it was"
+        );
+        let cold = stored
+            .iter()
+            .find(|member| member.agent_identity == id(name))
+            .unwrap_or_else(|| panic!("{name}: no stored row"));
+        println!("ROW {name}: the stored row's labels {:?}", cold.labels);
+        assert_eq!(
+            cold.labels,
+            seat(&mob, name).await.labels,
+            "{name}: the stored row reads what the loaded roster entry reads"
+        );
+        assert_eq!(cold.labels, moved_team(name), "{name}: the row's labels");
+    }
+}
+
 /// Row (RED): a label update of a busy member reaches its roster entry at
 /// once. `desk` holds work when its `team` label is removed: the update
 /// commits, its restamp is deferred, and a roster read right after the

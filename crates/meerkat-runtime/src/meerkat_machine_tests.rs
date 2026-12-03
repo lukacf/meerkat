@@ -13958,6 +13958,12 @@ async fn seed_terminal_keyed_prompt_store() -> (
     InputId,
     RunId,
 ) {
+    // A hang guard only. Both waits below end on a fact (the completion's
+    // terminal outcome, the stored terminal state with its run id); how long
+    // a loaded host takes to run one prompt through a SQLite-backed machine
+    // is not something the rows that seed here assert.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     struct CompletingExecutor;
 
     #[async_trait::async_trait]
@@ -14023,13 +14029,13 @@ async fn seed_terminal_keyed_prompt_store() -> (
         .expect("keyed prompt should be accepted");
     assert!(outcome.is_accepted());
     let completion = completion.expect("queued prompt should register completion");
-    tokio::time::timeout(Duration::from_secs(2), completion.wait_authorized())
+    tokio::time::timeout(HANG_GUARD, completion.wait_authorized())
         .await
         .expect("keyed prompt should reach a terminal outcome before restart");
 
     // Wait until the terminal state (with its resolving run id) is visible
     // through the machine seam before simulating the restart.
-    let run_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let run_id = tokio::time::timeout(HANG_GUARD, async {
         loop {
             let stored =
                 <MeerkatMachine as SessionServiceRuntimeExt>::input_state_by_idempotency_key(

@@ -6674,6 +6674,21 @@ impl Session {
         result
     }
 
+    /// Give the store `to` every image this not-yet-persisted durable fork
+    /// refers to that it does not hold, read from the store `from`.
+    ///
+    /// For a fork child whose session reads another blob store than its
+    /// source's: call it after [`Self::preflight_durable_fork_blobs`] on the
+    /// source's store and before committing the child session boundary. It
+    /// rewrites no message and takes nothing out of `from`.
+    pub async fn copy_durable_fork_blobs(
+        &self,
+        from: &dyn crate::BlobStore,
+        to: &dyn crate::BlobStore,
+    ) -> Result<(), crate::ImageBlobIntegrityError> {
+        crate::image_content::copy_messages_blobs_for_durable_fork(from, to, self.messages()).await
+    }
+
     /// Hydrate user-message images in-place for a realtime provider replay,
     /// under an explicit cumulative decoded-byte budget.
     ///

@@ -557,6 +557,11 @@ impl LlmClient for Probe {
                         "peers",
                         "acknowledge_arrival",
                         "send_status",
+                        // The compaction handover tool, offered to every
+                        // session that can be compacted whatever its
+                        // profile's memory switch says: the session's own
+                        // handover at compaction, with no store of its own.
+                        meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user"
                     ]
@@ -743,6 +748,9 @@ impl LlmClient for RecipeProbe {
                         "peers",
                         "acknowledge_arrival",
                         "send_status",
+                        // The compaction handover tool, as for the setup
+                        // member above.
+                        meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
                         // Meta's stock tool, offered to the members of a Meta runtime.
                         "ask_user",
                     ]

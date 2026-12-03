@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::machines::detached_job::{
-    DetachedJobCapacityWait, DetachedJobEndHostEvent, DetachedJobMachineState, DetachedJobPhase,
-    DetachedJobRestartClass, DetachedJobTerminalKind,
+    DetachedJobCancelCause, DetachedJobCapacityWait, DetachedJobEndHostEvent,
+    DetachedJobMachineState, DetachedJobPhase, DetachedJobRestartClass, DetachedJobTerminalKind,
 };
 use crate::store::{
     PredicateDeliveryCommitOutcome, ensure_same_predicate_delivery_identity, next_revision,
@@ -191,12 +191,40 @@ struct PersistedMachineState {
     /// never waited is stored exactly as before this member existed.
     #[serde(default, skip_serializing_if = "PersistedCapacityWait::is_not_waiting")]
     capacity_wait: PersistedCapacityWait,
+    /// Written only where a cancel request named its cause. Missing in a
+    /// record whose request named none, and in every record written before
+    /// the fact existed: both read as no cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancel_cause: Option<PersistedCancelCause>,
     #[serde(default)]
     end_host_event: PersistedEndHostEvent,
     /// Missing in a record written before the fact existed: such an end
     /// reads as taken by no completed run, so its telling is still owed.
     #[serde(default)]
     end_taken_by_completed_run: bool,
+}
+
+/// Why the job's cancel was requested, where the request named a cause.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedCancelCause {
+    OriginSessionArchived,
+}
+
+impl From<DetachedJobCancelCause> for PersistedCancelCause {
+    fn from(value: DetachedJobCancelCause) -> Self {
+        match value {
+            DetachedJobCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
+}
+
+impl From<PersistedCancelCause> for DetachedJobCancelCause {
+    fn from(value: PersistedCancelCause) -> Self {
+        match value {
+            PersistedCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1492,6 +1520,7 @@ impl From<&DetachedJobMachineState> for PersistedMachineState {
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
             capacity_wait: PersistedCapacityWait::from(state.capacity_wait),
+            cancel_cause: state.cancel_cause.map(PersistedCancelCause::from),
             end_host_event: PersistedEndHostEvent::from(state.end_host_event),
             end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
@@ -1530,6 +1559,7 @@ impl From<PersistedMachineState> for DetachedJobMachineState {
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
             capacity_wait: DetachedJobCapacityWait::from(state.capacity_wait),
+            cancel_cause: state.cancel_cause.map(DetachedJobCancelCause::from),
             end_host_event: DetachedJobEndHostEvent::from(state.end_host_event),
             end_taken_by_completed_run: state.end_taken_by_completed_run,
         }
@@ -1631,6 +1661,44 @@ mod tests {
         assert_eq!(
             crate::JobSpec::from(decoded).terminal_application,
             crate::JobTerminalApplication::Subscribers
+        );
+    }
+
+    /// A record with no cancel cause writes no such member, so its document
+    /// is the one written before the cause existed, and such a document
+    /// reads as no cause. A document that holds the cause reads it back.
+    #[test]
+    fn a_machine_state_without_a_cancel_cause_writes_no_member_and_reads_none() {
+        use super::PersistedMachineState;
+        use crate::machines::detached_job::{
+            DetachedJobCancelCause, DetachedJobMachineAuthority, DetachedJobMachineState,
+        };
+
+        let mut state = DetachedJobMachineAuthority::new().state().clone();
+        let plain = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        assert!(
+            plain.get("cancel_cause").is_none(),
+            "a record with no cancel cause wrote the member"
+        );
+        let plain: PersistedMachineState =
+            serde_json::from_value(plain).expect("a document without the member reads");
+        assert_eq!(DetachedJobMachineState::from(plain).cancel_cause, None);
+
+        state.cancel_requested = true;
+        state.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+        let document = serde_json::to_value(PersistedMachineState::from(&state))
+            .expect("the mirror serializes");
+        assert_eq!(
+            document.get("cancel_cause"),
+            Some(&serde_json::json!("origin_session_archived")),
+            "the stored spelling of the cause changed"
+        );
+        let kept: PersistedMachineState =
+            serde_json::from_value(document).expect("the mirror reads its own document");
+        assert_eq!(
+            DetachedJobMachineState::from(kept).cancel_cause,
+            Some(DetachedJobCancelCause::OriginSessionArchived)
         );
     }
 
@@ -2059,6 +2127,66 @@ mod tests {
             state.capacity_wait,
             super::DetachedJobCapacityWait::NotWaiting,
             "the rewritten job reads as a queued job that no limit holds"
+        );
+    }
+
+    /// A job whose cancel names its cause is stored with one member the
+    /// 0.9.19 release does not know. That release reads the stored job all
+    /// the same, as a job whose cancel was requested. A record it writes
+    /// back has no such member, and this release then reads the cancel
+    /// request without a cause: the cause is gone with the member.
+    #[tokio::test]
+    async fn a_caused_cancel_reads_as_a_cancel_request_under_the_released_type() {
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("cancelled-with-a-cause").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let cancelled = service
+            .request_cancel_for_archived_origin(&job_id)
+            .await
+            .expect("cancel for an archived origin");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(crate::JobTerminalResult::Cancelled)
+        );
+        let stored_job = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&stored_job).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["cancel_cause"], "origin_session_archived");
+
+        let released = released_v0_9_19::read(stored.clone())
+            .expect("the 0.9.19 release reads the stored state");
+        assert!(released.terminal, "it reads as an ended job");
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("cancel_cause").is_none(),
+            "the released type writes no such member: {rewritten}"
+        );
+        assert_eq!(rewritten["cancel_requested"], true);
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Cancelled);
+        assert!(state.cancel_requested);
+        assert_eq!(
+            state.cancel_cause, None,
+            "the rewritten job reads as a cancel with no cause"
         );
     }
 }

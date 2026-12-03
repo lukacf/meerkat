@@ -1035,6 +1035,38 @@ pub enum CreatedIdentityObservation {
     },
 }
 
+/// What a present store-owned row says of its member's seat labels: the
+/// labels the row holds, whether it records that its seat is owed a label
+/// restamp, and whether an adoption from a roster spec wrote it. A roster
+/// entry reads the row's labels by these three
+/// (`Roster::follow_identity_row_labels`), at a start and in a cold read
+/// of the stored roster alike.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeatLabelRow<'a> {
+    pub(crate) labels: &'a BTreeMap<String, String>,
+    pub(crate) label_restamp_owed: bool,
+    pub(crate) adopted_from_roster: bool,
+}
+
+impl CreatedIdentityObservation {
+    /// The row's word on its member's seat labels: of a row this build
+    /// reads, whose identity is present and has a spec. `None` for every
+    /// other row: no roster entry follows it.
+    pub(crate) fn seat_label_row(&self) -> Option<SeatLabelRow<'_>> {
+        match self {
+            Self::Created(record) if record.presence == CreatedIdentityPresence::Present => {
+                let spec = record.spec.as_ref()?;
+                Some(SeatLabelRow {
+                    labels: &spec.labels,
+                    label_restamp_owed: record.label_restamp_owed,
+                    adopted_from_roster: record.adopted_from_roster(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Classify one stored row of the identity store's intents table for the
 /// created identity scan. `None` for a host-adopted intent's row (schema
 /// version 1) and for a row whose schema version cannot be read: the intent

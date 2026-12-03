@@ -318,4 +318,142 @@ mod tests {
             "an item out of sight and an id that names none answer one word"
         );
     }
+
+    /// The members of one audience, as a host's membership source says them.
+    struct MembersOf {
+        audience: meerkat_workgraph::WorkAudience,
+        members: Vec<meerkat_workgraph::WorkOwnerKey>,
+    }
+
+    #[async_trait]
+    impl meerkat_workgraph::WorkGraphAudienceMembership for MembersOf {
+        async fn grant_for(
+            &self,
+            caller: &meerkat_workgraph::WorkOwnerKey,
+        ) -> Result<meerkat_workgraph::WorkGraphAudienceGrant, meerkat_workgraph::WorkGraphError>
+        {
+            Ok(if self.members.contains(caller) {
+                meerkat_workgraph::WorkGraphAudienceGrant::member_of([self.audience.clone()])
+            } else {
+                meerkat_workgraph::WorkGraphAudienceGrant::outside_every_audience()
+            })
+        }
+    }
+
+    /// A wake reads as its target, whatever the host itself may read with
+    /// the service value it gave the reader. On a value the host reads
+    /// every audience with, an item of an audience is not handed to a
+    /// target: its own `workgraph_get` is not given the item, and the wake
+    /// answers the word an id that names no item answers. On a value with a
+    /// membership source, the item is handed to a target the source says
+    /// belongs to its audience and to no other target. An item with no
+    /// audience is handed in every case.
+    #[tokio::test]
+    async fn a_wake_reads_an_item_of_an_audience_as_its_target_and_not_as_the_host() {
+        let store = Arc::new(MemoryWorkGraphStore::new()) as Arc<dyn WorkGraphStore>;
+        let finance = meerkat_workgraph::WorkAudience::new("finance").expect("an audience name");
+        let host = WorkGraphService::with_scope(
+            Arc::clone(&store),
+            "realm-a",
+            WorkNamespace::new("default").expect("namespace"),
+        )
+        .with_audience_grant(
+            meerkat_workgraph::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        host.store()
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let of_finance = host
+            .create_with_audience(
+                meerkat_workgraph::CreateWorkItemRequest {
+                    title: "an item of one audience".to_string(),
+                    ..Default::default()
+                },
+                finance.clone(),
+            )
+            .await
+            .expect("an item with an audience");
+        let of_finance = of_finance.id.as_str();
+        let open = handle_unscoped_workgraph_tools_call(
+            &host,
+            "workgraph_create",
+            &json!({ "title": "an item with no audience" }),
+        )
+        .await
+        .expect("an item with no audience");
+        let open = open["item"]["id"].as_str().expect("the item's id");
+        assert!(
+            handle_unscoped_workgraph_tools_call(
+                &host,
+                "workgraph_get",
+                &json!({ "id": of_finance })
+            )
+            .await
+            .is_ok(),
+            "the host itself reads the item of the audience"
+        );
+
+        // The host's own reach: a grant set by hand on the reader's value.
+        let tools = Arc::new(StatedTools::default());
+        let reader = WorkGraphWakeReader::new(host.clone(), Arc::clone(&tools));
+        let target = tools.session_with(&["workgraph_get"]);
+        let own = host
+            .for_session_caller(&target)
+            .await
+            .expect("the target's own copy of the service");
+        assert!(
+            handle_unscoped_workgraph_tools_call(
+                &own,
+                "workgraph_get",
+                &json!({ "id": of_finance })
+            )
+            .await
+            .is_err(),
+            "the target's own read is not given the item of the audience"
+        );
+        assert_eq!(
+            reader.read_work_item(&target, of_finance).await,
+            ScheduleWakeRead::Missing,
+            "the wake hands the target nothing its own read is not given"
+        );
+        assert!(
+            matches!(
+                reader.read_work_item(&target, open).await,
+                ScheduleWakeRead::Current { .. }
+            ),
+            "an item with no audience is handed"
+        );
+
+        // A membership source: the source's answer for the target.
+        let member = tools.session_with(&["workgraph_get"]);
+        let outsider = tools.session_with(&["workgraph_get"]);
+        let with_source = host.clone().with_audience_membership(Arc::new(MembersOf {
+            audience: finance,
+            members: vec![
+                meerkat_workgraph::WorkOwnerKey::session(member.to_string())
+                    .expect("the member's key"),
+            ],
+        }));
+        let reader = WorkGraphWakeReader::new(with_source, Arc::clone(&tools));
+        assert!(
+            matches!(
+                reader.read_work_item(&member, of_finance).await,
+                ScheduleWakeRead::Current { .. }
+            ),
+            "a target of the audience is handed its item"
+        );
+        assert_eq!(
+            reader.read_work_item(&outsider, of_finance).await,
+            ScheduleWakeRead::Missing,
+            "a target outside the audience is not"
+        );
+        assert!(
+            matches!(
+                reader.read_work_item(&outsider, open).await,
+                ScheduleWakeRead::Current { .. }
+            ),
+            "an item with no audience is handed"
+        );
+    }
 }

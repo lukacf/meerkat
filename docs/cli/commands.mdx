@@ -512,8 +512,12 @@ This is the human/operator session surface. CLI-internal control-plane session A
 the `run_id` and the `reason` of a run that ended by declaring no action
 with the `no_action` tool. It prints the word `none` when nothing is on
 record: the last run did not declare, or something was stored after the
-run that did. With `--run-id`, the record is printed only if it is that
-run's, as `session/no_action_record` answers `run_id` over JSON-RPC.
+run that did. `rkat` reads the stored session and hosts no run: a later
+run that another process hosts and that has stored nothing yet is not
+known to it, so the earlier run's record is still printed until that run
+stores something; `--run-id` with the later run's id prints `none`. With
+`--run-id`, the record is printed only if it is that run's, as
+`session/no_action_record` answers `run_id` over JSON-RPC.
 
 `session export-atif` reads the currently available event audit/replay
 projection. A slow live subscriber can receive a typed stream-truncation

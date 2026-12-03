@@ -511,7 +511,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_starter_jobs`: `Map<String, String>`
 - `op_starter_work`: `Map<String, StarterWorkKind>`
 - `op_starter_delivery_refused`: `Set<String>`
+- `completion_agent_carried_cursor`: `u64`
+- `completion_agent_carried_run`: `Option<RunId>`
 - `completion_notice_owed_through`: `u64`
+- `op_end_told_from_record`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -978,6 +981,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ReleaseOperationStarterDelivery`(operation_id: String)
 - `ResolveStarterJobEndAdmissionPlan`(input_id: String, authority_binding: Option<String>, authority_batch_key: Option<String>, existing_superseded_input_id: Option<String>, runtime_running: Bool, active_turn_boundary_available: Bool, without_wake: Bool)
 - `KeepEmptyResumeForStarterJob`
+- `ClassifyAgentCompletionToldThrough`(run_id: RunId)
+- `CarryAgentCompletionCursor`(run_id: RunId, cursor: u64)
+- `CommitAgentCarriedCompletions`(run_id: RunId)
+- `ClassifyAgentCompletionCarryOutstanding`
+- `KeepEmptyResumeForCarriedJobEnd`
 - `ClassifyCompletionNoticeOwed`
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
 
@@ -1269,9 +1277,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
 - `StarterJobEndedTurnReservation`(reserved: Bool, reservation: u64)
 - `CompletedOpEvictionHeld`(operation_id: String)
+- `AgentCompletionToldThrough`(cursor: u64, first_told_after: u64)
+- `AgentCompletionCursorCarried`(cursor: u64)
+- `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
 - `CompletionNoticeOwedClassified`(owed: Bool)
 
 ## Helpers
+- `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
 - `deferred_authority_has_identity`(witness: ToolVisibilityWitness) -> `Bool`
 - `op_lifecycle_action_status_valid`(action: OpLifecycleActionKind, status: OperationStatus) -> `Bool`
@@ -4791,6 +4803,36 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `KeepEmptyResumeForStarterJobStopped`
 - From: `Stopped`
 - On: `KeepEmptyResumeForStarterJob`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Stopped`
+
+### `KeepEmptyResumeForCarriedJobEndIdle`
+- From: `Idle`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Idle`
+
+### `KeepEmptyResumeForCarriedJobEndAttached`
+- From: `Attached`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Attached`
+
+### `KeepEmptyResumeForCarriedJobEndRunning`
+- From: `Running`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Running`
+
+### `KeepEmptyResumeForCarriedJobEndRetired`
+- From: `Retired`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
+- Emits: `EmptyResumeRetirementResolved`
+- To: `Retired`
+
+### `KeepEmptyResumeForCarriedJobEndStopped`
+- From: `Stopped`
+- On: `KeepEmptyResumeForCarriedJobEnd`()
 - Emits: `EmptyResumeRetirementResolved`
 - To: `Stopped`
 
@@ -16866,6 +16908,321 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Stopped`
 - On: `AdvanceAgentCompletionCursor`(cursor)
 - Emits: `AgentCompletionCursorAdvanced`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Idle`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Attached`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Running`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Retired`
+
+### `ClassifyAgentCompletionToldThroughCarriedByThisRunStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Idle`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Attached`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Running`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Retired`
+
+### `ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionToldThrough`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionToldThrough`
+- To: `Stopped`
+
+### `CarryAgentCompletionCursorSameRunIdle`
+- From: `Idle`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Idle`
+
+### `CarryAgentCompletionCursorSameRunAttached`
+- From: `Attached`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Attached`
+
+### `CarryAgentCompletionCursorSameRunRunning`
+- From: `Running`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Running`
+
+### `CarryAgentCompletionCursorSameRunRetired`
+- From: `Retired`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Retired`
+
+### `CarryAgentCompletionCursorSameRunStopped`
+- From: `Stopped`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Stopped`
+
+### `CarryAgentCompletionCursorNewRunIdle`
+- From: `Idle`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Idle`
+
+### `CarryAgentCompletionCursorNewRunAttached`
+- From: `Attached`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Attached`
+
+### `CarryAgentCompletionCursorNewRunRunning`
+- From: `Running`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Running`
+
+### `CarryAgentCompletionCursorNewRunRetired`
+- From: `Retired`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Retired`
+
+### `CarryAgentCompletionCursorNewRunStopped`
+- From: `Stopped`
+- On: `CarryAgentCompletionCursor`(run_id, cursor)
+- Guards:
+  - `not_carried_by_this_run`
+- Emits: `AgentCompletionCursorCarried`
+- To: `Stopped`
+
+### `CommitAgentCarriedCompletionsCarriedIdle`
+- From: `Idle`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Idle`
+
+### `CommitAgentCarriedCompletionsCarriedAttached`
+- From: `Attached`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Attached`
+
+### `CommitAgentCarriedCompletionsCarriedRunning`
+- From: `Running`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Running`
+
+### `CommitAgentCarriedCompletionsCarriedRetired`
+- From: `Retired`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Retired`
+
+### `CommitAgentCarriedCompletionsCarriedStopped`
+- From: `Stopped`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `carried_by_this_run`
+- Emits: `AgentCompletionCursorAdvanced`
+- To: `Stopped`
+
+### `CommitAgentCarriedCompletionsNothingCarriedIdle`
+- From: `Idle`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Idle`
+
+### `CommitAgentCarriedCompletionsNothingCarriedAttached`
+- From: `Attached`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Attached`
+
+### `CommitAgentCarriedCompletionsNothingCarriedRunning`
+- From: `Running`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Running`
+
+### `CommitAgentCarriedCompletionsNothingCarriedRetired`
+- From: `Retired`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Retired`
+
+### `CommitAgentCarriedCompletionsNothingCarriedStopped`
+- From: `Stopped`
+- On: `CommitAgentCarriedCompletions`(run_id)
+- Guards:
+  - `not_carried_by_this_run`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Running`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyAgentCompletionCarryOutstandingOwedStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Stopped`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledIdle`
+- From: `Idle`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Idle`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledAttached`
+- From: `Attached`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Attached`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledRunning`
+- From: `Running`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Running`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledRetired`
+- From: `Retired`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
+- To: `Retired`
+
+### `ClassifyAgentCompletionCarryOutstandingSettledStopped`
+- From: `Stopped`
+- On: `ClassifyAgentCompletionCarryOutstanding`()
+- Guards:
+  - `carried_not_above_applied`
+- Emits: `AgentCompletionCarryOutstandingClassified`
 - To: `Stopped`
 
 ### `AdvanceRuntimeObservedCompletionCursorIdle`

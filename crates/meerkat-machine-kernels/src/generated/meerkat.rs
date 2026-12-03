@@ -15332,7 +15332,10 @@ pub struct State {
     pub op_starter_jobs: std::collections::BTreeMap<String, String>,
     pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
     pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
+    pub completion_agent_carried_cursor: u64,
+    pub completion_agent_carried_run: Option<RunId>,
     pub completion_notice_owed_through: u64,
+    pub op_end_told_from_record: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16995,9 +16998,18 @@ impl std::fmt::Debug for State {
                 &self.op_starter_delivery_refused,
             )
             .field(
+                "completion_agent_carried_cursor",
+                &self.completion_agent_carried_cursor,
+            )
+            .field(
+                "completion_agent_carried_run",
+                &self.completion_agent_carried_run,
+            )
+            .field(
                 "completion_notice_owed_through",
                 &self.completion_notice_owed_through,
             )
+            .field("op_end_told_from_record", &self.op_end_told_from_record)
             .finish()
     }
 }
@@ -20047,6 +20059,23 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct KeepEmptyResumeForStarterJob {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAgentCompletionToldThrough {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CarryAgentCompletionCursor {
+        pub run_id: RunId,
+        pub cursor: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CommitAgentCarriedCompletions {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyAgentCompletionCarryOutstanding {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct KeepEmptyResumeForCarriedJobEnd {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyCompletionNoticeOwed {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
@@ -20523,6 +20552,11 @@ pub enum Input {
     ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
     ResolveStarterJobEndAdmissionPlan(inputs::ResolveStarterJobEndAdmissionPlan),
     KeepEmptyResumeForStarterJob(inputs::KeepEmptyResumeForStarterJob),
+    ClassifyAgentCompletionToldThrough(inputs::ClassifyAgentCompletionToldThrough),
+    CarryAgentCompletionCursor(inputs::CarryAgentCompletionCursor),
+    CommitAgentCarriedCompletions(inputs::CommitAgentCarriedCompletions),
+    ClassifyAgentCompletionCarryOutstanding(inputs::ClassifyAgentCompletionCarryOutstanding),
+    KeepEmptyResumeForCarriedJobEnd(inputs::KeepEmptyResumeForCarriedJobEnd),
     ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
     ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
         inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
@@ -21168,6 +21202,15 @@ impl Input {
                 InputKind::ResolveStarterJobEndAdmissionPlan
             }
             Self::KeepEmptyResumeForStarterJob(_) => InputKind::KeepEmptyResumeForStarterJob,
+            Self::ClassifyAgentCompletionToldThrough(_) => {
+                InputKind::ClassifyAgentCompletionToldThrough
+            }
+            Self::CarryAgentCompletionCursor(_) => InputKind::CarryAgentCompletionCursor,
+            Self::CommitAgentCarriedCompletions(_) => InputKind::CommitAgentCarriedCompletions,
+            Self::ClassifyAgentCompletionCarryOutstanding(_) => {
+                InputKind::ClassifyAgentCompletionCarryOutstanding
+            }
+            Self::KeepEmptyResumeForCarriedJobEnd(_) => InputKind::KeepEmptyResumeForCarriedJobEnd,
             Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
             Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
                 InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
@@ -21628,6 +21671,11 @@ pub enum InputKind {
     ReleaseOperationStarterDelivery,
     ResolveStarterJobEndAdmissionPlan,
     KeepEmptyResumeForStarterJob,
+    ClassifyAgentCompletionToldThrough,
+    CarryAgentCompletionCursor,
+    CommitAgentCarriedCompletions,
+    ClassifyAgentCompletionCarryOutstanding,
+    KeepEmptyResumeForCarriedJobEnd,
     ClassifyCompletionNoticeOwed,
     ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
 }
@@ -23484,6 +23532,19 @@ pub mod effects {
         pub operation_id: String,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionToldThrough {
+        pub cursor: u64,
+        pub first_told_after: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionCursorCarried {
+        pub cursor: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AgentCompletionCarryOutstandingClassified {
+        pub outstanding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct CompletionNoticeOwedClassified {
         pub owed: bool,
     }
@@ -23778,6 +23839,9 @@ pub enum Effect {
     OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
     StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
     CompletedOpEvictionHeld(effects::CompletedOpEvictionHeld),
+    AgentCompletionToldThrough(effects::AgentCompletionToldThrough),
+    AgentCompletionCursorCarried(effects::AgentCompletionCursorCarried),
+    AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
     CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24057,6 +24121,9 @@ pub enum EffectKind {
     OperationStarterResumeClassified,
     StarterJobEndedTurnReservation,
     CompletedOpEvictionHeld,
+    AgentCompletionToldThrough,
+    AgentCompletionCursorCarried,
+    AgentCompletionCarryOutstandingClassified,
     CompletionNoticeOwedClassified,
 }
 
@@ -27672,6 +27739,51 @@ pub enum TransitionId {
     CollectCompletedOpHeldRunning,
     CollectCompletedOpHeldRetired,
     CollectCompletedOpHeldStopped,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunIdle,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunAttached,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunRunning,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunRetired,
+    ClassifyAgentCompletionToldThroughCarriedByThisRunStopped,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunIdle,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunAttached,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunRunning,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunRetired,
+    ClassifyAgentCompletionToldThroughNotCarriedByThisRunStopped,
+    CarryAgentCompletionCursorSameRunIdle,
+    CarryAgentCompletionCursorSameRunAttached,
+    CarryAgentCompletionCursorSameRunRunning,
+    CarryAgentCompletionCursorSameRunRetired,
+    CarryAgentCompletionCursorSameRunStopped,
+    CarryAgentCompletionCursorNewRunIdle,
+    CarryAgentCompletionCursorNewRunAttached,
+    CarryAgentCompletionCursorNewRunRunning,
+    CarryAgentCompletionCursorNewRunRetired,
+    CarryAgentCompletionCursorNewRunStopped,
+    CommitAgentCarriedCompletionsCarriedIdle,
+    CommitAgentCarriedCompletionsCarriedAttached,
+    CommitAgentCarriedCompletionsCarriedRunning,
+    CommitAgentCarriedCompletionsCarriedRetired,
+    CommitAgentCarriedCompletionsCarriedStopped,
+    CommitAgentCarriedCompletionsNothingCarriedIdle,
+    CommitAgentCarriedCompletionsNothingCarriedAttached,
+    CommitAgentCarriedCompletionsNothingCarriedRunning,
+    CommitAgentCarriedCompletionsNothingCarriedRetired,
+    CommitAgentCarriedCompletionsNothingCarriedStopped,
+    ClassifyAgentCompletionCarryOutstandingOwedIdle,
+    ClassifyAgentCompletionCarryOutstandingOwedAttached,
+    ClassifyAgentCompletionCarryOutstandingOwedRunning,
+    ClassifyAgentCompletionCarryOutstandingOwedRetired,
+    ClassifyAgentCompletionCarryOutstandingOwedStopped,
+    ClassifyAgentCompletionCarryOutstandingSettledIdle,
+    ClassifyAgentCompletionCarryOutstandingSettledAttached,
+    ClassifyAgentCompletionCarryOutstandingSettledRunning,
+    ClassifyAgentCompletionCarryOutstandingSettledRetired,
+    ClassifyAgentCompletionCarryOutstandingSettledStopped,
+    KeepEmptyResumeForCarriedJobEndIdle,
+    KeepEmptyResumeForCarriedJobEndAttached,
+    KeepEmptyResumeForCarriedJobEndRunning,
+    KeepEmptyResumeForCarriedJobEndRetired,
+    KeepEmptyResumeForCarriedJobEndStopped,
     ClassifyCompletionNoticeOwedOwedIdle,
     ClassifyCompletionNoticeOwedOwedAttached,
     ClassifyCompletionNoticeOwedOwedRunning,
@@ -28264,6 +28376,9 @@ pub fn initial_state() -> State {
         op_starter_jobs: Default::default(),
         op_starter_work: Default::default(),
         op_starter_delivery_refused: Default::default(),
+        completion_agent_carried_cursor: 0,
+        completion_agent_carried_run: None,
         completion_notice_owed_through: 0,
+        op_end_told_from_record: Default::default(),
     }
 }

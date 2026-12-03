@@ -11473,24 +11473,47 @@ impl MeerkatMachine {
             // is declared only by a tool call of a run, and no run can start
             // under the mutation gate this caller holds; an end that lands
             // meanwhile only keeps the job owed until the wake takes it.
-            let starter_job_outstanding = {
-                let registry = {
-                    let sessions = self.sessions.read().await;
-                    sessions
-                        .get(session_id)
-                        .map(|entry| Arc::clone(&entry.ops_lifecycle))
-                };
-                match registry.map(|registry| registry.starter_job_outstanding()) {
-                    None => false,
-                    Some(Ok(outstanding)) => outstanding,
-                    Some(Err(error)) => {
-                        tracing::warn!(
-                            %session_id,
-                            %error,
-                            "the operation registry could not answer whether a starter job is outstanding; keeping the registration"
-                        );
-                        true
-                    }
+            let registry = {
+                let sessions = self.sessions.read().await;
+                sessions
+                    .get(session_id)
+                    .map(|entry| Arc::clone(&entry.ops_lifecycle))
+            };
+            let starter_job_outstanding = match registry
+                .as_ref()
+                .map(|registry| registry.starter_job_outstanding())
+            {
+                None => false,
+                Some(Ok(outstanding)) => outstanding,
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "the operation registry could not answer whether a starter job is outstanding; keeping the registration"
+                    );
+                    true
+                }
+            };
+            // Whether a job end that a run carried is still taken by no
+            // completed run: the same registry's answer, read the same way.
+            // Each fact has an input of its own on the machine, whose one
+            // arm answers what the fact means for the registration; the
+            // builder below only picks which one input is applied. The
+            // answer is stable under the gate too: only a run's boundary
+            // raises the carry and only a completed run's commit takes it.
+            let carried_job_end_outstanding = match registry
+                .as_ref()
+                .map(|registry| registry.carried_completion_outstanding())
+            {
+                None => false,
+                Some(Ok(outstanding)) => outstanding,
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "the operation registry could not answer whether a carried job end is outstanding; keeping the registration"
+                    );
+                    true
                 }
             };
             match self
@@ -11498,6 +11521,7 @@ impl MeerkatMachine {
                     session_id,
                     queued_input_present,
                     starter_job_outstanding,
+                    carried_job_end_outstanding,
                 )
                 .await?
             {
@@ -11535,12 +11559,15 @@ impl MeerkatMachine {
 
     /// MeerkatMachine's verdict for an empty resume: `Retire` when nothing is
     /// queued, no job of the session's own agent is still owed its end's
-    /// turn, and the registration is session-owned; `KeepServing` when input
-    /// is queued, such a job is outstanding, or the composition owns the
-    /// registration's residency. With such a job outstanding the question is
-    /// put as `KeepEmptyResumeForStarterJob`, whose one verdict is
-    /// `KeepServing`; otherwise as `ResolveEmptyResumeRetirement`. A pure
-    /// verdict:
+    /// turn, no job end that a run carried is still taken by no completed
+    /// run, and the registration is session-owned; `KeepServing` when input
+    /// is queued, such a job or such an end is outstanding, or the
+    /// composition owns the registration's residency. With such a job
+    /// outstanding the question is put as `KeepEmptyResumeForStarterJob`;
+    /// otherwise, with such an end outstanding, as
+    /// `KeepEmptyResumeForCarriedJobEnd`; the one verdict of either is
+    /// `KeepServing`. Otherwise it is put as `ResolveEmptyResumeRetirement`.
+    /// Exactly one input is applied per verdict. A pure verdict:
     /// it changes no machine state. The caller holds the session mutation
     /// gate, so the queued-input observation it passes stays true until it
     /// acts on the verdict.
@@ -11549,11 +11576,17 @@ impl MeerkatMachine {
         session_id: &SessionId,
         queued_input_present: bool,
         starter_job_outstanding: bool,
+        carried_job_end_outstanding: bool,
     ) -> Result<crate::meerkat_machine::dsl::EmptyResumeRetirementVerdict, RuntimeDriverError> {
         let (input, label) = if starter_job_outstanding {
             (
                 crate::meerkat_machine::dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
                 "KeepEmptyResumeForStarterJob",
+            )
+        } else if carried_job_end_outstanding {
+            (
+                crate::meerkat_machine::dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                "KeepEmptyResumeForCarriedJobEnd",
             )
         } else {
             (

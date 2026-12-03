@@ -1754,6 +1754,22 @@ meerkat_machine_later_runtime_internal_inputs!(
     SessionUnregisterDrainLifecycle => [
         KeepEmptyResumeForStarterJob,
     ],
+    // The job ends a model boundary placed in a request and no completed run
+    // has taken yet, applied by the operations registry on its own instance:
+    // where a run's boundary lists from, the carry of what the boundary
+    // placed in a request, and the take when the run that carried commits
+    // as completed.
+    OperationLifecycle => [
+        ClassifyAgentCompletionToldThrough,
+        CarryAgentCompletionCursor,
+        CommitAgentCarriedCompletions,
+        ClassifyAgentCompletionCarryOutstanding,
+    ],
+    // The empty-resume verdict while a job end that a run carried is
+    // still taken by no completed run: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForCarriedJobEnd,
+    ],
     // Whether an end is still untold (a completion that wakes stands on the
     // feed above the agent's applied cursor), asked by the operations
     // registry of its own instance when its registration ends.

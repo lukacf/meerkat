@@ -479,6 +479,266 @@ async fn only_the_kept_apart_rules_read_what_a_view_says_of_its_console() -> Tes
     Ok(())
 }
 
+/// A member status read names a member under the console's rule for a
+/// member its records do not hold. A signed-in person, who is kept apart
+/// from other people, is answered for such a name as for a name no member
+/// holds, in a read of one member's status, in a read of one member's row
+/// and in a mob status read that names members. A named administrator and
+/// the one operator of a console that identifies nobody are kept from
+/// nothing. A member the records hold is read by all three.
+#[test]
+fn a_member_status_read_keeps_a_member_the_records_do_not_hold_from_a_caller_kept_apart() {
+    /// Whether a status read of `member` by `method` reaches that member
+    /// for `view`, or is answered as a read of a name no member holds.
+    fn reaches(view: &AccessView, method: &str, member: &str) -> bool {
+        let asked = if method == "meta/mob_status" {
+            json!({ "members": [member] })
+        } else {
+            json!({ "member_id": member })
+        };
+        let mut params = asked.clone();
+        console_rpc_resolve_members(Some(view), method, &mut params)
+            .expect("a member a method reads is never refused");
+        params == asked
+    }
+    let controller = AccessController::new(grants_every_caller(false)).expect("access controller");
+    controller.record_agent_attributes(member("alpha", &[]));
+    let person = controller
+        .view_for_caller(Some(BOB), Some("bob-key"))
+        .on_console(true);
+    let administrator = controller
+        .view_for_caller(Some(CAROL), None)
+        .on_console(true);
+    let operator = controller.view_for_caller(None, None).on_console(false);
+    assert!(
+        person.withholds_unknown_member("ghost")
+            && !administrator.withholds_unknown_member("ghost")
+            && !operator.withholds_unknown_member("ghost"),
+        "control: the rule for a member the records do not hold keeps the person apart and \
+         neither the administrator nor the operator"
+    );
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for method in ["meta/member_status", "meta/mob_status", "meta/get_member"] {
+        for (who, view, held_apart) in [
+            ("a signed-in person", &person, true),
+            ("a named administrator", &administrator, false),
+            (
+                "the operator of a console that identifies nobody",
+                &operator,
+                false,
+            ),
+        ] {
+            compared += 2;
+            if reaches(view, method, "ghost") == held_apart {
+                wrong.push(format!(
+                    "{method}: {who} reaches a member the records do not hold: {held_apart}"
+                ));
+            }
+            if !reaches(view, method, "alpha") {
+                wrong.push(format!(
+                    "control, {method}: {who} does not reach a member the records hold"
+                ));
+            }
+        }
+    }
+    println!("ROW: {compared} reads compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every read of one member or one identity by its name names it under the
+/// console's rule for a member its records do not hold, as the status reads
+/// do. A signed-in person, who is kept apart from other people, is answered
+/// for such a name as for a name no member holds: by the reads of a member's
+/// health, its send status, its completion cursor and its wait for a
+/// completion; by the reads of an identity's status, its inspection, its
+/// registered specification, its resolved tools and its routing status; and
+/// by the console's own inspection of an identity. A named administrator
+/// and the one operator of a console that identifies nobody are kept from
+/// nothing. A member the records hold is read by all three. The row asks
+/// the member resolution, under the field each kind of read names its
+/// subject by.
+#[test]
+fn a_by_name_member_read_keeps_a_member_the_records_do_not_hold_from_a_caller_kept_apart() {
+    /// Whether a read of `member` by `method`, named under `field`, reaches
+    /// that member for `view`, or is answered as a read of a name no member
+    /// holds.
+    fn reaches(view: &AccessView, method: &str, field: &str, member: &str) -> bool {
+        let asked = json!({ field: member });
+        let mut params = asked.clone();
+        console_rpc_resolve_members(Some(view), method, &mut params)
+            .expect("a member a method reads is never refused");
+        params == asked
+    }
+    let controller = AccessController::new(grants_every_caller(false)).expect("access controller");
+    controller.record_agent_attributes(member("alpha", &[]));
+    let person = controller
+        .view_for_caller(Some(BOB), Some("bob-key"))
+        .on_console(true);
+    let administrator = controller
+        .view_for_caller(Some(CAROL), None)
+        .on_console(true);
+    let operator = controller.view_for_caller(None, None).on_console(false);
+    let kinds = [
+        (
+            "a read of a member",
+            "member_id",
+            &[
+                "meta/member_health",
+                "meta/send_status",
+                "meta/completion_cursor",
+                "meta/wait_for_completion",
+            ][..],
+        ),
+        (
+            "a read of an identity",
+            "identity",
+            &[
+                "meta/status_identity",
+                "meta/inspect_identity",
+                "meta/registered_spec",
+                "meta/identity/resolved_tools",
+                "meta/identity/routing_status",
+            ][..],
+        ),
+        (
+            "the console's inspection of an identity",
+            "identity",
+            &["meta/console/inspect_identity"][..],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (kind, field, methods) in kinds {
+        let mut wrong_of_kind = 0usize;
+        for method in methods {
+            for (who, view, held_apart) in [
+                ("a signed-in person", &person, true),
+                ("a named administrator", &administrator, false),
+                (
+                    "the operator of a console that identifies nobody",
+                    &operator,
+                    false,
+                ),
+            ] {
+                compared += 2;
+                if reaches(view, method, field, "ghost") == held_apart {
+                    wrong_of_kind += 1;
+                    wrong.push(format!(
+                        "{method}: {who} reaches a member the records do not hold: {held_apart}"
+                    ));
+                }
+                if !reaches(view, method, field, "alpha") {
+                    wrong_of_kind += 1;
+                    wrong.push(format!(
+                        "control, {method}: {who} does not reach a member the records hold"
+                    ));
+                }
+            }
+        }
+        println!(
+            "ROW: {kind}: {} methods, {wrong_of_kind} wrong",
+            methods.len()
+        );
+    }
+    println!("ROW: {compared} reads compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Four more kinds of read name one member or one identity by its name, and
+/// they name it under the same rule: the read of what a member was sent
+/// (its inbox), the reads of an identity's tool grants and of their audit,
+/// the read of a member's tool declaration, and the read of a member's peer
+/// info. A signed-in person, who is kept apart from other people, is
+/// answered for a name the console's records do not hold as for a name no
+/// member holds. A named administrator and the one operator of a console
+/// that identifies nobody are kept from nothing. A member the records hold
+/// is read by all three. The row asks the member resolution, under the
+/// field each kind of read names its subject by.
+#[test]
+fn a_further_by_name_read_keeps_a_member_the_records_do_not_hold_from_a_caller_kept_apart() {
+    /// Whether a read of `member` by `method`, named under `field`, reaches
+    /// that member for `view`, or is answered as a read of a name no member
+    /// holds.
+    fn reaches(view: &AccessView, method: &str, field: &str, member: &str) -> bool {
+        let asked = json!({ field: member });
+        let mut params = asked.clone();
+        console_rpc_resolve_members(Some(view), method, &mut params)
+            .expect("a member a method reads is never refused");
+        params == asked
+    }
+    let controller = AccessController::new(grants_every_caller(false)).expect("access controller");
+    controller.record_agent_attributes(member("alpha", &[]));
+    let person = controller
+        .view_for_caller(Some(BOB), Some("bob-key"))
+        .on_console(true);
+    let administrator = controller
+        .view_for_caller(Some(CAROL), None)
+        .on_console(true);
+    let operator = controller.view_for_caller(None, None).on_console(false);
+    let kinds = [
+        (
+            "a read of a member's inbox",
+            "identity",
+            &["meta/member_inbox"][..],
+        ),
+        (
+            "a read of an identity's tool grants",
+            "identity",
+            &[
+                crate::rpc::tool_grant_methods::TOOL_GRANTS_LIST,
+                crate::rpc::tool_grant_methods::TOOL_GRANTS_AUDIT,
+            ][..],
+        ),
+        (
+            "a read of a member's tool declaration",
+            "agent_identity",
+            &[crate::rpc::mob_methods::MEMBER_TOOL_DECLARATION][..],
+        ),
+        (
+            "a read of a member's peer info",
+            "member_id",
+            &["meta/cross_mob/peer_info"][..],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0usize;
+    for (kind, field, methods) in kinds {
+        let mut wrong_of_kind = 0usize;
+        for method in methods {
+            for (who, view, held_apart) in [
+                ("a signed-in person", &person, true),
+                ("a named administrator", &administrator, false),
+                (
+                    "the operator of a console that identifies nobody",
+                    &operator,
+                    false,
+                ),
+            ] {
+                compared += 2;
+                if reaches(view, method, field, "ghost") == held_apart {
+                    wrong_of_kind += 1;
+                    wrong.push(format!(
+                        "{method}: {who} reaches a member the records do not hold: {held_apart}"
+                    ));
+                }
+                if !reaches(view, method, field, "alpha") {
+                    wrong_of_kind += 1;
+                    wrong.push(format!(
+                        "control, {method}: {who} does not reach a member the records hold"
+                    ));
+                }
+            }
+        }
+        println!(
+            "ROW: {kind}: {} methods, {wrong_of_kind} wrong",
+            methods.len()
+        );
+    }
+    println!("ROW: {compared} reads compared, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A stored frame under `identity` that holds `canary` and carries no
 /// member witness.
 fn no_witness_frame(identity: &str, canary: &str) -> NewConsoleFrame {

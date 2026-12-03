@@ -280,7 +280,7 @@ async fn a_second_mobs_agent_that_asks_a_person_in_a_turn_is_answered_that_none_
 mod deny_names_tests {
     //! Rows for the names a profile's `tools.deny` may list on every member
     //! build, whether or not the build carries a tool of that name: the stock
-    //! `ask_user` and the eight identity tools.
+    //! tools (`ask_user` and `alert_user`) and the eight identity tools.
     //!
     //! The identity tools are offered to a member only while the host's
     //! identity surface is mounted on its session, so a member build can come
@@ -305,6 +305,7 @@ mod deny_names_tests {
     };
     use serde_json::json;
 
+    use meerkat_core::alert_user::ALERT_USER_TOOL;
     use meerkat_core::ask_user::ASK_USER_TOOL;
 
     use crate::ask_user::{AskUserSlot, STOCK_MEMBER_TOOLS};
@@ -533,18 +534,24 @@ mod deny_names_tests {
     }
 
     /// Every member build with a declared restriction is told the eight
-    /// identity tools, beside `ask_user`, as names of its host tools.
+    /// identity tools, beside the stock tools (`ask_user` and `alert_user`),
+    /// as names of its host tools, and no other name.
     #[test]
     fn a_member_build_is_told_the_identity_tools_as_host_tools_names() {
         let told = host_tools_names(&a_member_build_after_the_hook(&["identity_archive"]));
         assert!(told.contains(ASK_USER_TOOL), "{told:?}");
-        for name in IDENTITY_TOOLS {
+        assert!(told.contains(ALERT_USER_TOOL), "{told:?}");
+        for name in STOCK_MEMBER_TOOLS.into_iter().chain(IDENTITY_TOOLS) {
             assert!(
                 told.contains(name),
                 "a member build is not told `{name}`: {told:?}"
             );
         }
-        assert_eq!(told.len(), 1 + IDENTITY_TOOLS.len(), "{told:?}");
+        assert_eq!(
+            told.len(),
+            STOCK_MEMBER_TOOLS.len() + IDENTITY_TOOLS.len(),
+            "{told:?}"
+        );
     }
 
     /// A build that is no member build is told nothing, as before: its declared
@@ -581,7 +588,8 @@ mod deny_names_tests {
     }
 
     /// The same build still refuses a deny of a name that is in no vocabulary:
-    /// the names the host declares are those nine and no more.
+    /// the names the host declares are the stock tools' and the identity
+    /// tools' and no more.
     #[tokio::test]
     async fn a_member_build_still_refuses_a_deny_of_a_name_nothing_declares() {
         let req = a_member_build_after_the_hook(&["identity_archived"]);
@@ -604,12 +612,14 @@ mod deny_names_tests {
     #[tokio::test]
     async fn declaring_the_names_changes_no_offered_or_callable_tool_and_no_denys_effect() {
         const MOUNTED: [&str; 3] = ["identity_archive", "identity_list", "notes_probe"];
-        let deny_lists: [&[&str]; 5] = [
+        let deny_lists: [&[&str]; 7] = [
             &[],
             &["notes_probe"],
             &["identity_archive"],
             &["identity_archive", "identity_list"],
             &[ASK_USER_TOOL],
+            &[ALERT_USER_TOOL],
+            &[ASK_USER_TOOL, ALERT_USER_TOOL],
         ];
         for denied in deny_lists {
             let declared = permissions_of(a_member_build_after_the_hook(denied), &MOUNTED).await;
@@ -642,12 +652,16 @@ mod deny_names_tests {
                 .map(|name| (*name).to_string())
                 .collect();
             assert_eq!(declared.reached, let_through, "under a deny of {denied:?}");
-            assert_eq!(
-                declared.offered.contains(ASK_USER_TOOL),
-                !denied.contains(&ASK_USER_TOOL),
-                "`ask_user` under a deny of {denied:?}: {:?}",
-                declared.offered
-            );
+            // Each stock tool is offered unless the profile denies it by
+            // name, and a deny of one leaves the other offered.
+            for stock in STOCK_MEMBER_TOOLS {
+                assert_eq!(
+                    declared.offered.contains(stock),
+                    !denied.contains(&stock),
+                    "`{stock}` under a deny of {denied:?}: {:?}",
+                    declared.offered
+                );
+            }
         }
     }
 }

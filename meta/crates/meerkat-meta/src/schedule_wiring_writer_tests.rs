@@ -17,6 +17,12 @@ use serde_json::{Value, json};
 
 use super::*;
 
+// The rows of a member's scheduled fire with its wake. Their file is taken
+// in here, inside a test file, so that no product file names a test module
+// file of its own.
+#[path = "schedule_wiring_wake_tests.rs"]
+mod wake_tests;
+
 /// The denial code of a schedule whose writer cannot message the member its
 /// target names.
 const NOT_A_PEER: &str = "schedule_target_not_a_peer";

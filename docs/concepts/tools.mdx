@@ -474,6 +474,49 @@ The questions and their end are held by the host. In Meta a set is a
 it survives a restart, ends at its deadline, and the result reaches the
 asking agent once.
 
+### Alerting a person (`alert_user`)
+
+`alert_user` lets an agent tell a person one thing they must see, and learn
+later that a person acknowledged it. It stands beside `ask_user`:
+`ask_user` is for a choice the agent needs from a person to go on,
+`alert_user` for a fact a person must see whether or not the agent goes on.
+An alert asks nothing and carries no answer. It is a stock tool that a host
+mounts the same way: `meerkat-core` defines the tool, its typed result and
+the seam a host implements (`AlertUserHost`), and a Rust host puts an
+`AlertUserDispatcher` over its `AlertUserHost` into the build's host tools
+(`SessionBuildOptions::host_tools`). A host with no surface that shows
+alerts to a person can mount it over `NoAlertUserSurface`.
+[Meerkat Meta](/meta/concepts/gating) mounts it for mob members wherever it
+mounts `ask_user`, and a person acknowledges an alert in its Console. No
+Core surface mounts it.
+
+- **Arguments.** `text` (required): what the person must see, in words they
+  can act on without the agent's context. It is not empty or white space
+  only, and at most 1024 bytes. `timeout_seconds` (optional): how long the
+  alert waits to be acknowledged, 60 to 604800 (7 days), 3600 when absent.
+  There is no other argument, and the agent names no reader: who may see
+  and acknowledge an alert is the host's decision about its people. A call
+  outside these limits, or with another argument, is refused as invalid
+  arguments and raises nothing.
+- **The result comes in two steps.** The call returns at once; it never waits
+  for the person. Its result is
+  `{"outcome": "raised", "alert_id", "acknowledge_by", "note"}`: the alert is
+  held for a person, `alert_id` names it and `acknowledge_by` is the time it
+  ends unacknowledged (RFC 3339, UTC). How the alert ended arrives later,
+  once, as an input of its own, labelled `alert_user_result`:
+  `{"outcome", "alert_id", "acknowledge_by", "note"}`, with `acknowledged_at`
+  when a person acknowledged it. The same `alert_id` ties it to the call,
+  and a replayed call answers the alert it raised.
+- **Outcomes.** At the call: `raised`, or `no_human_surface` when the host
+  has no surface that shows alerts to a person
+  (`{"outcome": "no_human_surface", "note"}`: nothing is held, and no later
+  input follows). In the later input: `acknowledged` (a person saw the
+  alert), `timed_out` (nobody acknowledged it before `acknowledge_by`) and
+  `withdrawn` (the alert was withdrawn before a person acknowledged it).
+- **An acknowledgement is not an answer.** It says that a person saw the
+  alert, and when. It is not an approval or an instruction, and no result
+  says who acknowledged.
+
 ## Multimodal tool results
 
 Tools can return rich content beyond plain text. The injected runtime shape is `ToolResult.content: Vec<ContentBlock>`, with helper constructors for text-only or multimodal output.

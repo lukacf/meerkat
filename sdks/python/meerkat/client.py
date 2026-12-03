@@ -156,6 +156,10 @@ from .generated.types import (
     MobCompactMemberParams,
     MobCompactMemberResult,
     MobMemberInboxResult,
+    MobKeepNotRecorded,
+    MobReleaseMemberResult,
+    MobReportingMember,
+    MobRetireMemberResult,
     MobHostStatus,
     MobIdParams,
     MobIngressInteractionParams,
@@ -740,6 +744,58 @@ def _mcp_auth_target(
 def _wire_params(value: Any) -> dict[str, Any]:
     converted = _wire_value(value)
     return converted if isinstance(converted, dict) else dict(converted)
+
+
+_SCHEDULE_OVERDUE_CHOICES = ("each", "latest_only")
+# The reference kinds a write may name, each with its one member.
+_SCHEDULE_WAKE_REFERENCE_MEMBERS = {"work_item": "id", "file": "path"}
+
+
+def _schedule_write_params(value: Any, method: str) -> dict[str, Any]:
+    """The params of a schedule write.
+
+    ``overdue`` and ``read_at_wake`` are closed on a write: an answer may
+    carry a choice or a reference kind a later release added and this SDK
+    reads it as it came, but it never sends one it does not know.
+    ``condition`` and ``successor`` are a string, or ``None`` on an update
+    to remove them.
+    """
+    params = _wire_params(value)
+    overdue = params.get("overdue")
+    if overdue is not None and overdue not in _SCHEDULE_OVERDUE_CHOICES:
+        raise MeerkatError(
+            "INVALID_ARGS",
+            f"{method}: overdue must be 'each' or 'latest_only'",
+        )
+    read_at_wake = params.get("read_at_wake")
+    if read_at_wake is not None:
+        if not isinstance(read_at_wake, list):
+            raise MeerkatError(
+                "INVALID_ARGS",
+                f"{method}: read_at_wake must be a list of references",
+            )
+        for reference in read_at_wake:
+            member = (
+                _SCHEDULE_WAKE_REFERENCE_MEMBERS.get(reference.get("kind"))
+                if isinstance(reference, dict)
+                else None
+            )
+            if (
+                member is None
+                or not isinstance(reference.get(member), str)
+                or set(reference) != {"kind", member}
+            ):
+                raise MeerkatError(
+                    "INVALID_ARGS",
+                    f"{method}: a read_at_wake reference is "
+                    "{'kind': 'work_item', 'id': ...} or "
+                    "{'kind': 'file', 'path': ...}",
+                )
+    for name in ("condition", "successor"):
+        member_value = params.get(name)
+        if member_value is not None and not isinstance(member_value, str):
+            raise MeerkatError("INVALID_ARGS", f"{method}: {name} must be a string")
+    return params
 
 
 def _normalize_mob_wire_members_batch_edge(
@@ -1681,7 +1737,7 @@ class MeerkatClient:
 
             session = await client.create_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             print(session.text)
         """
@@ -1878,7 +1934,7 @@ class MeerkatClient:
 
             deferred = await client.create_deferred_session(
                 "Summarise this project",
-                model="claude-sonnet-4-5",
+                model="claude-sonnet-5-5",
             )
             result = await deferred.start_turn("Begin")
         """
@@ -3318,7 +3374,15 @@ class MeerkatClient:
         return self._parse_models_catalog(raw)
 
     async def create_schedule(self, request: CreateScheduleRequest) -> ScheduleRecord:
-        raw = await self._request("schedule/create", _wire_params(request))
+        """Create a schedule.
+
+        The request may name ``expires_at_utc`` and ``overdue``; one that
+        names neither is sent as before. An ``overdue`` value this SDK
+        does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/create", _schedule_write_params(request, "schedule/create")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/create response")
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -3360,7 +3424,17 @@ class MeerkatClient:
         }
 
     async def update_schedule(self, request: UpdateScheduleParams) -> ScheduleRecord:
-        raw = await self._request("schedule/update", _wire_params(request))
+        """Update a schedule.
+
+        The update may name ``expires_at_utc`` and ``overdue``; a member
+        left out keeps what the schedule has. A dataclass member that is
+        ``None`` is left out, so to remove the expiry pass the update as
+        a mapping with ``"expires_at_utc": None``. An ``overdue`` value
+        this SDK does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/update", _schedule_write_params(request, "schedule/update")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/update response")
 
     async def pause_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -4315,6 +4389,104 @@ class MeerkatClient:
     async def retire_mob_member(self, mob_id: str, agent_identity: str) -> None:
         await self._request(
             "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
+        )
+
+    async def retire_mob_member_with_result(
+        self, mob_id: str, agent_identity: str
+    ) -> MobRetireMemberResult:
+        """Retire a mob member (`mob/retire`) and return the answer.
+
+        :meth:`retire_mob_member` makes the same call and returns nothing.
+
+        ``reporting_members`` of the answer names the members whose
+        dispatched work reported to the retired member's session (members it
+        seated with its member tools). Their dispatches are refused until the
+        host releases each (:meth:`release_mob_member`); the retire released
+        none of them. Only members of mobs the caller may list are named.
+        """
+        result = await self._request(
+            "mob/retire", {"mob_id": mob_id, "agent_identity": agent_identity}
+        )
+        context = "Invalid mob/retire response"
+        retired = result.get("retired")
+        if not isinstance(retired, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: missing retired")
+        return MobRetireMemberResult(
+            retired=retired,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+        )
+
+    async def release_mob_member(
+        self,
+        mob_id: str,
+        agent_identity: str,
+        expected_session_id: str | None = None,
+    ) -> MobReleaseMemberResult:
+        """Release an idle member's live session in the host process
+        (`mob/release_member`).
+
+        The member stays seated on its session, generation and fence, and
+        its next delivery wakes it on that session, as its own operation
+        owner. The member must be idle: one with work in flight is refused
+        with a retryable error and nothing is interrupted.
+
+        Without ``expected_session_id`` the call is the ordinary release of
+        the member that holds the seat. With it the member is released only
+        while it is on that session; otherwise the call releases nobody and
+        does nothing else (``release`` is ``"stale"``).
+
+        ``release`` of the answer says what the call did to the member:
+        ``"released"`` (its live session was closed, or the release set out
+        to close it and found it already gone or being closed by another
+        call), ``"nothing_to_release"`` (it held nothing live, or the host
+        closes no member) or ``"stale"``.
+        ``session_id`` is that member's session, absent for ``"stale"`` and
+        for a caller that may not list the mob.
+
+        ``reporting_members`` names the members whose dispatched work
+        reported to the released member's session. Their dispatches are
+        refused until the host releases each of them too, after this member;
+        this release released none of them. Only members of mobs the caller
+        may list are named.
+
+        ``mob_kept`` is true when this release recorded that the member's mob
+        stands although the session of the member that created it is
+        archived; such a mob is otherwise destroyed at the host's next start.
+        ``keep_not_recorded`` is present when the call went on to that record
+        and did not make it, with why (``reason``). It says what this call
+        did not record, nothing of what a later start does. On a mob that is
+        running the ordinary release made again records it.
+
+        The words are read as the host sent them: a word this SDK does not
+        know is passed on, never read as released or as kept.
+        """
+        params: dict[str, Any] = {"mob_id": mob_id, "agent_identity": agent_identity}
+        if expected_session_id is not None:
+            params["expected_session_id"] = expected_session_id
+        result = await self._request("mob/release_member", params)
+        context = "Invalid mob/release_member response"
+        mob_kept = result.get("mob_kept", False)
+        if not isinstance(mob_kept, bool):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: mob_kept is not a boolean")
+        session_id = result.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise MeerkatError("INVALID_RESPONSE", f"{context}: session_id is not a string")
+        keep_not_recorded = None
+        raw_keep = result.get("keep_not_recorded")
+        if raw_keep is not None:
+            if not isinstance(raw_keep, dict) or not isinstance(raw_keep.get("reason"), str):
+                raise MeerkatError(
+                    "INVALID_RESPONSE", f"{context}: keep_not_recorded carries no reason"
+                )
+            keep_not_recorded = MobKeepNotRecorded(reason=raw_keep["reason"])
+        return MobReleaseMemberResult(
+            mob_id=self._require_string_field(result, "mob_id", context),
+            agent_identity=self._require_string_field(result, "agent_identity", context),
+            release=self._require_string_field(result, "release", context),
+            session_id=session_id,
+            reporting_members=self._parse_mob_reporting_members(result, context),
+            mob_kept=mob_kept,
+            keep_not_recorded=keep_not_recorded,
         )
 
     async def respawn_mob_member(
@@ -7434,8 +7606,69 @@ class MeerkatClient:
                 "deleted_at_utc": MeerkatClient._optional_string_field(
                     raw, "deleted_at_utc", context
                 ),
+                "expires_at_utc": MeerkatClient._optional_string_field(
+                    raw, "expires_at_utc", context
+                ),
+                "ended": MeerkatClient._parse_schedule_ended(raw, context),
+                # Open on a read: a choice a later release added is kept
+                # as it came, and the rest of the schedule reads.
+                "overdue": MeerkatClient._optional_string_field(
+                    raw, "overdue", context
+                ),
+                "read_at_wake": MeerkatClient._parse_schedule_wake_references(
+                    raw, context
+                ),
+                "condition": MeerkatClient._optional_string_field(
+                    raw, "condition", context
+                ),
+                "successor": MeerkatClient._optional_string_field(
+                    raw, "successor", context
+                ),
             },
         )
+
+    @staticmethod
+    def _parse_schedule_wake_references(
+        raw: dict[str, Any], context: str
+    ) -> list[dict[str, Any]] | None:
+        """What a schedule's wakes read, where the answer carries a list.
+
+        Open on a read: each reference is an object with a string ``kind``,
+        and a kind a later release added is kept as it came.
+        """
+        references = raw.get("read_at_wake")
+        if references is None:
+            return None
+        if not isinstance(references, list):
+            raise MeerkatError(
+                "INVALID_RESPONSE", f"{context}: read_at_wake must be a list"
+            )
+        for reference in references:
+            if not isinstance(reference, dict) or not isinstance(
+                reference.get("kind"), str
+            ):
+                raise MeerkatError(
+                    "INVALID_RESPONSE",
+                    f"{context}: a read_at_wake reference must be an object "
+                    "with a string kind",
+                )
+        return references
+
+    @staticmethod
+    def _parse_schedule_ended(
+        raw: dict[str, Any], context: str
+    ) -> dict[str, Any] | None:
+        """The end of a schedule, where the answer carries one.
+
+        The reason is an open vocabulary (``spent``, ``expired``, and what
+        a later release adds), so it is read as a string and not narrowed.
+        """
+        if raw.get("ended") is None:
+            return None
+        ended = MeerkatClient._require_dict(raw["ended"], "ended", context)
+        MeerkatClient._require_string_field(ended, "reason", context)
+        MeerkatClient._require_string_field(ended, "at_utc", context)
+        return ended
 
     @staticmethod
     def _parse_schedule_occurrence(raw: Any, context: str) -> ScheduleOccurrenceRecord:
@@ -7472,6 +7705,17 @@ class MeerkatClient:
         if superseded_by_revision is not None:
             superseded_by_revision = MeerkatClient._require_non_negative_integer_field(
                 raw, "superseded_by_revision", context
+            )
+        missed_due_times = raw.get("missed_due_times")
+        if missed_due_times is not None:
+            missed_due_times = MeerkatClient._require_non_negative_integer_field(
+                raw, "missed_due_times", context
+            )
+        condition_not_met = raw.get("condition_not_met")
+        if condition_not_met is not None and not isinstance(condition_not_met, bool):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: condition_not_met must be a boolean",
             )
         return cast(
             ScheduleOccurrenceRecord,
@@ -7548,8 +7792,35 @@ class MeerkatClient:
                     raw, "completed_at_utc", context
                 ),
                 "superseded_by_revision": superseded_by_revision,
+                "superseded_by_occurrence": MeerkatClient._optional_string_field(
+                    raw, "superseded_by_occurrence", context
+                ),
+                "missed_due_times": missed_due_times,
+                "condition_not_met": condition_not_met,
             },
         )
+
+    @staticmethod
+    def _parse_mob_reporting_members(
+        raw: dict[str, Any],
+        context: str,
+    ) -> list[MobReportingMember]:
+        """The ``reporting_members`` rows of a retire or a release answer.
+        A host that does not send the field answers no rows."""
+        rows = MeerkatClient._require_list_field(raw, "reporting_members", context)
+        members: list[MobReportingMember] = []
+        for index, row in enumerate(rows):
+            row_context = f"{context}: reporting_members[{index}]"
+            entry = MeerkatClient._require_dict(row, "row", row_context)
+            members.append(
+                MobReportingMember(
+                    mob_id=MeerkatClient._require_string_field(entry, "mob_id", row_context),
+                    agent_identity=MeerkatClient._require_string_field(
+                        entry, "agent_identity", row_context
+                    ),
+                )
+            )
+        return members
 
     @staticmethod
     def _parse_mob_grant_record(

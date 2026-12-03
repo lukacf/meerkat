@@ -1638,24 +1638,50 @@ impl UnifiedRuntime {
             // never fails the activation: an agent Core could not seat
             // stays owed its seat, and Core's next start, or the next
             // change of the mob's identities, seats it.
-            let still_owed = self
-                .default_mob()
-                .mob_runtime
-                .handle()
-                .seat_owed_store_owned_identities()
-                .await;
-            if !still_owed.is_empty() {
-                tracing::warn!(
-                    identities = ?still_owed,
-                    "agents created at run time stay owed their seat after the activation \
-                     without an identity context asked Core to seat them"
+            //
+            // A candidate launch whose mob reads stopped does not ask: a
+            // stopped mob seats nothing, so its answer would say nothing of
+            // the seats owed, and the pass a start runs also carries out the
+            // endings the mob holds owed, which a candidate must not start.
+            // The seats owed stay owed, unweighed, for the authoritative
+            // launch, which lifts the mob.
+            if self.candidate_over_stopped_mob().await {
+                tracing::info!(
+                    "candidate launch: the stored mob reads stopped, so Core is not asked to \
+                     seat the agents owed their seat; the authoritative launch lifts the mob, \
+                     and its start seats them"
                 );
+            } else {
+                let still_owed = self
+                    .default_mob()
+                    .mob_runtime
+                    .handle()
+                    .seat_owed_store_owned_identities()
+                    .await;
+                if !still_owed.is_empty() {
+                    tracing::warn!(
+                        identities = ?still_owed,
+                        "agents created at run time stay owed their seat after the activation \
+                         without an identity context asked Core to seat them"
+                    );
+                }
             }
         }
         self.restore_cross_mob_wake_routes().await;
         self.supply_recorded_wake_contacts().await;
         self.mint_bootstrap_completion();
         Ok(())
+    }
+
+    /// Whether this launch is a candidate whose mob reads stopped: the one
+    /// predicate the identity runtime asks too
+    /// (`identity_first::runtime::candidate_launch_over_stopped_mob`).
+    async fn candidate_over_stopped_mob(&self) -> bool {
+        crate::identity_first::runtime::candidate_launch_over_stopped_mob(
+            !self.speaks_for_composition(),
+            &self.default_mob().mob_runtime.handle(),
+        )
+        .await
     }
 
     /// Install the observer for [`UnifiedRuntimeBootstrapPhase`] transitions.
@@ -2268,6 +2294,13 @@ impl UnifiedRuntime {
         &mut self,
         context: Arc<crate::identity_first::IdentityFirstRuntimeContext>,
     ) {
+        // The identity runtime serves a candidate launch exactly when this
+        // runtime does not speak for its composition: the mark follows the
+        // runtime's own authority, whoever built the context, so a host
+        // that builds its own cannot leave it out.
+        if !self.speaks_for_composition() {
+            context.runtime.mark_candidate_launch();
+        }
         self.install_identity_first_flow_target_provisioner(&context.runtime);
         // The probe's verdict reaches the identity delivery path through the
         // identity runtime (and from there its session bridge): a send issued
@@ -2645,13 +2678,16 @@ impl UnifiedRuntime {
             self.console_schedule_doors.served(),
             self.mob_id(),
         );
-        let driver = crate::ask_user::spawn_ask_user_driver(
+        // The composition's own handle of its mob: a back-edge, never its
+        // public owner. One sender carries the notices of both kinds: the
+        // questions the members ask and the alerts they raise.
+        let notices = Arc::new(crate::ask_user::MemberKeyedNotices::new(
+            self.default_mob().mob_runtime.clone(),
+        ));
+        let driver = crate::ask_user::spawn_member_decisions_driver(
             &self.durable_decisions,
-            // The composition's own handle of its mob: a back-edge, never
-            // its public owner.
-            Arc::new(crate::ask_user::MemberKeyedNotices::new(
-                self.default_mob().mob_runtime.clone(),
-            )),
+            notices.clone(),
+            notices,
             crate::durable_decisions::DecisionExecutorDriver::DEFAULT_TICK,
             surface.held_signal(),
         );

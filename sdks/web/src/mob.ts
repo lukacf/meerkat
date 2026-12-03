@@ -75,6 +75,7 @@ function isMobSpawnManyFailureCause(value: unknown): value is MobSpawnManyFailur
 interface MobWasmBindings {
   mob_spawn: (mobId: string, specs: string) => Promise<string>;
   mob_retire: (mobId: string, agentIdentity: string) => Promise<void>;
+  mob_release_member: (mobId: string, agentIdentity: string) => Promise<void>;
   mob_wire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_unwire: (mobId: string, a: string, b: string) => Promise<void>;
   mob_wire_peer: (mobId: string, member: string, peerJson: string) => Promise<void>;
@@ -1544,6 +1545,24 @@ export class Mob {
   /** Retire an agent from the mob. */
   async retire(agentIdentity: string): Promise<void> {
     await this.bindings.mob_retire(this.mobId, agentIdentity);
+  }
+
+  /**
+   * Release an idle member.
+   *
+   * On a host that keeps durable sessions a release closes the member's live
+   * session and its next delivery wakes it. The browser runtime keeps no
+   * durable sessions, so here the call closes nothing: the member stays
+   * live, and the call resolves once the member is idle. While the member
+   * has work in flight it rejects with a {@link MeerkatError} whose `data`
+   * is `{ kind: 'mob_lifecycle_operation_pending', retryable: true, ... }`.
+   */
+  async releaseMember(agentIdentity: string): Promise<void> {
+    try {
+      await this.bindings.mob_release_member(this.mobId, agentIdentity);
+    } catch (error) {
+      throw MeerkatError.fromWasm(error);
+    }
   }
 
   /** Wire two agents for comms trust. */

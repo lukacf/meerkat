@@ -36,7 +36,7 @@ pub const KEY_FILE_NAME: &str = "peer_key.ed25519";
 ///
 /// Cheap to clone (the underlying `SigningKey` is small and `Arc`-shared
 /// at the wrapper level). Treat as opaque — callers should reach for
-/// [`Self::verifying_key`] / [`Self::pubkey_bytes`] / [`Self::pubkey_b64`]
+/// [`Self::pubkey_bytes`] / [`Self::pubkey_b64`] / [`Self::sign`]
 /// rather than touching the secret material.
 #[derive(Clone)]
 pub struct GatewayPeerKeys {
@@ -183,7 +183,16 @@ impl GatewayPeerKeys {
         self.inner.public.to_bytes()
     }
 
+    /// Signs `message` with this gateway's key and returns the 64 bytes of
+    /// the Ed25519 signature as RFC 8032 encodes it (R followed by S). The
+    /// key whose bytes [`Self::pubkey_bytes`] gives verifies it.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.inner.signing.sign(message).to_bytes()
+    }
+
     /// Borrow the verifying key.
+    #[deprecated(note = "returns a type of the signing dependency; use `pubkey_bytes`")]
     pub fn verifying_key(&self) -> &VerifyingKey {
         &self.inner.public
     }
@@ -191,6 +200,7 @@ impl GatewayPeerKeys {
     /// Borrow the signing key. Tests use this to build inbound envelopes
     /// that need to be signed by the peer; production callers should not
     /// reach for this directly.
+    #[deprecated(note = "returns a type of the signing dependency; use `sign`")]
     pub fn signing_key(&self) -> &SigningKey {
         &self.inner.signing
     }

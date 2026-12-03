@@ -160,7 +160,8 @@ pub use error::{
 };
 pub use event::{
     AttributedEvent, FlowCancelClass, ForkJobTerminalEvent, MemberRetiredFacts, MemberWireEdge,
-    MobEvent, MobEventKind, NewMobEvent, detached_outcome_digest,
+    MobEvent, MobEventKind, MobJournal, MobJournalRecord, MobJournalRecordKind, NewMobEvent,
+    NewMobJournalRecord, detached_outcome_digest,
 };
 pub use forked_participant::ForkedParticipantSourceRuntime;
 pub use identity::{
@@ -404,16 +405,17 @@ pub use runtime::{
     MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt, PeerTarget,
     PreviousMemberCleanupReport, QueuedInputsOnShutdown, RequeueMaxAge, ResumeRejectionKind,
     ResumeSessionLoad, ResumeVerdictTerminality, ResumedMemberView, RetirementSettlement,
-    RetirementSettlementWatch, RetirementStage, SessionResumeAuthority, SessionResumeLifecycle,
-    SessionResumeMaterialization, SessionResumePreparationReceipt, SessionResumeRejection,
-    SessionResumeVerdict, ShutdownOptions, ShutdownOptionsError, SpawnContinuityIntent,
-    SpawnCustomizationContext, SpawnMemberAdmission, SpawnMemberAdmissionObservations,
-    SpawnMemberCustomizer, SpawnMemberCustomizerChain, SpawnMemberSpec, SpawnPolicy, SpawnResult,
-    SpawnSource, SpawnSpec, SpawnSystemPromptOverride, SpawnToolAdmission,
-    SupervisorRotationReport, WithheldToolBundle, WorkBoundedTurnResult, WorkDeliveryReceipt,
-    WorkTurnHandle, materialize_nonpersistent_session_resume_verdict, mob_error_wire_code,
-    observe_live_durable_source_via_projection_visibility, observe_member_status_view_via_read,
-    profile_to_wire, render_bounded_delegation_task, stored_realm_profile_to_wire,
+    RetirementSettlementWatch, RetirementStage, ScheduledWakeContext, SessionResumeAuthority,
+    SessionResumeLifecycle, SessionResumeMaterialization, SessionResumePreparationReceipt,
+    SessionResumeRejection, SessionResumeVerdict, ShutdownOptions, ShutdownOptionsError,
+    SpawnContinuityIntent, SpawnCustomizationContext, SpawnMemberAdmission,
+    SpawnMemberAdmissionObservations, SpawnMemberCustomizer, SpawnMemberCustomizerChain,
+    SpawnMemberSpec, SpawnPolicy, SpawnResult, SpawnSource, SpawnSpec, SpawnSystemPromptOverride,
+    SpawnToolAdmission, SupervisorRotationReport, WithheldToolBundle, WorkBoundedTurnResult,
+    WorkDeliveryReceipt, WorkTurnHandle, materialize_nonpersistent_session_resume_verdict,
+    mob_error_wire_code, observe_live_durable_source_via_projection_visibility,
+    observe_member_status_view_via_read, profile_to_wire, render_bounded_delegation_task,
+    stored_realm_profile_to_wire, turn_context_refused_on_autonomous_lane,
 };
 pub use runtime::{
     AdoptionSource, CreatedIdentityRequest, IdentityAdoption, IdentityArchiveChange,
@@ -503,7 +505,10 @@ pub use runtime::{
     MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
     MemberInboxUnread, MemberInputCause, MemberInputCauseShown, MemberInputReplaced,
 };
-pub use runtime::{MemberRespawn, MemberRotationRecord, ReleaseOutcome, RotationTarget};
+pub use runtime::{
+    MemberReleaseDetail, MemberRespawn, MemberRotationRecord, OwnerArchiveCleanupClear,
+    ReleaseOutcome, RotationTarget,
+};
 #[cfg(feature = "runtime-adapter")]
 pub use runtime::{MemberToolGrant, MemberToolGrantError};
 pub use runtime::{
@@ -545,9 +550,10 @@ pub use store::{
 #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use store::{
-    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, ParkedStoreReadForTest,
-    StoreReadReleaseForTest, park_next_store_read_for_test, seed_identity_census_rows_for_test,
-    seed_store_that_predates_creation_records_for_test,
+    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, KeepAppendFaultForTest,
+    ParkedStoreReadForTest, StoreReadReleaseForTest,
+    fail_next_owner_archive_cleanup_cleared_append_for_test, park_next_store_read_for_test,
+    seed_identity_census_rows_for_test, seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{

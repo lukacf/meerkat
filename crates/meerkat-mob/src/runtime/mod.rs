@@ -497,7 +497,7 @@ pub use admission_close::{
     CloseIfIdleOutcome, MobAccountedWork, MobAdmissionCloseReason, MobBusy, MobFinished,
     MobIdleObservation, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
 };
-pub(crate) use builder::owner_bridge_binding_from_history;
+pub(crate) use builder::owner_bridge_lifecycle_from_history;
 pub(crate) use builder::recovered_lifecycle_quiesce_intent;
 pub use builder::{
     ControllingAcceptorConfig, LocalMemberAcceptorMaterialSource, MemberAcceptorRegistration,
@@ -540,6 +540,9 @@ pub use fork_build::{ForkBuildInheritance, ForkOverlayOrigin};
 pub use forked_participant_routing::{
     AttachedForkedParticipantLease, AttachedForkedParticipantSpawn, ForkedParticipantCreateRequest,
 };
+pub use handle::MemberReleaseDetail;
+pub use handle::OwnerArchiveCleanupClear;
+pub use handle::OwnerBridgeSessionLifecycle;
 pub use handle::OwnerBridgeSessionLifecycleAuthority;
 pub use handle::{
     AdaptiveDriverCapability, AdaptiveLayerAdmission, AdaptiveLayerAdmissionRequest,
@@ -571,12 +574,13 @@ pub use handle::{
     MobMemberEndpointStatus, MobMemberListEntry, MobMemberPeerEndpoint, MobMemberSnapshot,
     MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError, MobSpawnManyFailure,
     MobUnreachablePeer, MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt,
-    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, SpawnContinuityIntent,
-    SpawnCustomizationContext, SpawnMemberAdmission, SpawnMemberAdmissionObservations,
-    SpawnMemberCustomizer, SpawnMemberCustomizerChain, SpawnMemberSpec, SpawnResult, SpawnSource,
-    SpawnSystemPromptOverride, SpawnToolAdmission, SupervisorRotationReport, WithheldToolBundle,
-    WorkAdmissionStage, WorkBoundedTurnResult, WorkDeliveryReceipt, WorkTurnHandle,
-    mob_error_wire_code, profile_to_wire, stored_realm_profile_to_wire,
+    PeerTarget, PreviousMemberCleanupReport, ResumedMemberView, ScheduledWakeContext,
+    SpawnContinuityIntent, SpawnCustomizationContext, SpawnMemberAdmission,
+    SpawnMemberAdmissionObservations, SpawnMemberCustomizer, SpawnMemberCustomizerChain,
+    SpawnMemberSpec, SpawnResult, SpawnSource, SpawnSystemPromptOverride, SpawnToolAdmission,
+    SupervisorRotationReport, WithheldToolBundle, WorkAdmissionStage, WorkBoundedTurnResult,
+    WorkDeliveryReceipt, WorkTurnHandle, mob_error_wire_code, profile_to_wire,
+    stored_realm_profile_to_wire, turn_context_refused_on_autonomous_lane,
 };
 pub(crate) use handle::{
     CanonicalOpsOwnerContext, ExactTurnCompletionSender, FlowOperationCustody, MemberSpawnReceipt,

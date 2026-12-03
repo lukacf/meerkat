@@ -1299,3 +1299,76 @@ async fn rkats_mob_host_answers_the_holding_question_from_its_hydrated_state_and
     );
     host.schedule_host.shutdown().await;
 }
+
+/// The text of `rkat workgraph waits` says what a wait is for after its
+/// item, from the row's typed members: nothing for a wait for the close of
+/// the item itself, whose line is what it was, and the subject, the
+/// condition and the evidence count a wait was opened at for the others.
+#[test]
+fn the_text_of_a_wait_says_what_it_is_for_when_that_is_not_the_items_close() {
+    let row = |members: serde_json::Value| -> meerkat::WorkWaitStatusRow {
+        let mut row = serde_json::json!({
+            "wait_id": "wait_text",
+            "item_id": "work_text",
+            "until": "closed",
+            "deadline_at": "2026-12-02T12:00:00Z",
+            "created_at": "2026-12-02T11:00:00Z",
+            "state": "waiting",
+            "waiter_wake": "not_owed",
+            "owner_wake": "not_owed",
+        });
+        for (name, value) in members.as_object().expect("members").clone() {
+            row[name] = value;
+        }
+        serde_json::from_value(row).expect("a status row")
+    };
+    let note = |members: serde_json::Value| {
+        workgraph_wait_subject_note(&row(members)).expect("the note of a row")
+    };
+    assert_eq!(note(serde_json::json!({})), "");
+    assert_eq!(note(serde_json::json!({ "on": "item" })), "");
+    assert_eq!(
+        note(serde_json::json!({ "on": "checklist" })),
+        " (on checklist)"
+    );
+    assert_eq!(
+        note(serde_json::json!({ "until": "evidence", "evidence_count_at_open": 2 })),
+        " (until evidence, above 2)"
+    );
+    assert_eq!(
+        note(serde_json::json!({
+            "on": "checklist",
+            "until": "evidence",
+            "evidence_count_at_open": 1,
+        })),
+        " (on checklist, until evidence, above 1)"
+    );
+    // An ended wait says what ended it, in the row's own word; a wait for
+    // the close of the item itself carries no such member and adds nothing.
+    assert_eq!(
+        note(serde_json::json!({
+            "until": "evidence",
+            "evidence_count_at_open": 2,
+            "state": "item_closed",
+            "ended_at": "2026-12-02T11:30:00Z",
+            "ended_by": "item_closed_first",
+        })),
+        " (until evidence, above 2, ended by item_closed_first)"
+    );
+    assert_eq!(
+        note(serde_json::json!({
+            "on": "checklist",
+            "state": "satisfied",
+            "ended_at": "2026-12-02T11:30:00Z",
+            "ended_by": "condition_met",
+        })),
+        " (on checklist, ended by condition_met)"
+    );
+    assert_eq!(
+        note(serde_json::json!({
+            "state": "satisfied",
+            "ended_at": "2026-12-02T11:30:00Z",
+        })),
+        ""
+    );
+}

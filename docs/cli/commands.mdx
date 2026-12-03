@@ -1016,6 +1016,7 @@ rkat mob spawn-helper <MOB_ID> <PROMPT> --agent-identity <ID> --result-label <LA
 rkat mob fork-helper <MOB_ID> <SOURCE_MEMBER_ID> <PROMPT> --agent-identity <ID> --result-label <LABEL> --max-text-bytes <BYTES> [--profile <PROFILE>] [--model <MODEL>] [--auth-binding <REALM:BINDING[:PROFILE]>] [--fork-context <full-history|last-messages>] [--last-messages <N>] [--json]
 rkat mob member-status <MOB_ID> <AGENT_IDENTITY> [--json]
 rkat mob force-cancel <MOB_ID> <AGENT_IDENTITY>
+rkat mob release <MOB_ID> <AGENT_IDENTITY> [--expected-session <SESSION_ID>]
 rkat mob grant <MOB_ID> <PRINCIPAL> --scope <SCOPE>... [--expires-at-ms <MS>|--expires-in <DURATION>]
 rkat mob revoke-grant <MOB_ID> <PRINCIPAL> [--scope <SCOPE>...]
 rkat mob grants <MOB_ID> [--json]
@@ -1152,9 +1153,15 @@ realm: other `--namespace` values and `--all-namespaces` are refused.
 [waits](/reference/workgraph-reference#reading-how-waits-stand) and their
 wakes stand, from the realm's store, with no host running. It lists, newest
 first, the waits that still wait and the waits that owe a wake: one line per
-wait with its id, its state (`waiting`, `satisfied`, `timed_out`), its
+wait with its id, its state (`waiting`, `satisfied`, `timed_out`,
+`item_closed`), its
 deadline, how the waiter's wake and the owner's wake stand (`not_owed`,
-`owed`, `delivered`, `undeliverable`, `owner_not_found`) and its item.
+`owed`, `delivered`, `undeliverable`, `owner_not_found`) and its item. A
+wait that is not for the close of the item itself says after the item what
+it is for: `(on checklist)`, `(until evidence, above 2)` or
+`(on checklist, until evidence, above 1)`, the number being the evidence
+count the wait was opened at. Once such a wait has ended the note also says
+what ended it, as in `(until evidence, above 2, ended by item_closed_first)`.
 `--owed` keeps the waits that owe a wake, `--session` the waits of one
 session, `--item` the waits on one item; `--limit` bounds the list (50 by
 default, at most 200). A wait that ended and owes nothing is not listed:

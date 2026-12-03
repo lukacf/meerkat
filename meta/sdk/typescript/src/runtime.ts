@@ -227,6 +227,8 @@ import {
   parseGatingQuestionSet,
   parseGatingQuestionSetResult,
   gatingQuestionAnswerToWire,
+  parseGatingAlert,
+  parseGatingAlertResult,
   parseRediscoverReport,
   parseReconcileEdgesReport,
   parsePersistedEvent,
@@ -333,6 +335,8 @@ import {
   type GatingQuestionAnswer,
   type GatingQuestionSet,
   type GatingQuestionSetResult,
+  type GatingAlert,
+  type GatingAlertResult,
   type RediscoverReport,
   type ReconcileEdgesReport,
   type PersistedEvent,
@@ -5575,6 +5579,44 @@ export class MobHandle {
       await this._runtime._rpc("meta/gating/decide", {
         pending_id: pendingId,
         decision: "reject",
+        approver_id: options.approverId,
+        presented_digest: options.presentedDigest,
+      }),
+    );
+  }
+
+  /**
+   * List the open alerts agents raised with `alert_user`
+   * (`meta/gating/alerts`). An alert is not part of `gatingPending()` and
+   * not part of `gatingQuestions()`. Acknowledge one with
+   * `gatingAcknowledge()`; an alert nobody acknowledges ends `timed_out` at
+   * its deadline. A gateway older than alerts answers method not found.
+   */
+  async gatingAlerts(): Promise<GatingAlert[]> {
+    const raw = await this._runtime._rpc("meta/gating/alerts");
+    const entries =
+      typeof raw === "object" && raw !== null
+        ? (((raw as Record<string, unknown>).alerts as unknown[]) ?? [])
+        : [];
+    return (entries as unknown[]).map(parseGatingAlert);
+  }
+
+  /**
+   * Acknowledge an open alert (`meta/gating/decide` with `approve` and
+   * nothing to answer): the agent that raised it is then told once that the
+   * alert was acknowledged and when, never by whom. `presentedDigest` is the
+   * alert's `subjectDigest`. An alert takes no other decision: there is no
+   * call that rejects one. The gateway refuses an alert that is no longer
+   * open as invalid params.
+   */
+  async gatingAcknowledge(
+    pendingId: string,
+    options: { approverId: string; presentedDigest: string },
+  ): Promise<GatingAlertResult> {
+    return parseGatingAlertResult(
+      await this._runtime._rpc("meta/gating/decide", {
+        pending_id: pendingId,
+        decision: "approve",
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
       }),

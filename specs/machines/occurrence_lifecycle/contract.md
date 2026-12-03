@@ -49,6 +49,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `late_completion_resolution`: `Option<LateCompletionResolutionClass>`
 - `late_completion_detail`: `Option<String>`
 - `stale_completion_arrivals`: `u64`
+- `overdue_latest_only`: `Bool`
+- `superseded_by_occurrence`: `Option<OccurrenceId>`
+- `missed_due_times`: `Option<u64>`
+- `condition_not_met`: `Bool`
 
 ## Inputs
 - `PlanOccurrence`(occurrence_id: OccurrenceId, schedule_id: ScheduleId, schedule_revision: u64, occurrence_ordinal: u64, trigger_key: TriggerKey, target_binding_key: TargetBindingId, misfire_policy: MisfirePolicy, misfire_policy_key: String, overlap_policy: OverlapPolicy, overlap_policy_key: String, missing_target_policy: MissingTargetPolicy, missing_target_policy_key: String, target_materialized_session_id: Option<SessionId>, due_at_utc_ms: u64, misfire_deadline_utc_ms: u64)
@@ -77,6 +81,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveReclaimExhausted`(admission_evidence: AdmissionEvidence, detail: Option<String>, at_utc_ms: u64)
 - `ResolveUnprovenLateNotAdmitted`(admission_evidence: AdmissionEvidence, detail: Option<String>, at_utc_ms: u64)
 - `ReleaseClaimBeforeDispatch`(admission_evidence: AdmissionEvidence, at_utc_ms: u64)
+- `SupersedeByLaterDue`(later_occurrence_id: OccurrenceId, later_schedule_id: ScheduleId, later_schedule_revision: u64, later_due_at_utc_ms: u64, at_utc_ms: u64)
+- `PlanStandsFor`(overdue_latest_only: Bool, missed_due_times: Option<u64>)
+- `RecordReplacedDueTimes`(replaced_due_times: u64)
+- `ResolveCondition`(met: Bool, detail: Option<String>, at_utc_ms: u64)
 
 ## Signals
 
@@ -113,6 +121,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ## Invariants
 - `live_claim_requires_owner`
 - `superseded_records_revision`
+- `superseded_by_occurrence_only_when_superseded`
+- `superseded_by_occurrence_ends_under_its_own_revision`
+- `superseded_by_occurrence_only_under_latest_only`
+- `latest_only_only_under_catch_up_within`
+- `missed_due_times_only_under_latest_only`
+- `condition_not_met_only_when_skipped`
+- `missed_due_times_is_never_zero`
 - `delivery_failed_records_failure_class`
 - `misfire_deadline_not_before_due`
 - `late_completion_only_after_supersession`
@@ -1781,6 +1796,45 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ReleaseClaimBeforeDispatch`(admission_evidence, at_utc_ms)
 - To: `Superseded`
 
+### `SupersedeByLaterDueFromPending`
+- From: `Pending`
+- On: `SupersedeByLaterDue`(later_occurrence_id, later_schedule_id, later_schedule_revision, later_due_at_utc_ms, at_utc_ms)
+- Guards:
+  - ``
+- Emits: `Superseded`
+- To: `Superseded`
+
+### `PlanStandsForFromPending`
+- From: `Pending`
+- On: `PlanStandsFor`(overdue_latest_only, missed_due_times)
+- Guards:
+  - ``
+- To: `Pending`
+
+### `RecordReplacedDueTimesFromClaimed`
+- From: `Claimed`
+- On: `RecordReplacedDueTimes`(replaced_due_times)
+- Guards:
+  - ``
+- To: `Claimed`
+
+### `ConditionMetFromClaimed`
+- From: `Claimed`
+- On: `ResolveCondition`(met, detail, at_utc_ms)
+- Guards:
+  - ``
+  - `met`
+- To: `Claimed`
+
+### `ConditionNotMetSkipsFromClaimed`
+- From: `Claimed`
+- On: `ResolveCondition`(met, detail, at_utc_ms)
+- Guards:
+  - ``
+  - `not_met`
+- Emits: `Skipped`
+- To: `Skipped`
+
 ## Coverage
 ### Code Anchors
 - `occurrence_lifecycle` (machine `OccurrenceLifecycleMachine`): `crates/meerkat-schedule/src/lifecycle.rs` — Occurrence::planned_from_schedule and Occurrence::apply domain-facing lifecycle transition seam over plan occurrence from pending, sync target snapshot from pending or claimed materialized bindings, record receipt from pending, claimed, dispatching, awaiting completion, completed, skipped, misfired, superseded, or delivery failed result projection, classify due no action, due claim eligible, due misfire required, due lease expired, claim, claimed, dispatch, await completion, complete, resolve runtime completion outcome, completed, skip, skipped, misfire, misfired, supersede, superseded, delivery failure, lease expiry, live owner, revision, and failure classification
@@ -1791,3 +1845,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
 - `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery
+- `occurrence_latest_wins_supersession` — on a schedule that fires only the newest of several overdue occurrences, a never-claimed pending occurrence ends superseded by a later occurrence of the same schedule and revision that is due too, and names it; it records its own revision as the one it ended under, and only an occurrence planned with the choice ends this way
+- `occurrence_latest_only_plan_facts` — a planned occurrence takes the newest-only choice only beside a misfire policy that catches up, and a count of the due times it stands for only under that choice, never a count of zero; on its first claim, before the dispatch starts, the count is raised to what its wake replaces and never falls, and a count with no claim is refused
+- `occurrence_condition_verdict` — a claimed occurrence whose dispatch has not started takes its host's verdict on the schedule's condition: met leaves it claimed, not met ends it skipped with no failure class and never fires it

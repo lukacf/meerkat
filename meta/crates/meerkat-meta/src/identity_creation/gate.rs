@@ -2786,16 +2786,16 @@ impl OwnedMobs for HostedOwnedMobs {
         // not loaded; a mob held before activation ends with its owner's
         // archive as a hosted one does.
         let read = self.0.mobs_owned_by_bridge_session(session).await?;
-        // The mob's own record says whether it ends with its owner's
-        // archive, and whether it is the mob the owner's delegated helpers
-        // run in, which the owner cannot destroy. A mob whose store is
-        // quarantined is told apart, with the class of its quarantine: the
-        // seam decides by the class whether the agent's own destroy reaches
-        // the mob.
+        // The mob's own record says whether it still ends with its owner's
+        // archive (a mob its host kept past that archive does not), and
+        // whether it is the mob the owner's delegated helpers run in, which
+        // the owner cannot destroy. A mob whose store is quarantined is told
+        // apart, with the class of its quarantine: the seam decides by the
+        // class whether the agent's own destroy reaches the mob.
         let mut ending_with_archive = Vec::new();
         let mut quarantined = Vec::new();
         for owned in read.owned {
-            if !owned.owner.destroy_on_owner_archive || owned.owner.implicit_delegation_mob {
+            if !owned.destroys_at_owner_archive() || owned.owner.implicit_delegation_mob {
                 continue;
             }
             match owned.quarantined {
@@ -3406,5 +3406,124 @@ mod tests {
                 "the plan of a change of it"
             );
         }
+    }
+}
+
+/// Rows of the gate's read of the mobs a session owns, for a mob its host
+/// kept past its owner session's archive.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod kept_mob_rows {
+    use super::*;
+    use crate::identity_creation::executor::{OwnedMobsJudgement, judgement_of};
+
+    /// A mob definition with the one profile a create asks for.
+    fn definition(id: &str) -> meerkat_mob::MobDefinition {
+        let mut definition = meerkat_mob::MobDefinition::explicit(meerkat_mob::MobId::from(id));
+        let profile: meerkat_mob::profile::Profile =
+            serde_json::from_value(serde_json::json!({ "model": "claude-sonnet-4-5" }))
+                .expect("a profile");
+        definition.profiles.insert(
+            meerkat_mob::ProfileName::from("worker"),
+            meerkat_mob::ProfileBinding::Inline(Box::new(profile)),
+        );
+        definition
+    }
+
+    /// A mob its host kept past its owner session's archive does not stand
+    /// in the way of the archive or removal of the agent whose session owns
+    /// it: the read does not count it among the mobs that end with the
+    /// archive, and the judgement names no mob. A mob of the same session
+    /// that was not kept is counted and refuses the change with `owns_mobs`,
+    /// which names that mob and not the kept one.
+    #[tokio::test]
+    async fn a_kept_mob_does_not_refuse_its_owners_archive_and_an_unkept_one_does() {
+        let state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let owner = meerkat_core::SessionId::new();
+        let kept = state
+            .mob_create_definition_with_owner_bridge_session(
+                definition("gate-kept"),
+                owner.clone(),
+                true,
+                false,
+            )
+            .await
+            .expect("create the mob the host keeps");
+        let keep = state
+            .handle_for(&kept)
+            .await
+            .expect("the handle of the mob the host keeps")
+            .clear_owner_archive_cleanup()
+            .await;
+        assert!(
+            matches!(keep, Ok(meerkat_mob::OwnerArchiveCleanupClear::Cleared)),
+            "setup: the host's keep is recorded: {keep:?}"
+        );
+        let owned = HostedOwnedMobs(Arc::clone(&state));
+
+        // The kept mob alone.
+        let read = owned
+            .read_ending_with_archive_of(&owner)
+            .await
+            .expect("the owned mobs read");
+        let counted_alone = (
+            read.ending_with_archive.clone(),
+            read.quarantined.len(),
+            read.not_known.len(),
+        );
+        let judged_alone = judgement_of(read);
+
+        // With a mob of the same session that was not kept.
+        let bare = state
+            .mob_create_definition_with_owner_bridge_session(
+                definition("gate-bare"),
+                owner.clone(),
+                true,
+                false,
+            )
+            .await
+            .expect("create the mob that is not kept");
+        let read = owned
+            .read_ending_with_archive_of(&owner)
+            .await
+            .expect("the owned mobs read");
+        let counted_both = (
+            read.ending_with_archive.clone(),
+            read.quarantined.len(),
+            read.not_known.len(),
+        );
+        let judged_both = judgement_of(read);
+        println!(
+            "OWNED MOBS AT THE GATE | (ending with the archive, quarantined, not known) | the \
+             kept mob alone: {counted_alone:?}, judged {judged_alone:?} | with a mob that was \
+             not kept: {counted_both:?}, judged {judged_both:?}"
+        );
+
+        assert_eq!(
+            counted_alone,
+            (Vec::new(), 0, 0),
+            "the kept mob is not counted among the mobs that end with the archive"
+        );
+        assert_eq!(
+            judged_alone,
+            OwnedMobsJudgement::OwnsNone,
+            "the kept mob does not refuse the change"
+        );
+        assert_eq!(
+            counted_both,
+            (vec![bare.clone()], 0, 0),
+            "the mob that was not kept is counted, and the kept one is not"
+        );
+        assert_eq!(
+            judged_both,
+            OwnedMobsJudgement::Owns(
+                IdentityRefusal::new(IdentityRefusalKind::OwnsMobs {
+                    count: 1,
+                    mobs: Some(vec![bare.to_string()]),
+                })
+                .at("name")
+            ),
+            "the mob that was not kept refuses the change, and `owns_mobs` names it alone"
+        );
     }
 }

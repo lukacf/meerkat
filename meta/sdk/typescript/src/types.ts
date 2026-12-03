@@ -1219,6 +1219,65 @@ export function parseGatingQuestionSetResult(
   };
 }
 
+// -- Alerts ---------------------------------------------------------------
+
+/** An open alert an agent raised with `alert_user` (`meta/gating/alerts`).
+ * `pendingId` is the id the acknowledgement takes (the id the agent's tool
+ * answered) and `subjectDigest` the digest it sends back as
+ * `presentedDigest`; `origin` names the agent that raised the alert and
+ * `text` is what it says. */
+export interface GatingAlert {
+  readonly pendingId: string;
+  readonly origin: GatingOrigin | null;
+  readonly text: string;
+  readonly createdAtMs: number | null;
+  readonly deadlineAtMs: number | null;
+  readonly subjectDigest: string;
+}
+
+/** The recorded end of an alert a person acknowledged: `kind` is `alert` and
+ * `outcome` is `acknowledged`, with the time of the acknowledgement.
+ * `acknowledged` says whether the answer is that one; an answer of another
+ * kind or outcome is kept as the gateway wrote it and is not an
+ * acknowledgement. */
+export interface GatingAlertResult {
+  readonly pendingId: string;
+  readonly kind: string;
+  readonly outcome: string;
+  readonly decidedAtMs: number | null;
+  readonly acknowledged: boolean;
+}
+
+export function parseGatingAlert(raw: unknown): GatingAlert {
+  const d = asRecord(raw);
+  const millis = (value: unknown): number | null =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? value : null;
+  return {
+    pendingId: String(d.pending_id ?? ""),
+    origin: parseGatingOrigin(d.origin),
+    text: String(d.text ?? ""),
+    createdAtMs: millis(d.created_at_ms),
+    deadlineAtMs: millis(d.deadline_at_ms),
+    subjectDigest: String(d.subject_digest ?? ""),
+  };
+}
+
+export function parseGatingAlertResult(raw: unknown): GatingAlertResult {
+  const d = asRecord(raw);
+  const kind = String(d.kind ?? "");
+  const outcome = String(d.outcome ?? "");
+  return {
+    pendingId: String(d.pending_id ?? ""),
+    kind,
+    outcome,
+    decidedAtMs: typeof d.decided_at_ms === "number"
+      && Number.isSafeInteger(d.decided_at_ms) && d.decided_at_ms >= 0
+      ? d.decided_at_ms : null,
+    acknowledged: kind === "alert" && outcome === "acknowledged",
+  };
+}
+
 // -- ReconcileEdgesReport -------------------------------------------------
 
 export interface ReconcileEdgesReport {
@@ -5259,7 +5318,11 @@ export interface FirstBootPendingRow {
 
 /**
  * A roster identity a candidate launch left to the authoritative launch:
- * waking it would change the stored roster. `reason` is `"create_member"`
+ * waking it would change the stored roster, or the stored mob reads stopped
+ * and the roster was not weighed against it. `reason` is `"mob_stopped"` for
+ * every identity of a candidate launch whose stored mob reads stopped (a
+ * candidate lifts no stopped mob; the authoritative launch lifts it and
+ * applies the roster). Otherwise it is `"create_member"`
  * (the store holds no member for it), `"move_role"` (its stored member moves
  * to another role), `"fresh_session"` (its stored session is gone),
  * `"first_boot_fresh"` (a pending fresh first-boot row) or `"resume_member"`
@@ -5270,6 +5333,7 @@ export interface FirstBootPendingRow {
 export interface DeferredIdentity {
   readonly identity: string;
   readonly reason:
+    | "mob_stopped"
     | "create_member"
     | "move_role"
     | "fresh_session"

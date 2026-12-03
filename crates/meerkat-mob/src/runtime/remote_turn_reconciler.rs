@@ -2336,6 +2336,17 @@ mod tests {
             self.inner.replay_all().await
         }
 
+        async fn append_record(
+            &self,
+            record: crate::event::NewMobJournalRecord,
+        ) -> Result<crate::event::MobJournalRecord, MobStoreError> {
+            self.inner.append_record(record).await
+        }
+
+        async fn replay_journal(&self) -> Result<crate::event::MobJournal, MobStoreError> {
+            self.inner.replay_journal().await
+        }
+
         async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
             self.inner.latest_cursor().await
         }

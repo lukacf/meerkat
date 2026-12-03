@@ -28,6 +28,7 @@
 //! - `mob_events(mob_id, after_cursor, limit)` → JSON
 //! - `mob_spawn(mob_id, specs_json)` → JSON
 //! - `mob_retire(mob_id, agent_identity)`
+//! - `mob_release_member(mob_id, agent_identity)`
 //! - `mob_wire_peer(mob_id, member, peer_json)` / `mob_unwire_peer(mob_id, member, peer_json)` — canonical member/peer wiring
 //! - `mob_wire(mob_id, a, b)` / `mob_unwire(mob_id, a, b)` — low-level local-local wiring
 //! - `mob_list_members(mob_id)` → JSON
@@ -2532,6 +2533,24 @@ pub async fn mob_retire(mob_id: &str, agent_identity: &str) -> Result<(), JsValu
     mob_state.mob_retire(&id, identity).await.map_err(err_mob)
 }
 
+/// Release an idle member of a mob.
+///
+/// This runtime's session service keeps no durable sessions, so a member's
+/// session exists only while the member is live: the call closes nothing
+/// and the member stays live. It answers once the member is idle and is
+/// refused, retryably (`mob_lifecycle_operation_pending`), while the member
+/// has work in flight.
+#[wasm_bindgen]
+pub async fn mob_release_member(mob_id: &str, agent_identity: &str) -> Result<(), JsValue> {
+    let mob_state = with_mob_state(Ok)?;
+    let id = MobId::from(mob_id);
+    let identity = AgentIdentity::from(agent_identity);
+    mob_state
+        .mob_release_member(&id, &identity)
+        .await
+        .map_err(err_mob)
+}
+
 /// Wire bidirectional trust between two members.
 #[wasm_bindgen]
 pub async fn mob_wire(mob_id: &str, a: &str, b: &str) -> Result<(), JsValue> {
@@ -4080,6 +4099,36 @@ capabilities = [{capability_values}]
         assert_eq!(value["data"]["provider"], "openai");
         assert_eq!(value["data"]["realm_id"], "project");
         assert_eq!(value["data"]["binding_id"], "openai");
+    }
+
+    /// The typed refusal of a retired operation owner keeps the envelope
+    /// code the internal error it used to be had (`mob_error`) and the
+    /// published phrase in its message; only `data` is new, and it names
+    /// no one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mob_error_value_keeps_the_code_of_a_retired_operation_owner_and_adds_its_data() {
+        let before = mob_error_value(&meerkat_mob::MobError::Internal(
+            "operation owner is retired".to_string(),
+        ));
+        assert_eq!(before["code"], "mob_error");
+        assert!(before.get("data").is_none());
+
+        let value = mob_error_value(&meerkat_mob::MobError::MemberOperationOwnerEnded);
+        assert_eq!(value["code"], before["code"]);
+        assert_eq!(
+            value["data"],
+            serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            })
+        );
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("operation owner is retired")),
+            "{value}"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

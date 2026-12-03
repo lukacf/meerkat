@@ -1300,8 +1300,8 @@ export class MobsHandle {
    * gateway as its host, which reads Meerkat's verdict. A Console answers a
    * caller who is no administrator of its access configuration
    * `members_not_visible` for a loaded mob, without asking the mob, and
-   * beside it the standing of the members it shows that caller
-   * (`membersStanding`).
+   * beside it the standing of the members that caller's rules show it by
+   * the roster's own record (`membersStanding`).
    *
    * The gateway must advertise the `mob_standing` feature capability beside
    * `hosted_mobs`; without it the call rejects with

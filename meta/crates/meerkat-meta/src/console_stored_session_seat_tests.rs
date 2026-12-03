@@ -17,6 +17,9 @@ use meerkat_core::Message;
 use meerkat_core::types::SessionId;
 use serde_json::{Value, json};
 
+use super::console_private_member_schedule_end_tests::{
+    closed_on_the_console, leaves_the_roster, retire_to_its_end,
+};
 use super::console_private_side_chat_tests::{
     ALICE, PRIVATE_TO, ROOT, TestResult, alice_claims, bearer, bob_claims,
     everyone_drives_every_agent, fork_on_console, root_claims, row, sidebar,
@@ -404,10 +407,12 @@ impl Gateway {
     /// roster.
     async fn ends(&self, member: &str) -> TestResult {
         let mob = self.mob();
+        let identity = AgentIdentity::from(member);
         for _ in 0..50 {
-            let retired = mob.retire(AgentIdentity::from(member)).await;
-            let settling = retired.as_ref().err().is_some_and(|error| {
-                let message = error.to_string();
+            // A retirement Core answers as in progress goes on without its
+            // caller: its end is waited for.
+            let retired = retire_to_its_end(&mob, &identity).await;
+            let settling = retired.as_ref().err().is_some_and(|message| {
                 message.contains("still in progress") || message.contains("work in flight")
             });
             if !settling {
@@ -416,17 +421,45 @@ impl Gateway {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        for _ in 0..100 {
-            if mob
-                .get_member(&AgentIdentity::from(member))
-                .await?
-                .is_none()
-            {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        self.left_the_roster(member).await
+    }
+
+    /// `member` leaves the roster ([`leaves_the_roster`]).
+    async fn left_the_roster(&self, member: &str) -> TestResult {
+        if leaves_the_roster(&self.mob(), &AgentIdentity::from(member)).await? {
+            Ok(())
+        } else {
+            Err(format!("{member} did not leave the roster").into())
         }
-        Err(format!("{member} did not leave the roster").into())
+    }
+
+    /// The first person closes her side chat from the Console
+    /// ([`closed_on_the_console`]: no Console error is taken for a close).
+    /// One ask is the Console's answer, asked again while it is one of the
+    /// two it gives while the side chat's turn settles.
+    async fn alice_closes_the_side_chat(&self) -> Result<(), String> {
+        let (mob, side) = (self.mob(), AgentIdentity::from(SIDE));
+        closed_on_the_console(&mob, &side, move || async move {
+            let mut closed = Value::Null;
+            for _ in 0..50 {
+                closed = console_rpc_as(
+                    &self.app,
+                    Some(&self.alice),
+                    "meta/retire_member",
+                    json!({ "member_id": SIDE }),
+                )
+                .await;
+                let settling = closed["error"]["message"].as_str().is_some_and(|message| {
+                    message.contains("still in progress") || message.contains("work in flight")
+                });
+                if !settling {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            closed
+        })
+        .await
     }
 
     /// The first person opens her private side chat, says [`MARKER`] in it
@@ -457,31 +490,12 @@ impl Gateway {
             .await?
             .and_then(|entry| entry.bridge_session_id().cloned())
             .ok_or("the side chat has a session")?;
-        let mut closed = Value::Null;
-        for _ in 0..50 {
-            closed = console_rpc_as(
-                &self.app,
-                Some(&self.alice),
-                "meta/retire_member",
-                json!({ "member_id": SIDE }),
-            )
-            .await;
-            let settling = closed["error"]["message"].as_str().is_some_and(|message| {
-                message.contains("still in progress") || message.contains("work in flight")
-            });
-            if !settling {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(closed["error"].is_null(), "she closes it: {closed:#}");
-        for _ in 0..100 {
-            if mob.get_member(&AgentIdentity::from(SIDE)).await?.is_none() {
-                return Ok(session);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Err("the closed side chat did not leave the roster".into())
+        let closed = self.alice_closes_the_side_chat().await;
+        assert!(closed.is_ok(), "she closes it: {closed:?}");
+        self.left_the_roster(SIDE)
+            .await
+            .map_err(|_| "the closed side chat did not leave the roster")?;
+        Ok(session)
     }
 
     /// A member private to no one takes the name [`SIDE`], runs a turn and
@@ -605,26 +619,9 @@ impl Gateway {
         } else if self.model.held_marker(&nonce) != Some(true) {
             wrong.push("its owner's turn is expected to continue the conversation".to_string());
         }
-        let mut closed = Value::Null;
-        for _ in 0..50 {
-            closed = console_rpc_as(
-                &self.app,
-                Some(&self.alice),
-                "meta/retire_member",
-                json!({ "member_id": SIDE }),
-            )
-            .await;
-            let settling = closed["error"]["message"].as_str().is_some_and(|message| {
-                message.contains("still in progress") || message.contains("work in flight")
-            });
-            if !settling {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if !closed["error"].is_null() {
+        if let Err(why) = self.alice_closes_the_side_chat().await {
             wrong.push(format!(
-                "its owner is expected to close it from the Console: {closed}"
+                "its owner is expected to close it from the Console: {why}"
             ));
         }
         Ok(wrong)

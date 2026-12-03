@@ -640,6 +640,19 @@ pub trait JobEndDeliveryLedger: Send + Sync {
     /// registration built later tells them to no run. A record that cannot
     /// be written leaves the end as not taken: it is told again, never lost.
     async fn record_ends_taken(&self, operations: &[OperationId]);
+
+    /// Names the set of durable records this ledger answers for. The shell
+    /// job manager's ledger names the realm its records are stored under.
+    ///
+    /// A registry keeps one ledger per name
+    /// ([`OpsLifecycleRegistry::install_job_end_delivery_ledger`]): two
+    /// owners of durable records can serve one session under different
+    /// names (a host's own job route under the host's realm, the session's
+    /// tools under the realm of the session's build), and each holds only
+    /// the records of its own. The default is the empty name.
+    fn record_scope(&self) -> String {
+        String::new()
+    }
 }
 
 /// The run `run_id` committed as completed: the registry takes the job ends
@@ -1059,12 +1072,21 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         Ok(None)
     }
 
-    /// Install the ledger of job end delivery for this registry's session.
+    /// Install a ledger of job end delivery for this registry's session.
     /// A handle, not a fact: the facts are typed state of the durable job
-    /// records the ledger writes. The default keeps none.
+    /// records the ledger writes.
+    ///
+    /// A registry keeps one ledger per record scope
+    /// ([`JobEndDeliveryLedger::record_scope`]): a ledger replaces the one
+    /// installed before it under the same scope and leaves the ledgers of
+    /// other scopes installed. The default keeps none.
     fn install_job_end_delivery_ledger(&self, _ledger: std::sync::Arc<dyn JobEndDeliveryLedger>) {}
 
     /// The ledger of job end delivery installed on this registry, if any.
+    ///
+    /// Where ledgers of several record scopes are installed, the answer
+    /// puts each question to every one of them, and the one that holds a
+    /// record of the operation answers for it.
     fn job_end_delivery_ledger(&self) -> Option<std::sync::Arc<dyn JobEndDeliveryLedger>> {
         None
     }

@@ -4166,7 +4166,8 @@ impl super::MobHandle {
     /// still holds work is left as it is and keeps what it is owed; a
     /// member that matches its row, with nothing owed, is written nothing.
     /// The row then lets go of what the member's seat settled
-    /// ([`Self::settle_store_owned_restamps`]). An identity no member
+    /// ([`Self::settle_store_owned_restamps`]); after a member step that
+    /// failed or was refused it lets go of nothing. An identity no member
     /// holds, an archived one and one awaiting its host's preparation are
     /// left as they are: their seat takes the spec.
     pub(super) async fn redeclare_store_owned_identity(
@@ -4203,11 +4204,24 @@ impl super::MobHandle {
             .entries
             .into_iter()
             .find_map(|(declared, answer)| (declared == *identity).then_some(answer));
-        if let Some(super::DeclaredEntryOutcome::Failed { error }) = answer {
-            return Err(error);
+        // A member step that failed or was refused wrote nothing: the row
+        // keeps what it is owed, and nothing of it is settled.
+        match answer {
+            Some(super::DeclaredEntryOutcome::Failed { error }) => Err(error),
+            Some(super::DeclaredEntryOutcome::Refused { refusal }) => {
+                tracing::warn!(
+                    mob_id = %self.mob_id(),
+                    agent_identity = %identity,
+                    refusal = ?refusal,
+                    "a store-owned identity's member step was refused: its row keeps what it is owed"
+                );
+                Ok(())
+            }
+            answer => {
+                let labels = self.no_build_predates_the_row(answer.as_ref(), identity);
+                self.settle_store_owned_restamps(identity, labels).await
+            }
         }
-        let labels = self.no_build_predates_the_row(answer.as_ref(), identity);
-        self.settle_store_owned_restamps(identity, labels).await
     }
 
     /// [`Self::settle_store_owned_restamps`] after a seat row this handle

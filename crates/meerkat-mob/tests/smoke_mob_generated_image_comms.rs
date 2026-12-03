@@ -40,7 +40,7 @@ fn anthropic_api_key() -> Option<String> {
 }
 
 fn image_comms_model() -> String {
-    std::env::var("RKAT_MOB_IMAGE_COMMS_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".to_string())
+    std::env::var("RKAT_MOB_IMAGE_COMMS_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
 }
 
 fn image_relay_maker_model() -> String {
@@ -49,7 +49,7 @@ fn image_relay_maker_model() -> String {
 
 fn image_relay_relay_model() -> String {
     std::env::var("RKAT_MOB_IMAGE_RELAY_RELAY_MODEL")
-        .unwrap_or_else(|_| "claude-sonnet-4-5".to_string())
+        .unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
 }
 
 fn image_relay_reader_model() -> String {

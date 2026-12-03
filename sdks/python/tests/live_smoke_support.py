@@ -100,7 +100,7 @@ def has_gemini_api_key() -> bool:
 
 
 def smoke_model() -> str:
-    return os.environ.get("SMOKE_MODEL", "claude-sonnet-4-5")
+    return os.environ.get("SMOKE_MODEL", "claude-sonnet-4-6")
 
 
 def anthropic_mid_system_model() -> str:

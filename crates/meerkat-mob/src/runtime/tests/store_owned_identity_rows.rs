@@ -12389,6 +12389,10 @@ async fn an_authoritative_start_finishes_an_owed_ending() {
 /// The work guard the start's owed role migrations hold.
 const OWED_ROLE_MIGRATIONS: &str = "store_owned_role_migrations";
 
+/// The work guard the realization of owned edges holds: taken before its
+/// task is sent off, once the published state holds an edge to realize.
+const OWNED_EDGES_REALIZATION: &str = "owned_edges_realization";
+
 /// Write `name`'s row as `forge` makes it from the row read, checked against
 /// that row, with no change and no journal row: what a crash leaves between
 /// a change's commit and its follow-up.
@@ -12604,6 +12608,9 @@ async fn a_candidates_start_realizes_no_owned_edge() {
     let wires = wire_rows(&mob).await;
     mob.restart_as(MobCompositionAuthority::NonAuthoritative)
         .await;
+    // The realization is handed to a task: whatever the start sent off has
+    // ended before the journal is read.
+    guard_closed_within(&mob, OWNED_EDGES_REALIZATION).await;
     assert_eq!(
         wire_rows(&mob).await,
         wires,
@@ -12617,6 +12624,14 @@ async fn a_candidates_start_realizes_no_owned_edge() {
         journal_kinds(&mob).await,
         stored,
         "the journal's kinds moved under the candidate"
+    );
+    assert!(
+        !mob.handle
+            .work_guards
+            .taken_labels()
+            .contains(&OWNED_EDGES_REALIZATION),
+        "the candidate's start handed off an edge realization: {:?}",
+        mob.handle.work_guards.taken_labels()
     );
 
     // The control: the authoritative start realizes the edge, once.
@@ -12662,6 +12677,9 @@ async fn a_candidates_call_to_seat_what_is_owed_carries_out_nothing() {
         owed.is_empty(),
         "the released answer under a candidate: {owed:?}"
     );
+    // The realization is handed to a task: whatever the call sent off has
+    // ended before the journal is read.
+    guard_closed_within(&mob, OWNED_EDGES_REALIZATION).await;
     assert_eq!(
         wire_rows(&mob).await,
         wires,
@@ -12675,6 +12693,14 @@ async fn a_candidates_call_to_seat_what_is_owed_carries_out_nothing() {
         journal_kinds(&mob).await,
         stored,
         "the journal's kinds moved under the candidate"
+    );
+    assert!(
+        !mob.handle
+            .work_guards
+            .taken_labels()
+            .contains(&OWNED_EDGES_REALIZATION),
+        "the candidate handed off an edge realization: {:?}",
+        mob.handle.work_guards.taken_labels()
     );
 
     // The control: an authoritative composition.

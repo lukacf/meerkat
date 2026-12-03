@@ -4208,7 +4208,15 @@ impl super::MobHandle {
         // keeps what it is owed, and nothing of it is settled.
         match answer {
             Some(super::DeclaredEntryOutcome::Failed { error }) => Err(error),
-            Some(super::DeclaredEntryOutcome::Refused { .. }) => Ok(()),
+            Some(super::DeclaredEntryOutcome::Refused { refusal }) => {
+                tracing::warn!(
+                    mob_id = %self.mob_id(),
+                    agent_identity = %identity,
+                    refusal = ?refusal,
+                    "a store-owned identity's member step was refused: its row keeps what it is owed"
+                );
+                Ok(())
+            }
             answer => {
                 let labels = self.no_build_predates_the_row(answer.as_ref(), identity);
                 self.settle_store_owned_restamps(identity, labels).await

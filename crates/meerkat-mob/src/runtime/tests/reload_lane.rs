@@ -1859,3 +1859,331 @@ async fn a_reload_whose_rebuild_fails_with_structured_data_keeps_it() {
         "the refusal minted from the member's record keeps it"
     );
 }
+
+/// A member seated under another member's session, both at work, and then
+/// the seating member's registration stranded: its turn never begins within
+/// the execution-start bound, the bound's teardown begins the unregister,
+/// and the unregister's exact actor discard fails once, so the registration
+/// stays current with no executor attachment (as in
+/// `reload_reattaches_a_registration_stranded_by_the_execution_start_bound_teardown`).
+struct ReportingSessions {
+    mob: IsolationMob,
+    owner_session: SessionId,
+    stranded_registration: meerkat_runtime::RuntimeSessionRegistrationWitness,
+    reporter: AgentIdentity,
+    reporter_session: SessionId,
+}
+
+impl ReportingSessions {
+    async fn seated() -> Self {
+        let mut definition = turn_driven_definition();
+        definition.id = MobId::from(format!(
+            "reporter-recovery-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mob = create_isolation_mob_with_definition(1, definition).await;
+        let owner_session = mob.session(0).clone();
+        let reporter = AgentIdentity::from("reporter");
+        let mut spec = SpawnMemberSpec::new("worker", reporter.as_str());
+        spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
+        mob.handle
+            .spawn_spec_with_generated_owner_context(spec, owner_session.clone())
+            .await
+            .expect("the member spawn tools' path seats the reporter under the owner's session");
+        let reporter_session = mob
+            .handle
+            .resolve_bridge_session_id(&reporter)
+            .await
+            .expect("the reporter is session-backed");
+        let pair = Self {
+            stranded_registration: mob
+                .adapter
+                .current_session_registration_witness(&owner_session)
+                .await
+                .expect("the owner has a runtime registration"),
+            mob,
+            owner_session,
+            reporter,
+            reporter_session,
+        };
+        pair.send_reporter("before the owner is stranded")
+            .await
+            .expect("the reporter works under its owner's session");
+        pair.wait_for_reporter_prompt("before the owner is stranded")
+            .await;
+        assert_eq!(
+            pair.reporting().await,
+            vec![pair.reporter.clone()],
+            "the reporter's work reports to the owner's session"
+        );
+
+        pair
+    }
+
+    async fn stranded() -> Self {
+        let pair = Self::seated().await;
+        pair.mob.service.set_start_turn_delay_ms(600_000);
+        pair.mob.adapter.set_run_execution_start_bound_for_test(
+            &pair.owner_session,
+            Some(Duration::from_millis(300)),
+        );
+        pair.mob.service.fail_next_exact_actor_discard();
+        pair.mob
+            .send(0, "never begins")
+            .await
+            .expect("the stuck turn is admitted before the bound fires");
+        wait_until(
+            "the bound teardown's unregister failed and was retained with no owner",
+            Duration::from_secs(10),
+            || async {
+                matches!(
+                    pair.mob
+                        .adapter
+                        .session_attachment_state(&pair.owner_session)
+                        .await,
+                    meerkat_runtime::RuntimeSessionAttachmentState::Detached {
+                        unregister: meerkat_runtime::RuntimeDetachedUnregister::Failed(_),
+                        ..
+                    }
+                )
+            },
+        )
+        .await;
+        pair.mob
+            .adapter
+            .set_run_execution_start_bound_for_test(&pair.owner_session, None);
+        pair.mob.service.set_start_turn_delay_ms(0);
+        pair
+    }
+
+    async fn send_reporter(&self, text: &str) -> Result<MemberDeliveryReceipt, MobError> {
+        self.mob
+            .handle
+            .member(&self.reporter)
+            .await?
+            .send(text.to_string(), HandlingMode::Queue)
+            .await
+    }
+
+    async fn reporter_prompts(&self) -> Vec<String> {
+        self.mob
+            .service
+            .start_turn_prompts
+            .read()
+            .await
+            .iter()
+            .filter(|(session, _)| session == &self.reporter_session)
+            .map(|(_, prompt)| prompt.clone())
+            .collect()
+    }
+
+    async fn wait_for_reporter_prompt(&self, text: &str) {
+        wait_until(
+            &format!("the reporter ran the turn of '{text}'"),
+            Duration::from_secs(5),
+            || async {
+                self.reporter_prompts()
+                    .await
+                    .iter()
+                    .any(|prompt| prompt == text)
+            },
+        )
+        .await;
+    }
+
+    /// The members whose dispatched work reports to the owner's session.
+    async fn reporting(&self) -> Vec<AgentIdentity> {
+        self.mob
+            .handle
+            .members_reporting_to_session(&self.owner_session)
+            .await
+    }
+
+    /// Whether the owner stands on a registration other than the stranded
+    /// one.
+    async fn owner_on_a_new_registration(&self) -> bool {
+        self.mob
+            .adapter
+            .current_session_registration_witness(&self.owner_session)
+            .await
+            .is_some_and(|current| current != self.stranded_registration)
+    }
+
+    /// Send the owner and then the reporter work after `act`, print what was
+    /// read, and assert that both are served and that the reporter's work
+    /// reports to its owner's session.
+    async fn assert_served_after(&self, act: &str, answered: &str) {
+        let owner_sent = self.mob.send(0, "the owner after the act").await;
+        let owner_answer = match &owner_sent {
+            Ok(_) => "admitted".to_string(),
+            Err(error) => format!("refused ({error})"),
+        };
+        let current = self
+            .mob
+            .adapter
+            .current_session_registration_witness(&self.owner_session)
+            .await
+            .expect("current owner registration");
+        let registry = self
+            .mob
+            .adapter
+            .ops_lifecycle_registry_if_current_registration(&current)
+            .await
+            .expect("the new registration's registry");
+        use meerkat_core::ops_lifecycle::{OperationSource, OpsLifecycleRegistry};
+        let progress = || {
+            registry
+                .list_operations()
+                .expect("read operations")
+                .into_iter()
+                .filter(|op| {
+                    op.operation_source
+                        == Some(OperationSource::session_child(
+                            self.reporter_session.clone(),
+                        ))
+                })
+                .map(|op| u64::from(op.progress_count))
+                .sum::<u64>()
+        };
+        let before = progress();
+        let sent = self.send_reporter("the reporter after the act").await;
+        let answer = match &sent {
+            Ok(_) => "admitted".to_string(),
+            Err(error) => format!("refused ({error})"),
+        };
+        let reporting = self.reporting().await;
+        let new_registration = self.owner_on_a_new_registration().await;
+        println!(
+            "REPORTER ROW {act} | the act: {answered} | the owner on a new registration: {new_registration} | work to the owner after it: {owner_answer} | work to the reporter after it: {answer} | reporting to the owner's session: {reporting:?}"
+        );
+        assert!(
+            new_registration,
+            "the owner stands on a new registration after {act}"
+        );
+        assert!(
+            owner_sent.is_ok(),
+            "the owner is served after {act}: {owner_answer}"
+        );
+        assert!(
+            sent.is_ok(),
+            "the reporter's owner is still seated, so a send to the reporter after {act} is admitted: it was {answer}"
+        );
+        assert!(
+            progress() > before,
+            "the new registry received the reporter's dispatch progress"
+        );
+        self.wait_for_reporter_prompt("the reporter after the act")
+            .await;
+        assert_eq!(
+            reporting,
+            vec![self.reporter.clone()],
+            "the reporter's work reports to its owner's session again"
+        );
+    }
+}
+
+/// The seating member's reload completes the stranded registration's
+/// unregister and re-attaches the SAME session: the seating member is still
+/// seated, on a new registration, and the member it seated is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_seated_under_a_reloaded_members_session_is_served_after_the_reload() {
+    let pair = ReportingSessions::stranded().await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        pair.mob
+            .handle
+            .reload_member_registration(pair.mob.member(0)),
+    )
+    .await
+    .expect("reload settles")
+    .expect("reload re-attaches the stranded owner");
+    assert_eq!(outcome.disposition, MemberReloadDisposition::Reattached);
+    assert_eq!(
+        outcome.session_id, pair.owner_session,
+        "reload keeps the SAME session"
+    );
+    pair.assert_served_after("the owner's reload", &format!("{:?}", outcome.disposition))
+        .await;
+}
+
+/// A stop and a resume of the mob in one process, with the seating member's
+/// registration stranded before the stop: the resume releases that
+/// registration and builds the seating member again on the SAME session,
+/// and the member it seated is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_seated_under_a_stranded_members_session_is_served_after_a_stop_and_a_resume() {
+    let pair = ReportingSessions::stranded().await;
+    let stopped = tokio::time::timeout(Duration::from_secs(30), pair.mob.handle.stop())
+        .await
+        .expect("the stop settles");
+    let resumed = tokio::time::timeout(Duration::from_secs(30), pair.mob.handle.resume())
+        .await
+        .expect("the resume settles");
+    let answered = format!(
+        "stop {}, resume {}",
+        match &stopped {
+            Ok(_) => "ok".to_string(),
+            Err(error) => format!("error ({error})"),
+        },
+        match &resumed {
+            Ok(()) => "ok".to_string(),
+            Err(error) => format!("error ({error})"),
+        }
+    );
+    assert!(
+        stopped.is_ok() && resumed.is_ok(),
+        "the stop and the resume answer: {answered}"
+    );
+    assert_eq!(
+        pair.mob
+            .handle
+            .resolve_bridge_session_id(pair.mob.member(0))
+            .await
+            .as_ref(),
+        Some(&pair.owner_session),
+        "the seating member stays seated on its session across the stop and the resume"
+    );
+    pair.assert_served_after("the stop and the resume", &answered)
+        .await;
+}
+
+async fn assert_reporter_refused_after_owner_end(pair: &ReportingSessions, what: &str) {
+    let sent = pair.send_reporter("after a real end").await;
+    assert!(
+        matches!(sent, Err(MobError::MemberOperationOwnerEnded)),
+        "{what}: expected the ended-owner refusal, got {sent:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_release_of_owner_preserves_ended_owner_refusal() {
+    let pair = ReportingSessions::seated().await;
+    pair.mob
+        .handle
+        .release_member(pair.mob.member(0))
+        .await
+        .expect("release the owner");
+    assert_reporter_refused_after_owner_end(&pair, "host release").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retire_of_owner_preserves_ended_owner_refusal() {
+    let pair = ReportingSessions::seated().await;
+    pair.mob
+        .handle
+        .retire(pair.mob.member(0).clone())
+        .await
+        .expect("retire the owner");
+    assert_reporter_refused_after_owner_end(&pair, "retire").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_close_of_owner_preserves_ended_owner_refusal() {
+    let pair = ReportingSessions::seated().await;
+    pair.mob
+        .adapter
+        .unregister_session(&pair.owner_session)
+        .await
+        .expect("close the owner's registration");
+    assert_reporter_refused_after_owner_end(&pair, "runtime close").await;
+}

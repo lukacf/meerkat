@@ -4435,3 +4435,100 @@ async fn a_host_restart_between_a_scheduled_sends_refusal_and_its_reclaim() {
     );
     assert_eq!(asked_after, 1, "and it is never delivered twice");
 }
+
+/// Work the seating member does after the stop and the resume.
+const WORK_R: &str = "QUAL-WORK-R";
+/// The model's reply to work R.
+const DONE_R: &str = "QUAL-DONE-R";
+/// Work sent to the survivor after the stop and the resume.
+const WORK_S: &str = "QUAL-WORK-S";
+/// The model's reply to work S.
+const DONE_S: &str = "QUAL-DONE-S";
+
+/// The seating member seats the survivor under its own session and both
+/// work. The mob is then stopped and resumed in one process: the seating
+/// member stays seated on its session, and the resume ends that session's
+/// registration and makes it again. The row sends the seating member work R
+/// and the survivor work S after the resume and reads how each was
+/// answered, and which members report to the seating member.
+async fn stop_and_resume_row(row: &str, fixture: CouncilFixture, requests: Requests) {
+    let host = Host::open(fixture, requests).await;
+    host.seat_under(SURVIVOR, SEATING).await;
+    host.done(SURVIVOR, WORK_A, DONE_A).await;
+    let before = host.seat().await;
+    let seating_before = host.session_of(SEATING).await;
+
+    let stopped = answer_of(host.state().mob_stop(&host.mob)).await;
+    let resumed = answer_of(host.state().mob_resume(&host.mob)).await;
+
+    let seating_after = host.session_of(SEATING).await;
+    let seating_sent = host.send(SEATING, WORK_R).await;
+    host.await_request(WORK_R, seating_sent.wait()).await;
+    let seating_stored = host
+        .stored_within(&seating_after, DONE_R, seating_sent.wait())
+        .await;
+
+    let sent = host.send(SURVIVOR, WORK_S).await;
+    host.await_request(WORK_S, sent.wait()).await;
+    let after = host.seat().await;
+    let stored = match after.session.as_ref() {
+        Some(session) => host.stored_within(session, DONE_S, sent.wait()).await,
+        None => false,
+    };
+    let with_s = host.requests_holding(WORK_S);
+    let with_a = with_s.iter().any(|request| request.contains(WORK_A));
+    let reporting = host.reporting_to(SEATING).await;
+
+    println!(
+        "STOP AND RESUME ROW {row} | stop: {stopped} | resume: {resumed} | seating member on its session: {} | work R to the seating member: {} | its reply stored: {seating_stored} | work S to the survivor: {} | requests with S: {} | with A in them: {with_a} | its reply stored: {stored} | survivor on its session: {} | reporting to the seating member: {:?}",
+        seating_before == seating_after,
+        seating_sent.label(),
+        sent.label(),
+        with_s.len(),
+        before.session.is_some() && before.session == after.session,
+        reporting,
+    );
+
+    assert_eq!(stopped, "ok", "the stop of the mob answers");
+    assert_eq!(resumed, "ok", "the resume of the mob answers");
+    assert_eq!(
+        seating_before, seating_after,
+        "the seating member stays seated on its session across the stop and the resume"
+    );
+    assert!(
+        matches!(seating_sent, Sent::Admitted) && seating_stored,
+        "the seating member works after the resume"
+    );
+    assert!(
+        matches!(sent, Sent::Admitted),
+        "the survivor's seating member is still seated, so a send to the survivor after the resume is admitted: work S was {}",
+        sent.label()
+    );
+    assert_eq!(with_s.len(), 1, "the model is asked once for work S");
+    assert!(with_a, "with the survivor's earlier work in the request");
+    assert!(stored, "and the survivor's session stores the reply");
+    assert!(
+        before.session.is_some() && before.session == after.session,
+        "the survivor stays on its session"
+    );
+    assert_eq!(
+        reporting,
+        vec![(host.mob.clone(), AgentIdentity::from(SURVIVOR))],
+        "the survivor's work reports to its seating member again"
+    );
+    host.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_survivor_is_served_after_a_stop_and_a_resume_of_its_mob() {
+    let requests = Requests::default();
+    let fixture = CouncilFixture::new(script(Arc::clone(&requests)));
+    stop_and_resume_row("own runtime", fixture, requests).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_survivor_is_served_after_a_stop_and_a_resume_on_the_runtime_backed_composition() {
+    let requests = Requests::default();
+    let fixture = CouncilFixture::new_runtime_backed(script(Arc::clone(&requests)));
+    stop_and_resume_row("runtime backed", fixture, requests).await;
+}

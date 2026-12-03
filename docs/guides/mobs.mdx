@@ -1431,6 +1431,22 @@ What a release does not do:
   woken while the member that seated it is still live reports to that member
   again.
 
+#### When the seating member's registration is rebuilt
+
+Reloading a detached registration, or resuming a stopped mob that must replace
+that registration, does not retire the seating member. Work sent to a member
+that reports to it can be refused as pending while the registration is being
+replaced. After the rebuild, the member's next dispatch reports to the seating
+member's new registration. A stop and resume that keeps the registration does
+not interrupt that binding.
+
+If the rebuild fails after the reporter was set aside, its dispatch remains
+pending until the owner registers again or the reporter is released and woken.
+This does not cover a durability reload that seals the owner's registry: its
+reporters receive the same refusals as before. Releasing or retiring the owner,
+including a runtime close without a rebuild, still refuses a reporter as having
+an ended owner, not a pending rebuild.
+
 #### A member whose seating member was retired
 
 A member that another member seated with its member tools (`spawn_member`,

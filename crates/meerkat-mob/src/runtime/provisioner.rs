@@ -6192,6 +6192,13 @@ impl SessionBackend {
                                 .registration_is_current_without_runtime_owner(&registration)
                                 .await
                         {
+                            if own_live != OwnLiveAttachment::Release {
+                                self.set_aside_reporters_for_registration_rebuild(
+                                    adapter,
+                                    &registration,
+                                )
+                                .await;
+                            }
                             let released = match own_live.requeue_for_rebuild() {
                                 None => {
                                     adapter
@@ -6244,6 +6251,16 @@ impl SessionBackend {
                     "exact attachment for '{session_id}' changed before explicit-resume takeover"
                 ))
             })?;
+
+            if own_live != OwnLiveAttachment::Release
+                && let Some(registration) = adapter
+                    .current_session_registration_witness(session_id)
+                    .await
+            {
+                // The retirement lease pins this exact attachment and registration.
+                self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+                    .await;
+            }
 
             // The retirement lease retains exact M. Release B before the
             // process-owned teardown reacquires B for post-stop cleanup.
@@ -6888,6 +6905,25 @@ impl SessionBackend {
         self.runtime_sessions.read().await.get(session_id).cloned()
     }
 
+    /// This registration is being replaced for a member that stays seated,
+    /// not released for good. A reporter on an older registration of the
+    /// same member must not follow it.
+    async fn set_aside_reporters_for_registration_rebuild(
+        &self,
+        adapter: &MeerkatMachine,
+        registration: &meerkat_runtime::RuntimeSessionRegistrationWitness,
+    ) {
+        if let Some(registry) = adapter
+            .ops_lifecycle_registry_if_current_registration(registration)
+            .await
+        {
+            self.ops_adapter.set_aside_reporters_for_rebuild(
+                registration.session_id(),
+                &(registry as Arc<dyn OpsLifecycleRegistry>),
+            );
+        }
+    }
+
     /// Release a detached registration (durability-ready, no committed
     /// executor attachment) so the member can be re-attached (#1248).
     ///
@@ -6922,6 +6958,8 @@ impl SessionBackend {
             unregister = ?unregister,
             "member reload found a detached runtime registration; completing its unregister and re-attaching the session"
         );
+        self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+            .await;
         let admission = adapter
             .observe_unregister_session_registration_if_current(&registration)
             .await

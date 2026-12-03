@@ -2297,8 +2297,12 @@ struct KeptEnds(Mutex<Vec<crate::private_owners::EndedPrivateMember>>);
 
 #[async_trait::async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for KeptEnds {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
         self.0.lock().unwrap().push(ended.clone());
+        crate::private_owners::EndFollowed::Done
     }
 }
 
@@ -2634,9 +2638,12 @@ struct KeptAndFollowed {
 
 #[async_trait::async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for KeptAndFollowed {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
         self.kept.member_ended(ended).await;
-        self.schedules.member_ended(ended).await;
+        self.schedules.member_ended(ended).await
     }
 }
 
@@ -2652,7 +2659,8 @@ async fn keep_and_follow(launch: &Launch) -> Arc<KeptEnds> {
             schedules: crate::schedule_wiring::EndedPrivateMemberSchedules::new(
                 launch.attached.service.clone(),
                 crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
-            ),
+            )
+            .reading(launch.mob().private_owners()),
         }))
         .await;
     kept
@@ -3076,7 +3084,8 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
             crate::schedule_wiring::EndedPrivateMemberSchedules::new(
                 launch.attached.service.clone(),
                 crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
-            ),
+            )
+            .reading(&speaking),
         ))
         .await;
     let speaks = tokio::spawn(run_mob_events_subscription(
@@ -3178,11 +3187,13 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         let _ = pump.await;
     }
 
+    // The end is handed over when the retirement begins and once more when
+    // it ends: the read above may come between the two.
     launch.expect(
-        handed.len() == 1,
+        !handed.is_empty() && handed.iter().all(|member| member == SIDE_NAME),
         format!(
-            "the pump of the mob that holds the id hands the side chat's end over (handed: \
-             {handed:?})"
+            "the pump of the mob that holds the id hands the side chat's end over, and no \
+             other end (handed: {handed:?})"
         ),
     );
     launch.expect(
@@ -4932,3 +4943,9 @@ mod spawned_member_adopted_as_an_identity {
 /// ends, on this rig.
 #[path = "console_private_member_question_set_end_tests.rs"]
 mod question_set_end;
+
+/// The rows on a schedule written for a name after its member's retirement
+/// began, on an end whose member history could not be read, on deletes that
+/// fail, and on the fires addressed to a name meanwhile, on this rig.
+#[path = "console_private_member_schedule_late_end_tests.rs"]
+mod late_end;

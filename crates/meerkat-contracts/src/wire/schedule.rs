@@ -960,6 +960,33 @@ mod tests {
         assert_eq!(with.ended, spent.ended());
     }
 
+    /// The reason of a schedule's end is open on a read, as `overdue` is: an
+    /// answer whose end names a reason a later release added decodes whole,
+    /// alone and as a row of a list, and the rest of the schedule reads as
+    /// it is.
+    #[tokio::test]
+    async fn an_end_reason_a_later_release_added_does_not_fail_the_schedule_answer() {
+        let service = meerkat_schedule::ScheduleService::new(std::sync::Arc::new(
+            meerkat_schedule::MemoryScheduleStore::default(),
+        ));
+        let created = service.create(catch_up_request("ended")).await.unwrap();
+        let spent = meerkat_schedule::Schedule::record_spent(created, Utc::now())
+            .unwrap()
+            .schedule()
+            .clone();
+        let mut from_later = serde_json::to_value(ScheduleAnswer::read(&spent)).unwrap();
+        from_later["ended"]["reason"] = serde_json::json!("retired");
+
+        let read: ScheduleAnswer = serde_json::from_value(from_later.clone())
+            .expect("an end with a reason this release does not know decodes");
+        assert_eq!(read.schedule, Schedule::from(&spent));
+
+        let listed: ScheduleListAnswer =
+            serde_json::from_value(serde_json::json!({ "schedules": [from_later] }))
+                .expect("a list with such a row decodes");
+        assert_eq!(listed.schedules.len(), 1);
+    }
+
     /// A condition host for the wire row: it registered one name and answers
     /// that the condition is not met.
     struct NeverMet;

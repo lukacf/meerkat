@@ -103,9 +103,6 @@ impl MemberBindings {
     fn install(&mut self, key: MemberOpsKey, binding: MemberOpsBinding) {
         if let MemberOpsKey::Session(child) = &key {
             self.awaiting_owner.remove(child);
-            if child == &binding.owner_bridge_session_id {
-                self.restore_reporters(child, &binding.registry);
-            }
         }
         self.active.insert(key, binding);
     }
@@ -717,6 +714,20 @@ impl MobOpsAdapter {
         });
     }
 
+    /// The attachment and its operation have committed. Reporters wait for
+    /// this member's local registry, whether the member's own work reports
+    /// there or to a different session. A provisional bind is not publication.
+    pub(crate) fn owner_registration_published(
+        &self,
+        owner: &SessionId,
+        registry: &Arc<dyn OpsLifecycleRegistry>,
+    ) {
+        self.member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restore_reporters(owner, registry);
+    }
+
     /// Bind `child_session_id`'s operation owner to `registry`. An identical
     /// unclaimed generic binding is an exact retry. A binding whose
     /// registration the runtime unregistered is stale and is replaced (see
@@ -827,44 +838,53 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(existing) = bindings.active.get(&member_key) else {
-            if let Some(waiting) = bindings.awaiting_owner.get(&child_session_id) {
-                let owner_bridge_session_id = waiting.owner.clone();
-                bindings.restore_reporters(&child_session_id, &generated_registry);
-                return Ok(ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
-                    owner_bridge_session_id,
-                });
+        let restored = match bindings.active.get(&member_key) {
+            None => {
+                if let Some(waiting) = bindings.awaiting_owner.get(&child_session_id) {
+                    ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
+                        owner_bridge_session_id: waiting.owner.clone(),
+                    }
+                } else {
+                    bindings.install(
+                        member_key,
+                        Self::new_generic_session_binding(
+                            child_session_id.clone(),
+                            generated_owner_session_id,
+                            Arc::clone(&generated_registry),
+                        ),
+                    );
+                    ExplicitResumeSessionBindingRestore::EstablishedGenerated
+                }
             }
-            bindings.install(
-                member_key,
-                Self::new_generic_session_binding(
-                    child_session_id,
-                    generated_owner_session_id,
-                    generated_registry,
-                ),
-            );
-            return Ok(ExplicitResumeSessionBindingRestore::EstablishedGenerated);
+            Some(existing)
+                if Self::is_unclaimed_generic_session_binding(existing, &child_session_id) =>
+            {
+                if existing.owner_bridge_session_id == generated_owner_session_id
+                    && Arc::ptr_eq(&existing.registry, &generated_registry)
+                {
+                    ExplicitResumeSessionBindingRestore::GeneratedAlreadyCurrent
+                } else if existing.owner_bridge_session_id != generated_owner_session_id
+                    && !existing.unpublished_attempt
+                {
+                    ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
+                        owner_bridge_session_id: existing.owner_bridge_session_id.clone(),
+                    }
+                } else {
+                    return Err(Self::different_session_binding_incarnation(
+                        &child_session_id,
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Self::different_session_binding_incarnation(
+                    &child_session_id,
+                ));
+            }
         };
-        let generic = Self::is_unclaimed_generic_session_binding(existing, &child_session_id);
-        if generic
-            && existing.owner_bridge_session_id == generated_owner_session_id
-            && Arc::ptr_eq(&existing.registry, &generated_registry)
-        {
-            return Ok(ExplicitResumeSessionBindingRestore::GeneratedAlreadyCurrent);
-        }
-        if generic
-            && existing.owner_bridge_session_id != generated_owner_session_id
-            && !existing.unpublished_attempt
-        {
-            let owner_bridge_session_id = existing.owner_bridge_session_id.clone();
-            bindings.restore_reporters(&child_session_id, &generated_registry);
-            return Ok(ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
-                owner_bridge_session_id,
-            });
-        }
-        Err(Self::different_session_binding_incarnation(
-            &child_session_id,
-        ))
+        // Unlike a provision's initial bind this restore runs after the
+        // explicit resume commit. Its registry can already serve reporters.
+        bindings.restore_reporters(&child_session_id, &generated_registry);
+        Ok(restored)
     }
 
     /// Whether `existing` is stale because the runtime unregistered the
@@ -4272,6 +4292,7 @@ mod tests {
             adapter
                 .bind_session_registry(owner.clone(), owner.clone(), successor.clone())
                 .expect("owner rebound");
+            adapter.owner_registration_published(&owner, &successor);
             let registry = adapter
                 .binding_registry_for_test(&child)
                 .expect("reporter now bound");

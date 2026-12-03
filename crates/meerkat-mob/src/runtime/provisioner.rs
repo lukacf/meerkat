@@ -15462,14 +15462,14 @@ impl ProvisionFinish {
                 );
             }
             (None, None, Some(generated_owner_session_id)) => {
-                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding else {
+                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding.as_ref() else {
                     return Err(MobError::Internal(
                         "mob provisioner received generated operation owner authority without prepared generated bindings"
                             .into(),
                     ));
                 };
                 if generated_owner_session_id != created_bridge_session_id
-                    || prepared_owner_session_id != created_bridge_session_id
+                    || prepared_owner_session_id != &created_bridge_session_id
                 {
                     return Err(MobError::Internal(format!(
                         "generated pending spawn operation owner '{generated_owner_session_id}' did not match created bridge session '{created_bridge_session_id}'"
@@ -15489,7 +15489,7 @@ impl ProvisionFinish {
                         created_bridge_session_id.clone(),
                         superseded_ops_binding.as_ref(),
                         generated_owner_session_id,
-                        registry,
+                        Arc::clone(registry),
                     )?;
                     if let super::ops_adapter::RevivedSessionOpsBinding::ParentOwnerEnded {
                         owner_bridge_session_id,
@@ -15515,7 +15515,7 @@ impl ProvisionFinish {
                         .bind_session_registry_installing(
                             created_bridge_session_id.clone(),
                             generated_owner_session_id,
-                            registry,
+                            Arc::clone(registry),
                         )?;
                     #[cfg(test)]
                     if provision_finish_test_hooks::take(
@@ -15619,6 +15619,13 @@ impl ProvisionFinish {
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
+        }
+        // The fallible attachment commit, operation disarm and provisional
+        // cleanup boundary are all behind us. The local registry that was
+        // prepared for this exact registration is also the right registry
+        // for its reporters when this member itself reports to a parent.
+        if let Some((session_id, local_registry)) = prepared_ops_binding.as_ref() {
+            backend.ops_adapter.owner_registration_published(session_id, local_registry);
         }
         Ok(MemberSpawnReceipt {
             member_ref: MemberRef::from_bridge_session_id(created_bridge_session_id),

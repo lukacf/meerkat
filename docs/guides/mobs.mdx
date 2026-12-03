@@ -1440,8 +1440,10 @@ replaced. After the rebuild, the member's next dispatch reports to the seating
 member's new registration. A stop and resume that keeps the registration does
 not interrupt that binding.
 
-If the rebuild fails after the reporter was set aside, its dispatch remains
-pending until the owner registers again or the reporter is released and woken.
+Installing a replacement registry is not enough: its attachment must be able
+to serve. If that commit fails, reporter dispatch stays pending and starts no
+work until the owner publishes a serving replacement or the reporter is released
+and woken.
 This does not cover a durability reload that seals the owner's registry: its
 reporters receive the same refusals as before. Releasing or retiring the owner,
 including a runtime close without a rebuild, still refuses a reporter as having

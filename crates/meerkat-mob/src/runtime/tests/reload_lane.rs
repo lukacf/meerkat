@@ -1922,37 +1922,7 @@ impl ReportingSessions {
 
     async fn stranded() -> Self {
         let pair = Self::seated().await;
-        pair.mob.service.set_start_turn_delay_ms(600_000);
-        pair.mob.adapter.set_run_execution_start_bound_for_test(
-            &pair.owner_session,
-            Some(Duration::from_millis(300)),
-        );
-        pair.mob.service.fail_next_exact_actor_discard();
-        pair.mob
-            .send(0, "never begins")
-            .await
-            .expect("the stuck turn is admitted before the bound fires");
-        wait_until(
-            "the bound teardown's unregister failed and was retained with no owner",
-            Duration::from_secs(10),
-            || async {
-                matches!(
-                    pair.mob
-                        .adapter
-                        .session_attachment_state(&pair.owner_session)
-                        .await,
-                    meerkat_runtime::RuntimeSessionAttachmentState::Detached {
-                        unregister: meerkat_runtime::RuntimeDetachedUnregister::Failed(_),
-                        ..
-                    }
-                )
-            },
-        )
-        .await;
-        pair.mob
-            .adapter
-            .set_run_execution_start_bound_for_test(&pair.owner_session, None);
-        pair.mob.service.set_start_turn_delay_ms(0);
+        strand_registration(&pair.mob, pair.mob.member(0), &pair.owner_session).await;
         pair
     }
 
@@ -2186,4 +2156,273 @@ async fn runtime_close_of_owner_preserves_ended_owner_refusal() {
         .await
         .expect("close the owner's registration");
     assert_reporter_refused_after_owner_end(&pair, "runtime close").await;
+}
+
+async fn strand_registration(mob: &IsolationMob, identity: &AgentIdentity, session: &SessionId) {
+    mob.service.set_start_turn_delay_ms(600_000);
+    mob.adapter
+        .set_run_execution_start_bound_for_test(session, Some(Duration::from_millis(300)));
+    mob.service.fail_next_exact_actor_discard();
+    mob.handle
+        .member(identity)
+        .await
+        .expect("the owner is seated")
+        .send("never begins".to_string(), HandlingMode::Queue)
+        .await
+        .expect("the stuck turn is admitted before the bound fires");
+    wait_until(
+        "the bound teardown's unregister failed and was retained with no owner",
+        Duration::from_secs(10),
+        || async {
+            matches!(
+                mob.adapter.session_attachment_state(session).await,
+                meerkat_runtime::RuntimeSessionAttachmentState::Detached {
+                    unregister: meerkat_runtime::RuntimeDetachedUnregister::Failed(_),
+                    ..
+                }
+            )
+        },
+    )
+    .await;
+    mob.adapter
+        .set_run_execution_start_bound_for_test(session, None);
+    mob.service.set_start_turn_delay_ms(0);
+}
+
+fn reporter_progress(
+    registry: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+    child: &SessionId,
+) -> u64 {
+    use meerkat_core::ops_lifecycle::{OperationKind, OperationSource};
+    registry
+        .list_operations()
+        .expect("read child operations")
+        .into_iter()
+        .filter(|op| {
+            op.kind == OperationKind::MobMemberChild
+                && op.operation_source == Some(OperationSource::session_child(child.clone()))
+        })
+        .map(|op| u64::from(op.progress_count))
+        .sum()
+}
+
+/// The owner's bind is not its serving commit. A failed serving commit
+/// leaves the reporter waiting, without admitting a turn or updating the
+/// failed registry; only a published replacement may receive its progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reporter_stays_pending_if_the_owners_attachment_commit_fails() {
+    use crate::runtime::provisioner::provision_finish_test_hooks::{
+        self as hooks, ProvisionFinishFault,
+    };
+    let pair = ReportingSessions::stranded().await;
+    let mut hold = hooks::hold_before_bind(&pair.owner_session);
+    hooks::fail(
+        &pair.owner_session,
+        ProvisionFinishFault::AtAttachmentCommit,
+    );
+    let reload = {
+        let handle = pair.mob.handle.clone();
+        let owner = pair.mob.member(0).clone();
+        tokio::spawn(async move { handle.reload_member_registration(&owner).await })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        hold.entered.wait_for(|entered| *entered),
+    )
+    .await
+    .expect("candidate reaches bind")
+    .expect("bind hold remains active");
+    let candidate = pair
+        .mob
+        .adapter
+        .current_session_registration_witness(&pair.owner_session)
+        .await
+        .expect("candidate registration");
+    assert_ne!(candidate, pair.stranded_registration);
+    let failed = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&candidate)
+        .await
+        .expect("candidate registry");
+    hold.release.send_replace(true);
+    let result = tokio::time::timeout(Duration::from_secs(15), reload)
+        .await
+        .expect("failed reload settles")
+        .expect("reload task joins");
+    assert!(
+        !hooks::armed(
+            &pair.owner_session,
+            ProvisionFinishFault::AtAttachmentCommit
+        ),
+        "the real attachment commit callback reached its failure"
+    );
+    assert!(
+        result.is_err(),
+        "attachment commit was rejected: {result:?}"
+    );
+    let failed_count = reporter_progress(failed.as_ref(), &pair.reporter_session);
+    let prompts = pair.reporter_prompts().await;
+    let denied = pair.send_reporter("before replacement publication").await;
+    println!("FAILED PUBLICATION | reload: {result:?} | reporter: {denied:?}");
+    assert!(
+        matches!(denied, Err(MobError::LifecycleOperationPending { .. })),
+        "an unpublished owner cannot serve its reporter: {denied:?}"
+    );
+    assert_eq!(
+        pair.reporter_prompts().await,
+        prompts,
+        "no turn was started"
+    );
+    assert_eq!(
+        reporter_progress(failed.as_ref(), &pair.reporter_session),
+        failed_count
+    );
+
+    // Explicit recovery on the same handle. An unregister can leave no
+    // registration to reload; resume rebuilds the still-seated session.
+    pair.mob
+        .handle
+        .stop()
+        .await
+        .expect("stop after failed reload");
+    pair.mob
+        .handle
+        .resume()
+        .await
+        .expect("resume the still-seated owner");
+    pair.mob
+        .handle
+        .ensure_member_live(pair.mob.member(0))
+        .await
+        .expect("owner serves again");
+    let serving = pair
+        .mob
+        .adapter
+        .current_session_registration_witness(&pair.owner_session)
+        .await
+        .expect("serving owner");
+    assert_ne!(
+        serving, candidate,
+        "retry did not adopt the failed registration"
+    );
+    let serving_registry = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&serving)
+        .await
+        .expect("serving registry");
+    let before = reporter_progress(serving_registry.as_ref(), &pair.reporter_session);
+    pair.send_reporter("after replacement publication")
+        .await
+        .expect("reporter served after retry");
+    pair.wait_for_reporter_prompt("after replacement publication")
+        .await;
+    assert!(reporter_progress(serving_registry.as_ref(), &pair.reporter_session) > before);
+    assert_eq!(
+        reporter_progress(failed.as_ref(), &pair.reporter_session),
+        failed_count
+    );
+}
+
+/// The middle member has two distinct registries: its own reports go to
+/// the root, while the leaf reports to the middle member's local registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_reporter_uses_the_reloaded_middle_members_published_registry() {
+    let pair = ReportingSessions::seated().await;
+    let leaf = AgentIdentity::from("leaf");
+    let mut spec = SpawnMemberSpec::new("worker", leaf.as_str());
+    spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
+    pair.mob
+        .handle
+        .spawn_spec_with_generated_owner_context(spec, pair.reporter_session.clone())
+        .await
+        .expect("B seats C");
+    let leaf_session = pair
+        .mob
+        .handle
+        .resolve_bridge_session_id(&leaf)
+        .await
+        .expect("C session");
+    let leaf_send = async |text: &str| {
+        pair.mob
+            .handle
+            .member(&leaf)
+            .await?
+            .send(text.to_string(), HandlingMode::Queue)
+            .await
+    };
+    let root = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&pair.stranded_registration)
+        .await
+        .expect("A registry");
+    let middle_before = pair
+        .mob
+        .adapter
+        .current_session_registration_witness(&pair.reporter_session)
+        .await
+        .expect("B registration");
+    let old = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&middle_before)
+        .await
+        .expect("B registry");
+    let initial = reporter_progress(old.as_ref(), &leaf_session);
+    leaf_send("C before B reload")
+        .await
+        .expect("C reports under B before reload");
+    assert!(reporter_progress(old.as_ref(), &leaf_session) > initial);
+    strand_registration(&pair.mob, &pair.reporter, &pair.reporter_session).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        pair.mob.handle.reload_member_registration(&pair.reporter),
+    )
+    .await
+    .expect("reload of B settles")
+    .expect("B reloads");
+    assert_eq!(outcome.disposition, MemberReloadDisposition::Reattached);
+    let middle_after = pair
+        .mob
+        .adapter
+        .current_session_registration_witness(&pair.reporter_session)
+        .await
+        .expect("B successor");
+    assert_ne!(middle_after, middle_before);
+    let successor = pair
+        .mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&middle_after)
+        .await
+        .expect("published B registry");
+    let upstream = reporter_progress(root.as_ref(), &pair.reporter_session);
+    pair.send_reporter("B after B reload")
+        .await
+        .expect("B works after reload");
+    assert!(
+        reporter_progress(root.as_ref(), &pair.reporter_session) > upstream,
+        "B still reports to A"
+    );
+    let before = reporter_progress(successor.as_ref(), &leaf_session);
+    let old_before = reporter_progress(old.as_ref(), &leaf_session);
+    let sent = leaf_send("C after B reload").await;
+    let after = reporter_progress(successor.as_ref(), &leaf_session);
+    println!(
+        "NESTED PUBLICATION | B -> A advanced | C dispatch: {sent:?} | C progress in B successor: {before} -> {after}"
+    );
+    sent.expect("C is served on B's published registration");
+    assert!(after > before, "B's serving registry received C's dispatch");
+    assert_eq!(reporter_progress(old.as_ref(), &leaf_session), old_before);
+    wait_until("C's turn ran", Duration::from_secs(5), || async {
+        pair.mob
+            .service
+            .start_turn_prompts
+            .read()
+            .await
+            .iter()
+            .any(|(s, p)| s == &leaf_session && p == "C after B reload")
+    })
+    .await;
 }

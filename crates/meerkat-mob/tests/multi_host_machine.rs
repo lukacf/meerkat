@@ -3650,6 +3650,16 @@ fn end_wake_dormant(authority: &mut MobMachineAuthority, local: &str, end: WakeE
         )),
         "the end closes the member's open wake ({end:?})"
     );
+    // The owner arms its owed-wake retry on this effect. One path has no
+    // scheduling call of its own and depends on it: an abandoned wake the
+    // owner closes after a refused feedback.
+    assert!(
+        ended
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, MobMachineEffect::OwedMemberWakesRecorded)),
+        "the end tells the owner that a wake may be owed ({end:?})"
+    );
 }
 
 fn local_member_after_its_wake(

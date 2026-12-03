@@ -1867,6 +1867,15 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "AuthorizeExplicitResumeMemberOperationOwnerEndedRunning",
             "AuthorizeExplicitResumeMemberOperationOwnerEndedStopped",
             "RecoverMemberSeatBeganCompleted",
+            // The explicit resume's record of a member it found without a
+            // live session, marked as one whose operation owner ended:
+            // the recording arm and the arm for every other state, in a
+            // running and in a stopped mob: after the arm above, in this
+            // order.
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantRunning",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantStopped",
+            "RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

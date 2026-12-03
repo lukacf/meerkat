@@ -2044,17 +2044,25 @@ impl MobActor {
             let failure = self.member_wake_broken(&run.identity).await;
             self.member_wakes.answer(run.attempt, Err(failure));
         } else {
-            let refusal = match kind {
+            let failure = match kind {
                 mob_dsl::MemberWakeAbandonKind::ReloadRefused => {
-                    crate::MemberWakeRefusal::ResumeGateUnavailable
+                    MemberWakeFailure::Refused(crate::MemberWakeRefusal::ResumeGateUnavailable)
                 }
                 mob_dsl::MemberWakeAbandonKind::Unsettled => {
-                    crate::MemberWakeRefusal::MobUnavailable
+                    MemberWakeFailure::Refused(crate::MemberWakeRefusal::MobUnavailable)
                 }
-                _ => crate::MemberWakeRefusal::WakeTimedOut,
+                // The member's operation owner ended while the wake ran:
+                // what the wake built was refused on the mob's authority
+                // and rolled back. Its callers are told that, as a wake
+                // asked now would be, and not a timeout that did not run
+                // out. MobMachine's own condition for refusing the
+                // member's wake is asked.
+                _ if self.member_held_since_its_operation_owner_ended(&run.identity) => {
+                    MemberWakeFailure::OperationOwnerEnded
+                }
+                _ => MemberWakeFailure::Refused(crate::MemberWakeRefusal::WakeTimedOut),
             };
-            self.member_wakes
-                .answer(run.attempt, Err(MemberWakeFailure::Refused(refusal)));
+            self.member_wakes.answer(run.attempt, Err(failure));
             self.schedule_owed_member_wake_retry(&run.identity);
         }
     }

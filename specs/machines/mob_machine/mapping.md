@@ -6325,6 +6325,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecoverMemberSeatBeganCompleted`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `HoldMemberRunStarts`

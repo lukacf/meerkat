@@ -838,6 +838,14 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: the actor
+        // sends it during an explicit resume, never as a public command of
+        // its own.
+        input: MobMachineCatalogInput::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        reason: MobMachineRuntimeInternalReason::ExplicitResumeAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyMemberWait,
         reason: MobMachineRuntimeInternalReason::SpawnProfileAuthority,
     },

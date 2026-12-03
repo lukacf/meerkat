@@ -631,8 +631,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `EndMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 - `ClearOwnerArchiveCleanup`
 - `MarkMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
-- `UnmarkMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
-- `ReleaseMemberOperationOwner`(agent_identity: AgentIdentity, conditioned: Bool, closed_live_registration: Bool, reports_to_owner: Bool)
+- `UnmarkMemberOperationOwnerEnded`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: Option<SessionId>)
+- `ReleaseMemberOperationOwner`(agent_identity: AgentIdentity, conditioned: Bool, closed_live_registration: Bool, reports_to_owner: Bool, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: SessionId)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt: ResumeAttemptId, agent_identity: AgentIdentity, binding: ResumeMemberBinding)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -21548,32 +21549,34 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `UnmarkMemberOperationOwnerEndedRunning`
 - From: `Running`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `marked`
+  - `scope_current`
 - Emits: `MemberOperationOwnerEndedUnmarked`
 - To: `Running`
 
 ### `UnmarkMemberOperationOwnerEndedNoChange`
 - From: `Running`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
-  - `not_marked`
+  - `not_marked_or_scope_not_current`
 - To: `Running`
 
 ### `ReleaseMemberOperationOwnerRecorded`
 - From: `Running`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `session_binding_present`
   - `release_applies`
+  - `scope_current`
   - `something_to_record`
 - Emits: `MemberReleasedFromOperationOwner`
 - To: `Running`
 
 ### `ReleaseMemberOperationOwnerNothingRecorded`
 - From: `Running`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `nothing_to_record`
 - To: `Running`
@@ -21690,32 +21693,34 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `UnmarkMemberOperationOwnerEndedStopped`
 - From: `Stopped`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `marked`
+  - `scope_current`
 - Emits: `MemberOperationOwnerEndedUnmarked`
 - To: `Stopped`
 
 ### `UnmarkMemberOperationOwnerEndedNoChangeStopped`
 - From: `Stopped`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
-  - `not_marked`
+  - `not_marked_or_scope_not_current`
 - To: `Stopped`
 
 ### `ReleaseMemberOperationOwnerRecordedStopped`
 - From: `Stopped`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `session_binding_present`
   - `release_applies`
+  - `scope_current`
   - `something_to_record`
 - Emits: `MemberReleasedFromOperationOwner`
 - To: `Stopped`
 
 ### `ReleaseMemberOperationOwnerNothingRecordedStopped`
 - From: `Stopped`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `nothing_to_record`
 - To: `Stopped`
@@ -21739,32 +21744,34 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `UnmarkMemberOperationOwnerEndedCompleted`
 - From: `Completed`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `marked`
+  - `scope_current`
 - Emits: `MemberOperationOwnerEndedUnmarked`
 - To: `Completed`
 
 ### `UnmarkMemberOperationOwnerEndedNoChangeCompleted`
 - From: `Completed`
-- On: `UnmarkMemberOperationOwnerEnded`(agent_identity)
+- On: `UnmarkMemberOperationOwnerEnded`(agent_identity, agent_runtime_id, fence_token, session_id)
 - Guards:
-  - `not_marked`
+  - `not_marked_or_scope_not_current`
 - To: `Completed`
 
 ### `ReleaseMemberOperationOwnerRecordedCompleted`
 - From: `Completed`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `session_binding_present`
   - `release_applies`
+  - `scope_current`
   - `something_to_record`
 - Emits: `MemberReleasedFromOperationOwner`
 - To: `Completed`
 
 ### `ReleaseMemberOperationOwnerNothingRecordedCompleted`
 - From: `Completed`
-- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner)
+- On: `ReleaseMemberOperationOwner`(agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id)
 - Guards:
   - `nothing_to_record`
 - To: `Completed`
@@ -21822,6 +21829,58 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `replay_not_sealed`
 - To: `Completed`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
+- From: `Running`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `not_released_from_owner`
+  - `member_local`
+  - `member_live`
+  - `current_definition`
+  - `current_runtime`
+  - `current_fence`
+  - `current_session`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Running`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
+- From: `Running`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `nothing_to_record`
+- To: `Running`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
+- From: `Stopped`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `exact_resume_attempt`
+  - `resume_not_cancelled`
+  - `member_work_not_pending`
+  - `host_preparation_settled`
+  - `operation_owner_ended`
+  - `not_released_from_owner`
+  - `member_local`
+  - `member_live`
+  - `current_definition`
+  - `current_runtime`
+  - `current_fence`
+  - `current_session`
+- Emits: `ExplicitResumeMemberOperationOwnerEnded`
+- To: `Stopped`
+
+### `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
+- From: `Stopped`
+- On: `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt, agent_identity, binding)
+- Guards:
+  - `nothing_to_record`
+- To: `Stopped`
 
 ## Coverage
 ### Code Anchors

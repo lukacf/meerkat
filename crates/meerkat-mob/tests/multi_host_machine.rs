@@ -3802,6 +3802,80 @@ fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_an_abandoned_wak
     assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::Abandoned);
 }
 
+/// The local member is Waking for a cause that owes nothing when the edge to
+/// the placed member is recorded, and its operation owner ends while it
+/// wakes: the member is marked. The wake then ends `end`.
+fn wired_and_marked_while_waking_then_its_wake_ends(
+    placed: &str,
+    local: &str,
+    end: WakeEndsDormant,
+) -> LocalMemberAfterItsWake {
+    let seeded = placed_and_local_members(placed, local);
+    let mut authority = as_replayed_dormant(seeded.state(), local);
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WakeMember {
+            agent_identity: identity(local),
+            cause: MemberWakeCause::Operator,
+            observed_missing: false,
+            input_class: PeerInputClass::Content,
+            sender_waking: false,
+        },
+    )
+    .expect("the operator's wake is admitted");
+    let edge = WiringEdge::new(identity(placed), identity(local));
+    MobMachineMutator::apply(&mut authority, wire_input(&edge, false)).expect("wire accepted");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::MarkMemberOperationOwnerEnded {
+            agent_identity: identity(local),
+        },
+    )
+    .expect("the end of the member's operation owner is taken");
+    assert!(
+        authority
+            .state()
+            .member_operation_owner_ended
+            .contains(&identity(local)),
+        "a Waking member is marked"
+    );
+    end_wake_dormant(&mut authority, local, end);
+    local_member_after_its_wake(&authority, local, &edge)
+}
+
+/// A member marked as one whose operation owner ended is woken by nothing
+/// until its host releases it, and an owed wake of it would only be refused.
+/// When the wake of such a member ends back in Dormant beside a placed peer,
+/// the member is left owed nothing, as the wiring arms leave a marked member
+/// they do not wake. Every end that returns a wake to Dormant, both edge
+/// orders.
+#[test]
+fn a_marked_member_wired_to_a_placed_member_while_waking_is_not_left_owed() {
+    let mut reads = Vec::new();
+    for end in [
+        WakeEndsDormant::Retryable,
+        WakeEndsDormant::RetryableBuildPreparation,
+        WakeEndsDormant::Abandoned,
+    ] {
+        for (placed, local) in [("alpha", "beta"), ("zulu", "beta")] {
+            let after = wired_and_marked_while_waking_then_its_wake_ends(placed, local, end);
+            eprintln!("{end:?} ({placed} - {local}): marked while Waking: {after:?}");
+            reads.push((end, placed, after));
+        }
+    }
+    for (end, placed, after) in reads {
+        assert_eq!(
+            after,
+            LocalMemberAfterItsWake {
+                edge_wired: true,
+                phase: Some(MemberMaterializationPhase::Dormant),
+                owed: None,
+            },
+            "a marked member is left owed nothing after {end:?} (placed {placed})"
+        );
+    }
+}
+
 /// Phase 4 — the `host_bound` guard on `RecordRouteInstall{Install}`
 /// has its own pin: an obligation naming an UNBOUND host is rejected, a
 /// half-bound (`Requested`) host is still rejected, and only a committed

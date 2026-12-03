@@ -25,6 +25,13 @@
 //! handed to the member and nothing more is reported to the ended owner. A
 //! row that sees one of them take the work fails.
 //!
+//! The rows also read whether MobMachine holds the member as one whose
+//! operation owner ended. The mob's own retire of an owner in the same mob
+//! marks the member before any send. An end of an owner outside the mob is
+//! made by no verb of the mob and marks nobody when it happens: the member
+//! is marked when the first send that is refused for it is answered. The
+//! host human input door reports nothing, meets no refusal and marks nobody.
+//!
 //! Two owners:
 //! - a member of the same mob, ended by the mob's own retire;
 //! - a session that is no member of the mob (the case of an agent seating
@@ -327,6 +334,17 @@ impl Scene {
         format!("{:?}", self.owner_registry.owner_admission())
     }
 
+    /// Whether MobMachine holds the survivor as a member whose operation
+    /// owner ended.
+    fn survivor_marked(&self) -> bool {
+        let identity = crate::machines::mob_machine::AgentIdentity::from_domain(&self.survivor);
+        self.handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_operation_owner_ended
+            .contains(&identity)
+    }
+
     async fn turns_handed_to_the_survivor(&self) -> usize {
         self.service
             .recorded_start_turn_prompts()
@@ -590,11 +608,25 @@ async fn pin(owner: Owner, door: Door, today: Today) {
 
     let before = scene.send("before").await;
     scene.end_the_owner().await;
+    let marked_by_the_end = scene.survivor_marked();
     let after = scene.send("after").await;
+    let marked_after_the_send = scene.survivor_marked();
+    println!(
+        "DOOR TABLE | owner: {} | door: {} | the survivor is marked as a member whose operation owner ended: \
+         after the owner's end {marked_by_the_end}, after the send that followed {marked_after_the_send}",
+        owner.label(),
+        door.label()
+    );
 
     assert_eq!(
         before.refusal, None,
         "before the owner's end the door admits the work"
+    );
+    assert_eq!(
+        marked_by_the_end,
+        owner == Owner::SameMob,
+        "the mob's own retire of the owner marks the survivor; the end of an owner outside the mob, which no \
+         verb of the mob made, marks nobody when it happens"
     );
     assert_eq!(
         before.turns_handed, 1,
@@ -629,6 +661,10 @@ async fn pin(owner: Owner, door: Door, today: Today) {
                 (0, &None),
                 "today nothing runs and no caller receives a result"
             );
+            assert!(
+                marked_after_the_send,
+                "the survivor is marked once a send was refused because its operation owner ended"
+            );
         }
         Today::Taken => {
             assert_eq!(
@@ -638,6 +674,10 @@ async fn pin(owner: Owner, door: Door, today: Today) {
             assert_eq!(
                 after.turns_handed, 1,
                 "today the member's session is handed the turn"
+            );
+            assert_eq!(
+                marked_after_the_send, marked_by_the_end,
+                "a door that reports nothing to the owner meets no refusal and marks nobody"
             );
         }
     }

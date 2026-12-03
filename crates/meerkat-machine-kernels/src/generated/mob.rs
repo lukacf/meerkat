@@ -12930,6 +12930,9 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct UnmarkMemberOperationOwnerEnded {
         pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+        pub session_id: Option<SessionId>,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReleaseMemberOperationOwner {
@@ -12937,6 +12940,15 @@ pub mod inputs {
         pub conditioned: bool,
         pub closed_live_registration: bool,
         pub reports_to_owner: bool,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+        pub session_id: SessionId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordExplicitResumeMemberOperationOwnerEndedDormant {
+        pub attempt: ResumeAttemptId,
+        pub agent_identity: AgentIdentity,
+        pub binding: ResumeMemberBinding,
     }
 }
 
@@ -13220,6 +13232,9 @@ pub enum Input {
     MarkMemberOperationOwnerEnded(inputs::MarkMemberOperationOwnerEnded),
     UnmarkMemberOperationOwnerEnded(inputs::UnmarkMemberOperationOwnerEnded),
     ReleaseMemberOperationOwner(inputs::ReleaseMemberOperationOwner),
+    RecordExplicitResumeMemberOperationOwnerEndedDormant(
+        inputs::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+    ),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13580,6 +13595,9 @@ impl Input {
             Self::MarkMemberOperationOwnerEnded(_) => InputKind::MarkMemberOperationOwnerEnded,
             Self::UnmarkMemberOperationOwnerEnded(_) => InputKind::UnmarkMemberOperationOwnerEnded,
             Self::ReleaseMemberOperationOwner(_) => InputKind::ReleaseMemberOperationOwner,
+            Self::RecordExplicitResumeMemberOperationOwnerEndedDormant(_) => {
+                InputKind::RecordExplicitResumeMemberOperationOwnerEndedDormant
+            }
         }
     }
 }
@@ -13853,6 +13871,7 @@ pub enum InputKind {
     MarkMemberOperationOwnerEnded,
     UnmarkMemberOperationOwnerEnded,
     ReleaseMemberOperationOwner,
+    RecordExplicitResumeMemberOperationOwnerEndedDormant,
 }
 
 pub mod signals {
@@ -18738,6 +18757,10 @@ pub enum TransitionId {
     AuthorizeExplicitResumeMemberOperationOwnerEndedRunning,
     AuthorizeExplicitResumeMemberOperationOwnerEndedStopped,
     RecoverMemberSeatBeganCompleted,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantRunning,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantStopped,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

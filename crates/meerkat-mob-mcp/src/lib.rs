@@ -14058,11 +14058,17 @@ impl MobMcpState {
     /// The host's release of a member under [`ControlScope::Retire`],
     /// answering what it did ([`MobMemberRelease`]).
     ///
+    /// It is the release of the member from its operation owner: besides
+    /// closing what the member holds live, it lifts the hold of a member
+    /// whose operation owner ended, so that the member can be woken and
+    /// served again.
+    ///
     /// `expected_session`: without it the call releases the member that
     /// holds the seat when the call is handled
-    /// ([`MobHandle::release_member`]). With it the call releases that
-    /// member only while it is on exactly that session
-    /// ([`MobHandle::release_member_at_scope`], whose scope MobMachine
+    /// ([`MobHandle::release_member_from_operation_owner`]). With it the
+    /// call releases that member only while it is on exactly that session
+    /// ([`MobHandle::release_member_from_operation_owner_at_scope`], whose
+    /// scope MobMachine
     /// checks in the actor step that releases): when the seat's occupant is
     /// on another session, or the seat is empty, the call releases nobody
     /// and does nothing else (`release` is `Stale`). `Stale` is answered
@@ -14144,7 +14150,7 @@ impl MobMcpState {
             None => {
                 let read = handle.capture_member_delivery_scope(identity).await;
                 let reporting = self.members_reporting_to_member_of(&handle, identity).await;
-                let detail = handle.release_member_detailed(identity).await?;
+                let detail = handle.release_member_from_operation_owner(identity).await?;
                 let before = read.ok().map(|scope| scope.session_id().clone());
                 (ReleaseAddress::Occupant, detail, reporting, before)
             }
@@ -14163,7 +14169,9 @@ impl MobMcpState {
                     return Ok(MobMemberRelease::stale());
                 };
                 let reporting = self.members_reporting_to_member_of(&handle, identity).await;
-                let detail = handle.release_member_at_scope_detailed(&scope).await?;
+                let detail = handle
+                    .release_member_from_operation_owner_at_scope(&scope)
+                    .await?;
                 (
                     ReleaseAddress::ExpectedSession,
                     detail,

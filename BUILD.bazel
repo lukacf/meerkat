@@ -847,6 +847,7 @@ test_suite(
         "//crates/meerkat-mob-mcp:stop_after_turn_reaches_model_test",
         "//crates/meerkat-mob-mcp:stop_cancels_a_staged_run_test",
         "//crates/meerkat-mob-mcp:survivor_after_seating_member_retired_test",
+        "//crates/meerkat-mob-mcp:survivor_not_woken_after_its_owner_ended_test",
         "//crates/meerkat-mob-mcp:survivor_work_running_at_the_retire_test",
         "//crates/meerkat-mob-mcp:temporary_council_test",
         "//crates/meerkat-mob-mcp:trust_store_never_holds_own_key_test",

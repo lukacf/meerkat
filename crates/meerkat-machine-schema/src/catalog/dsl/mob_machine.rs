@@ -2553,8 +2553,11 @@ macro_rules! mob_catalog_machine_dsl {
             MarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
             // The end a mark was recorded for was not applied (the verb that
             // would have ended the owner answered an error): the mark is
-            // removed. Declared after the input above.
-            UnmarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            // removed. The input names the incarnation the mark was sent
+            // for (its runtime id and fence token) and the session it sat
+            // on then; one that names another incarnation or session is
+            // taken and changes nothing. Declared after the input above.
+            UnmarkMemberOperationOwnerEnded { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: Option<SessionId> },
             // The host's release of a member, as far as its operation owner
             // goes. `conditioned`: the release named the session it expects.
             // `closed_live_registration`: the release closed the member's
@@ -2562,8 +2565,20 @@ macro_rules! mob_catalog_machine_dsl {
             // work reports to a session other than its own. The ordinary
             // release records whenever there is something to record; the
             // conditioned release only when it closed the registration.
-            // Declared after the input above.
-            ReleaseMemberOperationOwner { agent_identity: AgentIdentity, conditioned: bool, closed_live_registration: bool, reports_to_owner: bool },
+            // `agent_runtime_id`, `fence_token` and `session_id` name the
+            // incarnation the release is aimed at, on its session; a release
+            // that names another incarnation or session is taken and
+            // changes nothing. Declared after the input above.
+            ReleaseMemberOperationOwner { agent_identity: AgentIdentity, conditioned: bool, closed_live_registration: bool, reports_to_owner: bool, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: SessionId },
+            // The explicit resume found a member that is marked as one whose
+            // operation owner ended, and Live by MobMachine, without a live
+            // session: the member is recorded Dormant, still marked and not
+            // released. The fields are the member authorization's
+            // (AuthorizeExplicitResumeMember): the resume attempt, the member
+            // and the binding the resume names for it. Every other state
+            // takes the input without a change. Declared after the input
+            // above.
+            RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt: ResumeAttemptId, agent_identity: AgentIdentity, binding: ResumeMemberBinding },
         }
 
         surface_only [
@@ -3374,7 +3389,11 @@ macro_rules! mob_catalog_machine_dsl {
             // attempt is opened over it. This is not an
             // `ExplicitResumeMemberHeld`: the member owes no host
             // preparation, and that effect's cause keeps the values it was
-            // released with. Declared after the effect above.
+            // released with. The two arms that record such a member Dormant
+            // when the resume found it Live without a live session
+            // (RecordExplicitResumeMemberOperationOwnerEndedDormantRunning
+            // and its Stopped twin) answer by it too. Declared after the
+            // effect above.
             ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
         }
 
@@ -30446,7 +30465,10 @@ macro_rules! mob_catalog_machine_dsl {
         // Dormant member is left owed a wake (PlacedPeerWired, or
         // EndpointPending with no durable endpoint) as a member wired while
         // Dormant is, and the owner is told (OwedMemberWakesRecorded); an
-        // owed member keeps its cause.
+        // owed member keeps its cause. A member marked as one whose
+        // operation owner ended, and not released from it, is left owed
+        // nothing: no wake of it is taken until its host releases it
+        // (member_may_be_woken), as the wiring arms leave such a member.
         transition ResolveMemberRevivalRetryableRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30469,6 +30491,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -30515,6 +30539,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -30558,6 +30584,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -39762,9 +39790,18 @@ macro_rules! mob_catalog_machine_dsl {
         // The end a mark was recorded for was not applied: the mark goes.
         // This is not a release: nothing is recorded as released.
         transition UnmarkMemberOperationOwnerEndedRunning {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -39773,9 +39810,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChange {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Running
         }
@@ -39787,10 +39833,18 @@ macro_rules! mob_catalog_machine_dsl {
         // release. The conditioned release records only when it closed the
         // member's live registration.
         transition ReleaseMemberOperationOwnerRecorded {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -39809,7 +39863,7 @@ macro_rules! mob_catalog_machine_dsl {
         // marked and either reports to no owner or holds the release
         // already. The input is taken and changes nothing.
         transition ReleaseMemberOperationOwnerNothingRecorded {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -39817,6 +39871,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Running
@@ -40086,9 +40146,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedStopped {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -40097,18 +40166,35 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChangeStopped {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Stopped
         }
 
         transition ReleaseMemberOperationOwnerRecordedStopped {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -40123,7 +40209,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition ReleaseMemberOperationOwnerNothingRecordedStopped {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -40131,6 +40217,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Stopped
@@ -40169,9 +40261,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedCompleted {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -40180,18 +40281,35 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChangeCompleted {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Completed
         }
 
         transition ReleaseMemberOperationOwnerRecordedCompleted {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -40206,7 +40324,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition ReleaseMemberOperationOwnerNothingRecordedCompleted {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -40214,6 +40332,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Completed
@@ -40336,6 +40460,132 @@ macro_rules! mob_catalog_machine_dsl {
                 }
             }
             to Completed
+        }
+
+        // The explicit resume's record for a member it found without a
+        // live session: one marked as a member whose operation owner
+        // ended, and Live by MobMachine. The member authorization above
+        // answers such a member and reserves nothing for it, so the
+        // resume builds it no session. This arm records what the resume
+        // found: the member is Dormant. It writes what the release of a
+        // live registration writes (ReleaseMemberMaterializationReleased):
+        // the phase, the registration's epoch and the incarnation's three
+        // startup entries. It asks nothing of a registration (there is
+        // none to release) and nothing of the member's wiring: a member
+        // wired to a placed member is recorded as any other, since that
+        // wiring keeps a live registration from being released and this
+        // member has none. The mark stays and no release is recorded, so
+        // the member is Dormant and still held: every wake of it is
+        // refused until its host releases it. The arm requires what the
+        // member authorization's answer for a marked member requires, and
+        // that the member holds no release, is a local member (a placed
+        // member's phase is its member host's to say), is Live, and that
+        // the binding names the current definition and the member's own
+        // incarnation, fence and session. It answers by the effect that
+        // says the member's operation owner ended. Declared after the arm
+        // above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantRunning {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "member_local" { self.member_placement.contains_key(agent_identity) == false }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "current_definition" { self.definition_epoch == binding.definition_epoch }
+            guard "current_runtime" { self.identity_to_runtime.get_cloned(agent_identity) == Some(binding.agent_runtime_id) }
+            guard "current_fence" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(binding.fence_token) }
+            guard "current_session" { self.member_session_bindings.get_cloned(agent_identity) == Some(binding.session_id) }
+            update {
+                self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_materialization_epoch.remove(agent_identity);
+                self.member_startup_binding_requested.remove(binding.agent_runtime_id);
+                self.member_startup_runtime_ready.remove(binding.agent_runtime_id);
+                self.member_startup_ready.remove(binding.agent_runtime_id);
+            }
+            to Running
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // Every other state of a running mob takes the record and changes
+        // nothing. The alternatives of its guard are, one for one, the
+        // opposites of the requirements of the arm above, so exactly one
+        // of the two arms takes the input. Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "nothing_to_record" {
+                self.explicit_resume_attempt != Some(attempt)
+                || self.explicit_resume_cancel_requested == true
+                || self.explicit_resume_member_work.contains_key(agent_identity) == true
+                || self.member_host_preparation_causes.contains_key(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_placement.contains_key(agent_identity) == true
+                || self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Live)
+                || self.definition_epoch != binding.definition_epoch
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(binding.agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(binding.fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(binding.session_id)
+            }
+            update {}
+            to Running
+        }
+
+        // The recording arm while the mob is still Stopped (the explicit
+        // resume selects and prepares its members before the durable
+        // Resume), with the Running arm's requirements and writes.
+        // Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantStopped {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "member_local" { self.member_placement.contains_key(agent_identity) == false }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "current_definition" { self.definition_epoch == binding.definition_epoch }
+            guard "current_runtime" { self.identity_to_runtime.get_cloned(agent_identity) == Some(binding.agent_runtime_id) }
+            guard "current_fence" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(binding.fence_token) }
+            guard "current_session" { self.member_session_bindings.get_cloned(agent_identity) == Some(binding.session_id) }
+            update {
+                self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_materialization_epoch.remove(agent_identity);
+                self.member_startup_binding_requested.remove(binding.agent_runtime_id);
+                self.member_startup_runtime_ready.remove(binding.agent_runtime_id);
+                self.member_startup_ready.remove(binding.agent_runtime_id);
+            }
+            to Stopped
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // Every other state of a stopped mob takes the record and changes
+        // nothing, as in a running mob. Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "nothing_to_record" {
+                self.explicit_resume_attempt != Some(attempt)
+                || self.explicit_resume_cancel_requested == true
+                || self.explicit_resume_member_work.contains_key(agent_identity) == true
+                || self.member_host_preparation_causes.contains_key(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_placement.contains_key(agent_identity) == true
+                || self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Live)
+                || self.definition_epoch != binding.definition_epoch
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(binding.agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(binding.fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(binding.session_id)
+            }
+            update {}
+            to Stopped
         }
     }
         }

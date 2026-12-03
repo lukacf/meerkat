@@ -5683,6 +5683,10 @@ runtime_internal_inputs!(
         MarkMemberOperationOwnerEnded,
         UnmarkMemberOperationOwnerEnded,
         ReleaseMemberOperationOwner,
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: sent by the
+        // actor during an explicit resume. Not a surface command of its own.
+        RecordExplicitResumeMemberOperationOwnerEndedDormant,
     ]
 );
 

@@ -55491,6 +55491,34 @@ fn runless_terminal_announcement_telling(
     }
 }
 
+/// A host of sessions tells the installed hint itself when a fact of its
+/// own that a blocked delivery waits on changed without a run: one tell per
+/// call, and nothing while no hint is installed.
+#[tokio::test]
+async fn a_host_tells_the_installed_hint_that_a_blocked_delivery_source_changed() {
+    let machine = MeerkatMachine::ephemeral();
+    machine.hint_blocked_delivery_source_changed();
+    let (hint, tells, _told) = counting_runless_terminal_hint();
+    machine.set_runless_input_terminal_hint(hint);
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        0,
+        "a call before the install and the install itself tell nothing"
+    );
+    machine.hint_blocked_delivery_source_changed();
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        1,
+        "one call tells the installed hint once"
+    );
+    machine.hint_blocked_delivery_source_changed();
+    assert_eq!(
+        tells.load(Ordering::SeqCst),
+        2,
+        "each further call tells it again"
+    );
+}
+
 async fn accept_stage_refusal_input(driver: &SharedDriver, text: &str) -> InputId {
     let (input, input_id) = interrupt_yielding_peer_input(text, None);
     assert!(

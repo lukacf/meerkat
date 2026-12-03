@@ -617,6 +617,30 @@ impl MobOpsAdapter {
         sessions
     }
 
+    /// Whether `child_session_id`'s mob-child operation is owned by another
+    /// session's registry and that registry is retired: the registration of
+    /// the member's operation owner has ended, whoever ended it, and nothing
+    /// has bound the member again since. The registry asked is the object
+    /// the binding holds, so an owner that is no member of this mob counts
+    /// as one that is.
+    pub(crate) fn session_reports_to_a_retired_owner(&self, child_session_id: &SessionId) -> bool {
+        self.member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&MemberOpsKey::Session(child_session_id.clone()))
+            .is_some_and(|binding| {
+                &binding.owner_bridge_session_id != child_session_id
+                    && binding.display_name.is_none()
+                    && binding.exact_operation_id.is_none()
+                    && binding.operation_source
+                        == OperationSource::session_child(child_session_id.clone())
+                    && matches!(
+                        binding.registry.owner_admission(),
+                        Ok(OpsOwnerAdmission::Retired)
+                    )
+            })
+    }
+
     /// Bind `child_session_id`'s operation owner to `registry`. An identical
     /// unclaimed generic binding is an exact retry. A binding whose
     /// registration the runtime unregistered is stale and is replaced (see

@@ -3249,10 +3249,14 @@ async fn a_release_of_a_seated_member_before_the_member_that_seated_it() {
 }
 
 /// A restart of the host: the survivor keeps its session and its generation,
-/// and work C sent after the restart is admitted and done once, with work A
-/// in the history of the request. The seating member stays retired.
+/// and it is still held. Work sent after the restart, before a release, is
+/// refused as work for a member whose operation owner ended, and the model
+/// is asked nothing for it. The host's release of the survivor by name ends
+/// that: work C sent after the release is admitted and done once, with work
+/// A in the history of the request. The seating member stays retired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_of_the_host_with_a_survivor_whose_seating_member_is_retired() {
+    const WORK_R: &str = "QUAL-WORK-R1";
     let mut host = Host::between().await;
     let before = host.seat().await;
 
@@ -3261,9 +3265,32 @@ async fn a_restart_of_the_host_with_a_survivor_whose_seating_member_is_retired()
         .restart_cold_with(relaunch, |state, _| state)
         .await;
 
-    let read = host.read("SURVIVOR RESTART", "restarted", &before).await;
+    let held = send_read(&host, WORK_R).await;
+    println!(
+        "SURVIVOR RESTART | after the restart, before a release: send {WORK_R}: {} | typed as \
+         member_operation_owner_ended={} | model requests holding it={}",
+        held.answer, held.owner_ended, held.requests
+    );
+    host.release(SURVIVOR).await;
+    let read = host
+        .read(
+            "SURVIVOR RESTART",
+            "restarted, then released by name",
+            &before,
+        )
+        .await;
     host.finish().await;
-    assert_kept(&read, "the restart");
+    assert!(
+        held.owner_ended,
+        "after the restart a send to the survivor is still refused as work for a member whose \
+         operation owner ended: {}",
+        held.answer
+    );
+    assert_eq!(
+        held.requests, 0,
+        "the model is asked nothing for the refused work"
+    );
+    assert_kept(&read, "the restart and the release");
 }
 
 /// What one send of work to the survivor answered, and what the model was
@@ -3418,7 +3445,6 @@ async fn no_release_before_the_end_row(row: &str, owner_end: OwnerEnd, end: End)
 /// refused as a member whose operation owner ended, and the model is asked
 /// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_graceful_end_a_survivor_no_host_released_is_refused_until_it_is_released() {
     no_release_before_the_end_row(
         "NO RELEASE, RETIRED OWNER, GRACEFUL END",
@@ -3430,7 +3456,6 @@ async fn after_a_graceful_end_a_survivor_no_host_released_is_refused_until_it_is
 
 /// The same after a forced end of the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_forced_end_a_survivor_no_host_released_is_refused_until_it_is_released() {
     no_release_before_the_end_row(
         "NO RELEASE, RETIRED OWNER, FORCED END",
@@ -3443,7 +3468,6 @@ async fn after_a_forced_end_a_survivor_no_host_released_is_refused_until_it_is_r
 /// The twin with the seating member released instead of retired, after a
 /// graceful end of the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_graceful_end_a_survivor_of_a_released_owner_is_refused_until_it_is_released() {
     no_release_before_the_end_row(
         "NO RELEASE, RELEASED OWNER, GRACEFUL END",
@@ -3455,7 +3479,6 @@ async fn after_a_graceful_end_a_survivor_of_a_released_owner_is_refused_until_it
 
 /// The same after a forced end of the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_forced_end_a_survivor_of_a_released_owner_is_refused_until_it_is_released() {
     no_release_before_the_end_row(
         "NO RELEASE, RELEASED OWNER, FORCED END",
@@ -3588,14 +3611,12 @@ async fn release_after_the_start_row(row: &str, end: End) {
 /// The pair after a graceful end of the host: refused after the start,
 /// before an explicit release; admitted after the explicit release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_graceful_end_the_release_after_the_start_lifts_the_refusal() {
     release_after_the_start_row("RELEASE AFTER THE START, GRACEFUL END", End::Graceful).await;
 }
 
 /// The same pair after a forced end of the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "waits for the sender of the operation owner mark"]
 async fn after_a_forced_end_the_release_after_the_start_lifts_the_refusal() {
     release_after_the_start_row("RELEASE AFTER THE START, FORCED END", End::Forced).await;
 }
@@ -4328,8 +4349,10 @@ async fn an_occurrence_whose_reclaims_run_out_before_the_release() {
 /// A restart of the host between the refusal and the reclaim, with the
 /// schedule store kept. The host stops right after the first attempt was
 /// refused and deferred, giving its firing lease up as a clean stop does.
-/// No release is made: the restart alone ends the refusal (the restart
-/// row), so the started host's reclaim delivers the occurrence, once.
+/// The restart does not end the refusal (the restart row): the started
+/// host's attempts are still refused until the host releases the survivor
+/// by name, and the reclaim after that release delivers the occurrence,
+/// once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_restart_between_a_scheduled_sends_refusal_and_its_reclaim() {
     const WORK_T: &str = "QUAL-WORK-T3";
@@ -4417,8 +4440,9 @@ async fn a_host_restart_between_a_scheduled_sends_refusal_and_its_reclaim() {
         "the started host's reclaim delivers it"
     );
     assert!(
-        !released,
-        "without a release: the restart ended the refusal"
+        released,
+        "after the restart the send is still refused: the reclaim delivers only after the \
+         host's release of the survivor"
     );
     assert!(reclaimed.attempt_count >= 2, "by a further attempt");
     assert_eq!(holding.len(), 1, "the model is asked once for it");

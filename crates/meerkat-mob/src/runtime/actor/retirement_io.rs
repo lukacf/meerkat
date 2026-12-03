@@ -203,6 +203,10 @@ pub(in crate::runtime) struct RetirementState {
     /// transition clears that record, so the stages after it read this.
     registration_refused: bool,
     retirement_started: bool,
+    /// The members marked at this retirement's start because their
+    /// dispatched work reports to the retiring member's session, each with
+    /// the incarnation its mark was recorded at.
+    operation_owner_marks: Vec<super::operation_owner::MarkedMember>,
     terminal_published: bool,
     disposal: Option<DisposalContext>,
     placed_peers: Vec<AgentIdentity>,
@@ -1980,7 +1984,23 @@ impl MobActor {
                             let public_key = comms.public_key().ok_or_else(|| MobError::WiringError(format!(
                                 "retirement endpoint requires public key for '{}'", entry.agent_identity,
                             )))?;
-                            let mut spec = provisioner.trusted_peer_spec(&member_ref, &comms_name, &public_key).await?;
+                            // The surviving end of a retiring member's edge is
+                            // read as an unwire reads it: its spec is projected
+                            // from its comms runtime, with no report to that
+                            // member's operation owner. A survivor whose
+                            // operation owner ended is then observed as the
+                            // live local end it is, and its trust row for the
+                            // retiring member is removed with the others. A
+                            // runtime that projects no spec keeps the
+                            // reporting form.
+                            let projected = crate::runtime::provisioner::trusted_peer_spec_from_runtime(
+                                &comms_name,
+                                comms.as_ref(),
+                            )?;
+                            let mut spec = match projected {
+                                Some(spec) => spec,
+                                None => provisioner.trusted_peer_spec(&member_ref, &comms_name, &public_key).await?,
+                            };
                             if let Some(address) = comms.advertised_address() {
                                 spec.address = PeerAddress::parse(&address)
                                     .map_err(|error| MobError::WiringError(error.to_string()))?;
@@ -4179,6 +4199,17 @@ impl MobActor {
             _ => None,
         };
         let result = async {
+            // The retirement ends this member's registration, and with it
+            // the operation owner of every member whose dispatched work
+            // reports to its session: each is marked before the start is
+            // journaled. A retirement driven again after its start marks
+            // nobody: its start did.
+            if !continuation.retirement_started
+                && let Some(owner_session) = entry.member_ref.bridge_session_id().cloned()
+            {
+                continuation.operation_owner_marks =
+                    self.mark_members_reporting_to(&owner_session).await?;
+            }
             let journal = self.retirement_started_journal_kind(
                 entry,
                 releasing.as_ref(),
@@ -4347,7 +4378,27 @@ impl MobActor {
                 }
                 self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeDetach);
             }
-            Err(error) => self.finish_retirement(continuation, Err(error)).await,
+            Err(error) => {
+                // A retirement that failed before its durable start ended
+                // nobody's operation owner: the marks recorded for it are
+                // taken back. A start row that is durable is replayed as a
+                // started retirement, so its marks stand; so do they when
+                // the journal cannot be read.
+                let marked = std::mem::take(&mut continuation.operation_owner_marks);
+                if !marked.is_empty()
+                    && matches!(
+                        self.retirement_started_event_exists(
+                            &continuation.entry.agent_identity,
+                            continuation.entry.generation,
+                        )
+                        .await,
+                        Ok(false)
+                    )
+                {
+                    self.take_back_operation_owner_marks(&marked).await;
+                }
+                self.finish_retirement(continuation, Err(error)).await;
+            }
         }
     }
 
@@ -4906,6 +4957,7 @@ impl MobActor {
             routes: Vec::new(),
             registration_refused,
             retirement_started: false,
+            operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
             placed_peers: Vec::new(),
@@ -6666,6 +6718,7 @@ impl MobActor {
             // A spawn rollback retires a member it provisioned itself.
             registration_refused: false,
             retirement_started: false,
+            operation_owner_marks: Vec::new(),
             terminal_published: false,
             disposal: None,
             placed_peers: Vec::new(),

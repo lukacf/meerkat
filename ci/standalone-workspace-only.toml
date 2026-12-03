@@ -893,6 +893,7 @@ tests = [
     "runtime::comms_runtime::tests::send_status_rows::a_fenced_message_is_on_record_and_its_read_asks_the_peer",
     "runtime::comms_runtime::tests::send_status_rows::a_marked_message_is_on_record_and_its_read_asks_the_peer",
     "runtime::comms_runtime::tests::send_status_rows::a_session_reads_an_ambiguous_send_and_an_id_it_did_not_send_contacts_nobody",
+    "runtime::comms_runtime::tests::send_status_rows::messages_to_and_from_a_peer_that_reads_only_envelopes_arrive_once_before_and_after_the_question",
     "runtime::comms_runtime::tests::stage_declared_reply_endpoint_skips_already_routable_peer",
     "runtime::comms_runtime::tests::terminal_event_buffered_before_attach_completes_when_consumer_observes_it",
     "runtime::comms_runtime::tests::terminal_peer_response_default_handling_mode_projects_from_machine_authority",

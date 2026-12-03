@@ -3725,38 +3725,32 @@ pub enum MobRespawnError {
 
 /// The start of the mob actor's refusal of turn metadata a member's delivery
 /// lane cannot carry. The names of the fields it refuses follow it,
-/// separated by ", ".
+/// separated by ", ". The words are for a reader of the error; no code
+/// decides by them.
 pub(crate) const UNREPRESENTABLE_TURN_METADATA_REASON: &str =
     "turn metadata fields are not representable on this member delivery path: ";
 
 /// The name of the request-only turn context among those fields.
 pub(crate) const TRANSIENT_TURN_CONTEXT_FIELD: &str = "transient_turn_context";
 
-/// Whether `error` is the mob actor's refusal of a turn's request-only
-/// context on an autonomous member's delivery lane.
+/// The mob actor's typed fact that it refused a turn's request-only context
+/// on an autonomous member's delivery lane.
 ///
 /// An autonomous member takes work through its inbox, which carries no turn
-/// context. The actor refuses a send that holds one when it validates the
-/// send, before anything is admitted, so a caller that gets this answer may
-/// send again without the context under the same delivery identity
-/// ([`MemberHandle::send_scheduled_wake`] does). Every other refusal answers
-/// false, another refusal of an autonomous member included.
-#[must_use]
-pub fn turn_context_refused_on_autonomous_lane(error: &MobError) -> bool {
-    match error {
-        MobError::UnsupportedForMode {
-            mode: crate::MobRuntimeMode::AutonomousHost,
-            reason,
-        } => reason
-            .strip_prefix(UNREPRESENTABLE_TURN_METADATA_REASON)
-            .is_some_and(|fields| {
-                fields
-                    .split(", ")
-                    .any(|field| field == TRANSIENT_TURN_CONTEXT_FIELD)
-            }),
-        _ => false,
-    }
-}
+/// context. The actor refuses a submit that holds one when it validates it,
+/// before anything is admitted, and tells this fact to the submitter that
+/// asked for it before it answers, so such a submitter may submit again
+/// without the context under the same delivery identity
+/// ([`MemberHandle::send_scheduled_wake`] and
+/// [`MobHandle::submit_scheduled_wake`] do). No other refusal tells it,
+/// another refusal of an autonomous member included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnContextRefusedOnAutonomousLane;
+
+/// The channel a submitter hands the actor to be told
+/// [`TurnContextRefusedOnAutonomousLane`].
+pub(crate) type TurnContextRefusalSender =
+    tokio::sync::oneshot::Sender<TurnContextRefusedOnAutonomousLane>;
 
 /// Whether a scheduled wake's request-only context rode the turn the wake
 /// started ([`MemberHandle::send_scheduled_wake`]).
@@ -3881,6 +3875,9 @@ pub(super) struct MemberTurnObservers {
     pub(super) completion_tx: Option<ExactTurnCompletionSender>,
     pub(super) bounded_result_spec: Option<BoundedResultSpec>,
     pub(super) llm_identity_applied_tx: Option<MemberTurnLlmIdentityAppliedSender>,
+    /// Told when the actor refuses the turn because the member's autonomous
+    /// inbox lane carries no turn context.
+    pub(super) turn_context_refusal_tx: Option<TurnContextRefusalSender>,
 }
 
 /// Host-owned options for one member turn.
@@ -4339,6 +4336,8 @@ fn submit_work_payload(
         llm_identity_applied_tx,
         // Set by the submitter that reads it back (`submit_work_command`).
         admission_tx: None,
+        // Set by a scheduled wake's submitter, which reads it back.
+        turn_context_refusal_tx: None,
         ack_mode,
         content_attribution,
         requester: spec.requester,
@@ -9665,18 +9664,33 @@ impl MobHandle {
     fn execute_machine_command(&self, command: MobMachineCommand) -> BoxedMachineCommandFuture {
         let handle = self.clone();
         match command {
-            MobMachineCommand::SubmitWork(cmd) => {
-                Box::pin(async move { handle.submit_work_command(cmd).await })
-            }
+            MobMachineCommand::SubmitWork(cmd) => self.execute_submit_work(cmd, None),
             command => Box::pin(meerkat_runtime::stack_relief::relieve_caller_stack(
                 move || async move { handle.execute_machine_command_inner(command).await },
             )),
         }
     }
 
+    /// The inline SubmitWork route of [`Self::execute_machine_command`], for
+    /// a submitter that hands the actor a channel for its typed refusal of a
+    /// turn context on an autonomous lane.
+    fn execute_submit_work(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> BoxedMachineCommandFuture {
+        let handle = self.clone();
+        Box::pin(async move {
+            handle
+                .submit_work_command(cmd, turn_context_refusal_tx)
+                .await
+        })
+    }
+
     async fn submit_work_command(
         &self,
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
     ) -> Result<MobMachineCommandResult, MobError> {
         // Shell dispatch is a thin forward: the mob actor owns work-origin
         // legality via the MobMachine DSL. There is no origin re-decision
@@ -9684,6 +9698,7 @@ impl MobHandle {
         // rejects.
         let receipt_work_ref = cmd.work_ref.clone();
         let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         // The member lane sends the runtime's canonical admission before it
         // answers, so once the answer is in it is read without waiting.
         let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
@@ -9808,7 +9823,7 @@ impl MobHandle {
                     .await??;
                 Ok(MobMachineCommandResult::Unit)
             }
-            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd).await,
+            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd, None).await,
             MobMachineCommand::CancelWork { work_ref } => {
                 // No work-tracking ledger backs per-unit cancellation, so
                 // there is no authority that can locate and cancel an
@@ -15045,6 +15060,7 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The governed delivery forwards its admission itself.
             admission_tx: None,
+            turn_context_refusal_tx: None,
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             // A governed input's requester is its own association's; the
@@ -15172,6 +15188,9 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The continuation's delivery forwards its admission itself.
             admission_tx: None,
+            // This hands over a started turn with no request-only context;
+            // it has no scheduled-wake refusal receiver.
+            turn_context_refusal_tx: None,
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             // Not read for a continuation: no turn request is built from it,
             // so nothing is lowered from this value.
@@ -18106,7 +18125,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         let admission = match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, observers.turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt { admission, .. } => admission,
@@ -18925,6 +18944,29 @@ impl MobHandle {
         handling_mode: HandlingMode,
         delivery_identity: crate::store::MobDeliveryIdentity,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_with_delivery_identity_observed(
+            runtime_id,
+            fence_token,
+            spec,
+            handling_mode,
+            delivery_identity,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity`], with the
+    /// channel on which the actor tells its typed refusal of a turn context
+    /// on an autonomous lane.
+    async fn submit_work_with_delivery_identity_observed(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         delivery_identity.validate()?;
         let work_ref = WorkRef::for_delivery(
             &self.definition.id,
@@ -18948,7 +18990,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt {
@@ -18962,6 +19004,63 @@ impl MobHandle {
             _ => Err(MobError::Internal(
                 "unexpected command result variant".into(),
             )),
+        }
+    }
+
+    /// Submit a scheduled wake's work under one stable caller-owned delivery
+    /// identity ([`Self::submit_work_with_mode_and_delivery_identity`]),
+    /// with the request-only context its host composed for the turn it
+    /// starts. `spec` is the work without that context.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a submit when it validates it, before anything is
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. The work is then submitted again under the same delivery
+    /// identity, without the context, and the answer says
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is returned
+    /// as it is, another refusal of an autonomous member included. Which
+    /// lane carries a context is the actor's rule and is not read here, and
+    /// neither are the words of its refusal.
+    pub async fn submit_scheduled_wake(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_with_delivery_identity_observed(
+                runtime_id.clone(),
+                fence_token,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_with_delivery_identity_observed(
+                    runtime_id,
+                    fence_token,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
         }
     }
 
@@ -19038,6 +19137,29 @@ impl MobHandle {
         delivery_identity: crate::store::MobDeliveryIdentity,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_at_scope_bounded_observed(
+            scope,
+            spec,
+            handling_mode,
+            delivery_identity,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`], with
+    /// the channel on which the actor tells its typed refusal of a turn
+    /// context on an autonomous lane.
+    async fn submit_work_at_scope_bounded_observed(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         self.require_scope_incarnation(scope).await?;
         delivery_identity.validate()?;
         let runtime_id = scope.runtime_id().clone();
@@ -19062,7 +19184,56 @@ impl MobHandle {
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             expected_session_id: Some(scope.session_id().clone()),
         });
-        self.submit_work_command_bounded(cmd, deadline).await
+        self.submit_work_command_bounded_observed(cmd, deadline, turn_context_refusal_tx)
+            .await
+    }
+
+    /// [`Self::submit_scheduled_wake`] to the exact member session a host
+    /// captured with [`Self::capture_member_delivery_scope`], with a caller
+    /// deadline: the scope and deadline contract of
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`] holds
+    /// for the submit with the context and for the one without it, and both
+    /// share the one `deadline`. `spec` is the work without the context.
+    pub async fn submit_scheduled_wake_bounded(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_at_scope_bounded_observed(
+                scope,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                deadline,
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_at_scope_bounded_observed(
+                    scope,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    deadline,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Submit conversational human input explicitly designated by a trusted host.
@@ -19303,13 +19474,27 @@ impl MobHandle {
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_command_bounded_observed(cmd, deadline, None)
+            .await
+    }
+
+    /// [`Self::submit_work_command_bounded`], with the channel on which the
+    /// actor tells its typed refusal of a turn context on an autonomous
+    /// lane.
+    async fn submit_work_command_bounded_observed(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         let runtime_id = cmd.runtime_id.clone();
         let work_ref = cmd.work_ref.clone();
         let stage = WorkAdmissionStage::from_ack(cmd.ack_mode);
         // Generated SubmitWork authority admitted this exact session when one
         // was named (it refuses a moved binding as StaleSessionBinding).
         let session_id = cmd.expected_session_id.clone();
-        let payload = submit_work_payload(cmd)?;
+        let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         self.send_actor_command_until(deadline, |reply_tx| MobCommand::SubmitWork {
             payload,
             reply_tx,
@@ -24822,11 +25007,14 @@ impl MemberHandle {
     /// The context rides the turn where the member's delivery lane carries
     /// one. An autonomous member's inbox delivery carries none: the mob
     /// actor refuses such a send when it validates it, before anything is
-    /// admitted, and this method then makes the released delivery
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. This method then makes the released delivery
     /// ([`Self::send_with_render_metadata_and_external_identity`]) under
     /// the same identity, without the context, and answers
-    /// [`ScheduledWakeContext::NotCarried`]. Which lane carries one is the
-    /// actor's rule and is not read here.
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is
+    /// returned as it is, another refusal of an autonomous member included.
+    /// Which lane carries a context is the actor's rule and is not read
+    /// here, and neither are the words of its refusal.
     pub async fn send_scheduled_wake(
         &self,
         content: impl Into<meerkat_core::types::ContentInput>,
@@ -24840,21 +25028,29 @@ impl MemberHandle {
             transient_turn_context: Some(context),
             ..Default::default()
         };
-        match self
-            .send_with_internal_turn_metadata(
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let sent = self
+            .mob
+            .external_turn_for_member(
+                self.agent_identity.clone(),
                 content.clone(),
                 HandlingMode::Queue,
                 Some(with_context),
                 Some(identity.clone()),
-                None,
-                None,
+                MemberTurnObservers {
+                    turn_context_refusal_tx: Some(refusal_tx),
+                    ..Default::default()
+                },
             )
-            .await
-        {
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match sent {
             Ok(_) => Ok(ScheduledWakeContext::Carried),
-            // Refused at validation, before anything was admitted: the
-            // released delivery is made under the same identity.
-            Err(error) if turn_context_refused_on_autonomous_lane(&error) => {
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the released delivery is made under the same
+            // identity.
+            Err(_) if context_refused => {
                 tracing::info!(
                     member = %self.agent_identity,
                     "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
@@ -24903,6 +25099,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: None,
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -24954,6 +25151,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: Some(result_spec),
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -25000,6 +25198,7 @@ impl MemberHandle {
                     completion_tx,
                     bounded_result_spec: None,
                     llm_identity_applied_tx: None,
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;

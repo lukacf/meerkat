@@ -428,6 +428,12 @@ pub(super) struct SubmitWorkPayload {
     /// input back to the caller, sent before the delivery answers when the
     /// member's runtime admitted the input. Shell dispatch carrier only.
     pub admission_tx: Option<super::handle::MemberInputAdmissionSender>,
+    /// Told, before the delivery answers, when the actor refuses this work
+    /// because an autonomous member's inbox lane carries no turn context
+    /// (`validate_member_turn_carriers`). Shell dispatch carrier only: a
+    /// scheduled wake's submitter reads the fact here, typed, and never
+    /// from the words of the refusal it is answered with.
+    pub turn_context_refusal_tx: Option<super::handle::TurnContextRefusalSender>,
     pub ack_mode: crate::mob_machine::SubmitWorkAckMode,
     pub content_attribution: crate::mob_machine::WorkContentAttribution,
     /// The original requester the host authenticated for this work

@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for OccurrenceLifecycleMachine.
 
-CONSTANTS AdmissionEvidenceValues, BooleanValues, ClaimOwnerValues, ClaimRedeliveryValues, ClaimTokenValues, ClaimedDispatchDispositionValues, ClaimedDispatchSchedulePhaseValues, CompletionSupersessionDispositionValues, CorrelationIdValues, DeliveryAdmissionOutcomeValues, DeliveryCompletionFailureReasonValues, DeliveryFailureReasonValues, DeliveryReceiptStageValues, LateCompletionResolutionClassValues, MisfirePolicyValues, MissingTargetPolicyValues, NatValues, OccurrenceFailureClassValues, OccurrenceIdValues, OccurrenceLifecycleInputVariantValues, OccurrenceLifecycleStateValues, OccurrenceTargetProbeOutcomeValues, OccurrenceTransitionFailureClassKindValues, OccurrenceTransitionFailureRefusalKindValues, OverlapPolicyValues, RuntimeCompletionOutcomeValues, RuntimeOutcomeKeyValues, ScheduleIdValues, SessionIdValues, StringValues, TargetBindingIdValues, TriggerKeyValues
+CONSTANTS AdmissionEvidenceValues, BooleanValues, ClaimOwnerValues, ClaimRedeliveryValues, ClaimTokenValues, ClaimedDispatchDispositionValues, ClaimedDispatchSchedulePhaseValues, CompletionSupersessionDispositionValues, CorrelationIdValues, DeliveryAdmissionOutcomeValues, DeliveryCompletionFailureReasonValues, DeliveryFailureReasonValues, DeliveryReceiptStageValues, LateCompletionResolutionClassValues, MisfirePolicyValues, MissingTargetPolicyValues, NatValues, OccurrenceFailureClassValues, OccurrenceIdValues, OccurrenceLifecycleInputVariantValues, OccurrenceLifecycleStateValues, OccurrenceTargetProbeOutcomeValues, OccurrenceTransitionFailureClassKindValues, OccurrenceTransitionFailureRefusalKindValues, OverlapPolicyValues, RuntimeCompletionOutcomeValues, RuntimeOutcomeKeyValues, ScheduleIdValues, SessionIdValues, StringValues, TargetBindingIdValues, TriggerKeyValues, InputSamples_SupersedeByLaterDue_later_occurrence_id
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -19,6 +19,9 @@ OptionRuntimeOutcomeKeyValues == {None} \cup {Some(x) : x \in RuntimeOutcomeKeyV
 OptionSessionIdValues == {None} \cup {Some(x) : x \in SessionIdValues}
 OptionStringValues == {None} \cup {Some(x) : x \in StringValues}
 OptionU64Values == {None} \cup {Some(x) : x \in NatValues}
+
+InputSamples_SupersedeByLaterDue_later_occurrence_idCi == {"occurrence-1"}
+InputSamples_SupersedeByLaterDue_later_occurrence_idDeep == OccurrenceIdValues
 
 MapLookup(map, key) == IF key \in DOMAIN map THEN map[key] ELSE None
 MapSet(map, key, value) == [x \in DOMAIN map \cup {key} |-> IF x = key THEN value ELSE map[x]]
@@ -2611,7 +2614,7 @@ Next ==
     \/ (phase = "Superseded") /\ \E at_utc_ms \in 0..2 : ReleaseLeaseForPausedScheduleAfterSupersession(at_utc_ms)
     \/ (phase = "Claimed") /\ \E admission_evidence \in AdmissionEvidenceValues : \E at_utc_ms \in 0..2 : ReleaseClaimBeforeDispatchFromClaimed(admission_evidence, at_utc_ms)
     \/ (phase = "Superseded") /\ \E admission_evidence \in AdmissionEvidenceValues : \E at_utc_ms \in 0..2 : ReleaseClaimBeforeDispatchAfterSupersession(admission_evidence, at_utc_ms)
-    \/ (phase = "Pending") /\ \E later_occurrence_id \in OccurrenceIdValues : \E later_schedule_id \in ScheduleIdValues : \E later_schedule_revision \in 0..2 : \E later_due_at_utc_ms \in 0..2 : \E at_utc_ms \in 0..2 : SupersedeByLaterDueFromPending(later_occurrence_id, later_schedule_id, later_schedule_revision, later_due_at_utc_ms, at_utc_ms)
+    \/ (phase = "Pending") /\ \E later_occurrence_id \in InputSamples_SupersedeByLaterDue_later_occurrence_id : \E later_schedule_id \in ScheduleIdValues : \E later_schedule_revision \in 0..2 : \E later_due_at_utc_ms \in 0..2 : \E at_utc_ms \in 0..2 : SupersedeByLaterDueFromPending(later_occurrence_id, later_schedule_id, later_schedule_revision, later_due_at_utc_ms, at_utc_ms)
     \/ (phase = "Pending") /\ \E arg_overdue_latest_only \in BOOLEAN : \E arg_missed_due_times \in OptionU64Values : PlanStandsForFromPending(arg_overdue_latest_only, arg_missed_due_times)
     \/ (phase = "Claimed") /\ \E replaced_due_times \in 0..2 : RecordReplacedDueTimesFromClaimed(replaced_due_times)
     \/ (phase = "Claimed") /\ \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : ConditionMetFromClaimed(TRUE, detail, at_utc_ms)

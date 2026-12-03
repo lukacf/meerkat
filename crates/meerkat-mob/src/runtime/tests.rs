@@ -81845,45 +81845,162 @@ async fn a_scheduled_wake_carries_its_context_to_a_turn_driven_member() {
     );
 }
 
-/// Only the actor's refusal of a turn's request-only context on an
-/// autonomous member's lane is answered as one: the refusal that names the
-/// context among the fields the lane cannot carry. Another refusal of an
-/// autonomous member, the same words for a member of another mode and an
-/// error of another kind answer false, so a caller sends again without the
-/// context only where nothing was admitted for that cause.
-#[test]
-fn only_the_refusal_of_a_turn_context_on_an_autonomous_lane_is_answered_as_one() {
-    let refusal = |mode: crate::MobRuntimeMode, reason: &str| MobError::UnsupportedForMode {
-        mode,
-        reason: reason.to_string(),
+/// The actor tells its refusal of a turn's request-only context on an
+/// autonomous member's lane as a typed fact, before it answers, to the
+/// submitter that handed it a channel: for a turn that holds the context,
+/// alone or among other fields the lane cannot carry. Another refusal of the
+/// same member (a field the lane cannot carry without the context, a
+/// context on a steered turn) tells nothing, so a submitter sends again
+/// without the context only where nothing was admitted for that cause, and
+/// decides it without reading the words of the refusal.
+#[tokio::test]
+async fn an_autonomous_lane_tells_its_refusal_of_a_turn_context_as_a_typed_fact() {
+    use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+    use meerkat_core::types::HandlingMode;
+
+    /// One refused submit: the error it is answered with, and whether the
+    /// actor told the typed fact.
+    async fn refused(
+        handle: &MobHandle,
+        member_id: &AgentIdentity,
+        metadata: RuntimeTurnMetadata,
+        handling_mode: HandlingMode,
+        correlation: &str,
+    ) -> (MobError, bool) {
+        let identity = crate::MobDeliveryIdentity::new(
+            format!("schedule:typed-refusal-row:{correlation}"),
+            correlation,
+        )
+        .expect("valid delivery identity");
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let Err(error) = handle
+            .external_turn_for_member(
+                member_id.clone(),
+                ContentInput::Text("scheduled prompt".into()),
+                handling_mode,
+                Some(metadata),
+                Some(identity),
+                super::handle::MemberTurnObservers {
+                    turn_context_refusal_tx: Some(refusal_tx),
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            panic!("the autonomous lane refuses the turn");
+        };
+        (error, refusal_rx.try_recv().is_ok())
+    }
+
+    let _serial = lock_real_comms_tests();
+    let (handle, service) =
+        create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+    service.set_keep_alive_turns_complete_immediately(true);
+    let member_id = AgentIdentity::from("scheduled-wake-typed-refusal");
+    let session_id = handle
+        .spawn_with_options(
+            ProfileName::from("lead"),
+            member_id.clone(),
+            None,
+            Some(crate::MobRuntimeMode::AutonomousHost),
+            None,
+        )
+        .await
+        .expect("spawn autonomous worker")
+        .bridge_session_id()
+        .expect("runtime-backed member")
+        .clone();
+    handle
+        .wait_for_ready(Some(Duration::from_secs(2)))
+        .await
+        .expect("startup should settle");
+    handle
+        .wait_for_members_kickoff_complete(
+            std::slice::from_ref(&member_id),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("autonomous kickoff should settle before the submits");
+    let baseline = service
+        .applied_runtime_contributing_input_ids(&session_id)
+        .await
+        .len();
+    let autonomous_refusal = |error: &MobError| {
+        matches!(
+            error,
+            MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::AutonomousHost,
+                ..
+            }
+        )
     };
-    let context_alone = "turn metadata fields are not representable on this member delivery path: transient_turn_context";
-    let context_among_others = "turn metadata fields are not representable on this member delivery path: skill_references, transient_turn_context";
-    let another_field =
-        "turn metadata fields are not representable on this member delivery path: skill_references";
-    assert!(crate::turn_context_refused_on_autonomous_lane(&refusal(
-        crate::MobRuntimeMode::AutonomousHost,
-        context_alone
-    )));
-    assert!(crate::turn_context_refused_on_autonomous_lane(&refusal(
-        crate::MobRuntimeMode::AutonomousHost,
-        context_among_others
-    )));
-    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
-        crate::MobRuntimeMode::AutonomousHost,
-        another_field
-    )));
-    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
-        crate::MobRuntimeMode::AutonomousHost,
-        "transient turn context requires a queued executor turn"
-    )));
-    assert!(!crate::turn_context_refused_on_autonomous_lane(&refusal(
-        crate::MobRuntimeMode::TurnDriven,
-        context_alone
-    )));
-    assert!(!crate::turn_context_refused_on_autonomous_lane(
-        &MobError::Internal("another kind of error".to_string())
-    ));
+
+    let (error, told) = refused(
+        &handle,
+        &member_id,
+        RuntimeTurnMetadata {
+            transient_turn_context: Some(scheduled_wake_row_context()),
+            ..Default::default()
+        },
+        HandlingMode::Queue,
+        "019fdcda-836e-70b4-9d89-78e629a77c51",
+    )
+    .await;
+    assert!(autonomous_refusal(&error), "{error}");
+    assert!(told, "a context alone: the fact is told");
+
+    let (error, told) = refused(
+        &handle,
+        &member_id,
+        RuntimeTurnMetadata {
+            transient_turn_context: Some(scheduled_wake_row_context()),
+            skill_references: Some(Vec::new()),
+            ..Default::default()
+        },
+        HandlingMode::Queue,
+        "019fdcda-836e-70b4-9d89-78e629a77c52",
+    )
+    .await;
+    assert!(autonomous_refusal(&error), "{error}");
+    assert!(told, "a context among other fields: the fact is told");
+
+    let (error, told) = refused(
+        &handle,
+        &member_id,
+        RuntimeTurnMetadata {
+            skill_references: Some(Vec::new()),
+            ..Default::default()
+        },
+        HandlingMode::Queue,
+        "019fdcda-836e-70b4-9d89-78e629a77c53",
+    )
+    .await;
+    assert!(autonomous_refusal(&error), "{error}");
+    assert!(!told, "another field without a context: nothing is told");
+
+    let (error, told) = refused(
+        &handle,
+        &member_id,
+        RuntimeTurnMetadata {
+            transient_turn_context: Some(scheduled_wake_row_context()),
+            ..Default::default()
+        },
+        HandlingMode::Steer,
+        "019fdcda-836e-70b4-9d89-78e629a77c54",
+    )
+    .await;
+    assert!(autonomous_refusal(&error), "{error}");
+    assert!(!told, "a context on a steered turn: nothing is told");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        service
+            .applied_runtime_contributing_input_ids(&session_id)
+            .await
+            .len(),
+        baseline,
+        "a refused submit admits nothing"
+    );
 }
 
 /// A scheduled wake reaches an autonomous member as the released delivery,

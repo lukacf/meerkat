@@ -4837,6 +4837,25 @@ fn turn_metadata_requests_llm_reconfigure(
         || metadata.auth_binding.is_some()
 }
 
+/// A refusal of [`validate_member_turn_carriers`]: the public error the
+/// delivery is answered with, and the typed fact a submitter in this crate
+/// reads beside it.
+struct TurnCarrierRefusal {
+    error: MobError,
+    /// The member's autonomous inbox lane, which carries no turn context,
+    /// refused a turn that holds one. Nothing was admitted.
+    turn_context_on_autonomous_lane: bool,
+}
+
+impl From<MobError> for TurnCarrierRefusal {
+    fn from(error: MobError) -> Self {
+        Self {
+            error,
+            turn_context_on_autonomous_lane: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_member_turn_carriers(
     entry: &RosterEntry,
@@ -4848,7 +4867,7 @@ fn validate_member_turn_carriers(
     has_completion_sender: bool,
     ack_mode: crate::mob_machine::SubmitWorkAckMode,
     content_attribution: crate::mob_machine::WorkContentAttribution,
-) -> Result<(), MobError> {
+) -> Result<(), TurnCarrierRefusal> {
     let peer_only = remotely_hosted
         || matches!(
             &entry.member_ref,
@@ -4868,7 +4887,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "host human input requires a local session-backed runtime member and stable delivery identity"
                 .to_string(),
-        });
+        }
+        .into());
     }
     let exact_runtime_input = ack_mode == crate::mob_machine::SubmitWorkAckMode::ExactInputAccepted;
     if exact_runtime_input
@@ -4881,7 +4901,8 @@ fn validate_member_turn_carriers(
         return Err(MobError::UnsupportedForMode {
             mode: entry.runtime_mode,
             reason: "exact runtime input admission requires a local queued member turn with stable delivery and completion custody".to_string(),
-        });
+        }
+        .into());
     }
 
     if has_external_delivery_identity && !remotely_hosted && peer_only {
@@ -4889,7 +4910,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "stable input identity is not representable on the legacy peer-only lane"
                 .to_string(),
-        });
+        }
+        .into());
     }
 
     if has_event_sender && (peer_only || autonomous) {
@@ -4901,7 +4923,8 @@ fn validate_member_turn_carriers(
                 "tracked turn event streams are not supported by autonomous inbox delivery"
             }
             .to_string(),
-        });
+        }
+        .into());
     }
     if has_completion_sender
         && ((!remotely_hosted && peer_only) || (autonomous && !exact_runtime_input && !host_human))
@@ -4914,7 +4937,8 @@ fn validate_member_turn_carriers(
                 "tracked turn completion is not supported by autonomous inbox delivery"
             }
             .to_string(),
-        });
+        }
+        .into());
     }
 
     let Some(metadata) = turn_metadata else {
@@ -4925,7 +4949,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "host human input does not support transient turn context on this session-agent path"
                 .to_string(),
-        });
+        }
+        .into());
     }
     if metadata
         .handling_mode
@@ -4935,7 +4960,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "turn metadata handling_mode must match the explicit member turn handling mode"
                 .to_string(),
-        });
+        }
+        .into());
     }
     if metadata.transient_turn_context.is_some()
         && handling_mode == meerkat_core::types::HandlingMode::Steer
@@ -4943,15 +4969,22 @@ fn validate_member_turn_carriers(
         return Err(MobError::UnsupportedForMode {
             mode: entry.runtime_mode,
             reason: "transient turn context requires a queued executor turn".to_string(),
-        });
+        }
+        .into());
     }
+    // The autonomous inbox lane is the one lane that carries no turn
+    // context. A refusal there that holds one says so as a typed fact,
+    // taken from the turn's metadata and the lane and not from the names
+    // listed in the refusal's words.
+    let autonomous_inbox_lane =
+        !remotely_hosted && !peer_only && autonomous && !exact_runtime_input && !host_human;
     let unsupported = if remotely_hosted {
         // A placed bounded turn carries its exact interaction identity through
         // `BridgeBoundedResultSpec` and the durable terminal sidecar.
         unsupported_turn_metadata_fields(metadata, handling_mode, false, true, true)
     } else if peer_only {
         unsupported_turn_metadata_fields(metadata, handling_mode, false, false, true)
-    } else if autonomous && !exact_runtime_input && !host_human {
+    } else if autonomous_inbox_lane {
         unsupported_turn_metadata_fields(metadata, handling_mode, true, true, false)
     } else {
         Vec::new()
@@ -4959,13 +4992,17 @@ fn validate_member_turn_carriers(
     if unsupported.is_empty() {
         return Ok(());
     }
-    Err(MobError::UnsupportedForMode {
-        mode: entry.runtime_mode,
-        reason: format!(
-            "{}{}",
-            super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
-            unsupported.join(", ")
-        ),
+    Err(TurnCarrierRefusal {
+        error: MobError::UnsupportedForMode {
+            mode: entry.runtime_mode,
+            reason: format!(
+                "{}{}",
+                super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
+                unsupported.join(", ")
+            ),
+        },
+        turn_context_on_autonomous_lane: autonomous_inbox_lane
+            && metadata.transient_turn_context.is_some(),
     })
 }
 
@@ -65061,6 +65098,7 @@ impl MobActor {
             bounded_result_spec,
             llm_identity_applied_tx,
             admission_tx,
+            turn_context_refusal_tx,
             mut ack_mode,
             content_attribution,
             requester,
@@ -65210,6 +65248,7 @@ impl MobActor {
                             bounded_result_spec,
                             llm_identity_applied_tx,
                             admission_tx,
+                            turn_context_refusal_tx,
                             ack_mode,
                             content_attribution,
                             requester,
@@ -65440,7 +65479,7 @@ impl MobActor {
                 });
             }
         }
-        validate_member_turn_carriers(
+        if let Err(refusal) = validate_member_turn_carriers(
             &entry,
             remotely_hosted,
             handling_mode,
@@ -65450,7 +65489,17 @@ impl MobActor {
             completion_tx.is_some(),
             ack_mode,
             content_attribution,
-        )?;
+        ) {
+            // The typed fact goes to the submitter that asked for it before
+            // the refusal answers the delivery, so it is there to read when
+            // the answer is.
+            if refusal.turn_context_on_autonomous_lane
+                && let Some(refusal_tx) = turn_context_refusal_tx
+            {
+                let _ = refusal_tx.send(super::handle::TurnContextRefusedOnAutonomousLane);
+            }
+            return Err(refusal.error);
+        }
         #[cfg(feature = "runtime-adapter")]
         let local_external_identity_supported = self.runtime_adapter.is_some();
         #[cfg(not(feature = "runtime-adapter"))]
@@ -72548,6 +72597,7 @@ mod routed_effect_containment_tests {
                 bounded_result_spec: None,
                 llm_identity_applied_tx: None,
                 admission_tx: None,
+                turn_context_refusal_tx: None,
                 ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
                 content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
                 requester: None,

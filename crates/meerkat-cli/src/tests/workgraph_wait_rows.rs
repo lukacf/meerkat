@@ -6,7 +6,8 @@
 //! delivers the wake to the waiter's session as one turn of that session,
 //! made live as a scheduled delivery makes it live. A wake it cannot
 //! deliver stays owed in the store, under its key; the wake of a session
-//! that was archived ends.
+//! that was archived ends. The wake of a member of a mob that rkat's mob
+//! host states it does not hold is left to age, and ends at the fixed age.
 
 use super::schedule_into_unbuilt_session_rows::{
     Surface, a_help_session_an_earlier_process_stored, a_run_and_the_surface_it_builds,
@@ -47,45 +48,97 @@ fn wait_is_offered(service: &meerkat::WorkGraphService) -> bool {
         .any(|tool| tool["name"] == WAIT)
 }
 
+/// An open item of the realm and a wait of `waiter` on it that ends `after`
+/// from now, opened through the timer the realm's schedule host lends.
+async fn a_wait_in(
+    workgraph: &meerkat::WorkGraphService,
+    waiter: serde_json::Value,
+    after: std::time::Duration,
+) -> meerkat::WorkWait {
+    let created = meerkat::handle_unscoped_workgraph_tools_call(
+        workgraph,
+        "workgraph_create",
+        &serde_json::json!({ "title": "an item that stays open" }),
+    )
+    .await
+    .expect("the item is created");
+    let request: meerkat::OpenWorkWaitRequest = serde_json::from_value(serde_json::json!({
+        "id": created["item"]["id"],
+        "until": "closed",
+        "deadline_at": (chrono::Utc::now()
+            + chrono::Duration::from_std(after).expect("a short duration"))
+        .to_rfc3339(),
+        "waiter": waiter,
+    }))
+    .expect("wait request");
+    workgraph
+        .open_wait_with_timer(request)
+        .await
+        .expect("the wait is opened while rkat's schedule host lends its timer")
+        .wait
+}
+
+/// How the wait stands now, read by its id.
+async fn the_row_of(
+    workgraph: &meerkat::WorkGraphService,
+    wait: &meerkat::WorkWait,
+) -> meerkat::WorkWaitStatusRow {
+    let mut request = meerkat::WorkWaitStatusRequest::default();
+    request.wait_id = Some(wait.wait_id.clone());
+    workgraph
+        .wait_status(request)
+        .await
+        .expect("the wait is read by its id")
+        .waits
+        .into_iter()
+        .next()
+        .expect("the wait's row")
+}
+
+/// Read the wait until its waiter's wake stands as `wanted`, for at most a
+/// minute, and answer the row as last read.
+async fn the_row_once_the_waiter_wake_is(
+    workgraph: &meerkat::WorkGraphService,
+    wait: &meerkat::WorkWait,
+    wanted: meerkat::WorkWaitWakeState,
+) -> meerkat::WorkWaitStatusRow {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    loop {
+        let row = the_row_of(workgraph, wait).await;
+        if row.waiter_wake == wanted || tokio::time::Instant::now() >= deadline {
+            return row;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The wakes the store still owes.
+async fn the_wakes_owed(waits: &meerkat::WorkWaitHost) -> Vec<String> {
+    waits
+        .owed_wakes(None, 10)
+        .await
+        .expect("the owed wakes")
+        .wakes
+        .into_iter()
+        .map(|owed| owed.wake.wake_key)
+        .collect()
+}
+
 impl WaitHost {
     /// An open item and a wait of `waiter` on it that ends `after` from now,
     /// opened through the timer the host lends.
     async fn a_wait_of(&self, waiter: &SessionId, after: std::time::Duration) -> meerkat::WorkWait {
-        let created = meerkat::handle_unscoped_workgraph_tools_call(
+        a_wait_in(
             &self.workgraph,
-            "workgraph_create",
-            &serde_json::json!({ "title": "an item that stays open" }),
+            serde_json::json!({ "kind": "session", "session_id": waiter.to_string() }),
+            after,
         )
         .await
-        .expect("the item is created");
-        let request: meerkat::OpenWorkWaitRequest = serde_json::from_value(serde_json::json!({
-            "id": created["item"]["id"],
-            "until": "closed",
-            "deadline_at": (chrono::Utc::now()
-                + chrono::Duration::from_std(after).expect("a short duration"))
-            .to_rfc3339(),
-            "waiter": { "kind": "session", "session_id": waiter.to_string() },
-        }))
-        .expect("wait request");
-        self.workgraph
-            .open_wait_with_timer(request)
-            .await
-            .expect("the wait is opened while rkat's schedule host lends its timer")
-            .wait
     }
 
     /// How the wait stands now, read by its id.
     async fn row_of(&self, wait: &meerkat::WorkWait) -> meerkat::WorkWaitStatusRow {
-        let mut request = meerkat::WorkWaitStatusRequest::default();
-        request.wait_id = Some(wait.wait_id.clone());
-        self.workgraph
-            .wait_status(request)
-            .await
-            .expect("the wait is read by its id")
-            .waits
-            .into_iter()
-            .next()
-            .expect("the wait's row")
+        the_row_of(&self.workgraph, wait).await
     }
 
     /// Read the wait until its waiter's wake stands as `wanted`, for at most
@@ -95,26 +148,12 @@ impl WaitHost {
         wait: &meerkat::WorkWait,
         wanted: meerkat::WorkWaitWakeState,
     ) -> meerkat::WorkWaitStatusRow {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
-        loop {
-            let row = self.row_of(wait).await;
-            if row.waiter_wake == wanted || tokio::time::Instant::now() >= deadline {
-                return row;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        the_row_once_the_waiter_wake_is(&self.workgraph, wait, wanted).await
     }
 
     /// The wakes the store still owes.
     async fn owed(&self) -> Vec<String> {
-        self.waits
-            .owed_wakes(None, 10)
-            .await
-            .expect("the owed wakes")
-            .wakes
-            .into_iter()
-            .map(|owed| owed.wake.wake_key)
-            .collect()
+        the_wakes_owed(&self.waits).await
     }
 
     /// The wakes the store still owes, each with the carrier schedule its
@@ -899,4 +938,364 @@ async fn on_a_realm_without_hosting_claims_a_stored_sessions_wake_stays_owed_and
     );
     drop(registration);
     run.end().await;
+}
+
+/// The waiter of a wait that is `member` of the mob `mob_id`.
+#[cfg(feature = "mob")]
+fn a_member_as_waiter(mob_id: &str, member: &str) -> serde_json::Value {
+    serde_json::to_value(meerkat::GoalAttentionTarget::Owner {
+        owner_key: meerkat::WorkOwnerKey::mob_agent(mob_id, member).expect("member key"),
+    })
+    .expect("the waiter as JSON")
+}
+
+/// The identity of `member` of the mob `mob_id` as the delivery of a wake
+/// names it to a mob host.
+#[cfg(feature = "mob")]
+fn the_identity_a_members_wake_names(mob_id: &str, member: &str) -> meerkat::IdentityTargetBinding {
+    meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: String::new(),
+            member: member.to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::ContentInput::Text("Your wait ended.".to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    )
+}
+
+/// Whether rkat's mob state cache holds a hydrated mob state.
+#[cfg(feature = "mob")]
+async fn holds_a_hydrated_mob_state(cache: &CliMobStateCache) -> bool {
+    cache.state.lock().await.is_some()
+}
+
+/// A wait whose waiter is a member of a mob no host holds, on rkat's
+/// persistent surface. Asked before anything was delivered, rkat's mob host
+/// cannot say whether it holds the member's mob, and the question hydrates
+/// nothing. At the deadline the wait times out. The first delivery of the
+/// wake hydrates rkat's mob state and reads the stores: no record names the
+/// mob, nothing is begun and nobody is woken. The occurrence after that one
+/// is answered from the hydrated state that the mob is not held here, and
+/// the wake is left to age, as on the stock mob host: it stays owed, and
+/// its wait's carrier is armed for the time the wake may end at, seven days
+/// after the deadline, not for another delivery.
+#[cfg(feature = "mob")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_a_member_of_a_mob_no_host_holds_is_left_to_age_on_rkat() {
+    use meerkat::surface::MobIdentityHolding;
+
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-member-ages");
+    let host = the_wait_host(&scope).await;
+    let cache = Arc::clone(&host.surface.state.mob_state_cache);
+    // rkat's mob host over the surface's own service, runtime and cache, as
+    // the surface builds the one its schedule host asks.
+    let mob_host = build_cli_schedule_mob_host(
+        scope.clone(),
+        Arc::clone(&host.surface.state.service),
+        Arc::clone(&host.surface.state.runtime_adapter),
+        Arc::clone(&cache),
+    );
+    let member = the_identity_a_members_wake_names("never-made", "scout");
+    assert_eq!(
+        mob_host.identity_holding(&member).await,
+        MobIdentityHolding::CannotSay,
+        "before a delivery hydrated its mob state rkat's mob host cannot say"
+    );
+    assert!(
+        !holds_a_hydrated_mob_state(&cache).await,
+        "the question hydrated nothing"
+    );
+
+    let wait = a_wait_in(
+        &host.workgraph,
+        a_member_as_waiter("never-made", "scout"),
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Owed)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the timed-out wait owes its waiter a wake: {row:?}"
+    );
+
+    // The wait's carrier, once its occurrence yet to fire is due at the
+    // age: a carrier armed for another delivery is due within minutes.
+    let age_of = |due: chrono::DateTime<chrono::Utc>| due - wait.deadline_at;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+    let mut owed = host.owed_carriers().await;
+    let mut due = None;
+    loop {
+        if let [(_, Some(carrier))] = &owed[..] {
+            due = host.surface.next_due(carrier).await.or(due);
+        }
+        if due.is_some_and(|due| age_of(due) >= chrono::Duration::days(7))
+            || tokio::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        owed = host.owed_carriers().await;
+    }
+    eprintln!("the owed wake, its wait's carrier and when that is due: {owed:?} {due:?}");
+    let [(_, Some(_))] = &owed[..] else {
+        panic!("one wake is owed and its wait names an armed carrier: {owed:?}");
+    };
+    assert!(
+        due.is_some_and(|due| {
+            age_of(due) >= chrono::Duration::days(7)
+                && age_of(due) < chrono::Duration::days(7) + chrono::Duration::minutes(1)
+        }),
+        "the carrier is armed for seven days after the deadline, not for another delivery: due {due:?}, deadline {}",
+        wait.deadline_at
+    );
+    assert_eq!(
+        host.row_of(&wait).await.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the wake is owed until the age"
+    );
+    assert!(
+        holds_a_hydrated_mob_state(&cache).await,
+        "the delivery hydrated rkat's mob state"
+    );
+    assert_eq!(
+        mob_host.identity_holding(&member).await,
+        MobIdentityHolding::NotHeldHere,
+        "over its hydrated state rkat's mob host states what the stock mob host states"
+    );
+}
+
+/// rkat's schedule host over a realm and what a row reads of it: the
+/// realm's WorkGraph service, the host's read of the waits of its store,
+/// rkat's mob host and the mob state cache it answers from.
+#[cfg(feature = "mob")]
+struct WaitHostObservingAt {
+    workgraph: meerkat::WorkGraphService,
+    waits: meerkat::WorkWaitHost,
+    mob_host: Arc<dyn SurfaceScheduleMobHost>,
+    mob_state_cache: Arc<CliMobStateCache>,
+    schedule_host: meerkat::surface::ScheduleHostHandle,
+}
+
+/// rkat's schedule host over the realm, composed as rkat's persistent
+/// surface composes it: the realm's stores, rkat's session host, and rkat's
+/// mob host over a mob state cache that holds nothing yet. One difference:
+/// its wait host observes the waits at the time `clock` answers, where the
+/// surface's reads the system clock, so a row reaches what depends on a
+/// wait's age without waiting for it.
+#[cfg(feature = "mob")]
+async fn the_wait_host_observing_at(
+    scope: &RuntimeScope,
+    clock: meerkat::surface::WorkGraphWaitClock,
+) -> WaitHostObservingAt {
+    let (_manifest, persistence) = create_persistence_bundle(scope)
+        .await
+        .expect("the realm's persistence opens");
+    let workgraph = scoped_workgraph_service(scope, &persistence);
+    let waits = meerkat::WorkWaitHost::new(persistence.workgraph_store());
+    let schedule_service = persistence.schedule_service();
+    let workgraph_store = persistence.workgraph_store();
+    let stored_sessions = persistence.session_store();
+    let factory = AgentFactory::new(scope.locator.state_root.join("sessions"))
+        .session_store(persistence.session_store())
+        .builtins(false)
+        .shell(false);
+    let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+        factory,
+        Config::default(),
+        persistence,
+        scope.locator.state_root.join("config_state.json"),
+        None,
+        None,
+        Some(scope),
+    )
+    .expect("compose the CLI runtime-backed service");
+    let mob_state_cache = Arc::new(CliMobStateCache {
+        state: tokio::sync::Mutex::new(None),
+        schedule_service: Some(schedule_service.clone()),
+    });
+    let mob_host = build_cli_schedule_mob_host(
+        scope.clone(),
+        Arc::clone(&service),
+        Arc::clone(&runtime_adapter),
+        Arc::clone(&mob_state_cache),
+    );
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(CliScheduleSessionHost {
+        service,
+        runtime_adapter,
+        workgraph_service: workgraph.clone(),
+        stored_sessions,
+        run_sessions: Arc::new(CliRunSessions::default()),
+        resume: CliScheduledResume {
+            scope: scope.clone(),
+            seams: CliScheduledResumeSeams::default(),
+        },
+        resumed: Arc::new(CliHostResumedSessions::default()),
+    });
+    let adapter = Arc::new(
+        SharedScheduleTargetAdapter::new(
+            schedule_service.clone(),
+            session_host,
+            Arc::clone(&mob_host),
+        )
+        .with_workgraph_waits_observed_by(workgraph_store, clock),
+    );
+    let schedule_host = spawn_schedule_host(
+        schedule_service,
+        adapter,
+        format!("rkat:{}", scope.locator.realm.as_str()),
+    );
+    WaitHostObservingAt {
+        workgraph,
+        waits,
+        mob_host,
+        mob_state_cache,
+        schedule_host,
+    }
+}
+
+/// The same wake where the host observes the waits thirty days ahead, so
+/// the wait is past its deadline plus the age a wake whose owner is never
+/// found ends at. The row composes rkat's schedule host as rkat's
+/// persistent surface composes it, with the time its wait host observes
+/// the waits at as the one difference. The composition is repeated here by
+/// hand: a change of the surface's composition is followed by the row that
+/// runs on the persistent surface itself, not by this one. Asked before
+/// anything was delivered, rkat's mob host cannot say and hydrates
+/// nothing. The first delivery
+/// hydrates rkat's mob state and reads the stores; the occurrence after it
+/// is answered that the mob is not held here, and the wake ends as it ends
+/// on the stock mob host: its waiter's wake reads as one whose owner was
+/// never found, and nothing stays owed. Stand-in: the time source of the
+/// wait host's passes.
+#[cfg(feature = "mob")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_a_member_of_a_mob_no_host_holds_ends_at_the_age_on_rkat() {
+    use meerkat::surface::MobIdentityHolding;
+
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-member-aged");
+    let host = the_wait_host_observing_at(
+        &scope,
+        Arc::new(|| chrono::Utc::now() + chrono::Duration::days(30)),
+    )
+    .await;
+    let member = the_identity_a_members_wake_names("never-made", "scout");
+    assert_eq!(
+        host.mob_host.identity_holding(&member).await,
+        MobIdentityHolding::CannotSay,
+        "before a delivery hydrated its mob state rkat's mob host cannot say"
+    );
+    assert!(
+        !holds_a_hydrated_mob_state(&host.mob_state_cache).await,
+        "the question hydrated nothing"
+    );
+
+    let wait = a_wait_in(
+        &host.workgraph,
+        a_member_as_waiter("never-made", "scout"),
+        std::time::Duration::from_millis(300),
+    )
+    .await;
+    let row = the_row_once_the_waiter_wake_is(
+        &host.workgraph,
+        &wait,
+        meerkat::WorkWaitWakeState::OwnerNotFound,
+    )
+    .await;
+    let still_owed = the_wakes_owed(&host.waits).await;
+    eprintln!("the wait of a member of a mob no host holds: {row:?} still_owed={still_owed:?}");
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::OwnerNotFound,
+        "past the age the wake ends as one whose owner was never found: {row:?}"
+    );
+    assert_eq!(row.state, meerkat::WorkWaitState::TimedOut, "{row:?}");
+    assert!(still_owed.is_empty(), "nothing stays owed: {still_owed:?}");
+    assert!(
+        holds_a_hydrated_mob_state(&host.mob_state_cache).await,
+        "the delivery hydrated rkat's mob state"
+    );
+    assert_eq!(
+        host.mob_host.identity_holding(&member).await,
+        MobIdentityHolding::NotHeldHere,
+        "over its hydrated state rkat's mob host states what the stock mob host states"
+    );
+    host.schedule_host.shutdown().await;
+}
+
+/// The form of the answer at rkat's mob host. While its cache holds no
+/// hydrated mob state it cannot say, and the question hydrates nothing.
+/// While the cache's lock is held, as a hydration under way holds it, it
+/// cannot say either and does not wait for the lock. Once the cache holds a
+/// state, the answer is the stock mob host's over that state: a mob the
+/// state holds is held here.
+#[cfg(feature = "mob")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rkats_mob_host_answers_the_holding_question_from_its_hydrated_state_and_loads_nothing() {
+    use meerkat::surface::MobIdentityHolding;
+
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-holding-form");
+    let host = the_wait_host_observing_at(&scope, Arc::new(chrono::Utc::now)).await;
+    let member = the_identity_a_members_wake_names("crew", "scout");
+
+    assert_eq!(
+        host.mob_host.identity_holding(&member).await,
+        MobIdentityHolding::CannotSay,
+        "with no hydrated mob state rkat's mob host cannot say"
+    );
+    assert!(
+        !holds_a_hydrated_mob_state(&host.mob_state_cache).await,
+        "the question hydrated nothing"
+    );
+
+    let hydrating = host.mob_state_cache.state.lock().await;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        host.mob_host.identity_holding(&member),
+    )
+    .await;
+    assert_eq!(
+        answer.ok(),
+        Some(MobIdentityHolding::CannotSay),
+        "while the cache's lock is held the question is answered at once, and not from the cache"
+    );
+    assert!(hydrating.is_none(), "the question hydrated nothing");
+    drop(hydrating);
+
+    let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+    let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+        "id": "crew",
+        "profiles": {
+            "worker": {
+                "model": "gpt-5.4",
+                "external_addressable": true,
+                "tools": {
+                    "comms": true
+                }
+            }
+        }
+    }))
+    .expect("the mob's definition decodes");
+    mob_state
+        .mob_create_definition(definition)
+        .await
+        .expect("the mob the hydrated state holds");
+    *host.mob_state_cache.state.lock().await = Some(Arc::clone(&mob_state));
+    assert_eq!(
+        host.mob_host.identity_holding(&member).await,
+        MobIdentityHolding::HeldHere,
+        "over a hydrated state the answer is the stock mob host's: the state holds the mob"
+    );
+    host.schedule_host.shutdown().await;
 }

@@ -153,6 +153,14 @@ impl HostBlobStores {
     /// The stores of a host whose launch store is a directory: each mob the
     /// host creates keeps its blobs in the directory the launch keeps for
     /// that mob (`<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`).
+    ///
+    /// Where that directory lies is the launch's to say, not this set's: a
+    /// launch with a storage layout that is not ephemeral keeps it below
+    /// its state directory, a launch with a WorkGraph store file below that
+    /// file's directory, and the library's persistent composition below the
+    /// directory it was composed over. A launch that is given this set and
+    /// has none of the three keeps the blobs of a mob its host creates in
+    /// memory, in a store that answers that it is not persistent.
     pub fn over_directory(launch: Arc<dyn BlobStore>) -> Self {
         Self::new(launch, HostedRoot::OfTheLaunch)
     }
@@ -334,6 +342,15 @@ impl HostBlobStores {
     /// It removes no file and opens nothing: the one release of the mob's
     /// directory ([`HostedMobState`]) does, and is called after this. A
     /// store the embedder's answers is the embedder's to keep or close.
+    ///
+    /// A mob that a member of the mob `mob_id` made keeps its blobs in this
+    /// store too, and it stands after the destroy until its own end, which
+    /// it is owed once its creating member's session is archived. Its
+    /// images go with the store. A session of it that stands at the destroy
+    /// holds the closed store, and stores and reads no image from then on.
+    /// A session of it built after the destroy is given a new, empty store
+    /// under the id, and what it writes there is removed when a mob is
+    /// created under the id.
     pub(crate) fn forget_mob(&self, mob_id: &str) {
         let forgotten = self
             .inner

@@ -993,16 +993,11 @@ fn an_end_committed_now_is_tracked_whichever_release_claimed_the_job() {
         );
         authority
     }
+    // A retry is refused to a lost job whose cancel was requested, so the
+    // record an earlier build could leave is rebuilt from the lost job's
+    // state.
     fn cancel_requested_then_retry_scheduled() -> DetachedJobMachineAuthority {
-        let mut authority = cancel_requested_then_lost();
-        step(
-            &mut authority,
-            DetachedJobInput::ScheduleRetry {
-                retry_due_at_ms: 110,
-            },
-            "schedule the retry",
-        );
-        authority
+        retry_scheduled_despite_a_cancel_request(&cancel_requested_then_lost())
     }
     let complete = || DetachedJobInput::CompleteAttempt {
         attempt_id: "attempt-1".into(),

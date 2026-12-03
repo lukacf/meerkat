@@ -98,10 +98,22 @@ struct RecordingSessionHost {
     standing_unread: Mutex<Vec<SessionId>>,
     /// Sessions this host cannot probe right now.
     probe_fails: Mutex<Vec<SessionId>>,
+    /// The session of every standing this host was asked for.
+    standing_asked: Mutex<Vec<SessionId>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl RecordingSessionHost {
+    /// How often this host was asked for the standing of `session`.
+    fn standing_asked_of(&self, session: &SessionId) -> usize {
+        self.standing_asked
+            .lock()
+            .expect("standings asked for")
+            .iter()
+            .filter(|asked| *asked == session)
+            .count()
+    }
+
     fn delivered(&self) -> Vec<DeliveredWake> {
         self.delivered.lock().expect("delivered wakes").clone()
     }
@@ -150,6 +162,10 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
         &self,
         session_id: &SessionId,
     ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+        self.standing_asked
+            .lock()
+            .expect("standings asked for")
+            .push(session_id.clone());
         if self
             .standing_unread
             .lock()

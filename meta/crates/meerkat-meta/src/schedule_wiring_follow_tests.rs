@@ -473,9 +473,12 @@ async fn the_end_of_a_private_member_deletes_every_schedule_that_names_it() {
     );
 }
 
-/// A schedule created after a member's end is not the ended member's,
-/// though it names the same member: the end deletes the schedules that were
-/// there when the member ended, and leaves the later one as it is.
+/// A follower that reads no record of who held the name leaves a schedule
+/// created after the member's retirement began as it is, though it names
+/// the same member: the end deletes the schedules that were there when the
+/// retirement began. (A follower that reads the launch's record decides
+/// such a schedule by who held the name when it was created; the rows of
+/// that are in `private_owners`.)
 #[tokio::test]
 async fn a_schedule_created_after_a_private_members_end_is_not_deleted_with_it() {
     use crate::private_owners::{EndedPrivateMember, PrivateMemberEndFollower};
@@ -562,8 +565,10 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
 }
 
 /// When the schedules that target an ended private member cannot be
-/// deleted, the delete is tried three times, the schedules stay as they
-/// are, and one warning names the member they target.
+/// deleted, the delete is tried three times in one hand-over of the end,
+/// the schedules stay as they are for now, one warning names the member
+/// they target, and the end is answered as owed: the record hands it over
+/// again.
 #[tokio::test]
 async fn schedules_that_cannot_be_deleted_stay_and_the_warning_names_their_member() {
     use crate::private_owners::{EndedPrivateMember, PrivateMemberEndFollower};
@@ -585,7 +590,7 @@ async fn schedules_that_cannot_be_deleted_stay_and_the_warning_names_their_membe
     // cached `never` by threads without a subscriber.
     let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
     let logged = tracing::subscriber::set_default(subscriber);
-    following
+    let answer = following
         .member_ended(&EndedPrivateMember {
             mob_id: MOB.to_owned(),
             member: "side".to_owned(),
@@ -595,6 +600,11 @@ async fn schedules_that_cannot_be_deleted_stay_and_the_warning_names_their_membe
         .await;
     drop(logged);
 
+    assert_eq!(
+        answer,
+        crate::private_owners::EndFollowed::Owed,
+        "an end whose schedules are not all deleted is owed"
+    );
     assert_eq!(
         refused.asked.load(std::sync::atomic::Ordering::SeqCst),
         3,
@@ -649,8 +659,8 @@ impl super::EndedMemberSchedules for OneRefusedDelete {
 
 /// Several schedules target an ended private member, and the delete of the
 /// one listed first fails at every attempt. Every other one is deleted all
-/// the same; the failing one stays as it is, and one warning names the
-/// member they target.
+/// the same; the failing one stays as it is for now, one warning names the
+/// member they target, and the end is answered as owed.
 #[tokio::test]
 async fn a_schedule_whose_delete_fails_keeps_no_other_schedule_of_the_ended_member() {
     use crate::private_owners::{EndedPrivateMember, PrivateMemberEndFollower};
@@ -684,7 +694,7 @@ async fn a_schedule_whose_delete_fails_keeps_no_other_schedule_of_the_ended_memb
     // cached `never` by threads without a subscriber.
     let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
     let logged = tracing::subscriber::set_default(subscriber);
-    following
+    let answer = following
         .member_ended(&EndedPrivateMember {
             mob_id: MOB.to_owned(),
             member: "side".to_owned(),
@@ -694,6 +704,11 @@ async fn a_schedule_whose_delete_fails_keeps_no_other_schedule_of_the_ended_memb
         .await;
     drop(logged);
 
+    assert_eq!(
+        answer,
+        crate::private_owners::EndFollowed::Owed,
+        "an end one of whose schedules is not deleted is owed"
+    );
     for other in others {
         assert_eq!(
             state(&service, other).await.0,

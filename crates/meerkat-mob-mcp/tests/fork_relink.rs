@@ -5271,8 +5271,9 @@ const STORED_MEMBER_RESUME_STACK_CHILD_TEST: &str =
     "stored_member_resume_on_a_sized_worker_stack_child";
 /// The worker stack the builder's resume of a stored member must fit to keep
 /// its headroom under the [`WORKER_STACK_BUDGET`]
-/// ([`stored_member_resume_keeps_its_worker_stack_headroom`]): its need of
-/// 1,515,520 bytes plus 28,672, the margin the
+/// ([`stored_member_resume_keeps_its_worker_stack_headroom`]): 1,515,520
+/// bytes, the need when the restore's steps were first built in frames of
+/// their own, plus 28,672, the margin the
 /// [`RELINK_WORKER_STACK_HEADROOM_TARGET`] was set with.
 ///
 /// This scenario has a target of its own, above the other scenarios', because
@@ -5282,11 +5283,16 @@ const STORED_MEMBER_RESUME_STACK_CHILD_TEST: &str =
 /// frame of its own takes off it: it is the poll frames of those long bodies
 /// themselves, and at opt-level 0 every temporary of a body has its own stack
 /// slot. In a debug build of this package alone (`cargo test -p
-/// meerkat-mob-mcp --test fork_relink`) the scenario needs 1,515,520 bytes
-/// (1,511,424 overflows, in the member's provision), 57,344 under the budget.
-/// It needed 2,650,112, more than the 2 MiB an embedding host gives its tokio
-/// runtime, before the restore's steps and the builder's resume were built
-/// in frames of their own.
+/// meerkat-mob-mcp --test fork_relink`) the scenario needs 1,519,616 bytes
+/// (1,515,520 overflows, in the member's provision), 24,576 under this target
+/// and 53,248 under the budget. It needed 2,650,112, more than the 2 MiB an
+/// embedding host gives its tokio runtime, before the restore's steps and
+/// the builder's resume were built in frames of their own.
+///
+/// One page of the need is not this row's cure's: the cure left 1,515,520,
+/// and the changes to the mob crate that landed between main's commits
+/// 826f78dc1c and 47c318b402 put 4,096 bytes more on this path (the builder's
+/// start is among them). The wake and the restart re-link did not move.
 ///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see: take the growth off the path where it arose, or
@@ -5769,7 +5775,7 @@ async fn member_wake_restore_on_a_worker_scenario() {
 
     // A release is refused, retryably, until the member's runtime binding
     // has landed; the released member keeps no session actor.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
     loop {
         match handle.release_member(&member).await {
             Ok(()) if !session_actor_is_live().await => break,
@@ -5845,7 +5851,7 @@ async fn stored_member_resume_on_a_worker_scenario() {
     // The process dies: its mob is shut down, not destroyed, and the member's
     // session actor ends with it.
     fixture.shut_down_predecessor().await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
     while session_actor_is_live().await {
         assert!(
             tokio::time::Instant::now() < deadline,

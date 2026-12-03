@@ -474,7 +474,11 @@ async fn e2e_scenario_31_mcp_stdio_run_resume_lifecycle() {
             .call_tool(
                 "meerkat_run",
                 &json!({
-                    "prompt": "My codename is McpStdio31 and my color is cyan. Reply briefly.",
+                    // A question, so the turn owes an answer in words: a run
+                    // that completes with an empty text is a failure here,
+                    // whichever way the model ended its turn.
+                    "prompt": "My codename is McpStdio31 and my color is cyan. \
+                               What is my codename? Answer in one sentence.",
                     "model": live_smoke::smoke_model()
                 }),
             )
@@ -485,7 +489,10 @@ async fn e2e_scenario_31_mcp_stdio_run_resume_lifecycle() {
         .as_str()
         .expect("session id")
         .to_string();
-    assert!(!run_text(&created).is_empty());
+    assert!(
+        !run_text(&created).is_empty(),
+        "stdio run should answer the question in words, got: {created}"
+    );
 
     let resumed = parse_tool_payload(
         &connection
@@ -503,7 +510,7 @@ async fn e2e_scenario_31_mcp_stdio_run_resume_lifecycle() {
     assert!(
         (resumed_text.contains("mcpstdio31") || resumed_text.contains("mcp stdio 31"))
             && resumed_text.contains("cyan"),
-        "stdio resume should preserve session context, got: {resumed_text}"
+        "stdio resume should preserve session context, got: {resumed}"
     );
 
     let listed = parse_tool_payload(

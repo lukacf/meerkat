@@ -80,10 +80,59 @@ impl ReadTargets {
     }
 }
 
+/// What a reader an audience could hide something from is judged over in
+/// one read of a namespace, with the targets that read answered: the
+/// read's items and parent edges and, where the targets were not read with
+/// the items at once, the items and parent edges of a read made after the
+/// targets were read.
+pub(super) struct JudgedRead {
+    pub(super) items: Vec<WorkItem>,
+    pub(super) edges: Vec<crate::types::WorkEdge>,
+    pub(super) targets: ReadTargets,
+    pub(super) later: Option<(Vec<WorkItem>, Vec<crate::types::WorkEdge>)>,
+}
+
+/// One reader's judgment of the rows of a read: over the read's own items
+/// and parent edges and, where the read has a later one, over that read's
+/// too. A read has a later one where what it answers is not of one moment
+/// with what the reader is judged by: targets not read with the items at
+/// once, or bindings read after the namespace was observed. A row is the
+/// reader's when each of them gives it: an item hidden before the rest was
+/// read is not given by the later read, and one shown after its rows were
+/// read is not given by the earlier one.
+pub(super) struct RowsJudgment<'a> {
+    on_the_read: crate::audience::AudienceIndex<'a>,
+    on_a_later_read: Option<crate::audience::AudienceIndex<'a>>,
+}
+
+impl<'a> RowsJudgment<'a> {
+    pub(super) fn new(
+        grant: &'a crate::WorkGraphAudienceGrant,
+        items: &'a [WorkItem],
+        edges: &'a [crate::types::WorkEdge],
+        later: Option<&'a (Vec<WorkItem>, Vec<crate::types::WorkEdge>)>,
+    ) -> Self {
+        Self {
+            on_the_read: crate::audience::AudienceIndex::new(grant, items, edges),
+            on_a_later_read: later
+                .map(|(items, edges)| crate::audience::AudienceIndex::new(grant, items, edges)),
+        }
+    }
+
+    pub(super) fn reads(&self, id: &WorkItemId) -> bool {
+        self.on_the_read.reads(id)
+            && self
+                .on_a_later_read
+                .as_ref()
+                .is_none_or(|later| later.reads(id))
+    }
+}
+
 impl WorkGraphService {
     /// The targets of each item, in the order given. One store read answers
-    /// all of them. An item without a target, and every item of a store that
-    /// keeps none, answers none.
+    /// all of them (a second, of the items that hold a target, for a reader
+    /// a named audience could hide something from). An item without a
+    /// target, and every item of a store that keeps none, answers none.
     ///
     /// The items are ones the caller already holds, from a write's answer or
     /// an earlier read, and their targets are read now: an item whose target
@@ -92,6 +141,15 @@ impl WorkGraphService {
     /// read are [`Self::get_view`], [`Self::goal_status_view`],
     /// [`Self::list_page_views`], [`Self::ready_page_views`] and
     /// [`Self::snapshot_views`].
+    ///
+    /// An item value is the caller's word, not a read. A reader a named
+    /// audience could hide something from is answered the targets of the
+    /// items it is given, and the store decides that from each item's id,
+    /// never from the value handed in, before the read that is answered
+    /// and again after it: an item it is not given at either answers no
+    /// target, as an item the store does not hold does. Decided only
+    /// afterwards, an item given another target and then shown inside that
+    /// window would be answered the target it held hidden.
     pub async fn item_targets(
         &self,
         items: &[WorkItem],
@@ -99,24 +157,71 @@ impl WorkGraphService {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let refs: Vec<WorkItemRef> = items
-            .iter()
-            .map(|item| WorkItemRef {
-                realm_id: item.realm_id.clone(),
-                namespace: item.namespace.clone(),
-                item_id: item.id.clone(),
-            })
-            .collect();
+        let ref_of = |item: &WorkItem| WorkItemRef {
+            realm_id: item.realm_id.clone(),
+            namespace: item.namespace.clone(),
+            item_id: item.id.clone(),
+        };
+        let refs: Vec<WorkItemRef> = items.iter().map(ref_of).collect();
         let mut targets = self.store.read_item_targets(&refs).await?;
         targets.resize_with(items.len(), WorkItemTargets::none);
+        if self.reader_grant().reads_every_audience() {
+            return Ok(targets);
+        }
+        // Asked after the read of the targets: a realm and namespace that
+        // never held an audience hides nothing, and what was read is the
+        // answer. An item value of another realm or namespace is not
+        // cleared by it.
+        if items
+            .iter()
+            .all(|item| self.serves_the_scope_of(&item.realm_id, &item.namespace))
+            && self.store_never_held_an_audience().await?
+        {
+            return Ok(targets);
+        }
+        // Only an item that has a target is judged: one with none answers
+        // none either way and costs no read. For those that have one this
+        // first read says no more than that. Each is judged, the targets of
+        // the items the reader is given are read again, and each of those
+        // is judged again: what is answered is of that second read.
+        let mut given: Vec<(usize, &WorkItem)> = Vec::new();
+        for (at, (item, held)) in items.iter().zip(targets.iter_mut()).enumerate() {
+            if held.is_none() {
+                continue;
+            }
+            *held = WorkItemTargets::none();
+            if self
+                .reader_is_given_id(&item.realm_id, &item.namespace, &item.id)
+                .await?
+            {
+                given.push((at, item));
+            }
+        }
+        if given.is_empty() {
+            return Ok(targets);
+        }
+        let refs: Vec<WorkItemRef> = given.iter().map(|(_, item)| ref_of(item)).collect();
+        let mut read = self.store.read_item_targets(&refs).await?;
+        read.resize_with(given.len(), WorkItemTargets::none);
+        for ((at, item), held) in given.into_iter().zip(read) {
+            if !held.is_none()
+                && self
+                    .reader_is_given_id(&item.realm_id, &item.namespace, &item.id)
+                    .await?
+                && let Some(answered) = targets.get_mut(at)
+            {
+                *answered = held;
+            }
+        }
         Ok(targets)
     }
 
     /// `item`, which the caller already holds, with the targets it has now;
     /// see [`Self::item_targets`]. This is how a write that is no create and
     /// no update answers its item: the item as the write left it, with its
-    /// targets read after the write. A create and an update answer from
-    /// their own write and do not come here.
+    /// targets read after the write, and judged for the caller around that
+    /// read. A create and an update answer from their own write and do not
+    /// come here.
     pub async fn item_view(&self, item: WorkItem) -> Result<WorkItemView, WorkGraphError> {
         let targets = self
             .item_targets(std::slice::from_ref(&item))
@@ -309,6 +414,7 @@ impl WorkGraphService {
             now,
             Some((&admission_key, request_digest.as_str())),
         )?;
+        let fenced = fence.is_some();
         let inserted = self
             .store
             .insert_item_admitted_with_targets(item, event, admission, fence, targets)
@@ -318,12 +424,23 @@ impl WorkGraphService {
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
-            } => classify_existing_admission(
-                existing,
-                &existing_admission,
-                admission_key,
-                &request_digest,
-            ),
+            } => {
+                // As the keyed create without a target answers it: the key
+                // is taken by an item this caller is not given. Nothing was
+                // created, and neither the item nor its id is answered; the
+                // caller learns only that the key it named is not free.
+                let Some(existing) = self.existing_item_as_given(existing, fenced).await? else {
+                    return Err(WorkGraphError::Conflict(format!(
+                        "work item admission key `{admission_key}` is already used"
+                    )));
+                };
+                classify_existing_admission(
+                    existing,
+                    &existing_admission,
+                    admission_key,
+                    &request_digest,
+                )
+            }
         }
     }
 

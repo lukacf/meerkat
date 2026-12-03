@@ -47,6 +47,8 @@ modules = [
     "agent::round_commit_tests",
     "agent::state::tests::governed_authorization::moved_consent",
     "agent::state::tests::governed_authorization::observation_infrastructure_tool_siblings",
+    "agent::state::tests::job_end_told_again_rows",
+    "agent::state::tests::kept_block_rows",
     "agent::state::tests::reasoning_effort_across_a_fallback",
     "agent::structured_output_tests",
     "agent::test_turn_state_handle",

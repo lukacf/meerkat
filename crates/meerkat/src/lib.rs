@@ -447,6 +447,11 @@ pub use meerkat_workgraph::{
     offered_workgraph_tools_list, workgraph_hosted_tool_names,
 };
 pub use meerkat_workgraph::{
+    WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
+    WorkAudienceMembershipMarker, WorkAudienceReach, WorkGraphAudienceGrant,
+    WorkGraphAudienceMembership, WorkGraphToolRefusal, answer_unscoped_workgraph_tools_call,
+};
+pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 // The attention weighing read's view types, in a statement of their own:
@@ -926,6 +931,9 @@ fn compose_tools_with_comms_and_post_commit_hooks(
     tool_usage_instructions: String,
     material: meerkat_comms::CommsToolMaterial,
     post_commit_hooks: std::sync::Arc<meerkat_core::PostCommitHookDispatcher>,
+    // The session's own acknowledgement authority, when its runtime bindings
+    // carry one: with it the comms tools offer `acknowledge_arrival`.
+    arrival_acknowledger: Option<meerkat_runtime::SessionArrivalAcknowledger>,
 ) -> Result<
     (
         std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
@@ -944,6 +952,12 @@ fn compose_tools_with_comms_and_post_commit_hooks(
         runtime,
         post_commit_hooks,
     );
+    let comms_surface = match arrival_acknowledger {
+        Some(session) => comms_surface.with_arrival_acknowledger(Arc::new(
+            meerkat_tools::RuntimeArrivalAcknowledger::new(session),
+        )),
+        None => comms_surface,
+    };
     let composite =
         meerkat_core::DynamicToolComposite::new(vec![base_tools, Arc::new(comms_surface)]);
     let mut instructions = tool_usage_instructions;

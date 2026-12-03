@@ -352,6 +352,131 @@ hosts read the relation with `WorkItem::is_evidence_withdrawn`.
   [upgrade guide](/guides/upgrading) lists the effects on keyed-create
   replays and attention continuation keys.
 
+## Named Audiences And Stores
+
+A Rust host can make an item confidential to a named audience with
+`WorkGraphService::create_with_audience` and `set_audience`. The service
+writes an item with an audience only to a store that a release from before
+named audiences cannot take the audience from. A store says so with
+`WorkGraphStore::keeps_audiences()`. The memory store and the SQLite store
+answer `true` once their host has opted the store into named audiences and
+`false` before: a host that said nothing of audiences has a store that keeps
+none. Every other implementor answers `false` unless it
+overrides the method. On a store that answers `false` both calls are refused
+as `WorkGraphError::UnsupportedBackend` with nothing written, and an item
+with no audience is taken as before. A store that wraps another answers what
+the wrapped store answers.
+
+The opt-in is the host's one act on the whole store:
+`WorkGraphStore::opt_into_named_audiences()`. The SQLite store takes its
+audience schema step in a transaction of its own and never goes back. From
+that commit a release from before named audiences refuses the whole store
+before it reads or writes a row, whether or not an item is ever given an
+audience; going back to such a release needs a copy of the store taken before
+the opt-in. Opting in again changes nothing. A store that was not opted in
+holds no item with an audience and such a release opens it as before. The
+memory store has no file and no step to take: it notes the opt-in, for every
+view of the store, and until then its writers refuse an item with an
+audience as the SQLite store's do. A
+store that leaves the method as provided refuses it as
+`WorkGraphError::UnsupportedBackend`.
+
+The guard covers the service's own writes: a host that writes an item with an
+audience straight through its own store's write methods, past the service, is
+outside it, and a parent link under such an item is then taken like any other.
+
+A store also says whether its four reads with targets (`get_item_with_targets`,
+`list_items_with_targets`, `read_namespace_graph_with_targets`,
+`read_namespace_snapshot_with_targets`) answer items and their targets from
+one read: `WorkGraphStore::reads_items_with_their_targets_at_once()`. The
+built-in stores answer `true`. Every other implementor answers `false` unless
+it overrides the method, and the provided forms of the four reads are two
+reads: the items, then their targets. For a reader that an audience could hide
+something from, the service then reads the namespace's items again after the
+targets and gives that reader an item only when the later read gives it too,
+so that an item moved out of the reader's audience between the two reads is
+not answered with its target. An implementor that overrides the four reads to
+read once, under one lock or in one transaction, overrides this method to
+answer `true`. A store that wraps another answers what the wrapped store
+answers.
+
+Some reads have no value to judge that carries the audience, on any store:
+the get of an item with no audience of its own (it takes its parents'), the
+readers of an item the caller already holds (`item_targets`, `item_view`,
+`item_views`, and through them the whole answer of a write that is no create
+and no update: those two answer from their own write), the readers of
+an attention binding or an execution binding (a binding names its item and
+carries no audience), and a keyed create or an observation of a key that
+finds an item with no audience of its own. For a reader that an audience
+could hide something from, the store decides from the item's id on both
+sides of what is answered: before the get's read and after it, and, where
+the item is only known once a first read named it (a binding, a keyed item),
+the row is read, the store decides, the row is read again and the store
+decides again, and the second read is answered. Under an admission fence a
+keyed create answers the item as the store read it inside the fence: the
+later read only judges the caller and shows whether the item changed, and a
+caller whose item changed in between is refused as for a key that is already
+used, with no item. A list of bindings is judged
+on an observation of the namespace made before the bindings are read and on
+one made after. The reader is answered only what was read between two
+decisions that both give the item.
+
+One limit remains wherever what is answered and its judgment are not of one
+read (these reads on every store, and every view on a store that answers
+`false`): an item moved out of the reader's audience and back into it between
+the two judgments is given by both, and is answered with what was read in
+between.
+
+A store also says whether an item with an audience has ever been written in
+one realm and namespace of it: `WorkGraphStore::audience_history(realm_id,
+namespace)` answers `NeverHeld`, `Held` or `NotKnown`, which is the provided
+answer. The answer is of that realm and namespace alone: no write in another
+realm or namespace changes it. Neither built-in store takes an item with an
+audience before its host's opt-in, so both answer `NeverHeld` until then.
+From the opt-in the memory store keeps a mark for each realm
+and namespace, set under its write guard in the write that first stores an
+audience there, and never goes back. The SQLite store answers `NotKnown` for
+every
+realm and namespace from the opt-in: it keeps no mark for them. Where the
+answer is `NeverHeld` nothing is hidden from any reader, and the service does
+not judge its readers on the get, the list page, the readers of a held item,
+of a binding and of a keyed item, and the lists of bindings: it reads as for a
+reader of every audience and asks the store after that read, for the realm and
+namespace it serves, at the cost of that one question for each call. On any
+other answer what was read is dropped and the reader is judged as above. An
+item value of another realm or namespace that a caller hands in is judged
+where it lives. A keyed create under an admission fence is not among these
+reads: it does not ask the store and is judged as above in every store. An
+implementor may answer `NeverHeld` for a realm and namespace only if its
+answer stops being `NeverHeld` no later than the commit of the first write of
+an audience there, never changes back, and is changed by no write in another
+realm or namespace.
+
+Waits and the attention weighing ledger name items too, and their readers
+are judged by those items. `open_wait` and `open_wait_with_timer` (the tool
+`workgraph_wait`) open a wait only on an item their caller is given: an item
+it is not given answers as an id that names nothing, whatever state the item
+is in. `wait_status` (the tool `workgraph_wait_status`) answers a reader that
+an audience could hide something from the waits of the items it is given. A
+wait of any other item is answered, by its id, as a wait id that names
+nothing, and is left out of the list; the list's `truncated` is computed over
+the reader's own waits, and for such a reader the store is asked until it has
+answered every wait of the namespace. `goal_attention_status` answers the
+ledger's record of a goal's binding (who marked a write of the item, who
+reconciled it and why) only to a reader that is given the goal's item before
+the ledger is read and after it; any other reader is answered as for a
+binding id that names nothing. `attention_incomplete_ends` lists to such a
+reader the records of the items it is given, judged before the ledger is read
+and after it, and names a row that cannot be read only when that row's
+binding names an item the reader is given. What that answer says of the
+ledger itself (that the store has none, its version, its epoch) is the same
+for every reader.
+
+One limit: a wait that was opened while its waiter was given the item stays
+open when the item is later given an audience that hides it from the waiter.
+When it ends, the host delivers its wake (the wait's id, the item's id and
+the reason) to the waiter: the delivery does not ask the waiter's membership.
+
 ## Events And Durable Facts
 
 `WorkGraphEventKind` is one of `created`, `updated`, `readiness_observed`,
@@ -1067,6 +1192,12 @@ other item, and `include_links` answers it nothing of one. Of the item's
 links it is answered only those to the items its attention context names
 (its parents), each as `kind`, `direction` and `id`; a link to any other item
 is neither answered nor counted in `links_total`.
+
+A reader that a named audience could hide something from (see "Named
+Audiences And Stores") is answered only the links to the items it is given: a
+link to an item outside its audience is neither answered nor counted in
+`links_total`. For such a reader the item's edges are read twice, with the
+store's decision on each linked item between the two reads and after them.
 
 A checklist is a parent item with one child item for each entry: a `parent`
 edge runs from the child to the parent, so the parent's children are its

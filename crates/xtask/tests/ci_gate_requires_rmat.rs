@@ -1316,6 +1316,8 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-ak",
             "audits-al",
             "audits-am",
+            "audits-an",
+            "audits-as",
             "audits-at",
             "audits-av",
             "audits-az",

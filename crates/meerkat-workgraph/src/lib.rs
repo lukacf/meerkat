@@ -18,6 +18,7 @@ pub use ::tokio;
 mod attention_ledger_opt_in;
 mod attention_start_pass;
 mod attention_weighing_view;
+mod audience;
 mod current_session;
 mod error;
 mod execution_machine;
@@ -56,6 +57,11 @@ pub use attention_weighing_view::{
     AttentionWeighingRecordValue, AttentionWeighingVerdictValue, AttentionWeighingView,
     AttentionWitnessView, GoalAttentionStatus,
 };
+pub use audience::{
+    WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
+    WorkAudienceMembershipMarker, WorkAudienceReach, WorkGraphAudienceGrant,
+    WorkGraphAudienceMembership,
+};
 pub use current_session::CurrentSessionWorkGraphToolDispatcher;
 pub use error::WorkGraphError;
 pub use execution_machine::{
@@ -82,13 +88,13 @@ pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
     AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
-    WorkGraphAttributedStore, WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore,
-    WorkGraphStoreKind, WorkItemAdmissionInsert,
+    WorkGraphAttributedStore, WorkGraphAudienceHistory, WorkGraphEventFilter,
+    WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
-    SqliteWorkGraphStore, WORKGRAPH_DOMAIN, WORKGRAPH_WAITS_DOMAIN,
-    prepare_pre_0_8_10_workgraph_attention,
+    SqliteWorkGraphStore, WORKGRAPH_AUDIENCE_STEP, WORKGRAPH_DOMAIN, WORKGRAPH_LAZY_STEPS,
+    WORKGRAPH_WAITS_DOMAIN, prepare_pre_0_8_10_workgraph_attention,
 };
 pub use surface::wire_workgraph_tools;
 pub use targets::{
@@ -104,9 +110,10 @@ pub use tool_surface::{
 };
 pub use tools::{
     WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
-    WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolSource,
-    handle_unscoped_workgraph_tools_call, offered_unscoped_workgraph_tools_list,
-    offered_workgraph_tools_list, unscoped_workgraph_tools_list, workgraph_hosted_tool_names,
+    WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolRefusal, WorkGraphToolSource,
+    answer_unscoped_workgraph_tools_call, handle_unscoped_workgraph_tools_call,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    unscoped_workgraph_tools_list, workgraph_hosted_tool_names,
     workgraph_platform_capability_manifest, workgraph_tool_names, workgraph_tools_list,
 };
 pub use types::{

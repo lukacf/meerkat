@@ -1202,4 +1202,529 @@ mod tests {
             assert_eq!(authority.state().starter_continuation_chain, chain);
         }
     }
+
+    /// What the told-through classification answers: where the asking run
+    /// lists job ends from, and the sequence above which an end has been
+    /// placed in no request.
+    fn told_through(authority: &mut mm_dsl::MeerkatMachineAuthority, run: &RunId) -> (u64, u64) {
+        mm_dsl::MeerkatMachineMutator::apply(
+            authority,
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionToldThrough {
+                run_id: mm_dsl::RunId::from_domain(run),
+            },
+        )
+        .expect("the classification is answered")
+        .into_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::AgentCompletionToldThrough {
+                cursor,
+                first_told_after,
+            } => Some((cursor, first_told_after)),
+            _ => None,
+        })
+        .expect("the classification emits its answer")
+    }
+
+    /// A boundary of `run` carries the ends through `cursor`: the carried
+    /// cursor the machine answers.
+    fn carry(authority: &mut mm_dsl::MeerkatMachineAuthority, run: &RunId, cursor: u64) -> u64 {
+        mm_dsl::MeerkatMachineMutator::apply(
+            authority,
+            mm_dsl::MeerkatMachineInput::CarryAgentCompletionCursor {
+                run_id: mm_dsl::RunId::from_domain(run),
+                cursor,
+            },
+        )
+        .expect("the carry is taken")
+        .into_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::AgentCompletionCursorCarried { cursor } => Some(cursor),
+            _ => None,
+        })
+        .expect("the carry emits the carried cursor")
+    }
+
+    /// `run` commits as completed: the applied cursor the machine answers
+    /// when that run carried, and none when it moved no cursor.
+    fn commit_carried(authority: &mut mm_dsl::MeerkatMachineAuthority, run: &RunId) -> Option<u64> {
+        let effects = mm_dsl::MeerkatMachineMutator::apply(
+            authority,
+            mm_dsl::MeerkatMachineInput::CommitAgentCarriedCompletions {
+                run_id: mm_dsl::RunId::from_domain(run),
+            },
+        )
+        .expect("the commit is answered")
+        .into_effects();
+        assert!(
+            effects.len() <= 1,
+            "a commit emits the advanced cursor or nothing: {effects:?}"
+        );
+        effects.into_iter().find_map(|effect| match effect {
+            mm_dsl::MeerkatMachineEffect::AgentCompletionCursorAdvanced { cursor } => Some(cursor),
+            _ => None,
+        })
+    }
+
+    /// Whether an end is carried and taken by no completed run, as the
+    /// machine answers the empty-resume verdict's question. The question is
+    /// read-only: it emits its one answer and moves neither cursor nor the
+    /// carrying run.
+    fn carry_outstanding(authority: &mut mm_dsl::MeerkatMachineAuthority) -> bool {
+        let members = |authority: &mm_dsl::MeerkatMachineAuthority| {
+            let state = authority.state();
+            (
+                state.completion_agent_applied_cursor,
+                state.completion_agent_carried_cursor,
+                state.completion_agent_carried_run.clone(),
+            )
+        };
+        let before = members(authority);
+        let effects = mm_dsl::MeerkatMachineMutator::apply(
+            authority,
+            mm_dsl::MeerkatMachineInput::ClassifyAgentCompletionCarryOutstanding,
+        )
+        .expect("the classification is answered")
+        .into_effects();
+        assert_eq!(
+            members(authority),
+            before,
+            "the classification moved a cursor or the carrying run"
+        );
+        assert_eq!(
+            effects.len(),
+            1,
+            "the classification emits one answer: {effects:?}"
+        );
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::AgentCompletionCarryOutstandingClassified {
+                    outstanding,
+                } => Some(outstanding),
+                _ => None,
+            })
+            .expect("the classification emits its answer")
+    }
+
+    /// A job end is carried by the run whose boundary placed it in a
+    /// request. That run has been told through its carry, so it lists each
+    /// end once. Every other run lists from the applied cursor, which a
+    /// carry does not move: it is told each end no completed run has taken.
+    /// A carry never lowers the carried cursor, and another run's carry
+    /// takes the uncommitted carry over. The same in an idle registration
+    /// and in one with a run in flight.
+    #[test]
+    fn the_told_through_answer_is_the_carry_only_for_the_run_that_carries() {
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            let first = RunId::new();
+            let second = RunId::new();
+            assert_eq!(told_through(&mut authority, &first), (0, 0));
+
+            assert_eq!(carry(&mut authority, &first, 5), 5);
+            assert_eq!(
+                told_through(&mut authority, &first),
+                (5, 5),
+                "the run that carries lists from its carry"
+            );
+            assert_eq!(
+                told_through(&mut authority, &second),
+                (0, 5),
+                "another run lists from the applied cursor and is told the ends again"
+            );
+            assert_eq!(authority.state().completion_agent_applied_cursor, 0);
+
+            assert_eq!(
+                carry(&mut authority, &first, 3),
+                5,
+                "a carry never lowers the carried cursor"
+            );
+            assert_eq!(carry(&mut authority, &first, 7), 7);
+            assert_eq!(told_through(&mut authority, &first), (7, 7));
+            assert_eq!(told_through(&mut authority, &second), (0, 7));
+
+            // The first run never commits. The second run's carry takes
+            // the carry over: the first run no longer carries.
+            assert_eq!(carry(&mut authority, &second, 7), 7);
+            assert_eq!(told_through(&mut authority, &second), (7, 7));
+            assert_eq!(told_through(&mut authority, &first), (0, 7));
+            assert_eq!(
+                authority.state().completion_agent_carried_run,
+                Some(mm_dsl::RunId::from_domain(&second))
+            );
+            assert_eq!(
+                authority.state().completion_agent_applied_cursor,
+                0,
+                "no carry takes an end (idle {runtime_idle})"
+            );
+        }
+    }
+
+    /// Only the run that carries takes: its commit raises the applied cursor
+    /// to the carried cursor and closes the carry. A commit of another run,
+    /// a commit with nothing carried and a repeated commit move no cursor
+    /// and emit nothing.
+    #[test]
+    fn a_commit_for_another_run_moves_no_cursor() {
+        let mut authority = projection_authority(true).expect("authority");
+        let carrying = RunId::new();
+        let other = RunId::new();
+        assert_eq!(
+            commit_carried(&mut authority, &other),
+            None,
+            "nothing carried"
+        );
+
+        assert_eq!(carry(&mut authority, &carrying, 5), 5);
+        assert_eq!(commit_carried(&mut authority, &other), None);
+        assert_eq!(authority.state().completion_agent_applied_cursor, 0);
+        assert_eq!(
+            authority.state().completion_agent_carried_run,
+            Some(mm_dsl::RunId::from_domain(&carrying)),
+            "another run's commit leaves the carry open"
+        );
+        assert_eq!(told_through(&mut authority, &other), (0, 5));
+
+        assert_eq!(commit_carried(&mut authority, &carrying), Some(5));
+        assert_eq!(authority.state().completion_agent_applied_cursor, 5);
+        assert_eq!(authority.state().completion_agent_carried_run, None);
+        assert_eq!(told_through(&mut authority, &other), (5, 5));
+        assert_eq!(told_through(&mut authority, &carrying), (5, 5));
+
+        assert_eq!(
+            commit_carried(&mut authority, &carrying),
+            None,
+            "a repeated commit finds nothing carried"
+        );
+        assert_eq!(authority.state().completion_agent_applied_cursor, 5);
+    }
+
+    /// An end a boundary placed in a request is owed to the next run until
+    /// a completed run takes it: the empty-resume verdict keeps the
+    /// registration that long. Nothing carried owes nothing; a carry owes;
+    /// another run's commit takes nothing and the end stays owed; the take
+    /// over by a later run keeps it owed; the carrying run's commit settles
+    /// it; and the direct advance through the carried cursor settles it
+    /// too. The same in an idle registration and in one with a run in
+    /// flight.
+    #[test]
+    fn a_carried_end_is_outstanding_until_a_completed_run_takes_it() {
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            let carrying = RunId::new();
+            let other = RunId::new();
+            assert!(
+                !carry_outstanding(&mut authority),
+                "nothing carried owes nothing (idle {runtime_idle})"
+            );
+
+            assert_eq!(carry(&mut authority, &carrying, 5), 5);
+            assert!(
+                carry_outstanding(&mut authority),
+                "an end carried and not taken is owed (idle {runtime_idle})"
+            );
+            assert_eq!(commit_carried(&mut authority, &other), None);
+            assert!(
+                carry_outstanding(&mut authority),
+                "another run's commit takes nothing"
+            );
+            assert_eq!(carry(&mut authority, &other, 5), 5);
+            assert!(
+                carry_outstanding(&mut authority),
+                "the run that takes the carry over has not committed"
+            );
+            assert_eq!(commit_carried(&mut authority, &other), Some(5));
+            assert!(
+                !carry_outstanding(&mut authority),
+                "the carrying run's completed commit settles the end"
+            );
+
+            // A later end, carried and then passed by the direct advance.
+            assert_eq!(carry(&mut authority, &carrying, 7), 7);
+            assert!(carry_outstanding(&mut authority));
+            mm_dsl::MeerkatMachineMutator::apply(
+                &mut authority,
+                mm_dsl::MeerkatMachineInput::AdvanceAgentCompletionCursor { cursor: 7 },
+            )
+            .expect("the direct advance is taken");
+            assert!(
+                !carry_outstanding(&mut authority),
+                "an applied cursor at the carried cursor owes nothing"
+            );
+        }
+    }
+
+    /// The verdict one empty-resume input answers for a session-owned
+    /// registration. The verdict is pure: the machine's state after the
+    /// input is its state before.
+    fn empty_resume_verdict(
+        authority: &mut mm_dsl::MeerkatMachineAuthority,
+        input: mm_dsl::MeerkatMachineInput,
+    ) -> mm_dsl::EmptyResumeRetirementVerdict {
+        assert_eq!(
+            authority.state().residency_owner,
+            mm_dsl::SessionResidencyOwner::Session,
+            "the row's registration is session-owned"
+        );
+        let before = authority.state().clone();
+        let effects = mm_dsl::MeerkatMachineMutator::apply(authority, input)
+            .expect("the verdict is answered")
+            .into_effects();
+        assert_eq!(
+            authority.state(),
+            &before,
+            "the verdict wrote machine state"
+        );
+        assert_eq!(
+            effects.len(),
+            1,
+            "the verdict emits one answer: {effects:?}"
+        );
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::EmptyResumeRetirementResolved { verdict } => {
+                    Some(verdict)
+                }
+                _ => None,
+            })
+            .expect("the verdict emits its answer")
+    }
+
+    /// The released empty-resume input with nothing queued.
+    fn released_empty_resume() -> mm_dsl::MeerkatMachineInput {
+        mm_dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
+            queued_input_present: false,
+        }
+    }
+
+    /// A job end that a run carried and no completed run took keeps a
+    /// session-owned registration serving by an input of its own. The three
+    /// verdicts side by side, on one registration with nothing queued: the
+    /// released input retires it; the carried end's input keeps it serving;
+    /// the released input retires it again, so the keep input left nothing
+    /// behind. No verdict writes machine state. The same in an idle
+    /// registration and in one with a run in flight.
+    #[test]
+    fn an_empty_resume_keeps_serving_while_a_carried_job_end_is_taken_by_no_completed_run() {
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            assert_eq!(
+                empty_resume_verdict(&mut authority, released_empty_resume()),
+                mm_dsl::EmptyResumeRetirementVerdict::Retire,
+                "idle {runtime_idle}: the released input retires"
+            );
+            assert_eq!(
+                empty_resume_verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                ),
+                mm_dsl::EmptyResumeRetirementVerdict::KeepServing,
+                "idle {runtime_idle}: the carried end's input keeps serving"
+            );
+            assert_eq!(
+                empty_resume_verdict(&mut authority, released_empty_resume()),
+                mm_dsl::EmptyResumeRetirementVerdict::Retire,
+                "idle {runtime_idle}: the released input retires again"
+            );
+        }
+    }
+
+    /// The carried end's input reads no carry: whether an end is outstanding
+    /// is the classification's answer (`carry_outstanding`), and the input
+    /// keeps serving with an end carried and untaken and after a completed
+    /// run took it. The released input retires in both, so nothing but the
+    /// choice of input keeps the registration.
+    #[test]
+    fn the_carried_ends_keep_input_answers_the_same_whatever_is_carried() {
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            let carrying = RunId::new();
+            assert_eq!(carry(&mut authority, &carrying, 5), 5);
+            assert!(carry_outstanding(&mut authority));
+            assert_eq!(
+                empty_resume_verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                ),
+                mm_dsl::EmptyResumeRetirementVerdict::KeepServing,
+                "idle {runtime_idle}: an end carried and untaken"
+            );
+            assert_eq!(
+                empty_resume_verdict(&mut authority, released_empty_resume()),
+                mm_dsl::EmptyResumeRetirementVerdict::Retire,
+                "idle {runtime_idle}: the released input reads no carry either"
+            );
+            assert_eq!(commit_carried(&mut authority, &carrying), Some(5));
+            assert!(!carry_outstanding(&mut authority));
+            assert_eq!(
+                empty_resume_verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                ),
+                mm_dsl::EmptyResumeRetirementVerdict::KeepServing,
+                "idle {runtime_idle}: the end taken"
+            );
+        }
+    }
+
+    /// The two keep inputs beside each other on one registration: each fact
+    /// has an input of its own, neither reads the other, and after both the
+    /// released input still retires.
+    #[test]
+    fn the_two_keep_inputs_of_an_empty_resume_answer_beside_each_other() {
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            for input in [
+                mm_dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
+                mm_dsl::MeerkatMachineInput::KeepEmptyResumeForCarriedJobEnd,
+                mm_dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
+            ] {
+                assert_eq!(
+                    empty_resume_verdict(&mut authority, input),
+                    mm_dsl::EmptyResumeRetirementVerdict::KeepServing,
+                    "idle {runtime_idle}"
+                );
+            }
+            assert_eq!(
+                empty_resume_verdict(&mut authority, released_empty_resume()),
+                mm_dsl::EmptyResumeRetirementVerdict::Retire,
+                "idle {runtime_idle}: the released input retires after both"
+            );
+        }
+    }
+
+    /// No input lowers the applied cursor or the carried cursor, and the
+    /// told-through answer never lists below what completed runs have taken:
+    /// every sequence of four inputs out of the direct advance, the recovery
+    /// of stored cursors, the carry and the commit, for two runs and three
+    /// cursor values, checked after each input. After each input the
+    /// classification's `first_told_after` is the larger of the two cursors,
+    /// the carrying run lists from it and every other run from the applied
+    /// cursor.
+    #[test]
+    fn no_input_lowers_the_applied_cursor() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Advance(u64),
+            Recover(u64),
+            Carry(usize, u64),
+            Commit(usize),
+        }
+        let runs = [RunId::new(), RunId::new()];
+        let mut steps = Vec::new();
+        for cursor in 1..=3 {
+            steps.push(Step::Advance(cursor));
+            steps.push(Step::Recover(cursor));
+            for run in 0..runs.len() {
+                steps.push(Step::Carry(run, cursor));
+            }
+        }
+        for run in 0..runs.len() {
+            steps.push(Step::Commit(run));
+        }
+
+        fn walk(
+            authority: &mut mm_dsl::MeerkatMachineAuthority,
+            runs: &[RunId; 2],
+            steps: &[Step],
+            path: &mut Vec<Step>,
+            depth: usize,
+            visited: &mut usize,
+        ) {
+            if depth == 0 {
+                return;
+            }
+            for step in steps {
+                let before = authority.snapshot();
+                let applied_before = authority.state().completion_agent_applied_cursor;
+                let carried_before = authority.state().completion_agent_carried_cursor;
+                path.push(*step);
+                match *step {
+                    Step::Advance(cursor) => {
+                        mm_dsl::MeerkatMachineMutator::apply(
+                            authority,
+                            mm_dsl::MeerkatMachineInput::AdvanceAgentCompletionCursor { cursor },
+                        )
+                        .expect("the direct advance is taken");
+                    }
+                    Step::Recover(cursor) => {
+                        mm_dsl::MeerkatMachineMutator::apply(
+                            authority,
+                            mm_dsl::MeerkatMachineInput::RecoverCompletionConsumerCursors {
+                                agent_applied_cursor: cursor,
+                                runtime_observed_cursor: 0,
+                                runtime_injected_cursor: 0,
+                            },
+                        )
+                        .expect("the recovery is taken");
+                    }
+                    Step::Carry(run, cursor) => {
+                        carry(authority, &runs[run], cursor);
+                    }
+                    Step::Commit(run) => {
+                        commit_carried(authority, &runs[run]);
+                    }
+                }
+                *visited += 1;
+                let applied = authority.state().completion_agent_applied_cursor;
+                let carried = authority.state().completion_agent_carried_cursor;
+                assert!(
+                    applied >= applied_before,
+                    "the applied cursor fell from {applied_before} to {applied} after {path:?}"
+                );
+                assert!(
+                    carried >= carried_before,
+                    "the carried cursor fell from {carried_before} to {carried} after {path:?}"
+                );
+                let carried_run = authority.state().completion_agent_carried_run.clone();
+                for run in runs {
+                    let (cursor, first_told_after) = told_through(authority, run);
+                    assert_eq!(
+                        first_told_after,
+                        applied.max(carried),
+                        "the first-told mark after {path:?}"
+                    );
+                    let expected = if carried_run == Some(mm_dsl::RunId::from_domain(run)) {
+                        applied.max(carried)
+                    } else {
+                        applied
+                    };
+                    assert_eq!(cursor, expected, "where a run lists from after {path:?}");
+                }
+                let outstanding = carry_outstanding(authority);
+                assert_eq!(
+                    outstanding,
+                    carried > applied,
+                    "whether a carried end is owed after {path:?}"
+                );
+                assert!(
+                    !outstanding || carried_run.is_some(),
+                    "an owed end names no carrying run after {path:?}"
+                );
+                walk(authority, runs, steps, path, depth - 1, visited);
+                path.pop();
+                authority.restore_snapshot(before);
+            }
+        }
+
+        let mut authority = projection_authority(true).expect("authority");
+        let mut visited = 0;
+        walk(
+            &mut authority,
+            &runs,
+            &steps,
+            &mut Vec::new(),
+            4,
+            &mut visited,
+        );
+        let per_step = steps.len();
+        assert_eq!(
+            visited,
+            per_step + per_step.pow(2) + per_step.pow(3) + per_step.pow(4),
+            "every sequence of up to four inputs was walked"
+        );
+    }
 }

@@ -102,13 +102,16 @@ pub const MEMBER_SEND_CONTINUATION_NAMESPACE: &str = "meerkat.member_send";
 pub const MEMBER_SEND_CONTINUATION_KEY_PREFIX: &str = "member_send:";
 
 /// Which door a keyed member send came through: the external door
-/// ([`MobMcpState::mob_member_send_keyed`]) or the member's host's own
-/// ([`MobMcpState::mob_member_send_keyed_as_host`]).
+/// ([`MobMcpState::mob_member_send_keyed`]), the member's host's own
+/// ([`MobMcpState::mob_member_send_keyed_as_host`]), or the host's own with
+/// the operator's notice mark
+/// ([`MobMcpState::mob_member_send_keyed_notice_as_host`]).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyedMemberSendDoor {
     External,
     Host,
+    HostNotice(meerkat_runtime::OperatorNoticeMark),
 }
 
 use meerkat_client::LlmClient;
@@ -6622,6 +6625,24 @@ impl MobMcpState {
     ///   bound passed can still close idle: its mob then refuses new work
     ///   with the typed idle close until the next unload pass, which finds
     ///   the admission closed idle and unloads the mob.
+    ///
+    /// The actor counts the mob's open work guards as busy for this
+    /// question: work that left its caller and that no table of the actor
+    /// holds (an admitted peer wake ask that was claimed and whose wake is
+    /// not in the actor's queue yet, a fork child under its supervisor, a
+    /// lifecycle signal waiting for room in the actor's queue). So a mob is
+    /// not unloaded under such work, and an ask admitted before the close
+    /// is not refused by it. A mob that runs the remote turn reconciler
+    /// holds one such guard where its start recovered remote turn rows
+    /// from its stores (a mob this host loaded with a remote turn still
+    /// owed): from that start until the reconciler's first scan that finds
+    /// nothing owed. It holds one again whenever a scan finds work or
+    /// cannot read its store. So a mob with an unread store, a mob with a
+    /// live remote turn intent and a mob with a recovered run that has not
+    /// converged answer busy and stay loaded, and the next pass asks
+    /// again. A mob that was just created, and a mob just loaded whose
+    /// stores hold no remote turn row, hold none: such a mob can be
+    /// unloaded at once.
     ///
     /// `resumed` says the unload is one taken up again. What the actor did
     /// for the attempt before it is read from the mob's own admission
@@ -14308,6 +14329,42 @@ impl MobMcpState {
         .await
     }
 
+    /// The host's urgent operator notice to its member:
+    /// [`Self::mob_member_send_keyed_as_host`] with the operator's mark
+    /// ([`meerkat_runtime::OperatorNoticeMark`]). It passes the host door
+    /// exactly as the host's plain keyed send does, and is refused there
+    /// exactly as that send is. The member's next turn takes the notice
+    /// before every other queued input, so it has no handling mode: a
+    /// notice never steers. The mark is part of what the key is bound to:
+    /// the same key and content without the mark, or with it over a first
+    /// commit without, is a conflict.
+    ///
+    /// # Errors
+    /// As [`Self::mob_member_send_keyed_as_host`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn mob_member_send_keyed_notice_as_host(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        content: ContentInput,
+        mark: meerkat_runtime::OperatorNoticeMark,
+        idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, MobError> {
+        let handle = self.handle_for(mob_id).await?;
+        handle
+            .admit_member_host_door(ControlScope::SendCommand, &identity)
+            .await?;
+        self.commit_member_send_keyed(
+            handle,
+            KeyedMemberSendDoor::HostNotice(mark),
+            identity,
+            content,
+            HandlingMode::Queue,
+            idempotency_key,
+        )
+        .await
+    }
+
     /// The commit both keyed doors share, through `handle`, which the door
     /// admitted already.
     #[cfg(not(target_arch = "wasm32"))]
@@ -14428,6 +14485,17 @@ impl MobMcpState {
                     )
                     .await
             }
+            KeyedMemberSendDoor::HostNotice(mark) => {
+                service
+                    .submit_operator_notice_for_member_incarnation(
+                        &owner,
+                        handle.incarnation(),
+                        delivery,
+                        mark,
+                        committed_at_ms,
+                    )
+                    .await
+            }
         };
         let receipt = committed.map_err(|error| match error {
             meerkat::ContinuationSubmitError::Conflict { existing } => refuse(Refusal::Conflict {
@@ -14519,6 +14587,29 @@ impl MobMcpState {
         identity: AgentIdentity,
         _content: ContentInput,
         _handling_mode: HandlingMode,
+        _idempotency_key: &str,
+    ) -> Result<meerkat_contracts::WireContinuationReceipt, MobError> {
+        self.handle_for(mob_id)
+            .await?
+            .admit_member_host_door(ControlScope::SendCommand, &identity)
+            .await?;
+        Err(MobError::MemberSendIdempotency {
+            identity,
+            refusal: meerkat_mob::MemberSendIdempotencyRefusal::NoContinuationService,
+        })
+    }
+
+    /// [`Self::mob_member_send_keyed_notice_as_host`] on a host that binds
+    /// no continuation service (the browser runtime): refused after its
+    /// host door's admission, never dropped and never sent without its
+    /// mark.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn mob_member_send_keyed_notice_as_host(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        _content: ContentInput,
+        _mark: meerkat_runtime::OperatorNoticeMark,
         _idempotency_key: &str,
     ) -> Result<meerkat_contracts::WireContinuationReceipt, MobError> {
         self.handle_for(mob_id)

@@ -344,6 +344,25 @@ impl From<dsl::DetachedJobCancelCause> for JobCancelCause {
     }
 }
 
+/// Whether the host event of a job's end was emitted (a fact of the job's
+/// own record, so it outlives the session registration that emitted it).
+pub type JobEndHostEvent = dsl::DetachedJobEndHostEvent;
+
+/// What claiming the host event of a job's end answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JobEndHostEventClaim {
+    /// The record held the event as not emitted and now holds it as
+    /// emitted: the caller emits it.
+    RecordedNow,
+    /// The record already held the event as emitted: it is not emitted
+    /// again.
+    RecordedBefore,
+    /// The record was written before this fact existed. Nothing is known of
+    /// its event, and none is emitted on a guess.
+    Untracked,
+}
+
 /// Who applies a job's terminal outcome to the runtime that awaits it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

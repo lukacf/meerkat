@@ -3554,8 +3554,9 @@ fn validate_fenced_root_dispatch<T: AgentToolDispatcher + ?Sized + 'static>(
 }
 
 /// Under governed work, a comms or memory tool's plan must carry targets of
-/// its owner's kind only: a peer delivery or the peer directory for comms,
-/// a memory operation for memory. Those owners attach one to every plan
+/// its owner's kind only: a peer delivery, the peer directory or an arrival
+/// acknowledgement for comms, a memory operation for memory. Those owners
+/// attach one to every plan
 /// they resolve and require it again at their leaf, which they can do only
 /// when every wrapper forwards the dispatch context to them. A plan without
 /// one was resolved by a wrapper that did not forward the owner's plan
@@ -3583,6 +3584,7 @@ fn require_owner_target_for_targeted_sources<T: AgentToolDispatcher + ?Sized>(
                 target,
                 crate::ToolOperationTarget::PeerSend { .. }
                     | crate::ToolOperationTarget::PeerDirectoryRead
+                    | crate::ToolOperationTarget::PeerArrivalAcknowledge
             )
         },
         crate::types::ToolSourceKind::Memory => {

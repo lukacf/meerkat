@@ -135,6 +135,20 @@ impl CachedAgent {
         }
     }
 
+    /// A live agent of which what a spawn registered cannot be told:
+    /// `attributes` holds its identity, its role and the labels its own
+    /// roster row carries. Its other labels and its spawn ancestors are not
+    /// known.
+    fn spawn_facts_not_known(attributes: AgentResourceAttributes) -> Self {
+        Self {
+            attributes,
+            knowledge: AttributeKnowledge {
+                role: super::engine::Knowledge::Known,
+                ..AttributeKnowledge::IDENTITY_AND_HELD_LABELS
+            },
+        }
+    }
+
     /// This agent, an agent of `mob`, as one link of a lineage a rule is
     /// matched against, with what is known of it. `fallback_agent_id`
     /// stands in for a runtime id the attributes do not carry.
@@ -1404,16 +1418,7 @@ impl AccessController {
     }
 
     fn record_agent_without_spawn_facts(&self, mob: &ViewMob, attributes: AgentResourceAttributes) {
-        self.record_agent(
-            mob,
-            CachedAgent {
-                attributes,
-                knowledge: AttributeKnowledge {
-                    role: super::engine::Knowledge::Known,
-                    ..AttributeKnowledge::IDENTITY_AND_HELD_LABELS
-                },
-            },
-        );
+        self.record_agent(mob, CachedAgent::spawn_facts_not_known(attributes));
     }
 
     /// Record an agent from a row of a walk that was made earlier and kept
@@ -2207,6 +2212,28 @@ impl HeldAccessView<'_> {
         attributes: &AgentResourceAttributes,
     ) -> AccessDecision {
         let lineage = AccessView::lineage_of_attributes_in(&self.attributes, self.view, attributes);
+        self.view.decide_attributes_on(action, attributes, &lineage)
+    }
+
+    /// [`Self::decide_agent_with_attributes`] for a snapshot of a live
+    /// agent of which what a spawn registered cannot be told: `attributes`
+    /// holds its identity, its role and the labels its own roster row
+    /// carries, and the agent is decided as the records decide one recorded
+    /// so ([`AccessController::record_agent_spawn_facts_not_known_in`]). Its
+    /// own row decides, and a rule keyed on a label the row does not carry
+    /// or on another agent is decided closed: such an allow does not reach
+    /// it and such a deny applies. Nothing is recorded.
+    pub(crate) fn decide_agent_spawn_facts_not_known(
+        &self,
+        action: &str,
+        attributes: &AgentResourceAttributes,
+    ) -> AccessDecision {
+        let lineage = AccessView::lineage_from_attributes(
+            &self.attributes,
+            &self.view.mob,
+            Arc::new(CachedAgent::spawn_facts_not_known(attributes.clone())),
+            self.view.nested_mob.clone(),
+        );
         self.view.decide_attributes_on(action, attributes, &lineage)
     }
 

@@ -2214,6 +2214,19 @@ included, for the moment its actor takes to answer, once every ten minutes.
   a mob's or a member's events is not work the idle unload sees: the mob
   can be unloaded under it, which ends the stream. Hold an owner lease
   (`MobHandle::acquire_owner`) for as long as a stream must stay attached.
+- **Work that has left its caller keeps its mob loaded.** The idle
+  question counts the mob's open work guards as busy: an admitted peer
+  wake ask whose wake is not in the actor's queue yet, a fork child under
+  its supervisor, a lifecycle signal waiting for room in the actor's
+  queue. A mob that runs the remote turn reconciler holds one where its
+  start recovered remote turn rows from its stores (a mob loaded again
+  with a remote turn still owed): from that start until the reconciler's
+  first scan that finds nothing owed, 100 ms after the start at the
+  earliest. It holds one again whenever a scan finds work or cannot read
+  its store. So a mob with an unread store, a live remote turn intent or a
+  recovered run that has not converged stays loaded. A mob that was just
+  created, and a mob loaded again whose stores hold no remote turn row,
+  hold none and close at once. The next pass asks again.
 - **Some reads see served mobs only.** A mob that is not served is served
   again by a request that names its mob id, by a destroy, by a delivery to
   one of its members, by a completion owed to one of its members, by a
@@ -3199,7 +3212,8 @@ created exists and is not loaded, however quiet that mob was when it was
 unloaded. Nothing kept after an unload says that a mob stood idle. For a
 mob that is not loaded to read idle, three things would have to exist,
 and none does: an idle close that decides on the standing (it decides on
-its four counts); a stored fact "closed idle at unload" that every load
+its four counts and the mob's open work guards); a stored fact "closed
+idle at unload" that every load
 of the mob and every wake of one of its member sessions clears; and every
 host answering the wake of a member session through its mob. The answer
 changes when that mob is loaded again and can be read, or is destroyed.
@@ -3287,10 +3301,13 @@ does not hold (nothing woke it since its mob was loaded) is read as the
 mob's own observation reads such a member, from what the store holds for
 that one session and without waking it: nothing durable is quiet,
 durable work is `busy`, and a store that does not say is
-`sessions_not_readable`. For an instant right after one of a named
-member's operations ends, its standing can read `unknown` with
-`member_work_unvalidated`: that answer is "could not be read", not a
-state of the member, and the next read answers.
+`sessions_not_readable`. Right after one of a named member's operations
+ends, the session's record of its operations is being written to the
+store and cannot be read for that time. The read waits such a write out,
+for up to 50 ms at each of its three asks; where a write takes longer,
+the member's standing reads
+`unknown` with `member_work_unvalidated`: that answer is "could not be
+read", not a state of the member, and the next read answers.
 
 The answer is the same whether the mob is loaded or not. A mob the host
 holds not loaded is read from its store, without loading it and without

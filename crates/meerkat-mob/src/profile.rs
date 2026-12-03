@@ -285,7 +285,7 @@ pub enum SpawnTooling {
         deny_overlay: Option<Vec<String>>,
     },
     /// Minimal: only comms tools (send, send_message, reply_to_peer,
-    /// send_request, send_response, peers).
+    /// send_request, send_response, peers, acknowledge_arrival).
     Minimal,
     /// Use a specific profile for model/tool resolution.
     Profile {

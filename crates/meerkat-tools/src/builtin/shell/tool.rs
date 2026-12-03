@@ -310,7 +310,15 @@ impl ShellTool {
             .job_manager
             .confinement_binding(&self.config.confinement)
             .map_err(std::io::Error::other)?;
-        let environment = super::custody_spawn::environment(&self.config, &effective_dir);
+        // A declared secret slot with no value refuses the call here, before
+        // anything is spawned.
+        let environment = super::custody_spawn::environment(
+            &self.config,
+            self.job_manager.secret_slots(),
+            &effective_dir,
+            confinement,
+        )
+        .await?;
         let spawned = super::custody_spawn::spawn_in_custody(
             &self.job_manager.custody_binding(),
             super::custody_spawn::SpawnIdentity {
@@ -323,7 +331,8 @@ impl ShellTool {
                 program: shell_path.as_os_str(),
                 args: &super::custody_spawn::shell_arguments(&shell_path, command, stdin.is_some()),
                 directory: &effective_dir,
-                environment: &environment,
+                environment: &environment.variables,
+                clear_host_environment: environment.clear_host_environment,
                 stdin: stdin.map(str::as_bytes),
             },
             entry,
@@ -417,10 +426,12 @@ impl ShellTool {
             return Err(ShellError::Io(err));
         }
 
+        // A secret slot's value never reaches the result: the launch's own
+        // list holds exactly the values it injected.
         Ok(ShellOutput {
             exit_code,
-            stdout: stdout_bytes.bounded_text(caps.stdout_chars),
-            stderr: stderr_bytes.bounded_text(caps.stderr_chars),
+            stdout: stdout_bytes.bounded_text_redacted(caps.stdout_chars, &environment.slot_values),
+            stderr: stderr_bytes.bounded_text_redacted(caps.stderr_chars, &environment.slot_values),
             timed_out,
             duration_secs,
             stdout_lossy: stdout_bytes.lossy(),

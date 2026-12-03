@@ -6408,6 +6408,21 @@ impl DriverEntry {
         }
     }
 
+    /// Acknowledge `input_id` for the session's member
+    /// ([`EphemeralRuntimeDriver::acknowledge_input`]); a persistent driver
+    /// commits the row that now carries the time.
+    pub(crate) async fn acknowledge_input(
+        &mut self,
+        input_id: &InputId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        match self {
+            DriverEntry::Ephemeral(driver) => driver.acknowledge_input(input_id, now),
+            DriverEntry::Persistent(driver) => driver.acknowledge_input(input_id, now).await,
+        }
+    }
+
     pub(crate) async fn abandon_queued_input(
         &mut self,
         input_id: &InputId,

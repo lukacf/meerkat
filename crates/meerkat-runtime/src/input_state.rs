@@ -1685,34 +1685,6 @@ impl StoredInputState {
             || crate::input_authority::governed_row_admitted_under(&self.state, key)
     }
 
-    /// Whether this row carries its run's result payload (a result or
-    /// callback arguments) in its terminal completion or directed outbox.
-    pub(crate) fn carries_result_payload(&self) -> bool {
-        let completion = self.state.terminal_completion.as_ref();
-        completion
-            .and_then(|completion| completion.outcome.as_ref())
-            .is_some_and(crate::completion::CompletionOutcome::carries_result_payload)
-            || completion
-                .and_then(|completion| completion.candidate.as_ref())
-                .is_some_and(InteractionTerminalCandidate::carries_result_payload)
-            || self
-                .state
-                .interaction_terminal_outbox
-                .as_ref()
-                .and_then(|outbox| outbox.released_0831_candidate.as_ref())
-                .is_some_and(InteractionTerminalCandidate::carries_result_payload)
-    }
-
-    /// Whether this row holds anything a reader its destination does not
-    /// permit must not receive: a result payload, or a terminal completion or
-    /// directed outbox whose digests derive from its batch's payload (a peer
-    /// recipient holds the batch's digests but not its payload).
-    pub(crate) fn carries_withholdable_facts(&self) -> bool {
-        self.carries_result_payload()
-            || self.state.terminal_completion.is_some()
-            || self.state.interaction_terminal_outbox.is_some()
-    }
-
     /// Withhold everything of the result payload from a copy released to a
     /// public reader that may not receive it: the result or callback
     /// arguments on the completion and the 0.8.31 outbox carrier, the
@@ -1722,8 +1694,15 @@ impl StoredInputState {
     /// (`result_payload_withheld`), in process only. Every body-free
     /// lifecycle fact stays: phase, terminal, receipt identity (input, owner,
     /// batch, ordinal and recipients, with their digest), history and the
-    /// destination witness. Never applied to a row that is stored or
-    /// compared.
+    /// destination witness. The marks a peer message's sender set on it
+    /// (`message_marks`) stay too: they are what was sent, not a result.
+    /// The urgent operator notice's facts and the acknowledgement time are
+    /// withheld with the payload: such a reader gets nothing that shows
+    /// whether a notice was told or acknowledged.
+    /// A row that holds none of this is marked all the same when its reader
+    /// may not receive the result, so the reader's answer does not change
+    /// when the row later holds a fact.
+    /// Never applied to a row that is stored or compared.
     pub(crate) fn withhold_result_payload(&mut self) {
         if let Some(completion) = self.state.terminal_completion.as_mut() {
             if completion
@@ -1771,6 +1750,8 @@ impl StoredInputState {
                 }
             }
         }
+        self.state.operator_notice = None;
+        self.state.acknowledged_at = None;
         self.state.result_payload_withheld = true;
     }
 
@@ -1782,7 +1763,7 @@ impl StoredInputState {
     pub fn accepted_for_test(input: &Input) -> Result<Self, crate::RuntimeDriverError> {
         let mut stored = Self::new_accepted(input.id().clone());
         stored.state.idempotency_key = input.header().idempotency_key.clone();
-        stored.state.prompt_replay_identity = PromptReplayIdentity::from_input(input)?;
+        stored.state.prompt_replay_identity = PromptReplayIdentity::from_admission(input, None)?;
         stored.state.external_event_replay_identity =
             ExternalEventReplayIdentity::from_input(input)?;
         stored.state.authority_contributors =
@@ -2240,7 +2221,17 @@ impl DirectedRunStartedAttribution {
 pub struct PromptReplayIdentity([u8; 32]);
 
 impl PromptReplayIdentity {
-    pub(crate) fn from_input(input: &Input) -> Result<Option<Self>, crate::RuntimeDriverError> {
+    /// The identity of `input` as it is admitted: as an ordinary input, or
+    /// through an urgent operator notice entry with `operator_notice`. The
+    /// mark is no member of the input, and it is part of the exact original
+    /// all the same: a retry that sends the prompt as a notice when the
+    /// first admission did not, or the reverse, is not a replay. `input` is
+    /// the prompt as the host sent it, before the notice's line is stored
+    /// with it ([`crate::operator_notice::stored_notice_input`]).
+    pub(crate) fn from_admission(
+        input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+    ) -> Result<Option<Self>, crate::RuntimeDriverError> {
         let Input::Prompt(prompt) = input else {
             return Ok(None);
         };
@@ -2296,6 +2287,16 @@ impl PromptReplayIdentity {
                 ))
             })?;
         }
+        // The operator's notice mark is part of the exact original too.
+        // Absent, the identity keeps its bytes.
+        if let Some(operator_notice) = operator_notice {
+            bytes.extend_from_slice(b"\0operator_notice\0");
+            serde_json::to_writer(&mut bytes, &operator_notice).map_err(|error| {
+                crate::RuntimeDriverError::Internal(format!(
+                    "failed to bind prompt replay identity: {error}"
+                ))
+            })?;
+        }
         Ok(Some(Self(Sha256::digest(bytes).into())))
     }
 
@@ -2308,11 +2309,23 @@ impl PromptReplayIdentity {
         input: &Input,
         policy: crate::accept::InputReplayPolicy,
     ) -> Result<(), crate::RuntimeDriverError> {
+        Self::verify_admission_replay(state, input, None, policy)
+    }
+
+    /// [`Self::verify_replay`] for `input` as it is admitted now: as an
+    /// ordinary input, or through an urgent operator notice entry with
+    /// `operator_notice` ([`Self::from_admission`]).
+    pub(crate) fn verify_admission_replay(
+        state: &InputState,
+        input: &Input,
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
+        policy: crate::accept::InputReplayPolicy,
+    ) -> Result<(), crate::RuntimeDriverError> {
         ExternalEventReplayIdentity::verify_replay(state, input)?;
         if policy == crate::accept::InputReplayPolicy::KeyOnly {
             return Ok(());
         }
-        let incoming = Self::from_input(input)?;
+        let incoming = Self::from_admission(input, operator_notice)?;
         if incoming.is_none() || state.prompt_replay_identity != incoming {
             return Err(crate::RuntimeDriverError::InputIdempotencyConflict {
                 existing_id: state.input_id.clone(),
@@ -2411,6 +2424,31 @@ pub fn verify_exact_replay(
     PromptReplayIdentity::verify_replay(
         stored,
         expected,
+        crate::accept::InputReplayPolicy::ExactPrompt,
+    )?;
+    crate::input_authority::verify_retained_replay(stored, expected)
+}
+
+/// [`verify_exact_replay`] for a prompt admitted through an urgent operator
+/// notice entry with `mark`
+/// ([`crate::MeerkatMachine::accept_operator_notice_with_completion`] and
+/// its siblings). `expected` is the prompt as the host sent it. The row is
+/// its exact replay only when it was admitted as a notice with the same
+/// mark for the same prompt: a row admitted as an ordinary input never
+/// matches, and [`verify_exact_replay`] never matches a notice's row.
+///
+/// # Errors
+/// [`crate::RuntimeDriverError::InputIdempotencyConflict`] naming the row
+/// when it is not an exact replay.
+pub fn verify_exact_operator_notice_replay(
+    stored: &InputState,
+    expected: &Input,
+    mark: crate::input::OperatorNoticeMark,
+) -> Result<(), crate::RuntimeDriverError> {
+    PromptReplayIdentity::verify_admission_replay(
+        stored,
+        expected,
+        Some(mark),
         crate::accept::InputReplayPolicy::ExactPrompt,
     )?;
     crate::input_authority::verify_retained_replay(stored, expected)
@@ -2615,6 +2653,18 @@ pub struct InputState {
         Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     /// Set when a graceful stop kept this queued input for the next start.
     pub stop_requeue: Option<StopRequeueMark>,
+    /// Set when this input was admitted as an urgent operator notice: when
+    /// its member was told of it. The machine owns the notice's phase; this
+    /// is the clock reading of its step. Additive on the stored row: an
+    /// older reader drops it, which leaves an ordinary input with no notice
+    /// facts.
+    pub operator_notice: Option<crate::operator_notice::OperatorNoticeState>,
+    /// When the member of the session acknowledged this input
+    /// ([`crate::MeerkatMachine::acknowledge_input`]). The machine owns the
+    /// fact (its set of acknowledged input ids); this is its clock reading,
+    /// and the fact itself once the row has left the live machine. Additive
+    /// on the stored row: an older reader drops it.
+    pub acknowledged_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     /// Set only on an in-process copy released to a reader that may not
     /// receive this input's result ([`StoredInputState::withhold_result_payload`]).
@@ -2625,6 +2675,19 @@ pub struct InputState {
 }
 
 impl InputState {
+    /// Whether this is an in-process copy released to a reader that may not
+    /// receive this input's result: its result payload, its notice facts
+    /// ([`Self::operator_notice`]) and its acknowledgement time
+    /// ([`Self::acknowledged_at`]) were withheld, so their absence here says
+    /// nothing about the input. A reader that answers those facts reads
+    /// this first and answers "not known" for such a copy, never "none".
+    /// Every copy released to such a reader is marked, also one that held
+    /// none of them: the mark follows who may read, not what the row
+    /// holds. Never true for a stored or decoded row.
+    pub fn result_payload_withheld(&self) -> bool {
+        self.result_payload_withheld
+    }
+
     /// Create a fresh InputState. Paired DSL state starts in the `Accepted`
     /// phase via [`InputStateSeed::new_accepted`]; callers that need the
     /// bundle use [`StoredInputState::new_accepted`].
@@ -2656,6 +2719,8 @@ impl InputState {
             persisted_input: None,
             admitted_turn_context: None,
             stop_requeue: None,
+            operator_notice: None,
+            acknowledged_at: None,
             created_at: now,
             result_payload_withheld: false,
         }
@@ -2828,6 +2893,10 @@ struct InputStateSerde {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_requeue: Option<StopRequeueMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_notice: Option<crate::operator_notice::OperatorNoticeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledged_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_boundary_sequence: Option<u64>,
@@ -2891,6 +2960,8 @@ impl Serialize for StoredInputState {
                     )
                 }),
             stop_requeue: self.state.stop_requeue,
+            operator_notice: self.state.operator_notice,
+            acknowledged_at: self.state.acknowledged_at,
             last_run_id: self.seed.last_run_id.clone(),
             last_boundary_sequence: self.seed.last_boundary_sequence,
             admission_sequence: self.seed.admission_sequence,
@@ -3150,6 +3221,8 @@ impl<'de> Deserialize<'de> for StoredInputState {
             persisted_input: helper.persisted_input,
             admitted_turn_context,
             stop_requeue: helper.stop_requeue,
+            operator_notice: helper.operator_notice,
+            acknowledged_at: helper.acknowledged_at,
             created_at: helper.created_at,
             result_payload_withheld: false,
         };
@@ -3237,7 +3310,7 @@ mod tests {
         prompt.header.idempotency_key = Some(IdempotencyKey::new("stable-human"));
         let input = Input::Prompt(prompt.clone());
         let mut state = InputState::new_accepted(input.id().clone());
-        state.prompt_replay_identity = PromptReplayIdentity::from_input(&input).unwrap();
+        state.prompt_replay_identity = PromptReplayIdentity::from_admission(&input, None).unwrap();
         prompt.header.id = InputId::new();
         prompt.header.timestamp = Utc::now();
         PromptReplayIdentity::verify_replay(

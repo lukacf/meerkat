@@ -141,6 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `parseMobStanding`, and the same vocabularies). See
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
+- Urgent notices. A keyed `meta/send` and a Console send (`meta/console/send`, `POST /console/send`) take an optional `"notice": "urgent"`: the member's next turn takes the send before every other queued input and shows that it is an urgent notice from the operator. The new read `meta/input_facts` (params `identity`, `session_id`, `input_id`, as `meta/send_status`, with its checks and refusals) answers `{"facts": null}` when the session holds no such input, and otherwise whether the input is a notice (`none`, `waiting`, `told` with its time, `not_known`) and whether the member acknowledged it (`not_acknowledged`, `acknowledged` with its time, `not_known`); it is advertised in `meta/capabilities` on the stdio gateway and on the Console, where it needs the `agent.view` grant on the identity. A notice is refused, with nothing sent or recorded, for a value other than `"urgent"`, with steer handling, on a `meta/send` without `idempotency_key`, on a governed send, and for a member that is externally bound or placed on another host. A keyed `meta/send` answers that last case with `-32602` (invalid params) as it answers its other notice refusals, and not with `-32603`, the class the identity runtime's refusal of host input for such a member has everywhere else. `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/cross_mob/send`, `meta/live/send_input`, `meta/schedule/create` and `meta/schedule/update` refuse a `notice` parameter with `-32602`, and `meta/mob_announcements/announce` refuses it as it refuses every parameter it does not know; the methods that create a member with a first message, `meta/console/voice/answer_received`, `meta/delivery/send` and `meta/recover_delivery` read past it and make nothing urgent. Rust: `PublicIdentityRuntime::send_keyed_operator_notice` and `PublicIdentityRuntime::input_facts`, the result types `InputFactsResult`, `InputFacts`, `InputNoticeFact` and `InputAcknowledgedFact`, and the provided trait method `SessionBridge::deliver_host_human_operator_notice`, which refuses unless a bridge overrides it. Python: `send(..., idempotency_key=..., notice="urgent")` and `input_facts(identity, session_id, input_id)` on the runtime, the mob handle and the agent handle. TypeScript: `send(identity, content, { idempotencyKey, notice: "urgent" })` and `inputFacts(identity, sessionId, inputId)` on the runtime and the mob handle. Both SDKs refuse a notice with `CapabilityUnavailableError` on a gateway that does not advertise `meta/input_facts`, which would send it as ordinary work. Limits: a notice reads `told` once the turn that shows it has completed, or earlier when the member acknowledges it inside that turn, and `waiting` until then, a turn that is showing it included; the acknowledgement is the member's own and no gateway method makes it; a copy of an input whose facts the runtime withheld reads `not_known`, before and after an acknowledgement alike, which a row shows at the runtime's release functions and none through a gateway; an earlier release started on a store that holds an urgent Console send it must dispatch again delivers it as ordinary work.
+
 ### Changed
 
 - **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
@@ -256,6 +258,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - While the launch's record has not decided whose a mob's members are (a creation on the way to it is not read yet), they use the launch's store, as before; from the decision on their reads and writes go to the store it names. A session's runtime driver has the launch's store until the session is built and given its own.
   - Where the launch's blob store was given by the embedder, a mob the host creates uses the store the embedder's answers for it (`BlobStore::store_of_mob`), and where it answers none, the embedder's store itself, as before.
   - Peer attachments read the same store: a member attaches from, and is shown, what its mob's store reads. A reference to a blob only a host-created mob's own store holds reads `not readable here` for a member of another mob.
+- **A mob the host creates beside its launch mob has one directory on disk, and it is released with the mob.** Each such mob has one directory, `<state_dir>/hosted-mobs.d/<the mob's name>/` (for a launch that keeps no state directory, below the directory of the launch's own WorkGraph store file), where a store that is that mob's alone lies under its own name. Today that is the mob's blob store (`blobs`). This is not the directory of the same name below the agent memory root, which stays the memory store's own.
+  - Before a mob is created under an id, the whole directory an earlier mob of that id left is released, whatever it holds: one rename takes it out of the mob's name, so a mob created under the id opens nothing of it, and it is then removed. A release that cannot be made refuses the create with the directory whole and with nothing the host keeps in memory under the id forgotten.
+  - When a mob is destroyed, the stores that go with a mob are removed from its directory (the blob store), and the directory with them when nothing else lies there. Anything else there stays until a mob is created under the id.
+  - What a release took out of a mob's name and could not remove at once is removed before the next create of a mob under any id; no mob opens it meanwhile. A SQLite database in such a directory is released with what lies beside it under its name (its write-ahead log and index, its rollback journal and the two lock files a store keeps beside its database).
 
 ### Fixed
 
@@ -777,6 +783,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch that is not answered goes on to its own start; where it keeps its
   state in the directory the running gateway holds, that start is refused
   (`-32014`). Stop the running gateway first.
+- A candidate launch no longer resumes a stopped launch mob. A launch that
+  does not speak for the composition (a candidate), started over a state
+  directory whose launch mob reads Stopped, which is what a graceful
+  shutdown of the authoritative launch leaves, lifted that mob as one of
+  its own launch steps: the mob's journal gained a resume, and because a
+  candidate's shutdown stops nothing, the store was handed back running. A
+  candidate now stages no lift and carries none out. It serves the stopped
+  mob as stopped: its reads answer, its writes are refused as every
+  candidate's are, and after its shutdown the mob's journal holds what it
+  held before. The authoritative launch lifts the mob as before. A
+  candidate beside a running authoritative launch is unchanged (the mob
+  reads Running there and no lift is staged). 0.9.19 has the lift. Shown
+  by two rows over a persistent store an authoritative launch created and
+  shut down: a candidate's activation without an identity context, and a
+  candidate's identity bootstrap over a stored roster of two members; the
+  first also shows the authoritative launch that follows lifting the mob
+  and journaling one resume.
 - A delivery a gateway holds back for a mob member is tried again when an
   input its runtime had accepted ends without a run. `meta_gateway`, and an
   `rpc_gateway` whose host composes no operation review that routes consent

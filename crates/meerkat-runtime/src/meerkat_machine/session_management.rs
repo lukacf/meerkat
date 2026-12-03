@@ -4108,6 +4108,7 @@ impl MeerkatMachine {
                 Arc::clone(&entry.handle_teardown_gate),
                 claim_id,
                 Arc::clone(&claim_state),
+                Arc::downgrade(&self.shared),
             );
             let bindings = match entry.canonical_runtime_bindings.as_ref() {
                 Some(canonical) => canonical.__clone_with_runtime_authority(runtime_authority),

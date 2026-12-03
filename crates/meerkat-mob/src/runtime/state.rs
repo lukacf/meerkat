@@ -437,6 +437,10 @@ pub(super) struct SubmitWorkPayload {
     /// model (`WorkSpec::with_sender_label`). Shell dispatch carrier only:
     /// only host human input carries it.
     pub sender_label: Option<crate::ids::SenderLabel>,
+    /// The host operator's notice mark on this work
+    /// (`WorkSpec::with_operator_notice`). Shell dispatch carrier only:
+    /// only host human input to a member this host serves may carry one.
+    pub operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     /// A caller-bound governed input realized for this work exactly as
     /// bound, in place of a turn built from `content`. Shell dispatch
     /// carrier only: the MobMachine admits the same identity facts as for

@@ -346,9 +346,13 @@ async def test_resolved_tools_after_a_completed_real_turn(live_preconditions, st
         # so the live tool scope must be exactly meerkat's comms surface. A
         # superset or subset is a finding, not a pass. The stock question tool
         # `ask_user` is in the set too: it is offered to every member unless a
-        # profile denies it or the host decides the tool surface.
+        # profile denies it or the host decides the tool surface. So is the
+        # handover tool `memory_handover`, which every member that can be
+        # compacted has.
         assert set(tools) == {
+            "acknowledge_arrival",
             "ask_user",
+            "memory_handover",
             "peers",
             "reply_to_peer",
             "send_message",

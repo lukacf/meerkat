@@ -668,6 +668,7 @@ impl ConsoleSender {
                 .model_label
                 .clone()
                 .and_then(meerkat_mob::SenderLabel::new),
+            operator_notice: None,
         }
     }
 }
@@ -675,16 +676,33 @@ impl ConsoleSender {
 /// What a console send carries to the agent's run for the person who sent
 /// it: the requester the run works for and the sender label its model reads
 /// before the message. Both are absent for every send that names no person.
+/// It also carries the operator's urgent notice mark, for a send made with
+/// one ([`crate::operator_notice`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleHumanAttribution {
     pub(crate) requester: Option<meerkat_core::PrincipalRef>,
     pub(crate) sender_label: Option<meerkat_mob::SenderLabel>,
+    pub(crate) operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
 }
 
 impl ConsoleHumanAttribution {
     /// The attribution a send's recorded sender carries; none without one.
     pub(crate) fn of_sender(sender: Option<&ConsoleSender>) -> Self {
         sender.map(ConsoleSender::attribution).unwrap_or_default()
+    }
+
+    /// What a send's stored `user_input` frame recorded for its dispatch:
+    /// its sender's attribution and its notice mark, so a dispatch made
+    /// from the frame (the member lane's, and every redispatch) carries
+    /// what the send was accepted with.
+    ///
+    /// # Errors
+    /// The refusal's message, for a frame whose recorded notice this build
+    /// cannot read.
+    pub(crate) fn of_frame_payload(payload: &Value) -> Result<Self, String> {
+        let mut attribution = Self::of_sender(ConsoleSender::of_frame_payload(payload).as_ref());
+        attribution.operator_notice = crate::operator_notice::mark_of_frame_payload(payload)?;
+        Ok(attribution)
     }
 }
 

@@ -541,8 +541,10 @@ async fn an_account_with_no_route_of_the_models_protocol_refuses_typed() {
     assert!(harness.log.served().is_empty(), "nothing is sent");
 }
 
-/// A model the registry defines is never asked about: the catalog keeps
-/// owning it, as before.
+/// A model the registry defines is never asked about while its route
+/// builds its client: the catalog keeps owning it, as before. The account
+/// is asked about such a model only after its route did not build the
+/// client (the rows on a route that does not build, below).
 #[tokio::test]
 async fn a_registered_model_never_asks_the_account() {
     let harness = Harness::new(ACCOUNT_ROUTES, Some(account_definition(Provider::OpenAI)));
@@ -1612,4 +1614,200 @@ async fn a_self_hosted_client_build_never_reads_what_an_earlier_failure_stated()
         None,
         "what an earlier failure stated is not read for this one"
     );
+}
+
+/// What the account behind a route whose text client does not build says
+/// about the model when it is asked.
+#[derive(Clone)]
+enum AccountSays {
+    /// It does not offer the model, and offers these ids.
+    NotOffered(Vec<String>),
+    /// Its model list is not loaded.
+    ListNotLoaded,
+    /// It offers the model (the route refused for another reason).
+    Offered,
+}
+
+/// The text of the client error a route gives when it cannot serve a model.
+const ROUTE_REFUSAL: &str = "Copilot account does not expose /responses for openai model";
+
+/// A provider runtime whose route resolves and whose text client does not
+/// build, as a Copilot route's does for a model the account's list does not
+/// serve; the account's model list answers as `says`.
+struct RefusingRouteRuntime {
+    log: Arc<ProviderLog>,
+    says: AccountSays,
+}
+
+#[async_trait]
+impl ProviderRuntime for RefusingRouteRuntime {
+    fn provider_id(&self) -> Provider {
+        Provider::OpenAI
+    }
+
+    async fn resolve_binding(
+        &self,
+        binding: &ValidatedBinding,
+        _env: &ResolverEnvironment,
+    ) -> Result<ResolvedConnection, ProviderAuthError> {
+        self.log
+            .resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((Provider::OpenAI, binding.auth_binding_ref().clone()));
+        Ok(ResolvedConnection {
+            provider: Provider::OpenAI,
+            backend: binding.backend(),
+            backend_profile: Arc::clone(binding.backend_profile()),
+            credential_identity: binding.credential_identity().clone(),
+            auth_lease: Arc::new(StaticLease::inline_secret(
+                "unused-test-key".to_string(),
+                meerkat_core::AuthMetadata::default(),
+                None,
+                "account-model-test:refusing-route".to_string(),
+            )),
+        })
+    }
+
+    fn account_model(&self, connection: &ResolvedConnection, model: &str) -> AccountModelLookup {
+        self.log
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((Provider::OpenAI, model.to_string()));
+        match &self.says {
+            AccountSays::NotOffered(available) => {
+                AccountModelLookup::Refused(AccountModelRefusal::NotOffered {
+                    credential: connection.credential_identity.clone(),
+                    model: model.to_string(),
+                    available: available.clone(),
+                })
+            }
+            AccountSays::ListNotLoaded => {
+                AccountModelLookup::Refused(AccountModelRefusal::ModelsUnavailable {
+                    credential: connection.credential_identity.clone(),
+                    model: model.to_string(),
+                })
+            }
+            AccountSays::Offered => {
+                AccountModelLookup::Offered(account_definition(Provider::OpenAI))
+            }
+        }
+    }
+
+    fn build_client(
+        &self,
+        _connection: ResolvedConnection,
+    ) -> Result<Arc<dyn LlmClient>, ProviderClientError> {
+        Err(ProviderClientError::ClientInit(ROUTE_REFUSAL.to_string()))
+    }
+
+    fn build_text_client(
+        &self,
+        target: ResolvedTextTarget,
+    ) -> Result<Arc<dyn LlmClient>, ProviderClientError> {
+        Err(ProviderClientError::ClientInit(format!(
+            "{ROUTE_REFUSAL} '{}'",
+            target.identity().model
+        )))
+    }
+}
+
+/// A build of the OpenAI catalog default on the account's OpenAI route,
+/// whose text client does not build, with the account answering as `says`.
+async fn build_on_a_refusing_route(
+    says: AccountSays,
+) -> (
+    &'static str,
+    Arc<ProviderLog>,
+    Result<DynAgent, BuildAgentError>,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ProviderLog::default());
+    let mut factory = AgentFactory::new(temp.path().join("sessions"))
+        .without_provider_auth_persistence()
+        .builtins(false);
+    factory.provider_registry = Arc::new(ProviderRuntimeRegistry::empty().with_runtime(Arc::new(
+        RefusingRouteRuntime {
+            log: Arc::clone(&log),
+            says,
+        },
+    )));
+    let config: Config = toml::from_str(ACCOUNT_ROUTES).expect("the account's routes");
+    let catalog_model =
+        meerkat_models::default_model(Provider::OpenAI).expect("an OpenAI catalog model");
+    let mut build = AgentBuildConfig::new(catalog_model);
+    build.provider = Some(Provider::OpenAI);
+    build.auth_binding = Some(route(OPENAI_ROUTE));
+    build.override_image_generation = ToolCategoryOverride::Disable;
+    let built = factory.build_agent(build, &config).await;
+    (catalog_model, log, built)
+}
+
+/// A catalog model the account does not serve: the route refuses its
+/// client, the account is then asked, and the build fails with the
+/// account's typed refusal, which names the ids it offers. The account is
+/// asked about that model only, and no other credential is tried.
+#[tokio::test]
+async fn a_catalog_model_the_account_does_not_serve_is_refused_with_the_accounts_statement() {
+    let offered = vec!["gpt-5.5".to_string(), "gpt-5.6-luna".to_string()];
+    let (catalog_model, log, built) =
+        build_on_a_refusing_route(AccountSays::NotOffered(offered.clone())).await;
+    match built {
+        Err(BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(refusal))) => {
+            match *refusal {
+                AccountModelRefusal::NotOffered {
+                    credential,
+                    model,
+                    available,
+                } => {
+                    assert_eq!(model, catalog_model);
+                    assert_eq!(credential, github_copilot_credential());
+                    assert_eq!(available, offered);
+                }
+                other => panic!("expected the account's NotOffered refusal, got {other}"),
+            }
+        }
+        Err(other) => panic!("expected the account's typed refusal, got {other}"),
+        Ok(_) => panic!("a model the account does not serve must not build"),
+    }
+    let asked = log.asked();
+    assert!(
+        !asked.is_empty(),
+        "the account is asked once its route refused"
+    );
+    assert!(
+        asked
+            .iter()
+            .all(|(provider, model)| *provider == Provider::OpenAI && model == catalog_model),
+        "the account is asked about the build's model only: {asked:?}"
+    );
+    assert!(
+        log.resolved()
+            .iter()
+            .all(|(provider, binding)| *provider == Provider::OpenAI
+                && *binding == route(OPENAI_ROUTE)),
+        "only the named account route resolves: {:?}",
+        log.resolved()
+    );
+    assert!(log.served().is_empty(), "nothing is sent");
+}
+
+/// A route that does not build its client while the account states nothing
+/// that refuses the model (its list is not loaded, or it offers the model)
+/// keeps the client error: nothing is read from the error's text.
+#[tokio::test]
+async fn a_route_that_does_not_build_keeps_its_client_error_when_the_account_does_not_refuse() {
+    for says in [AccountSays::ListNotLoaded, AccountSays::Offered] {
+        let (catalog_model, _log, built) = build_on_a_refusing_route(says).await;
+        match built {
+            Err(BuildAgentError::LlmClient(meerkat_client::FactoryError::ClientBuild(
+                ProviderClientError::ClientInit(said),
+            ))) => {
+                assert_eq!(said, format!("{ROUTE_REFUSAL} '{catalog_model}'"));
+            }
+            Err(other) => panic!("expected the route's client error, got {other}"),
+            Ok(_) => panic!("a route that does not build its client must not build"),
+        }
+    }
 }

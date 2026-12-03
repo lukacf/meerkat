@@ -42,6 +42,7 @@ may apply explicit presets of their own.
 | `send_request` | Comms | Yes | `comms` | Send a structured request to a peer |
 | `send_response` | Comms | Yes | `comms` | Send a response to a peer request |
 | `peers` | Comms | Yes | `comms` | List discoverable peers (trusted + inproc) |
+| `acknowledge_arrival` | Comms | Yes | `comms`, and the session's acknowledgement authority attached by its host | Record that an arrival was seen, by the `Delivery ID` its notice shows; sends nothing |
 | `browse_skills` | Skills | No | `skills` + explicit tool policy | Browse skill collections and search skills |
 | `load_skill` | Skills | No | `skills` + explicit tool policy | Load a skill's full instructions into the conversation |
 | `skill_list_resources` | Skills | No | `skills` + explicit tool policy | List skill-owned resources |
@@ -1532,7 +1533,14 @@ After a restart the session does not have to call a shell job tool to learn
 that a job was lost. Its next model call finds the job: the job ends as
 `worker_lost`, and the request of that call carries the end as a background
 job notice (a failed job, `non-resumable shell worker was lost`), once, with
-one `background_job_completed` event. The end starts no run of its own. A job
+one `background_job_completed` event. The end starts no run of its own. After
+a host was killed while the job's process was still running, recovery
+terminates the process and the transcript holds the recovery notice that
+names the job: the agent is then told of the job once, by that notice, with no
+background job notice beside it, and the job's record stays readable under its
+id (`shell_job_status`). A monitor that is not run again (a `non_resumable`
+monitor) whose process recovery terminated is told once in the same way, by
+the recovery notice. A job
 is found once its lease has run out. A running job renews its lease every 10
 seconds, each time to its `timeout_secs` plus 60 seconds from then: with the
 default timeout of 30 seconds a lost job is found by a model call more than
@@ -2804,7 +2812,9 @@ Tool availability is reported per tool through the catalog
 (`comms_tool_unavailable_reason`): `send_message`, `reply_to_peer`, and `peers` are advertised
 even before any peers are configured, while `send_request` and `send_response`
 require a runtime-bound command authority and are otherwise marked unavailable
-with the typed reason `RuntimeCommandAuthorityUnavailable`.
+with the typed reason `RuntimeCommandAuthorityUnavailable`. `acknowledge_arrival`
+is offered only to a session whose host attached that session's
+acknowledgement authority, and is otherwise unavailable with the same reason.
 
 Tool definitions (name, description, input schema) are dynamically loaded from `meerkat_comms::tools_list()`.
 
@@ -3038,6 +3048,67 @@ are display labels and may not be unique; use `peer_id` for sends.
 **Source:** `crates/meerkat-comms/src/mcp/tools.rs` -- `PeersInput`
 </Accordion>
 
+<Accordion title="acknowledge_arrival">
+Record that the agent has seen an arrival, without replying to it. The
+acknowledgement is a fact of the receiving session only: it sends nothing to
+the sender, starts no work, admits no input and returns none of the arrival's
+content.
+
+**Default enabled:** Yes when comms is active and the session's host attached
+the session's acknowledgement authority, which the runtime-backed surfaces do.
+A session composed without one is not offered the tool, and a call is refused
+with the typed reason `RuntimeCommandAuthorityUnavailable`.
+
+<ParamField body="delivery_id" type="String" required>
+  The id the arrival was shown with: the `Delivery ID` line of its notice (a
+  peer message's notice, or an urgent operator notice). No other field is
+  accepted.
+</ParamField>
+
+```json
+{ "delivery_id": "<Delivery ID from the arrival's notice>" }
+```
+
+Every answer repeats `delivery_id` as it was written and names its `kind`:
+
+| `kind` | Meaning |
+|--------|---------|
+| `arrival_acknowledged` | Recorded now. `acknowledged_at` is the recorded time (RFC 3339, UTC). |
+| `arrival_already_acknowledged` | It was acknowledged before. `acknowledged_at` is the first time; nothing changed. |
+| `arrival_not_told` | The session holds the arrival but no run of the session has taken it. Nothing was recorded. |
+| `arrival_closed` | The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended. It can no longer be acknowledged, and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers `no_acknowledgeable_arrival`. |
+| `arrival_ambiguous` | The id names more than one arrival the session holds now (more than one was sent under the same id). Nothing was recorded, and none of them can be acknowledged by this id while the session holds both. |
+| `no_acknowledgeable_arrival` | The id names no arrival of this session that can be acknowledged. An id nobody holds, another session's id and a Request ID all read the same. Nothing was recorded. |
+
+Only the calling session is looked at. An arrival shown under the session's
+own id for it names itself first, so an urgent operator notice, which is shown
+so, is never made ambiguous by a peer that sends under the same id.
+Otherwise the id is matched against the peer messages the session's live state
+holds now whose notice shows it as their `Delivery ID`: an arrival that has
+left that state no longer counts, so a later arrival under a reused id can be
+acknowledged. See [the comms guide](/guides/comms#llm-facing-tools).
+
+A peer request is answered with `send_response` and is not acknowledged by
+this tool; to answer a peer message use `reply_to_peer`. The transport's own
+receipt for an envelope is a different thing: it says the envelope reached the
+receiver's transport and says nothing about the agent.
+
+Malformed arguments (a missing or empty `delivery_id`, an unknown field) are
+refused as `Invalid arguments`. When the session cannot answer at all, the call
+fails with one of two codes and no free text:
+`acknowledgement_failed: session_not_ready` (nothing was recorded; retry
+later) or `acknowledgement_failed: record_failed` (the session could not write
+its record; treat the arrival as not acknowledged).
+
+Under governed work the tool is unavailable in this build. The tool is still
+listed, but a call is refused before the session is asked and nothing is
+recorded; in a stock governed realm the agent reads the tool error
+`operation_authorization_unavailable`.
+
+**Source:** `crates/meerkat-comms/src/mcp/tools.rs` -- `AcknowledgeArrivalInput`;
+the session's authority is attached in `crates/meerkat/src/factory.rs`
+</Accordion>
+
 ## Skill tools
 
 The five skill tools are registered only when a `SkillRuntime` is present.
@@ -3085,7 +3156,7 @@ Tool availability depends on compile-time features in the `meerkat-tools` crate:
 
 | Feature | Default | Dependencies | Tools unlocked |
 |---------|---------|-------------|----------------|
-| `comms` | Yes | `dep:meerkat-comms` | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers` |
+| `comms` | Yes | `dep:meerkat-comms` | `send_message`, `reply_to_peer`, `send_request`, `send_response`, `peers`, `acknowledge_arrival` |
 | `mcp` | Yes | `dep:meerkat-mcp` | External MCP tool routing (not builtin tools) |
 | `skills` | Yes | skill runtime types | The five policy-opt-in skill tool implementations |
 

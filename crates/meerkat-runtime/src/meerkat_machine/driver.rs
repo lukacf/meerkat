@@ -6408,6 +6408,21 @@ impl DriverEntry {
         }
     }
 
+    /// Acknowledge `input_id` for the session's member
+    /// ([`EphemeralRuntimeDriver::acknowledge_input`]); a persistent driver
+    /// commits the row that now carries the time.
+    pub(crate) async fn acknowledge_input(
+        &mut self,
+        input_id: &InputId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::input_acknowledgement::InputAcknowledgement>, RuntimeDriverError>
+    {
+        match self {
+            DriverEntry::Ephemeral(driver) => driver.acknowledge_input(input_id, now),
+            DriverEntry::Persistent(driver) => driver.acknowledge_input(input_id, now).await,
+        }
+    }
+
     pub(crate) async fn abandon_queued_input(
         &mut self,
         input_id: &InputId,
@@ -7958,6 +7973,31 @@ fn service_turn_terminal_is_coherent(
         }
         _ => false,
     }
+}
+
+/// Whether the terminal a direct service turn of `run_id` is about to
+/// commit is the terminal of a completed run, as the runtime-loop run commit
+/// carries one ([`runtime_loop_commit_outcome`]): `Completed`, or the
+/// coherent budget terminal the run owns. The service-turn commit also
+/// commits a hard-failure terminal, which is a failed run. Read under the
+/// commit's lease, before the commit clears the run.
+pub(crate) fn service_turn_terminal_is_a_completed_run(
+    driver: &DriverEntry,
+    run_id: &RunId,
+) -> bool {
+    use crate::meerkat_machine::dsl::{TurnPhase, TurnTerminalOutcome};
+
+    let authority = driver.shared_dsl_authority();
+    let auth = authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let witness = TurnTerminalWitness::of(auth.state());
+    let run = crate::meerkat_machine::dsl::RunId::from_domain(run_id);
+    let completed = witness.turn_phase == TurnPhase::Completed
+        && witness.terminal_outcome == Some(TurnTerminalOutcome::Completed)
+        && witness.terminal_cause_kind.is_none()
+        && witness.turn_terminal_run_id.as_ref() == Some(&run);
+    completed || witness.is_budget_terminal_of(&run)
 }
 
 pub(crate) async fn machine_commit_service_turn_terminal_receipt(

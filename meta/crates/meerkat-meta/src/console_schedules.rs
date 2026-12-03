@@ -835,7 +835,11 @@ enum GateVerdict {
 /// agent are on no surface of its tools either: its list leaves them out,
 /// and every verb that names one by its id is answered exactly as the same
 /// call about an id no schedule holds is, and touches nothing. Every other
-/// call reaches the tools unchanged.
+/// call reaches the tools unchanged, but for one argument: a create or an
+/// update that asks for the whole schedule in its answer is asked of the
+/// tools for its receipt, and is answered as the calling agent's own read of
+/// that schedule answers right after the write; where that read is not
+/// answered, with the receipt without the target.
 pub(crate) struct ConsoleScheduleToolGate {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
     service: ScheduleService,
@@ -1114,12 +1118,183 @@ impl meerkat_core::AgentToolDispatcher for ConsoleScheduleToolGate {
                 GateVerdict::Absent => return self.dispatch_as_absent(call, args, context).await,
                 GateVerdict::Pass => {}
             }
+            if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name) && asks_the_whole_schedule(&args) {
+                return self
+                    .whole_answer_as_the_callers_read(call, args, context)
+                    .await;
+            }
         }
         let outcome = self.inner.dispatch_with_context(call, context).await?;
         if SCHEDULE_TOOLS_WITH_TARGET.contains(&call.name) {
-            return Ok(self.receipt_as_the_callers_read(outcome, context).await);
+            return self
+                .receipt_as_the_callers_read(outcome, call.name, call.id, context)
+                .await;
         }
         Ok(outcome)
+    }
+}
+
+/// The refusal of a write whose successful answer is no JSON object: this
+/// gate can read neither a receipt nor a schedule out of such an answer, so
+/// it passes nothing of it on.
+fn answer_not_read(name: &str) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed(format!(
+        "{name}: the answer of the write could not be read and is not passed on; the write may \
+         have been made, so read the schedules before writing again"
+    ))
+}
+
+/// The `answer` argument of a schedule tool that writes, as the tools read
+/// it: one of two words, given as a string or as the one name of an object.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AskedAnswer {
+    Receipt,
+    Full,
+}
+
+/// Whether a write's arguments ask for the whole schedule in its answer.
+fn asks_the_whole_schedule(args: &Value) -> bool {
+    args.get("answer").is_some_and(|answer| {
+        serde_json::from_value::<AskedAnswer>(answer.clone())
+            .is_ok_and(|asked| asked == AskedAnswer::Full)
+    })
+}
+
+/// The members a write's receipt and the schedule both carry, under the
+/// same names and with the same values.
+const MEMBERS_A_RECEIPT_SHARES_WITH_THE_SCHEDULE: &[&str] = &[
+    "schedule_id",
+    "phase",
+    "revision",
+    "next_occurrence_ordinal",
+];
+
+impl ConsoleScheduleToolGate {
+    /// A create or an update that asks for the whole schedule in its
+    /// answer, answered as the calling agent's own `meerkat_schedule_get`
+    /// of that schedule answers right after the write.
+    ///
+    /// The tools are asked for the write's receipt, once. The gate then
+    /// makes the read the agent itself would make
+    /// ([`Self::read_as_the_caller`]) and answers what that read answers.
+    /// Where the read is not answered, whatever kept it back, the answer is
+    /// the write's receipt without the target. The write is made and its
+    /// success reported either way; a write the tools refuse is answered as
+    /// they refuse it, and a successful answer that is no JSON object is
+    /// refused ([`answer_not_read`]).
+    ///
+    /// The answers of pause, resume and delete are not judged here; those
+    /// calls reach the tools unchanged: this gate's verdict for an id is the
+    /// same for every verb, and only a create or an update that sets the
+    /// target can move a schedule out of the calling agent's sight.
+    ///
+    /// The whole answer is the agent's read after the write, so it can show
+    /// the revision of a later write; and a read that fails for a passing
+    /// reason answers the receipt without the target, which the agent cannot
+    /// tell from a read that is withheld.
+    async fn whole_answer_as_the_callers_read(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+        mut args: Value,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("answer".to_string(), Value::String("receipt".to_string()));
+        }
+        let asked =
+            serde_json::value::RawValue::from_string(args.to_string()).map_err(|error| {
+                meerkat_core::ToolError::invalid_arguments(
+                    call.name,
+                    format!("failed to encode schedule arguments: {error}"),
+                )
+            })?;
+        let outcome = self
+            .inner
+            .dispatch_with_context(
+                meerkat_core::types::ToolCallView {
+                    id: call.id,
+                    name: call.name,
+                    args: &asked,
+                },
+                context,
+            )
+            .await?;
+        if outcome.result.is_error {
+            return Ok(outcome);
+        }
+        let Ok(Value::Object(answer)) =
+            serde_json::from_str::<Value>(&outcome.result.text_content())
+        else {
+            return Err(answer_not_read(call.name));
+        };
+        Ok(self
+            .as_the_callers_read_of(outcome, answer, call.id, context)
+            .await)
+    }
+
+    /// `outcome`, a write's successful answer `answer`, with what the
+    /// calling agent's own read of the schedule it names answers in its
+    /// place; and where that read is not answered, with what of `answer`
+    /// the agent holds anyway: a receipt without its target, and of any
+    /// other answer only the members a receipt shares with the schedule.
+    async fn as_the_callers_read_of(
+        &self,
+        mut outcome: meerkat_core::ToolDispatchOutcome,
+        mut answer: serde_json::Map<String, Value>,
+        call_id: &str,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> meerkat_core::ToolDispatchOutcome {
+        let read = match answer.get("schedule_id").and_then(Value::as_str) {
+            Some(schedule_id) => self.read_as_the_caller(call_id, schedule_id, context).await,
+            None => None,
+        };
+        outcome.result.content = match read {
+            Some(read) => read.result.content,
+            None => {
+                if answer.contains_key("changed") {
+                    answer.remove("target");
+                } else {
+                    answer.retain(|name, _| {
+                        MEMBERS_A_RECEIPT_SHARES_WITH_THE_SCHEDULE.contains(&name.as_str())
+                    });
+                }
+                meerkat_core::types::ContentBlock::text_vec(Value::Object(answer).to_string())
+            }
+        };
+        outcome
+    }
+
+    /// The calling agent's own `meerkat_schedule_get` of `schedule_id`, as
+    /// this gate answers that call: `None` unless the gate lets the read
+    /// through and the tools answer the schedule.
+    async fn read_as_the_caller(
+        &self,
+        call_id: &str,
+        schedule_id: &str,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Option<meerkat_core::ToolDispatchOutcome> {
+        let args = serde_json::json!({ "schedule_id": schedule_id });
+        if !matches!(
+            self.verdict("meerkat_schedule_get", &args, context).await,
+            GateVerdict::Pass
+        ) {
+            return None;
+        }
+        let asked = serde_json::value::RawValue::from_string(args.to_string()).ok()?;
+        let read = self
+            .inner
+            .dispatch_with_context(
+                meerkat_core::types::ToolCallView {
+                    id: call_id,
+                    name: "meerkat_schedule_get",
+                    args: &asked,
+                },
+                context,
+            )
+            .await
+            .ok()?;
+        (!read.result.is_error).then_some(read)
     }
 }
 
@@ -1144,32 +1319,41 @@ impl ConsoleScheduleToolGate {
     /// the receipt says stays, since the agent wrote the schedule and holds
     /// its id.
     ///
-    /// An answer that is no receipt is left as it is: an error, and the
-    /// whole schedule a call asked for by name, which a write answered
-    /// before receipts existed.
+    /// An error is left as it is. So is a receipt that names no target. A
+    /// successful answer that is no receipt (the tools answered the whole
+    /// schedule although this gate asked them for none) is judged as a
+    /// whole answer is ([`Self::as_the_callers_read_of`]), and one that is
+    /// no JSON object is refused ([`answer_not_read`]).
     async fn receipt_as_the_callers_read(
         &self,
         mut outcome: meerkat_core::ToolDispatchOutcome,
+        name: &str,
+        call_id: &str,
         context: &meerkat_core::ToolDispatchContext,
-    ) -> meerkat_core::ToolDispatchOutcome {
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
         if outcome.result.is_error {
-            return outcome;
+            return Ok(outcome);
         }
         let Ok(Value::Object(mut receipt)) =
             serde_json::from_str::<Value>(&outcome.result.text_content())
         else {
-            return outcome;
+            return Err(answer_not_read(name));
         };
-        if !receipt.contains_key("changed") || !receipt.contains_key("target") {
-            return outcome;
+        if !receipt.contains_key("changed") {
+            return Ok(self
+                .as_the_callers_read_of(outcome, receipt, call_id, context)
+                .await);
+        }
+        if !receipt.contains_key("target") {
+            return Ok(outcome);
         }
         if self.answers_the_written_schedule(&receipt, context).await {
-            return outcome;
+            return Ok(outcome);
         }
         receipt.remove("target");
         outcome.result.content =
             meerkat_core::types::ContentBlock::text_vec(Value::Object(receipt).to_string());
-        outcome
+        Ok(outcome)
     }
 
     /// Whether the schedule `receipt` names, read now, is the schedule as
@@ -1237,6 +1421,12 @@ fn is_the_stored_member(stored: &Value, told: &Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "console_schedules_whole_answer_rows.rs"]
+mod whole_answer_rows;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

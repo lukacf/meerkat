@@ -3057,6 +3057,39 @@ pub enum QueuedInputAbandonDisposition {
     Untracked,
 }
 
+/// The standing of an urgent operator notice (`input_operator_notice`):
+/// pending (admitted, no turn of the member has shown it) or told (a turn
+/// showed it at least once: a run applied it, or the member acknowledged it
+/// inside its turn). Told never goes back, also when the run that showed it
+/// fails and the notice waits again. Whether the member acknowledged it is
+/// the session's one acknowledgement fact (`input_acknowledged`), not a
+/// phase of the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorNoticePhase {
+    #[default]
+    Pending,
+    Told,
+}
+
+/// What `AcknowledgeInput` did with one input: acknowledged (a run of the
+/// session had taken the input, or it is a notice a turn showed, and it is
+/// now acknowledged), already acknowledged (nothing changed), not told (no
+/// run holds it: it waits in the queue or ended without running, and it is
+/// not a notice a turn showed; nothing changed), untracked (the machine
+/// does not hold the input: never admitted here, or archived after its
+/// durable terminal; nothing changed), or closed (the runtime is not
+/// serving: it has not started or it has ended, so an input it holds
+/// unacknowledged can no longer be acknowledged; nothing changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InputAcknowledgeDisposition {
+    Acknowledged,
+    AlreadyAcknowledged,
+    NotTold,
+    #[default]
+    Untracked,
+    Closed,
+}
+
 /// What an unregister does with inputs still queued behind the session's
 /// running turn when it stops the runtime. `BeginUnregisterSession` records
 /// it with the unregister; `ClassifyStopInputDisposition` reads it.
@@ -5136,6 +5169,52 @@ macro_rules! meerkat_catalog_machine_dsl {
             // exactly while the resume classifier would answer yes for it and
             // it is not in this set. Recovery never writes it.
             op_starter_delivery_refused: Set<String>,
+            // Operations slice, beside `completion_agent_applied_cursor`:
+            // the job ends a model boundary placed in a request and no
+            // completed run has taken yet. The applied cursor is what
+            // completed runs have taken; these two members say how far a
+            // request has been told and which run's requests hold it.
+            //
+            // The highest completion-feed sequence a boundary of this
+            // registration placed in a request (`CarryAgentCompletionCursor`).
+            // It only rises. An end above it has been placed in no request.
+            completion_agent_carried_cursor: u64,
+            // The run whose requests hold the ends above the applied cursor:
+            // set by that run's carry, cleared when that run commits as
+            // completed (`CommitAgentCarriedCompletions`), which is the one
+            // thing that takes them. A run that fails, is cancelled or never
+            // commits leaves it, and the next run's carry takes it over, so
+            // its ends stay above the applied cursor for that run. A fact of
+            // this process: never persisted, none after a restart.
+            completion_agent_carried_run: Option<RunId>,
+
+            // Urgent operator notices. An input id is a key only when the
+            // input was admitted as an urgent notice of the host operator
+            // (`AdmitUrgentOperatorNotice`, whose guards are the rule: a
+            // prompt of a host origin, queued in the Queue lane). The value
+            // is the notice's standing: `Pending` until a turn shows it (a
+            // run applies the input, `MarkApplied`, or its member
+            // acknowledges it inside its turn), then `Told`, which never
+            // goes back. A notice takes its admission sequence from
+            // `next_operator_notice_seq`, which counts up from 1 and stays
+            // below every front-of-backlog token
+            // (`next_priority_admission_seq`), so notices run before all
+            // other queued work, in the order they were admitted. A notice
+            // keeps that sequence while it waits: a deferral behind the
+            // backlog and a staging refusal leave it, and it takes no
+            // front-of-backlog token.
+            // `ArchiveTerminalInput` removes the key; the stored row keeps
+            // the facts, and `RecoverOperatorNotice` re-enters them.
+            input_operator_notice: Map<String, Enum<OperatorNoticePhase>>,
+            next_operator_notice_seq: u64,
+            // The inputs the session's member acknowledged
+            // (`AcknowledgeInput`): an arrival it was told of, an urgent
+            // operator notice. One fact for every kind of input, set only
+            // for an input a run of the session took or a notice a turn
+            // showed. `ArchiveTerminalInput` removes the id; the stored row
+            // keeps the time, and `RecoverInputAcknowledgement` re-enters
+            // the id.
+            input_acknowledged: Set<String>,
         }
 
         init(Initializing) {
@@ -5653,6 +5732,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             staged_rollback_ended_run = None,
             staged_rollback_ended_inputs = EmptySet,
             turn_no_action_reason = None,
+            completion_agent_carried_cursor = 0,
+            completion_agent_carried_run = None,
+            input_operator_notice = EmptyMap,
+            next_operator_notice_seq = 1,
+            input_acknowledged = EmptySet,
         }
 
         terminal [Destroyed]
@@ -8040,6 +8124,54 @@ macro_rules! meerkat_catalog_machine_dsl {
             // owed its end's turn (the operations registry's own
             // classification): the registration keeps serving.
             KeepEmptyResumeForStarterJob,
+            // A model boundary of `run_id` asks from which completion-feed
+            // sequence it lists job ends, asked by the operations registry of
+            // its own instance: the machine answers where this run has been
+            // told through, and above which sequence an end has been placed
+            // in no request yet.
+            ClassifyAgentCompletionToldThrough { run_id: RunId },
+            // A model boundary of `run_id` placed the job ends through
+            // `cursor` in a request: they are carried by that run, and taken
+            // by nothing yet.
+            CarryAgentCompletionCursor { run_id: RunId, cursor: u64 },
+            // The run `run_id` committed as completed: the ends it carried
+            // are taken. Applied by whoever commits the run. A failed, a
+            // cancelled and a rolled-back run apply nothing.
+            CommitAgentCarriedCompletions { run_id: RunId },
+            // The session's empty-resume verdict asks, through the operations
+            // registry of its own instance, whether a run of the agent
+            // carried a job end that no completed run has taken. A
+            // registration that holds such an end is not retired: its
+            // unregister deletes this state, and a session built again would
+            // be told the end by no carry.
+            ClassifyAgentCompletionCarryOutstanding,
+            // An empty resume while a job end that a run of the agent
+            // carried is still taken by no completed run (the operations
+            // registry's own classification,
+            // `ClassifyAgentCompletionCarryOutstanding`): the registration
+            // keeps serving.
+            KeepEmptyResumeForCarriedJobEnd,
+            // Admit one queued input as an urgent notice of the host
+            // operator: it takes the next notice sequence, ahead of every
+            // other queued input, and the machine records it as a pending
+            // notice. The transition's guards are the rule; the shell cannot
+            // choose it for any other input.
+            AdmitUrgentOperatorNotice {
+                input_id: String,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // The session's member acknowledges one input: the machine
+            // answers what it did (`InputAcknowledgeResolved`). Only an
+            // input a run of the session took is acknowledged.
+            AcknowledgeInput { input_id: String },
+            // Recovery re-enters the notice standing a stored row carries.
+            RecoverOperatorNotice {
+                input_id: String,
+                phase: Enum<OperatorNoticePhase>,
+                admission_sequence: Option<u64>,
+            },
+            // Recovery re-enters the acknowledgement a stored row carries.
+            RecoverInputAcknowledgement { input_id: String },
         }
 
         surface_only [
@@ -9485,6 +9617,21 @@ macro_rules! meerkat_catalog_machine_dsl {
             // retention does not take yet: the resume of its starting run's
             // retained work is still owed for its end.
             CompletedOpEvictionHeld { operation_id: String },
+            // The answer to `ClassifyAgentCompletionToldThrough`: the asking
+            // run lists job ends above `cursor`, and an end above
+            // `first_told_after` has been placed in no request before.
+            AgentCompletionToldThrough { cursor: u64, first_told_after: u64 },
+            // The answer to `CarryAgentCompletionCursor`: the carried cursor
+            // after the carry.
+            AgentCompletionCursorCarried { cursor: u64 },
+            // The answer to `ClassifyAgentCompletionCarryOutstanding`.
+            AgentCompletionCarryOutstandingClassified { outstanding: bool },
+            // The answer to `AcknowledgeInput`: what the machine did with
+            // the input.
+            InputAcknowledgeResolved {
+                input_id: String,
+                disposition: Enum<InputAcknowledgeDisposition>,
+            },
         }
 
         // =====================================================================
@@ -9790,10 +9937,28 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
         disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
         disposition CompletedOpEvictionHeld => local seam SurfaceResultAlignment,
+        disposition AgentCompletionToldThrough => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCursorCarried => local seam SurfaceResultAlignment,
+        disposition AgentCompletionCarryOutstandingClassified => local seam SurfaceResultAlignment,
+        // The driver that asks the machine to acknowledge an input reads the
+        // answer from its own transition.
+        disposition InputAcknowledgeResolved => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
         // =====================================================================
+
+        // How far the agent's requests have been told job ends: the larger of
+        // what completed runs have taken (`applied`) and what a boundary has
+        // placed in a request (`carried`). Recovery and the direct advance
+        // raise the applied cursor alone, so either can be the larger.
+        helper agent_completion_told_reach(applied: u64, carried: u64) -> u64 {
+            if applied >= carried {
+                applied
+            } else {
+                carried
+            }
+        }
 
         // One total, pure classifier over a freshly observed runtime-authority
         // row. Observed lifecycle is realization evidence, never authority to
@@ -16309,6 +16474,22 @@ macro_rules! meerkat_catalog_machine_dsl {
         transition KeepEmptyResumeForStarterJob {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input KeepEmptyResumeForStarterJob
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job end that a run of
+        // the agent carried is still taken by no completed run. The runtime
+        // sends this input, not `ResolveEmptyResumeRetirement`, when the
+        // operations registry's own classification answers that such an end
+        // is outstanding: the end is owed to the session's next run, and an
+        // unregister would delete the carry, so a session built again would
+        // be told the end by no carry. Whatever is queued and whoever owns
+        // the residency, the registration keeps serving.
+        transition KeepEmptyResumeForCarriedJobEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForCarriedJobEnd
             update {}
             to Idle
             emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
@@ -27991,6 +28172,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
                 && self.input_lane.contains_key(input_id)
             }
+            // An urgent operator notice waits in the Queue lane for its
+            // member's next run: its lane does not change.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
             update {
                 self.input_lane.insert(input_id, new_lane);
                 self.input_recovery_lanes.insert(input_id, new_lane);
@@ -28005,7 +28191,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input PrioritizeInput { input_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
-            guard "priority_sequence_available" { self.next_priority_admission_seq > 0 }
+            // An urgent operator notice already stands ahead of every
+            // front-of-backlog token: it takes none.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
+            // The front tokens count down and the notice sequences count
+            // up: neither may reach the other.
+            guard "priority_sequence_available" {
+                self.next_priority_admission_seq > self.next_operator_notice_seq
+            }
             update {
                 self.input_admission_seq.insert(input_id, self.next_priority_admission_seq);
                 self.next_priority_admission_seq -= 1;
@@ -28022,8 +28217,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input DeferInputBehindBacklog { input_id, cancelled_run_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
             update {
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // An urgent operator notice is not deferred: it keeps its
+                // sequence, so it is still the next input, ahead of the
+                // notices admitted after it and of all ordinary work. The
+                // stage-attempt budget bounds a notice that can never run.
+                // The step stays total for a notice: a guard rejection here
+                // would stop the failed batch's sweep.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
             }
             to Idle
         }
@@ -28503,8 +28706,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.input_attempt_counts.increment(input_id, 1);
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // As for DeferInputBehindBacklog: an urgent operator
+                // notice keeps its sequence; the attempt still counts.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
                 self.input_live_boundary_delivery.remove(input_id);
             }
             to Idle
@@ -28577,6 +28784,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.input_phases.insert(input_id, InputPhase::Applied);
                 self.input_live_boundary_delivery.remove(input_id);
+                // A run applied an urgent operator notice: its turn was
+                // told of it.
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
             }
             to Idle
             emit InputLifecycleNotice
@@ -29355,6 +29567,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_runtime_execution_kind.remove(input_id);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
                 self.input_is_prompt.remove(input_id);
+                self.input_operator_notice.remove(input_id);
+                self.input_acknowledged.remove(input_id);
                 self.input_lane.remove(input_id);
                 self.input_recovery_lanes.remove(input_id);
                 self.admission_authorized_lanes.remove(input_id);
@@ -30878,6 +31092,165 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit AgentCompletionCursorAdvanced {
                 cursor: self.completion_agent_applied_cursor
             }
+        }
+
+        // A job end is carried by a run when a model boundary of that run
+        // places it in a request, and taken only when that run commits as
+        // completed. The applied cursor is what completed runs have taken;
+        // the carried cursor is how far any request was told; the carried
+        // run is whose requests hold the ends between the two.
+        //
+        // Where a boundary of `run_id` lists from. The run that carries has
+        // been told through the carry, so it lists each end once. Every
+        // other run lists from the applied cursor: it is told each end no
+        // completed run has taken, whichever run was told it before. Two
+        // arms, so the answer is which arm is enabled. `first_told_after` is
+        // the same in both: an end above it has been placed in no request.
+        //
+        // The order the answer rests on. A model boundary asks this, lists
+        // the feed from `cursor`, and carries what it listed, as three steps
+        // of one boundary of one run, with no other boundary of the session
+        // between them: so `first_told_after`, answered before that
+        // boundary's own carry raises the carried cursor, still names what
+        // earlier requests held when the boundary chooses which ends are
+        // told for the first time. And the commit of the run before
+        // (`CommitAgentCarriedCompletions`) is applied before the next run's
+        // first boundary asks: an end that run took is at or below `cursor`
+        // for every later run.
+        transition ClassifyAgentCompletionToldThroughCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                ),
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        transition ClassifyAgentCompletionToldThroughNotCarriedByThisRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionToldThrough { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+            emit AgentCompletionToldThrough {
+                cursor: self.completion_agent_applied_cursor,
+                first_told_after: agent_completion_told_reach(
+                    self.completion_agent_applied_cursor,
+                    self.completion_agent_carried_cursor
+                )
+            }
+        }
+
+        // The carry. Both arms raise the carried cursor to at least `cursor`
+        // and never lower it, and both leave the applied cursor alone: a
+        // carry takes nothing. The arms differ only in whose carry it was
+        // before, kept apart so that the take-over of a carry no run
+        // committed has a name of its own. The completion feed's watermark
+        // never falls, so a later run's carry reaches at least the earlier
+        // one's.
+        transition CarryAgentCompletionCursorSameRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        transition CarryAgentCompletionCursorNewRun {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CarryAgentCompletionCursor { run_id, cursor }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {
+                if self.completion_agent_carried_cursor < cursor {
+                    self.completion_agent_carried_cursor = cursor;
+                }
+                self.completion_agent_carried_run = Some(run_id);
+            }
+            to Idle
+            emit AgentCompletionCursorCarried {
+                cursor: self.completion_agent_carried_cursor
+            }
+        }
+
+        // The take. Only the run that carries takes: the applied cursor
+        // rises to the carried cursor and the carry is closed. A commit of
+        // any other run, and a commit with nothing carried, moves no cursor.
+        // There is no input for a run that failed, was cancelled or was
+        // rolled back: such a run never raises the applied cursor, so its
+        // ends stay above it for the next run.
+        transition CommitAgentCarriedCompletionsCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "carried_by_this_run" { self.completion_agent_carried_run == Some(run_id) }
+            update {
+                if self.completion_agent_applied_cursor < self.completion_agent_carried_cursor {
+                    self.completion_agent_applied_cursor = self.completion_agent_carried_cursor;
+                }
+                self.completion_agent_carried_run = None;
+            }
+            to Idle
+            emit AgentCompletionCursorAdvanced {
+                cursor: self.completion_agent_applied_cursor
+            }
+        }
+
+        transition CommitAgentCarriedCompletionsNothingCarried {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CommitAgentCarriedCompletions { run_id }
+            guard "not_carried_by_this_run" { self.completion_agent_carried_run != Some(run_id) }
+            update {}
+            to Idle
+        }
+
+        // Whether an end is carried and not taken. The carried cursor is
+        // above the applied cursor exactly while a boundary has placed an
+        // end in a request and no completed run has taken it: the take
+        // raises the applied cursor to the carried one, and recovery and the
+        // direct advance raise the applied cursor alone. Read-only. When
+        // the answer is that an end is outstanding, the session's empty
+        // resume applies `KeepEmptyResumeForCarriedJobEnd` in place of
+        // `ResolveEmptyResumeRetirement`, so a notice-only wake does not
+        // retire a registration whose next run is owed the end: an
+        // unregister deletes this state, and with it the only record that
+        // the end was told and not taken. Two arms, so the answer is which
+        // arm is enabled; the second guard is the single negation of the
+        // first.
+        transition ClassifyAgentCompletionCarryOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_above_applied" {
+                self.completion_agent_carried_cursor > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: true }
+        }
+
+        transition ClassifyAgentCompletionCarryOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyAgentCompletionCarryOutstanding
+            guard "carried_not_above_applied" {
+                !(self.completion_agent_carried_cursor > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit AgentCompletionCarryOutstandingClassified { outstanding: false }
         }
 
         transition AdvanceRuntimeObservedCompletionCursor {
@@ -45008,6 +45381,189 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_no_action_reason = Some(reason);
             }
             to Running
+        }
+
+        // AdmitUrgentOperatorNotice: a queued prompt of the host operator
+        // becomes an urgent notice. The guards are the rule: a host origin
+        // (the operator's own send, or the system origin a keyed host send is
+        // delivered with; never a peer's, a flow's or an external one), a
+        // prompt, queued in the Queue lane, not a notice yet. The notice
+        // takes the next notice sequence, which sorts before every
+        // front-of-backlog token and every ordinary admission sequence, so
+        // the member's next run takes it first; two notices keep the order
+        // they were admitted in.
+        transition AdmitUrgentOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AdmitUrgentOperatorNotice { input_id, input_origin }
+            guard "host_origin" {
+                input_origin == AdmissionInputOriginKind::Operator
+                || input_origin == AdmissionInputOriginKind::System
+            }
+            guard "input_queued_in_the_queue_lane" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                && self.input_lane.get_cloned(input_id) == Some(InputLane::Queue)
+            }
+            guard "input_is_a_prompt" {
+                self.input_is_prompt.get_cloned(input_id) == Some(true)
+            }
+            guard "not_yet_a_notice" { !self.input_operator_notice.contains_key(input_id) }
+            guard "notice_sequence_available" {
+                self.next_operator_notice_seq < self.next_priority_admission_seq
+            }
+            update {
+                self.input_operator_notice.insert(input_id, OperatorNoticePhase::Pending);
+                self.input_admission_seq.insert(input_id, self.next_operator_notice_seq);
+                self.next_operator_notice_seq += 1;
+            }
+            to Idle
+        }
+
+        // RecoverOperatorNotice: recovery re-enters the notice standing of
+        // a stored row, after `RecoverInputLifecycle` restored the input and
+        // its admission sequence. The notice counter moves past a recovered
+        // notice's sequence, so a notice admitted after the restart stays
+        // behind the recovered ones.
+        transition RecoverOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverOperatorNotice { input_id, phase, admission_sequence }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_operator_notice.insert(input_id, phase);
+                if admission_sequence != None {
+                    if self.next_operator_notice_seq <= admission_sequence.get("value") {
+                        self.next_operator_notice_seq = admission_sequence.get("value") + 1;
+                    }
+                }
+            }
+            to Idle
+        }
+
+        // RecoverInputAcknowledgement: recovery re-enters the acknowledgement
+        // a stored row carries.
+        transition RecoverInputAcknowledgement {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverInputAcknowledgement { input_id }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_acknowledged.insert(input_id);
+            }
+            to Idle
+        }
+
+        // AcknowledgeInput: the session's member acknowledges one input.
+        // Five transitions answer it, one per case, so the machine always
+        // says what it did. An input a run of the session took is
+        // acknowledged (staged, applied, or consumed and still held), and
+        // so is an urgent operator notice a turn already showed (`Told`),
+        // wherever it stands now. Acknowledging a notice makes it `Told` in
+        // the same step: the member answers what its turn showed it, also
+        // when the run's boundary is applied later or never. An ordinary
+        // input that waits in the queue (a failed run returned it there,
+        // or no run took it yet) or ended without running answers "not
+        // told"; a `Told` notice never does.
+        //
+        // The machine acknowledges only while the runtime serves. In
+        // Initializing and Destroyed an input it holds unacknowledged
+        // answers `Closed` and nothing is written.
+        transition AcknowledgeInput {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // Keeps this arm apart from the untracked arm: a notice's
+            // standing is held only for an input the machine tracks.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {
+                self.input_acknowledged.insert(input_id);
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
+            }
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Acknowledged
+            }
+        }
+
+        transition AcknowledgeInputAlreadyAcknowledged {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "already_acknowledged" { self.input_acknowledged.contains(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::AlreadyAcknowledged
+            }
+        }
+
+        transition AcknowledgeInputNotTold {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "no_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+            }
+            guard "not_a_told_notice" {
+                self.input_operator_notice.get_cloned(input_id)
+                    != Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::NotTold
+            }
+        }
+
+        transition AcknowledgeInputUntracked {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "input_untracked" { !self.input_phases.contains_key(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Untracked
+            }
+        }
+
+        // The acknowledging arm's case where the runtime does not serve:
+        // the same guards, no write, a typed answer.
+        transition AcknowledgeInputClosed {
+            per_phase [Initializing, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // As for the acknowledging arm: apart from the untracked arm.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Closed
+            }
         }
     }
         }

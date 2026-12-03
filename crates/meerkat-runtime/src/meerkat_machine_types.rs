@@ -893,6 +893,8 @@ pub(crate) enum MeerkatMachineCommand {
         /// The delivery marks the claim of a peer message held, kept on the
         /// accepted input's row. Empty for every other input.
         peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+        /// Set by the host's urgent operator notice entries only.
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -1753,6 +1755,33 @@ meerkat_machine_later_runtime_internal_inputs!(
     // still owed its end's turn: the registration keeps serving.
     SessionUnregisterDrainLifecycle => [
         KeepEmptyResumeForStarterJob,
+    ],
+    // The job ends a model boundary placed in a request and no completed run
+    // has taken yet, applied by the operations registry on its own instance:
+    // where a run's boundary lists from, the carry of what the boundary
+    // placed in a request, and the take when the run that carried commits
+    // as completed.
+    OperationLifecycle => [
+        ClassifyAgentCompletionToldThrough,
+        CarryAgentCompletionCursor,
+        CommitAgentCarriedCompletions,
+        ClassifyAgentCompletionCarryOutstanding,
+    ],
+    // The empty-resume verdict while a job end that a run carried is
+    // still taken by no completed run: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForCarriedJobEnd,
+    ],
+    // The urgent operator notice and the acknowledgement of an input,
+    // applied by the session's driver: the notice's admission beside the
+    // queue admission, the acknowledgement through
+    // `MeerkatMachine::acknowledge_input`, and the two recovery inputs when
+    // a stored row carries the facts.
+    InputQueueLifecycle => [
+        AdmitUrgentOperatorNotice,
+        AcknowledgeInput,
+        RecoverOperatorNotice,
+        RecoverInputAcknowledgement,
     ],
 );
 

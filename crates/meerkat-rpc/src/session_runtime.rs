@@ -3574,6 +3574,45 @@ impl meerkat::ContinuationDeliverySink for SessionRuntimeContinuationSink {
         }
     }
 
+    async fn admit_operator_notice(
+        &self,
+        session: &SessionId,
+        input: meerkat_runtime::Input,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_core::lifecycle::InputId, String> {
+        #[cfg(test)]
+        SessionRuntime::wait_pending_promotion_pre_turn_hook(&self.runtime.continuation_admit_hook)
+            .await;
+        let adapter = Arc::clone(&self.runtime.runtime_adapter);
+        let executing = adapter
+            .session_has_executor(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        let outcome = if executing {
+            adapter
+                .accept_operator_notice_with_completion(session, input, mark)
+                .await
+                .map_err(|error| error.to_string())?
+                .0
+        } else {
+            self.runtime
+                .prepare_cold_attach(session)
+                .await
+                .map_err(|error| error.message)?;
+            self.runtime
+                .accept_operator_notice_with_active_admission(&adapter, session, input, mark)
+                .await
+                .map_err(|error| error.message)?
+        };
+        match outcome {
+            meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => Ok(input_id),
+            meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => Ok(existing_id),
+            other => Err(format!(
+                "operator notice admission was not accepted: {other:?}"
+            )),
+        }
+    }
+
     async fn admitted_input(
         &self,
         session: &SessionId,
@@ -3938,7 +3977,9 @@ impl meerkat::JobDeliverySink for SessionRuntimeJobDeliverySink {
                 let adapter = Arc::clone(&self.runtime.runtime_adapter);
                 let admitted = self
                     .runtime
-                    .accept_runtime_input_with_active_admission_typed(&adapter, session_id, input)
+                    .accept_runtime_input_with_active_admission_typed(
+                        &adapter, session_id, input, None,
+                    )
                     .await
                     .map(|_| ())
                     .map_err(RuntimeInputAdmissionFailure::into_delivery);
@@ -11005,9 +11046,29 @@ impl SessionRuntime {
         session_id: &SessionId,
         input: meerkat_runtime::Input,
     ) -> Result<meerkat_runtime::AcceptOutcome, RpcError> {
-        self.accept_runtime_input_with_active_admission_typed(adapter, session_id, input)
+        self.accept_runtime_input_with_active_admission_typed(adapter, session_id, input, None)
             .await
             .map_err(RuntimeInputAdmissionFailure::into_rpc)
+    }
+
+    /// [`Self::accept_runtime_input_with_active_admission`] for an urgent
+    /// operator notice carrying `mark`: the same waking path, admitted
+    /// through the runtime's notice entry.
+    pub(crate) async fn accept_operator_notice_with_active_admission(
+        self: &Arc<Self>,
+        adapter: &Arc<MeerkatMachine>,
+        session_id: &SessionId,
+        input: meerkat_runtime::Input,
+        mark: meerkat_runtime::OperatorNoticeMark,
+    ) -> Result<meerkat_runtime::AcceptOutcome, RpcError> {
+        self.accept_runtime_input_with_active_admission_typed(
+            adapter,
+            session_id,
+            input,
+            Some(mark),
+        )
+        .await
+        .map_err(RuntimeInputAdmissionFailure::into_rpc)
     }
 
     async fn accept_runtime_input_with_active_admission_typed(
@@ -11015,6 +11076,7 @@ impl SessionRuntime {
         adapter: &Arc<MeerkatMachine>,
         session_id: &SessionId,
         input: meerkat_runtime::Input,
+        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     ) -> Result<meerkat_runtime::AcceptOutcome, RuntimeInputAdmissionFailure> {
         // Held until the admission below re-registers the session (#1813).
         let _rematerialization_hosting = self.prepare_runtime_input_ingress(session_id).await?;
@@ -11125,10 +11187,19 @@ impl SessionRuntime {
             );
         }
 
-        let accepted = match adapter
-            .accept_input_with_completion(session_id, input)
-            .await
-        {
+        let accept_result = match operator_notice {
+            Some(mark) => {
+                adapter
+                    .accept_operator_notice_with_completion(session_id, input, mark)
+                    .await
+            }
+            None => {
+                adapter
+                    .accept_input_with_completion(session_id, input)
+                    .await
+            }
+        };
+        let accepted = match accept_result {
             Ok(pair) => pair,
             Err(error) => {
                 return Err(self
@@ -22777,6 +22848,69 @@ mod tests {
                 .expect("lookup")
                 .is_none(),
             "nothing was admitted under the key"
+        );
+    }
+
+    /// A notice committed for a member reaches its session through this
+    /// runtime's own continuation sink as a notice: the row the session
+    /// stores under the admission key carries the notice, and a plain
+    /// continuation admitted beside it carries none. A sink that left the
+    /// notice admission to the trait's default would admit nothing here.
+    #[tokio::test]
+    async fn the_continuation_sink_admits_an_operator_notice_as_a_notice() {
+        use meerkat::ContinuationDeliverySink as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime_with_runtime_store(temp_factory(&temp), 10);
+        runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        let session_id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .expect("create_session");
+
+        let sink = SessionRuntimeContinuationSink {
+            runtime: Arc::clone(&runtime),
+        };
+        let continuation = |key: &str, text: &str| {
+            meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::continuation(
+                meerkat_core::lifecycle::InputId::new(),
+                key,
+                text.into(),
+                meerkat_core::types::HandlingMode::Queue,
+            ))
+        };
+        sink.admit_operator_notice(
+            &session_id,
+            continuation("continuation:notice", "read this first"),
+            meerkat_runtime::OperatorNoticeMark::Urgent,
+        )
+        .await
+        .expect("the sink admits the notice");
+        sink.admit(
+            &session_id,
+            continuation("continuation:plain", "the task finished"),
+        )
+        .await
+        .expect("the sink admits the plain continuation");
+
+        let stored_notice = sink
+            .admitted_input(&session_id, "continuation:notice")
+            .await
+            .expect("lookup")
+            .expect("the notice's row");
+        assert!(
+            stored_notice.state.operator_notice.is_some(),
+            "the admitted row is a notice: {:?}",
+            stored_notice.state.operator_notice
+        );
+        let stored_plain = sink
+            .admitted_input(&session_id, "continuation:plain")
+            .await
+            .expect("lookup")
+            .expect("the plain continuation's row");
+        assert_eq!(
+            stored_plain.state.operator_notice, None,
+            "a plain continuation is ordinary work"
         );
     }
 

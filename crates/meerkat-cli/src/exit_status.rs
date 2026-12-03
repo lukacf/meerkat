@@ -1405,6 +1405,50 @@ mod tests {
         }
     }
 
+    /// A model the account behind the route does not serve is the caller's
+    /// choice of model: the command exits 2 and its failure document is
+    /// `INVALID_PARAMS` with the typed refusal as its details, as the other
+    /// surfaces report the same session error. It is not an internal error.
+    #[test]
+    fn a_model_the_account_does_not_serve_prints_its_document_and_exits_2() {
+        let details = serde_json::json!({
+            "kind": "account_model_refused",
+            "retryable": false,
+            "account_model_refusal": {
+                "reason": "not_offered",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "available": ["gpt-5.5", "gpt-5.6-luna"],
+                "realm_id": "global",
+                "binding_id": "copilot_openai",
+            },
+            "agent_build_failure_cause": "LlmIdentityUnresolvable",
+        });
+        let error = crate::session_err_to_anyhow(SessionError::FailedWithData {
+            message: "account model refused: the account does not offer model 'gpt-5.4-mini'; \
+                      it offers: gpt-5.5, gpt-5.6-luna"
+                .to_string(),
+            data: details.clone(),
+        });
+        assert_eq!(failure_exit_status(&error), 2);
+        assert_eq!(failure_error_code(&error), Some(ErrorCode::InvalidParams));
+        assert_eq!(
+            failure_document_json(&error),
+            serde_json::json!({
+                "error": {
+                    "code": "INVALID_PARAMS",
+                    "category": "validation",
+                    "message": error.to_string(),
+                    "details": details,
+                }
+            })
+        );
+        assert!(
+            error.to_string().contains("gpt-5.5, gpt-5.6-luna"),
+            "the text keeps the ids the account offers: {error}"
+        );
+    }
+
     /// Only the reason that can pass later with no configuration change is
     /// marked retryable; the exit status is 2 for every reason.
     #[test]

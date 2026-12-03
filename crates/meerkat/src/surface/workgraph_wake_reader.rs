@@ -34,11 +34,16 @@ impl<B: SessionAgentBuilder + 'static> WakeTargetTools for PersistentSessionServ
 ///
 /// A read runs as the wake's target. The item is read only when the
 /// target's own visible tools hold `workgraph_get` now, through the same
-/// tool call that tool makes, so the turn is handed the text its own read
-/// would show. A target that does not hold the tool is refused, and the
-/// item is not read for it: a reference gives nobody a read their tools do
-/// not give them. A target whose tools cannot be read now (it is not live
-/// in this process) answers as unavailable.
+/// tool call that tool makes, on the copy of the service bound to the
+/// target ([`WorkGraphService::for_session_caller`], as the tool surface
+/// binds a session's call), so the turn is handed the text its own read
+/// would show. What the host itself may read with the value it gave this
+/// reader is never the target's: a grant the host set by hand is not
+/// carried to the copy, and a membership source answers for the target. A
+/// target that does not hold the tool is refused, and the item is not read
+/// for it: a reference gives nobody a read their tools do not give them. A
+/// target whose tools cannot be read now (it is not live in this process),
+/// or that the service cannot be bound to, answers as unavailable.
 pub(super) struct WorkGraphWakeReader<T: ?Sized> {
     workgraph: WorkGraphService,
     tools: Arc<T>,
@@ -64,8 +69,13 @@ impl<T: WakeTargetTools + ?Sized> ScheduleWakeReader for WorkGraphWakeReader<T> 
             }
             ForkSeedSourceTools::NotRead { .. } => return ScheduleWakeRead::Unavailable,
         }
+        // The target's own copy of the service: the item is read as the
+        // target's tool call reads it, never as the host reads.
+        let Ok(as_the_target) = self.workgraph.for_session_caller(target).await else {
+            return ScheduleWakeRead::Unavailable;
+        };
         match handle_unscoped_workgraph_tools_call(
-            &self.workgraph,
+            &as_the_target,
             WORK_ITEM_READ_TOOL,
             &serde_json::json!({ "id": id }),
         )

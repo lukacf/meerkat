@@ -692,12 +692,15 @@ fn binary_blob_store_impls_are_found_with_their_decision() {
 /// exactly once in each wrapper.
 ///
 /// What a lane itself delivers is said in one place, the two `lane_fire_of_`
-/// functions, which each wrapper's delivery and redelivery both ask: no
-/// wrapper spells a target's action form itself, so a redelivery cannot keep
-/// a target its delivery hands on, and no wrapper resolves a mob for a
-/// target of a form its lane does not deliver (what the wrapped host loads
-/// for it is its own). The behavioral rows are the lane rows beside the wait
-/// rows (`the_launch_mobs_lane_...`, `a_served_mobs_lane_...`).
+/// functions, which each wrapper's delivery and redelivery both ask, and its
+/// delivery of a fire with its wake through `lane_fire_of_target`, which
+/// asks them for the occurrence's target: no wrapper spells a target's
+/// action form itself, so a redelivery cannot keep a target its delivery
+/// hands on, and no wrapper resolves a mob for a target of a form its lane
+/// does not deliver (what the wrapped host loads for it is its own). The
+/// behavioral rows are the lane rows beside the wait rows
+/// (`the_launch_mobs_lane_...`, `a_served_mobs_lane_...`) and, for a fire
+/// with its wake, `a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host`.
 #[test]
 fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveries() {
     const FORWARDS: [&str; 3] = [
@@ -741,5 +744,10 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
                  redelivery"
             );
         }
+        assert_eq!(
+            occurrences(implementation, "lane_fire_of_target("),
+            1,
+            "{wrapper} asks what its lane delivers of a fire with its wake, once"
+        );
     }
 }

@@ -7097,11 +7097,21 @@ async fn check_queued_spawn_first_turn(case: QueuedKickoff) {
     }
     await_supervisor_route_release(&mob_id).await;
 
-    if case == QueuedKickoff::Rollback {
-        roll_back_reattached_first_turn(&root, &identity, &session, &input_id).await;
-    }
-    let client = client_for_case();
-    let reopened = open_stop_host(&root, &client, None).await;
+    let executing_client = client_for_case();
+    let reload_client = if case == QueuedKickoff::Rollback {
+        roll_back_reattached_first_turn(
+            &root,
+            &identity,
+            &session,
+            &input_id,
+            executing_client.clone(),
+        )
+        .await;
+        client_for_case()
+    } else {
+        executing_client.clone()
+    };
+    let reopened = open_stop_host(&root, &reload_client, None).await;
     tokio::time::timeout(WAIT, async {
         loop {
             if reopened
@@ -7200,7 +7210,13 @@ async fn check_queued_spawn_first_turn(case: QueuedKickoff) {
             | meerkat_runtime::CompletionOutcome::CompletedWithoutResult
     ));
     assert_eq!(requests_carrying(&first.requests(), KEPT_KICKOFF), 0);
-    assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 1);
+    // After rollback a new host can settle the completed turn without another
+    // model call. Count the client that executed the queued input; the input
+    // inventory and its own receipt above establish what survived the reload.
+    assert_eq!(
+        requests_carrying(&executing_client.requests(), KEPT_KICKOFF),
+        1
+    );
     tokio::time::timeout(WAIT, reopened.handle.shutdown())
         .await
         .expect("shutdown answers")
@@ -7215,28 +7231,35 @@ async fn roll_back_reattached_first_turn(
     member: &AgentIdentity,
     session: &SessionId,
     input_id: &meerkat_core::InputId,
+    client: ScriptedClient,
 ) {
     use meerkat_runtime::SessionServiceRuntimeExt as _;
     let second = CrashableMobIncarnation::new();
+    let db_path = root.join("realm.db");
     let root = root.to_owned();
     let member = member.clone();
     let session = session.clone();
     let input_id = input_id.clone();
-    let (host, route) = second.install(async move {
-        let client = ScriptedClient::new(false);
+    let (host, route, read) = second.install(async move {
+        client.block();
         let host = open_stop_host(&root, &client, None).await;
         client.wait_for_requests(1).await;
-        tokio::time::timeout(WAIT, async {
+        assert_eq!(requests_carrying(&client.requests(), KEPT_KICKOFF), 1,
+            "the blocked host received the queued first-turn prompt");
+        let run = tokio::time::timeout(WAIT, async {
             loop {
-                if host.adapter.meerkat_machine_archive_snapshot(&session).await.is_some_and(|s|
-                    s.completion_waiters.waiting_inputs.iter().any(|w| w.input_id == input_id && w.waiter_count > 0)) {
-                    break;
+                if let Some(snapshot) = host.adapter.meerkat_machine_archive_snapshot(&session).await
+                    && snapshot.completion_waiters.waiting_inputs.iter().any(|w| w.input_id == input_id && w.waiter_count > 0)
+                {
+                    break snapshot.control.current_run_id.expect("blocked first turn has an active run");
                 }
                 tokio::task::yield_now().await;
             }
         }).await.expect("the mob reattached to the still-live original input");
         let row = host.runtime_store.load_input_state(&LogicalRuntimeId::for_session(&session), &input_id)
             .await.expect("read original input").expect("input");
+        assert_eq!(row.seed.last_run_id.as_ref(), Some(&run),
+            "the blocked host is executing the originally admitted input");
         let (found, witness) = host.adapter.accept_existing_input_with_completion(&session,
             row.state.persisted_input.expect("live input"),
         ).await.expect("observe existing input only");
@@ -7254,20 +7277,22 @@ async fn roll_back_reattached_first_turn(
         tokio::time::timeout(WAIT, read.retried()).await.expect("the reattached waiter followed its input to the receipt reader");
         assert_eq!(host.handle.get_member(&member).await.expect("roster").expect("member").kickoff.expect("kickoff").phase,
             crate::roster::MobMemberKickoffPhase::Starting);
-        drop(read);
-        rusqlite::Connection::open(db_path).expect("fixture database").execute_batch("DROP TRIGGER reject_terminal_boundary")
-            .expect("allow the same input to finish on reload");
         let route = host.service.comms_runtime(&session).await.map(|c| Arc::downgrade(&c));
-        (host, route)
+        (host, route, read)
     }).await;
     second.crash().await;
     assert!(host.handle.command_tx.is_closed());
+    drop(read);
     let mob_id = host.handle.mob_id().clone();
     drop(host);
     if let Some(route) = route.and_then(|route| route.upgrade()) {
         route.retire_inproc_route();
     }
     await_supervisor_route_release(&mob_id).await;
+    rusqlite::Connection::open(db_path)
+        .expect("fixture database")
+        .execute_batch("DROP TRIGGER reject_terminal_boundary")
+        .expect("allow the same input to finish on reload");
 }
 
 /// A kickoff the durable record still calls starting while its input has

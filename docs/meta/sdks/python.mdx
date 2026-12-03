@@ -4,7 +4,7 @@ description: "Meta Python SDK — typed builder API, async runtime, and streamin
 icon: "python"
 ---
 
-*Mirrored from Meerkat Meta main at [3ff6bfb60bf0](https://github.com/lukacf/meerkat/commit/3ff6bfb60bf0e4a3beab9e8ea3f31f6f9f5d7ca6) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
 
 The Meta Python SDK provides a typed host API for launching and operating
 Meerkat mobs through the SDK-facing gateway. Apps own policy. Meerkat and
@@ -605,7 +605,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
-refused `owns_mobs`: have the agent destroy them first (see
+refused `owns_mobs` (a mob a member release recorded as kept does not
+count): have the agent destroy them first (see
 [`meta/identity/archive`](/meta/api/rpc#meta%2Fidentity%2Farchive-meta%2Fidentity%2Funarchive-meta%2Fidentity%2Fremove-meta%2Fidentity%2Fadopt)).
 
 A change needs your `request_id`: the same id and request return the same
@@ -671,9 +672,10 @@ Every refusal of every call raises `IdentityRefusedError` (`-32058`); its
 kinds are the closed vocabulary `IDENTITY_REFUSAL_KINDS`. A kind newer than
 the SDK is the same error with `known_kind` false. Only `operation` answers a
 refusal as a value. An `archive` or a `remove` of an agent that still owns
-mobs it created is refused `owns_mobs`, and nothing is changed: `details`
-holds `count` (how many mobs) and `mobs` (their ids, given to this host;
-a caller that is not given them reads `may_be_incomplete` in their place),
+mobs it created (a kept mob aside) is refused `owns_mobs`, and nothing is
+changed: `details` holds `count` (how many mobs) and `mobs` (their ids, given
+to this host; a caller that is not given them reads `may_be_incomplete` in
+their place),
 and the remedy is to have the agent destroy its mobs first, or to keep the
 agent. A candidate
 launch refuses a change with the gateway-wide
@@ -974,6 +976,7 @@ if health.last_delivery_error and health.last_delivery_error["class"] == "reload
 | `list_members()` | `list[MemberSnapshot]` | List all members in the roster |
 | `get_member(member_id)` | `MemberSnapshot` | Get a single member by ID |
 | `retire_member(member_id)` | `None` | Retire a member (graceful shutdown). For an identity's member this is a release: the identity stays seated on its session at its generation |
+| `release_member(member_id, *, member_mob_id=None, expected_session_id=None)` | `MemberReleaseResult` | Release a plain mob member's live session while it is idle (`meta/release_member`); it stays seated on its session at its generation and its next delivery wakes it. The result says what the call did (`release`: `released`, `nothing_to_release` or `stale`, the host's word as sent), the member's `session_id`, and `keep_not_recorded` when a keep of the member's mob was owed and this call did not record it. With `expected_session_id` the member is released only while it is on that session. A refusal is an `RpcError` with the host's typed `data` (`mob_lifecycle_operation_pending`, retryable, while it has work in flight; `release_member_long_term_agent` for a long-term agent) |
 | `respawn_member(member_id)` | `None` | Respawn a previously retired member (identity-first: resets the identity onto a fresh session) |
 | `reload_member(member_id)` | `MemberReloadResult` | Non-destructive cold reload: same identity, same durable session, same generation (identity-first only) |
 | `member_health(member_id)` | `MemberHealth` | Lifecycle and delivery health from in-process reads; carries `actor_loop`, `open_stall_id`, and `last_delivery_error` |

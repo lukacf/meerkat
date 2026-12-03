@@ -8198,6 +8198,13 @@ async fn admit_resumed_run(
     authority_binding: &RuntimeLoopAuthorityBinding,
     run_id: RunId,
 ) -> ResumedRunAdmissionLap {
+    // The loop read the marked run under an earlier hold of this lock, and
+    // another party may have settled or released the run since (a stop's
+    // terminalization, a host's release). A run that is no longer the marked
+    // one is not this lap's to settle or to ask about, and its empty bound
+    // set would read as a mark with nothing to resume: the lap goes round,
+    // and the next one reads what stands.
+    //
     // A run whose stop was asked (a cancel it accepted before a store fence
     // gap suspended it, a stop or an interrupt of it at the fence, or one of
     // it while it was suspended or marked resumable) never resumes: it is
@@ -8208,10 +8215,13 @@ async fn admit_resumed_run(
     // machine does not begin it (its begin answers that nothing resumes), and
     // while its mark stands no queued input starts a run. It is settled here
     // too, so the mark clears and the queue behind it is served. The machine
-    // owns both facts read here (the mark and the inputs bound to the run)
-    // and the settlement applied.
+    // owns the facts read here (the mark, the stop and the inputs bound to
+    // the run) and the settlement applied.
     let settled_before_asking = {
         let d = driver.lock().await;
+        if d.resumable_run_id().as_ref() != Some(&run_id) {
+            return ResumedRunAdmissionLap::Again;
+        }
         if d.resumable_run_stop_requested() {
             Some(UnresumedRun::Stopped)
         } else if d.resumed_run_bound_input_ids(&run_id).is_empty() {
@@ -8510,6 +8520,25 @@ async fn settle_unresumed_run(
         Ok(guard) => guard,
         Err(_) => return ResumedRunAdmissionLap::Exit(true),
     };
+    // The facts the settlement stands on are read again here, and the
+    // settlement is applied, under one hold of the driver lock: a stop's
+    // terminalization settles a marked run under that lock alone, so a
+    // separate hold for each step would leave the same gap open.
+    let mut settling_driver = driver.lock().await;
+    // Another party settled or released the run since the admission read it
+    // marked. The machine refuses a settlement of a run that is not marked,
+    // and a persistent driver answers that refusal by asking a cold reload
+    // of the registration: nothing is attempted, and the lap goes round.
+    if settling_driver.resumable_run_id().as_ref() != Some(run_id) {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run is no longer the one marked resumable; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
     // A stop of the run is staged under the session mutation gate this
     // guard holds: one recorded since the admission read the run is read
     // here, and the run is settled as stopped, never as a refused resume
@@ -8518,7 +8547,7 @@ async fn settle_unresumed_run(
     let stopped_since = matches!(
         why,
         UnresumedRun::Refused { .. } | UnresumedRun::Expired | UnresumedRun::NothingBound
-    ) && driver.lock().await.resumable_run_stop_requested();
+    ) && settling_driver.resumable_run_stop_requested();
     let why = if stopped_since {
         tracing::info!(
             session_id = %authority_binding.session_id,
@@ -8530,15 +8559,31 @@ async fn settle_unresumed_run(
     } else {
         why
     };
+    // A run settled because nothing was bound to it is settled only while
+    // that still holds: with an input bound since, the run is the
+    // admission's to ask about again, and the lap goes round.
+    if matches!(why, UnresumedRun::NothingBound)
+        && !settling_driver
+            .resumed_run_bound_input_ids(run_id)
+            .is_empty()
+    {
+        drop(settling_driver);
+        drop(queue_authority_guard);
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run marked resumable has an input bound to it again; nothing is settled"
+        );
+        return ResumedRunAdmissionLap::Again;
+    }
     // The kept inputs get the runtime-termination carrier in the same
     // commit; the drain below publishes a directed caller's terminal, and
     // the run's own terminal is published once the queue authority is
     // released.
-    let settled = driver
-        .lock()
-        .await
+    let settled = settling_driver
         .settle_resumable_run_with_terminals(run_id, why.abandon_reason(), why.termination_reason())
         .await;
+    drop(settling_driver);
     let (abandoned, settled_terminal) = match settled {
         Ok(settled) => (settled.abandoned, settled.terminal),
         Err(error) => {

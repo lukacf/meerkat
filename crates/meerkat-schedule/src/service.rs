@@ -68,6 +68,11 @@ pub struct ScheduleService {
     /// ([`crate::ScheduleExpiryHost`]), in attach order, shared across all
     /// clones of this service and held weakly, as the conditions are.
     expiry_hosts: Arc<std::sync::Mutex<Vec<Weak<dyn crate::ScheduleExpiryHost>>>>,
+    /// The default hosts for the telling of an expiry
+    /// ([`Self::attach_default_expiry_host`]), in attach order, shared and
+    /// held weakly as `expiry_hosts` are. One of them is asked only while
+    /// no host's own expiry host is attached and alive.
+    default_expiry_hosts: Arc<std::sync::Mutex<Vec<Weak<dyn crate::ScheduleExpiryHost>>>>,
     /// Whether the host allows its agents' schedules to create sessions
     /// ([`Self::allow_agent_session_creation`]). Shared by every clone.
     agent_session_creation: Arc<std::sync::atomic::AtomicBool>,
@@ -255,7 +260,9 @@ const EXPIRY_TELLING_RETRY: chrono::Duration = chrono::Duration::seconds(30);
 
 /// What a refill visit did about the telling of a schedule's expiry.
 enum ExpiryTelling {
-    /// The schedule owes none, or no live host is attached to tell.
+    /// The schedule owes none, no live host is attached to tell, or the
+    /// host that was asked stated that there is nobody to tell or that it
+    /// cannot tell.
     NotOwed,
     /// The host took the telling and the schedule authority recorded it.
     Told,
@@ -623,6 +630,7 @@ impl ScheduleService {
             write_judge: Arc::new(std::sync::Mutex::new(None)),
             condition_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
             expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            default_expiry_hosts: Arc::new(std::sync::Mutex::new(Vec::new())),
             agent_session_creation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reserved_host_runnables: Arc::new(std::sync::Mutex::new(kept(WORKGRAPH_WAIT_RUNNABLE))),
             host_owned_runnables: Arc::new(std::sync::Mutex::new(kept(
@@ -858,9 +866,11 @@ impl ScheduleService {
     /// expires naming no successor ([`crate::ScheduleExpiryHost`]).
     ///
     /// The service holds the host weakly: the caller owns it. The earliest
-    /// attached host that is still alive is told. Without a live host
-    /// nobody is told: a schedule that expires then keeps no visit for a
-    /// telling, and [`Schedule::expiry_told`] stays false.
+    /// attached host that is still alive is told. Without a live host of
+    /// this kind the default host is asked
+    /// ([`Self::attach_default_expiry_host`]); with neither, nobody is
+    /// told: a schedule that expires then keeps no visit for a telling,
+    /// and [`Schedule::expiry_told`] stays false.
     pub fn attach_expiry_host(&self, host: &Arc<dyn crate::ScheduleExpiryHost>) {
         let mut hosts = self
             .expiry_hosts
@@ -878,6 +888,36 @@ impl ScheduleService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find_map(Weak::upgrade)
+    }
+
+    /// Attach the default host for the telling of an expiry: the one that
+    /// is asked while no host attached an expiry host of its own
+    /// ([`Self::attach_expiry_host`]). A composition attaches it for a host
+    /// that configured nothing; a host's own expiry host, attached before
+    /// or after, is asked in its place for as long as it is alive.
+    ///
+    /// Held weakly, as an expiry host is: the caller owns it. The earliest
+    /// attached default that is still alive is the one asked.
+    pub fn attach_default_expiry_host(&self, host: &Arc<dyn crate::ScheduleExpiryHost>) {
+        let mut hosts = self
+            .default_expiry_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hosts.retain(|attached| attached.strong_count() > 0);
+        hosts.push(Arc::downgrade(host));
+    }
+
+    /// The host asked for the telling of an expiry now: a host's own
+    /// expiry host ([`Self::expiry_host`]) where one is attached and
+    /// alive, the default otherwise, or none.
+    fn telling_host(&self) -> Option<Arc<dyn crate::ScheduleExpiryHost>> {
+        self.expiry_host().or_else(|| {
+            self.default_expiry_hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(Weak::upgrade)
+        })
     }
 
     /// A write names only a stored schedule as its successor: a schedule
@@ -921,8 +961,9 @@ impl ScheduleService {
     /// Tell the host of `schedule`'s expiry where that is owed, and record
     /// the telling with the schedule authority once the host took it. The
     /// record is committed with no next refill, so nothing visits the
-    /// schedule again. A schedule that owes none, and one for which no
-    /// live host is attached, are left as they are.
+    /// schedule again. A schedule that owes none, one for which no live
+    /// host is attached, and one whose host states that there is nobody to
+    /// tell or that it cannot tell are left as they are.
     async fn tell_owed_expiry(
         &self,
         schedule: &Schedule,
@@ -931,10 +972,32 @@ impl ScheduleService {
         if !Self::owes_expiry_telling(schedule) {
             return Ok(ExpiryTelling::NotOwed);
         }
-        let Some(host) = self.expiry_host() else {
+        let Some(host) = self.telling_host() else {
             return Ok(ExpiryTelling::NotOwed);
         };
         if let Err(not_told) = host.schedule_expired(schedule).await {
+            if not_told.is_nobody_to_tell() {
+                // The expiry stays recorded with nobody told: no later
+                // visit is kept for a telling nobody can take.
+                tracing::debug!(
+                    schedule_id = %schedule.schedule_id,
+                    reason = %not_told,
+                    "a schedule's expiry has nobody to tell; it stays recorded and untold"
+                );
+                return Ok(ExpiryTelling::NotOwed);
+            }
+            if not_told.is_host_cannot_tell() {
+                // The host states that it does not deliver this telling.
+                // That is a statement, not a failed delivery: it is said
+                // here once, and no later visit is kept to hear it again.
+                tracing::warn!(
+                    schedule_id = %schedule.schedule_id,
+                    reason = %not_told,
+                    "the host cannot tell a schedule's expiry; it stays recorded and untold, \
+                     and the telling is not asked for again"
+                );
+                return Ok(ExpiryTelling::NotOwed);
+            }
             tracing::warn!(
                 schedule_id = %schedule.schedule_id,
                 reason = %not_told,
@@ -2156,7 +2219,7 @@ impl ScheduleService {
         // the visit the store still holds. With a successor, or with no
         // host to tell, nothing visits the schedule again.
         let visit_for_the_telling = (Self::owes_expiry_telling(mutator.schedule())
-            && self.expiry_host().is_some())
+            && self.telling_host().is_some())
         .then_some(store_now_utc);
         let expected = ExpectedScheduleTransition::from_mutator(&mutator);
         let committed = self

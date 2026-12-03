@@ -5810,7 +5810,8 @@ impl WireMemberHistoryPageBody {
 ///
 /// `member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
 /// its identity) and `job_id` the job's id, as a retirement names it or a
-/// job read returned it. The answer is the result of `jobs/get`. A job is
+/// job read returned it. The answer is [`MobMemberJobResult`]: the job as
+/// `jobs/get` answers it, and why its cancel was requested. A job is
 /// answered only when the mob's own records hold its origin session as a
 /// session of that member; every other case (an unknown job, a job of
 /// another member or another mob, a member or a mob that does not exist, a
@@ -5832,6 +5833,105 @@ impl MobMemberJobParams {
             member_ref,
             job_id: job_id.into(),
         }
+    }
+}
+
+tolerant_wire_vocabulary! {
+    /// Why a job's cancel was requested, where the request named a cause.
+    /// The vocabulary may grow: a reader keeps a word it does not know.
+    pub enum WireJobCancelCause, schema job_cancel_cause_schema {
+        /// The session the job was started from was archived.
+        OriginSessionArchived => "origin_session_archived",
+    }
+}
+
+/// Response payload for `mob/member_job`: the job as `jobs/get` answers it,
+/// and why its cancel was requested where the request named a cause.
+///
+/// `cancel_cause` is absent for a job with no cancel request and for a
+/// request that named no cause (a caller's own cancel, or a request recorded
+/// before the cause existed); the answer is then the result of `jobs/get`,
+/// member for member.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct MobMemberJobResult {
+    pub job: super::jobs::JobSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_cause: Option<WireJobCancelCause>,
+}
+
+impl MobMemberJobResult {
+    /// The answer for `job`, with the cause of its cancel request where one
+    /// was recorded.
+    pub fn new(job: super::jobs::JobSummary, cancel_cause: Option<WireJobCancelCause>) -> Self {
+        Self { job, cancel_cause }
+    }
+}
+
+#[cfg(test)]
+mod member_job_result_tests {
+    use super::super::jobs::{
+        JobPhase, JobRestartClass, JobRunner, JobSummary, JobTerminalResult, JobsGetResult,
+    };
+    use super::{MobMemberJobResult, WireJobCancelCause};
+
+    fn a_cancelled_job() -> JobSummary {
+        JobSummary {
+            job_id: "job-1".to_string(),
+            runner: JobRunner {
+                name: "shell".to_string(),
+                version: "v1".to_string(),
+            },
+            phase: JobPhase::Cancelled,
+            restart_class: JobRestartClass::NonResumable,
+            attempt_count: 1,
+            progress: None,
+            cancel_requested: true,
+            terminal_result: Some(JobTerminalResult::Cancelled),
+            subscription_count: 0,
+            delivery_backlog: 0,
+        }
+    }
+
+    /// An answer with no cause is the result of `jobs/get`, member for
+    /// member: a reader of that result reads it unchanged.
+    #[test]
+    fn an_answer_with_no_cause_is_the_result_of_jobs_get() {
+        let job = a_cancelled_job();
+        assert_eq!(
+            serde_json::to_value(MobMemberJobResult::new(job.clone(), None)).expect("encode"),
+            serde_json::to_value(JobsGetResult { job }).expect("encode"),
+        );
+    }
+
+    /// The known cause is written as its word, and a cause this version
+    /// does not know is kept as it was sent and written back the same.
+    #[test]
+    fn a_cause_is_written_as_its_word_and_an_unknown_one_is_kept() {
+        let known = MobMemberJobResult::new(
+            a_cancelled_job(),
+            Some(WireJobCancelCause::OriginSessionArchived),
+        );
+        let encoded = serde_json::to_value(&known).expect("encode");
+        assert_eq!(encoded["cancel_cause"], "origin_session_archived");
+        assert_eq!(
+            serde_json::from_value::<MobMemberJobResult>(encoded).expect("decode"),
+            known
+        );
+
+        let mut later =
+            serde_json::to_value(MobMemberJobResult::new(a_cancelled_job(), None)).expect("encode");
+        later["cancel_cause"] = serde_json::json!("a_later_cause");
+        let decoded: MobMemberJobResult =
+            serde_json::from_value(later.clone()).expect("an unknown cause is read");
+        assert_eq!(
+            decoded.cancel_cause,
+            Some(WireJobCancelCause::Unrecognized(
+                "a_later_cause".to_string()
+            ))
+        );
+        assert_eq!(serde_json::to_value(&decoded).expect("encode"), later);
     }
 }
 
@@ -8319,8 +8419,8 @@ mod destroy_report_tests {
         // A struct literal and a pattern without `..`: both compile only
         // while `retired` is the struct's one member.
         let released = MobRetireResult { retired: true };
-        let MobRetireResult { retired } = released.clone();
-        assert!(retired);
+        let MobRetireResult { retired } = &released;
+        assert!(*retired);
         let released_text = serde_json::to_string(&released)?;
         assert_eq!(released_text, r#"{"retired":true}"#);
 

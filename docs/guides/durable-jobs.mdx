@@ -110,8 +110,11 @@ agent's next model request, with the one exception the list names:
   ordinary notice is not added beside it. A host
   that is stopped or killed while a job-end turn is queued or running is
   such a restart and loses that one wake: that turn is not kept across it
-  (one that was running is not continued; what it had committed stays in
-  the transcript as an interrupted turn's), the session loads, and the
+  (one that was running and held no durable input is not continued: what
+  it had committed stays in the transcript as an interrupted turn's. One
+  that a durable input had joined, a peer's durable steer for example,
+  continues on that input after the restart, as any run that holds an
+  ephemeral input beside a durable one), the session loads, and the
   job's end is then reported by that notice as for any restart.
 - A cancellation that is only requested, and the cancellation of a job that
   was not running or whose worker was lost. A running job's committed

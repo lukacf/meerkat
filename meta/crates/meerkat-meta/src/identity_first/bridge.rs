@@ -12189,6 +12189,7 @@ impl MobSessionBridge {
     /// verb is used; every other step - budget, stale-state repair and retry,
     /// session resolution - is common by construction so the two lanes cannot
     /// drift.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_admitted_inner(
         &self,
         runtime_id: &AgentRuntimeId,

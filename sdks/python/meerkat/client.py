@@ -173,6 +173,7 @@ from .generated.types import (
     MobMemberHistoryParams,
     MobMemberHistoryResult,
     MobMemberJobParams,
+    MobMemberJobResult,
     MobMemberToolDeclarationParams,
     MobApplyMemberToolDeclarationParams,
     MobAdoptMemberIdentityDeclarationParams,
@@ -2722,6 +2723,21 @@ class MeerkatClient:
             job=MeerkatClient._parse_job_summary(result.get("job"), context)
         )
 
+    @staticmethod
+    def _parse_mob_member_job_result(raw: Any, context: str) -> MobMemberJobResult:
+        result = MeerkatClient._require_dict(raw, "result", context)
+        cancel_cause = result.get("cancel_cause")
+        # The cause vocabulary may grow: any word is kept as it came.
+        if cancel_cause is not None and not isinstance(cancel_cause, str):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: cancel_cause must be a string",
+            )
+        return MobMemberJobResult(
+            job=MeerkatClient._parse_job_summary(result.get("job"), context),
+            cancel_cause=cancel_cause,
+        )
+
     async def jobs_get(self, params: JobsGetParams) -> JobsGetResult:
         return self._parse_job_get_result(
             await self._request("jobs/get", _wire_params(params)),
@@ -4709,7 +4725,7 @@ class MeerkatClient:
 
     async def mob_member_job(
         self, member_ref: MobMemberRef, job_id: str
-    ) -> JobsGetResult:
+    ) -> MobMemberJobResult:
         """Read one durable job of a mob member by member.
 
         ``member_ref`` is the opaque handle returned by spawn and member-list
@@ -4723,10 +4739,18 @@ class MeerkatClient:
         ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
         The caller's principal must hold the mob's ``ReadHistory`` and
         ``SubscribeEvents`` scopes.
+        The answer holds ``job``, as :meth:`jobs_get` answers it, and
+        ``cancel_cause``: why the job's cancel was requested, where the
+        request named a cause (``"origin_session_archived"`` where the
+        archive of the session that started the job was the first to ask
+        it to end, from that request on, before the job has ended as well
+        as after), else ``None``. The
+        vocabulary may grow; a word this SDK does not know is kept as it
+        came.
         A server of an earlier release answers it as an unknown method.
         """
         params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)
-        return self._parse_job_get_result(
+        return self._parse_mob_member_job_result(
             await self._request("mob/member_job", _wire_params(params)),
             "Invalid mob/member_job response",
         )

@@ -207,6 +207,27 @@ impl MeerkatMachine {
         driver.lock().await.resumable_run_id()
     }
 
+    /// The inputs of the stored run cursor that `session_id`'s current
+    /// registration discarded at its input recovery while it marked the
+    /// cursor's run resumable: an ephemeral input ends with its host, and
+    /// its stored row is deleted. The recovery drive and the same-process
+    /// resume read them to continue the run on the inputs the registration
+    /// kept. Empty for a session this machine has not registered. Live only:
+    /// never stored, and a later registration holds none.
+    pub(crate) async fn recovery_discarded_cursor_inputs(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> std::collections::HashSet<meerkat_core::lifecycle::InputId> {
+        let driver = {
+            let sessions = self.sessions.read().await;
+            match sessions.get(session_id) {
+                Some(entry) => Arc::clone(&entry.driver),
+                None => return std::collections::HashSet::new(),
+            }
+        };
+        driver.lock().await.recovery_discarded_cursor_inputs()
+    }
+
     /// The run `session_id`'s current registration keeps resumable while its
     /// resumed-run admission could not decide, if any: the run stays marked,
     /// with its inputs bound and none ended, until a later lap of the

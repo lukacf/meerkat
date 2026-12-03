@@ -37,7 +37,7 @@ const NO_SUCH_TOOL: &str = "no_such_tool_lima";
 const NO_SUCH_TOOL_CALL_ID: &str = "call-no-such-tool";
 /// The tools every member of these mobs has: the handover tool of a member
 /// that can be compacted, and the comms tools.
-const OWN_TOOLS: [&str; 7] = [
+const OWN_TOOLS: [&str; 8] = [
     "acknowledge_arrival",
     meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
     "peers",
@@ -45,6 +45,7 @@ const OWN_TOOLS: [&str; 7] = [
     "send_message",
     "send_request",
     "send_response",
+    "send_status",
 ];
 /// Meta's other stock tool. Meta mounts it where it mounts `ask_user`, and a
 /// deny of `ask_user` does not name it: a member whose `ask_user` is denied

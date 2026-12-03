@@ -336,6 +336,16 @@ pub enum JobCancelCause {
     OriginSessionArchived,
 }
 
+impl JobCancelCause {
+    /// The cause as its stable word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginSessionArchived => "origin_session_archived",
+        }
+    }
+}
+
 impl From<dsl::DetachedJobCancelCause> for JobCancelCause {
     fn from(value: dsl::DetachedJobCancelCause) -> Self {
         match value {

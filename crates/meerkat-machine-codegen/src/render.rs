@@ -1107,6 +1107,36 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRunning",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndRetired",
     "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
+    // A sender's record of its own peer sends and of what their addressees
+    // reported: appended after every variant already listed here.
+    "PeerSendRecordedRecordingAIdle",
+    "PeerSendRecordedRecordingAAttached",
+    "PeerSendRecordedRecordingARunning",
+    "PeerSendRecordedRecordingARetired",
+    "PeerSendRecordedRecordingAStopped",
+    "PeerSendRecordedRecordingBIdle",
+    "PeerSendRecordedRecordingBAttached",
+    "PeerSendRecordedRecordingBRunning",
+    "PeerSendRecordedRecordingBRetired",
+    "PeerSendRecordedRecordingBStopped",
+    "PeerSendStateObservedInAIdle",
+    "PeerSendStateObservedInAAttached",
+    "PeerSendStateObservedInARunning",
+    "PeerSendStateObservedInARetired",
+    "PeerSendStateObservedInAStopped",
+    "PeerSendStateObservedInBIdle",
+    "PeerSendStateObservedInBAttached",
+    "PeerSendStateObservedInBRunning",
+    "PeerSendStateObservedInBRetired",
+    "PeerSendStateObservedInBStopped",
+    // An input of the stored run cursor that a registration's input recovery
+    // discarded while the cursor's run was marked resumable. The input is
+    // declared after every published one.
+    "RecordRecoveryDiscardedCursorInputInitializing",
+    "RecordRecoveryDiscardedCursorInputIdle",
+    "RecordRecoveryDiscardedCursorInputAttached",
+    // The recovery of a stored operations snapshot discards an ended
+    // operation its job's record tells: after every variant listed above.
     "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
 ];
 

@@ -17626,6 +17626,92 @@ mod tests {
         );
     }
 
+    /// The member read says why a job's cancel was requested, where the
+    /// request named a cause: a job ended with its archived session answers
+    /// `cancel_cause` `origin_session_archived`. A job a caller cancelled
+    /// itself and a job with no cancel request answer no such member, and
+    /// their answer is the result `jobs/get` gives a job.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_answers_why_a_members_jobs_cancel_was_requested() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-cause", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let mut job_ids = Vec::new();
+        for key in [
+            "ended-with-its-session",
+            "cancelled-by-a-caller",
+            "never-cancelled",
+        ] {
+            job_ids.push(
+                service
+                    .submit(a_member_status_job(mob_realm.as_str(), &session_id, key))
+                    .await
+                    .unwrap()
+                    .job_id,
+            );
+        }
+        let (archived, cancelled, untouched) = (&job_ids[0], &job_ids[1], &job_ids[2]);
+        service
+            .request_cancel_for_archived_origin(archived)
+            .await
+            .unwrap();
+        service.request_cancel(cancelled).await.unwrap();
+
+        let archived_answer = result_value(
+            &member_job(
+                &router,
+                "mob-member-job-cause",
+                "worker-1",
+                &archived.to_string(),
+            )
+            .await,
+        );
+        assert_eq!(
+            (
+                archived_answer["job"]["cancel_requested"].clone(),
+                archived_answer["cancel_cause"].clone()
+            ),
+            (
+                serde_json::json!(true),
+                serde_json::json!("origin_session_archived")
+            ),
+            "a job ended with its archived session says why its cancel was requested"
+        );
+        for (case, job_id) in [
+            ("a caller's own cancel", cancelled),
+            ("no cancel request", untouched),
+        ] {
+            let answered = result_value(
+                &member_job(
+                    &router,
+                    "mob-member-job-cause",
+                    "worker-1",
+                    &job_id.to_string(),
+                )
+                .await,
+            );
+            assert!(
+                answered.get("cancel_cause").is_none(),
+                "{case}: no cause is answered: {answered}"
+            );
+            let expected = serde_json::to_value(meerkat_contracts::JobsGetResult {
+                job: meerkat::project_job_description(
+                    service
+                        .describe_for_realm(mob_realm.as_str(), job_id)
+                        .await
+                        .unwrap()
+                        .expect("staging: the job is recorded under the mob's realm tag"),
+                ),
+            })
+            .unwrap();
+            assert_eq!(
+                answered, expected,
+                "{case}: the answer is the result jobs/get gives a job"
+            );
+        }
+    }
+
     /// Every miss of the member read is one answer: the bytes `jobs/get`
     /// answers for a job id it does not hold. An unknown job, a job of
     /// another session, a member that never existed, a mob that does not
@@ -18035,6 +18121,13 @@ mod tests {
             ) -> Result<bool, meerkat::DetachedJobError> {
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 handlers::jobs::MemberJobReads::started_by(&self.inner, reference, session_id).await
+            }
+            async fn cancel_cause(
+                &self,
+                job_id: &meerkat::JobId,
+            ) -> Result<Option<meerkat::JobCancelCause>, meerkat::DetachedJobError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                handlers::jobs::MemberJobReads::cancel_cause(&self.inner, job_id).await
             }
         }
 

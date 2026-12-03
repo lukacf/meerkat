@@ -7621,6 +7621,103 @@ mod tests {
         );
     }
 
+    /// A cancel request stands until the job ends. `jobs/retry` for a lost
+    /// job whose cancel was requested is refused as a retry the machine does
+    /// not admit (invalid params, with the transition's text), and the
+    /// refused call changes nothing of the job. The same lost job with no
+    /// cancel request is given its retry.
+    #[tokio::test]
+    async fn jobs_retry_refuses_a_lost_job_whose_cancel_was_requested_and_changes_nothing() {
+        let (router, _rx) = test_router().await;
+        router.runtime.set_realm_context(
+            Some(meerkat_core::connection::RealmId::parse("realm-a").unwrap()),
+            None,
+            None,
+        );
+        let service = router.runtime.detached_job_service();
+        let mut lost = Vec::new();
+        for (key, cancel_requested) in
+            [("retry-cancel-requested", true), ("retry-no-cancel", false)]
+        {
+            let receipt = service
+                .submit(meerkat::JobSpec::new(
+                    "realm-a",
+                    meerkat_core::SessionId::new(),
+                    meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
+                    meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
+                    meerkat::ToolIdentity::new("scan", "v1").unwrap(),
+                    meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
+                    meerkat::RestartClass::Replayable,
+                    meerkat::CanonicalArgumentsHash::new(format!("sha256:{key}")).unwrap(),
+                    meerkat::JobSubmissionKey::new(key).unwrap(),
+                ))
+                .await
+                .unwrap();
+            let claim = service
+                .claim_attempt(
+                    &receipt.job_id,
+                    meerkat::AttemptClaim::new(
+                        meerkat::WorkerId::new("worker-original").unwrap(),
+                        1,
+                        2,
+                        meerkat::RunnerHandleRef::new("host-handle-original").unwrap(),
+                    ),
+                )
+                .await
+                .unwrap();
+            if cancel_requested {
+                service.request_cancel(&receipt.job_id).await.unwrap();
+            }
+            service
+                .observe_lease_expired(
+                    &receipt.job_id,
+                    meerkat::AttemptWriteAuthority {
+                        attempt_id: claim.attempt_id.clone(),
+                        fence: claim.fence,
+                    },
+                    3,
+                )
+                .await
+                .unwrap();
+            lost.push(receipt.job_id);
+        }
+
+        let before = service.get(&lost[0]).await.unwrap().unwrap();
+        assert_eq!(before.phase, meerkat::JobPhase::LossObserved);
+        assert!(before.cancel_requested);
+        let refused = router
+            .dispatch(make_request(
+                "jobs/retry",
+                serde_json::json!({"job_id": lost[0].to_string(), "retry_due_at_ms": 10}),
+            ))
+            .await
+            .expect("response");
+        assert!(
+            refused.result.is_none(),
+            "a retry of a job whose cancel was requested was admitted: {:?}",
+            refused.result
+        );
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some(error::INVALID_PARAMS)
+        );
+        let after = service.get(&lost[0]).await.unwrap().unwrap();
+        assert_eq!(after, before, "a refused retry changed the job");
+
+        let admitted = router
+            .dispatch(make_request(
+                "jobs/retry",
+                serde_json::json!({"job_id": lost[1].to_string(), "retry_due_at_ms": 10}),
+            ))
+            .await
+            .expect("response");
+        let admitted = result_value(&admitted);
+        assert_eq!(
+            admitted["job"]["phase"], "retry_scheduled",
+            "a lost job with no cancel request is given its retry: {admitted}"
+        );
+    }
+
     #[tokio::test]
     async fn approval_request_get_list_and_decide_round_trip() {
         let (router, _rx) = test_router().await;

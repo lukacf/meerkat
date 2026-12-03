@@ -48,7 +48,7 @@ use super::monitor_protocol::{
 };
 use super::output::{
     CapturedStream, OutputCaps, capture_bytes_for_chars, read_stream_head_tail, redact_line,
-    redact_values, redacted_tail,
+    redact_values, redacted_tail, without_trailing_line_ends,
 };
 use super::process_lifecycle::{OwnedProcessGroup, join_output_bounded, join_reader_bounded};
 use super::types::{
@@ -1245,18 +1245,26 @@ impl JobManager {
         // about to be run again.
         let mut monitor_rerun_answer: Option<MonitorRerunAnswer> = None;
         for job in &loss_observed {
-            if job.machine_state.lifecycle_phase != JobPhase::LossObserved {
-                continue;
-            }
-            // A cancellation accepted before the worker lease expired remains
-            // the durable lifecycle intent. Let the generated
-            // RequestCancelLossObserved arm terminalize it before considering
-            // replay, checkpoint resume, or worker-loss classification.
-            if job.machine_state.cancel_requested {
+            let lost = job.machine_state.lifecycle_phase == JobPhase::LossObserved;
+            // A cancel request stands until the job ends. A cancellation
+            // accepted before the worker lease expired remains the durable
+            // lifecycle intent: the generated RequestCancelLossObserved arm
+            // terminalizes the lost job before replay, checkpoint resume or
+            // worker-loss classification is considered. A job that waits
+            // for a retry with its request set ends the same way
+            // (RequestCancelRetryScheduled) and is not started again below;
+            // a retry is refused to a job whose cancel was requested, so
+            // only a record written before that refusal existed waits so.
+            if job.machine_state.cancel_requested
+                && (lost || job.machine_state.lifecycle_phase == JobPhase::RetryScheduled)
+            {
                 service
                     .request_cancel(&job.job_id)
                     .await
                     .map_err(shell_job_error)?;
+                continue;
+            }
+            if !lost {
                 continue;
             }
             // A resumable monitor is run again only while its session may
@@ -1583,13 +1591,25 @@ impl JobManager {
     }
 
     fn job_operation_spec(&self, job_id: &JobId, operation_id: &OperationId) -> OperationSpec {
+        // A job of the durable job store has a record of its own, and that
+        // record tells the job's end to its session. The operation says so
+        // by its typed source: a background tool operation whose source is
+        // a detached job is one whose end the job's record tells, so the
+        // registry does not hold that end as untold and does not keep the
+        // operation for a later registration.
+        let operation_source = self.durable.as_ref().map(|durable| {
+            meerkat_core::ops_lifecycle::OperationSource::DetachedJob {
+                realm_id: durable.realm_id.clone(),
+                job_id: job_id.to_string(),
+            }
+        });
         OperationSpec {
             id: operation_id.clone(),
             kind: OperationKind::BackgroundToolOp,
             owner_session_id: self.owner_bridge_session_id.clone(),
             display_name: format!("shell background job {job_id}"),
             source_label: JOB_OPERATION_SOURCE.to_string(),
-            operation_source: None,
+            operation_source,
             child_session_id: None,
             expect_peer_channel: false,
         }
@@ -3514,13 +3534,16 @@ impl JobManager {
         // A recorded monitor whose launch resolved named secret slots is run
         // again only by a manager that holds every one of them. Any other
         // manager would start the command from the host's whole environment,
-        // which its first launch never had: it starts nothing. Who then ends
-        // the monitor is the session alone: the manager the session's own
-        // shell tool holds ([`Self::judges_session_queue`]), whose present
-        // grant lacks a recorded name, ends it with the code that says why.
-        // A host's own route (built from the shell configuration alone, it
-        // holds no slot and cannot know the session's grant) leaves the
-        // record as it is, for the session's own tools.
+        // which its first launch never had: it starts nothing. While the
+        // session stands, who then ends the monitor is the session alone: the
+        // manager the session's own shell tool holds
+        // ([`Self::judges_session_queue`]), whose present grant lacks a
+        // recorded name, ends it with the code that says why. A host's own
+        // route (built from the shell configuration alone, it holds no slot
+        // and cannot know the session's grant) leaves the record as it is,
+        // for the session's own tools. A session that is over has no tools
+        // left: its monitors are ended with its other jobs, as at its archive
+        // ([`end_session_shell_jobs`]), which reads no slot and runs nothing.
         if runner_spec.secret_slots.iter().any(|recorded| {
             !self
                 .secret_slots
@@ -4570,6 +4593,10 @@ fn spawn_monitor_attempt_task(
                 }
             }
         }
+        // A script that exited can have left a process that still held the
+        // error stream: containment then signalled a group with a member
+        // left, and that member did not end its writing itself.
+        let containment_ended_a_member = process_group.signalled_live_group();
         let mut cancellation_was_requested = matches!(&wait_outcome, MonitorWaitOutcome::Cancelled);
         // Containment is the cancellation acknowledgement boundary. Commit it
         // before bounded reader drains, diagnostic processing, or any other
@@ -4682,18 +4709,6 @@ fn spawn_monitor_attempt_task(
             )
             .await;
         }
-        // Replaced on everything the reader kept, then cut to the limit.
-        // The reader keeps the whole stream while it is shorter than the
-        // limit and drops down to exactly the limit when it overflows
-        // (`read_stream_with_limit`), so kept bytes shorter than the limit
-        // are the stream from its start, and anything else may have lost it.
-        let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
-        let stderr = redacted_tail(
-            &stderr,
-            stderr.len() >= stderr_limit,
-            stderr_limit,
-            &redactions,
-        );
         let duration_secs = started.elapsed().as_secs_f64();
         let completed_at_ms = unix_time_ms();
         let wait_outcome = if cancellation_was_requested {
@@ -4701,6 +4716,23 @@ fn spawn_monitor_attempt_task(
         } else {
             wait_outcome
         };
+        // Replaced on everything the reader kept, then cut to the limit.
+        // The reader keeps the whole stream while it is shorter than the
+        // limit and drops down to exactly the limit when it overflows
+        // (`read_stream_with_limit`), so kept bytes shorter than the limit
+        // are the stream from its start, and anything else may have lost it.
+        // Only a process that exited by itself ended the stream itself: any
+        // other outcome (the frame that completes the monitor among them)
+        // had the launch stop it, and so did containment that ended a
+        // process the script left.
+        let stderr_limit = monitor.limits.max_retained_diagnostic_bytes;
+        let stderr = redacted_tail(
+            &stderr,
+            stderr.len() >= stderr_limit,
+            containment_ended_a_member || !matches!(wait_outcome, MonitorWaitOutcome::Exited(_)),
+            stderr_limit,
+            &redactions,
+        );
         let (view_status, terminal) = match wait_outcome {
             MonitorWaitOutcome::Exited(Some(0)) | MonitorWaitOutcome::ExplicitComplete => {
                 let result = ShellResultRecord {
@@ -4857,13 +4889,16 @@ fn monitor_notification_id(job_id: &meerkat_jobs::JobId, key: &str) -> String {
     )
 }
 
+/// The configured values a launch keeps out of its output, longest first,
+/// and each that ends with line ends once more without them.
 fn configured_redactions(config: &ShellConfig) -> Vec<String> {
-    let mut values = config
-        .env_vars
-        .values()
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    for value in config.env_vars.values().filter(|value| !value.is_empty()) {
+        values.push(value.clone());
+        if let Some(kept) = without_trailing_line_ends(value) {
+            values.push(kept.to_owned());
+        }
+    }
     values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     values.dedup();
     values
@@ -5279,8 +5314,16 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             join_output_bounded(stdout_task, "durable shell stdout"),
             join_output_bounded(stderr_task, "durable shell stderr")
         );
-        let stdout = stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions);
-        let stderr = stderr.bounded_text_redacted(output_caps.stderr_chars, &redactions);
+        // Only a command that ran to its exit, with every process it started,
+        // ended its streams itself: a command that did not complete was
+        // stopped by the launch, and containment that signalled a group with
+        // a member left ended a process the command's shell left behind.
+        let ended_by_launch = process_group.signalled_live_group()
+            || !matches!(wait_outcome, WaitOutcome::Completed(_));
+        let stdout =
+            stdout.bounded_text_redacted(output_caps.stdout_chars, &redactions, ended_by_launch);
+        let stderr =
+            stderr.bounded_text_redacted(output_caps.stderr_chars, &redactions, ended_by_launch);
         let duration_secs = started.elapsed().as_secs_f64();
         let (view_status, terminal) = match wait_outcome {
             WaitOutcome::Completed(exit_code) => {
@@ -8757,6 +8800,95 @@ mod durable_tests {
         assert_eq!(stored.machine_state.retry_due_at_ms, Some(retry_due_at_ms));
     }
 
+    /// A cancel request stands until the job ends. A monitor that waits for
+    /// a retry, already due, with its cancel request set is ended cancelled
+    /// by the recovery and is not started again. A retry is refused to a
+    /// job whose cancel was requested, so only a record written before that
+    /// refusal existed has this form: it is written here through the store.
+    #[tokio::test]
+    async fn recovery_ends_a_due_retry_whose_cancel_request_stands_without_starting_it() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let receipt = service
+            .submit(
+                test_monitor_job_spec(&runtime, session_id, "due-retry-with-standing-cancel").await,
+            )
+            .await
+            .expect("submit");
+        let first = service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-cancelled-retry").expect("worker"),
+                    1,
+                    2,
+                    RunnerHandleRef::new("monitor-before-cancelled-retry").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &receipt.job_id,
+                (&first).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&receipt.job_id, (&first).into(), 3)
+            .await
+            .expect("observe loss");
+        service
+            .schedule_retry(&receipt.job_id, 4)
+            .await
+            .expect("schedule a retry that is due");
+        let mut stored = job_store
+            .get(&receipt.job_id)
+            .await
+            .expect("read stored job")
+            .expect("stored job");
+        stored.machine_state.cancel_requested = true;
+        let revision = stored.revision;
+        job_store
+            .compare_and_swap(revision, stored)
+            .await
+            .expect("write the record with its cancel request set");
+        let waiting = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(waiting.phase, JobPhase::RetryScheduled);
+        assert!(waiting.cancel_requested);
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the standing cancel request ends the job");
+
+        let recovered = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(
+            (
+                recovered.phase,
+                recovered.terminal_result.clone(),
+                recovered.attempt_count
+            ),
+            (JobPhase::Cancelled, Some(JobTerminalResult::Cancelled), 1),
+            "a job that waits for a retry with its cancel request standing is ended \
+             cancelled, on the attempt it had"
+        );
+        assert_eq!(recovered.current_fence, first.fence);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn background_job_runs_in_durable_custody_until_contained() {
@@ -9321,8 +9453,12 @@ mod durable_tests {
         let own_end = ended(&registry, &own).await;
         assert_eq!(own_end.status, OperationStatus::Completed);
         assert_eq!(
-            own_end.operation_source, None,
-            "the operation's source is untouched"
+            own_end.operation_source,
+            Some(meerkat_core::ops_lifecycle::OperationSource::detached_job(
+                "test-realm",
+                own.to_string(),
+            )),
+            "the operation's source names the job of the durable store and nothing of its starter"
         );
         assert_eq!(
             starter(&registry, &own),
@@ -10104,6 +10240,23 @@ mod durable_tests {
             &completed.outbox[2].payload,
             meerkat_jobs::JobOutboxPayload::Terminal(JobTerminalResult::Succeeded { .. })
         ));
+    }
+
+    #[test]
+    fn a_configured_value_that_ends_with_line_ends_is_kept_out_without_them_too() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = ShellConfig::with_project_root(temp.path().to_path_buf());
+        config
+            .env_vars
+            .insert("ROW_TOKEN".into(), "row-canary-51ac\r\n".into());
+        config
+            .env_vars
+            .insert("ROW_PLAIN".into(), "row-plain-88d".into());
+        assert_eq!(
+            configured_redactions(&config),
+            ["row-canary-51ac\r\n", "row-canary-51ac", "row-plain-88d"],
+            "longest first: the value, the value without its line ends, the value that has none"
+        );
     }
 
     #[tokio::test]

@@ -301,12 +301,14 @@ impl MobActor {
             };
             let session_service = Arc::clone(&self.session_service);
             let identity = entry.agent_identity.clone();
+            let bound = self.member_residency.wake_timeout;
             self.spawn_work("report_startup_boot_member_built", async move {
                 crate::runtime::member_build_preparer::report_member_built(
                     Some(preparer),
                     session_service,
                     identity,
                     session_id,
+                    bound,
                 )
                 .await;
             });

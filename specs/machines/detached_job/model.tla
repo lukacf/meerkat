@@ -360,7 +360,7 @@ LeaseExpiresWaitingExternal(attempt_id, fence, observed_at_ms) ==
 
 ScheduleRetryAfterLoss(arg_retry_due_at_ms) ==
     /\ phase = "LossObserved"
-    /\ (lease_expired /\ (restart_class # "NonResumable") /\ (IF (restart_class # "CheckpointResumable") THEN TRUE ELSE (checkpoint_ref # None)) /\ (lease_expires_at_ms # None) /\ (arg_retry_due_at_ms > (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
+    /\ (lease_expired /\ (cancel_requested = FALSE) /\ (restart_class # "NonResumable") /\ (IF (restart_class # "CheckpointResumable") THEN TRUE ELSE (checkpoint_ref # None)) /\ (lease_expires_at_ms # None) /\ (arg_retry_due_at_ms > (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
     /\ phase' = "RetryScheduled"
     /\ model_step_count' = model_step_count + 1
     /\ retry_due_at_ms' = Some(arg_retry_due_at_ms)
@@ -369,7 +369,7 @@ ScheduleRetryAfterLoss(arg_retry_due_at_ms) ==
 
 ClassifyNonResumableWorkerLoss(observed_at_ms) ==
     /\ phase = "LossObserved"
-    /\ (lease_expired /\ (restart_class = "NonResumable") /\ (lease_expires_at_ms # None) /\ (observed_at_ms > (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
+    /\ (lease_expired /\ (cancel_requested = FALSE) /\ (restart_class = "NonResumable") /\ (lease_expires_at_ms # None) /\ (observed_at_ms > (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
     /\ phase' = "WorkerLost"
     /\ model_step_count' = model_step_count + 1
     /\ delivery_sequence' = (delivery_sequence) + 1
@@ -490,7 +490,7 @@ MarkWaitingExternalNeedsAttention(observed_at_ms) ==
 
 MarkLossObservedNeedsAttention(observed_at_ms) ==
     /\ phase = "LossObserved"
-    /\ (observed_at_ms > 0)
+    /\ ((cancel_requested = FALSE) /\ (observed_at_ms > 0))
     /\ phase' = "NeedsAttention"
     /\ model_step_count' = model_step_count + 1
     /\ delivery_sequence' = (delivery_sequence) + 1

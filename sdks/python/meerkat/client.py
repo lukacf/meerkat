@@ -742,6 +742,58 @@ def _wire_params(value: Any) -> dict[str, Any]:
     return converted if isinstance(converted, dict) else dict(converted)
 
 
+_SCHEDULE_OVERDUE_CHOICES = ("each", "latest_only")
+# The reference kinds a write may name, each with its one member.
+_SCHEDULE_WAKE_REFERENCE_MEMBERS = {"work_item": "id", "file": "path"}
+
+
+def _schedule_write_params(value: Any, method: str) -> dict[str, Any]:
+    """The params of a schedule write.
+
+    ``overdue`` and ``read_at_wake`` are closed on a write: an answer may
+    carry a choice or a reference kind a later release added and this SDK
+    reads it as it came, but it never sends one it does not know.
+    ``condition`` and ``successor`` are a string, or ``None`` on an update
+    to remove them.
+    """
+    params = _wire_params(value)
+    overdue = params.get("overdue")
+    if overdue is not None and overdue not in _SCHEDULE_OVERDUE_CHOICES:
+        raise MeerkatError(
+            "INVALID_ARGS",
+            f"{method}: overdue must be 'each' or 'latest_only'",
+        )
+    read_at_wake = params.get("read_at_wake")
+    if read_at_wake is not None:
+        if not isinstance(read_at_wake, list):
+            raise MeerkatError(
+                "INVALID_ARGS",
+                f"{method}: read_at_wake must be a list of references",
+            )
+        for reference in read_at_wake:
+            member = (
+                _SCHEDULE_WAKE_REFERENCE_MEMBERS.get(reference.get("kind"))
+                if isinstance(reference, dict)
+                else None
+            )
+            if (
+                member is None
+                or not isinstance(reference.get(member), str)
+                or set(reference) != {"kind", member}
+            ):
+                raise MeerkatError(
+                    "INVALID_ARGS",
+                    f"{method}: a read_at_wake reference is "
+                    "{'kind': 'work_item', 'id': ...} or "
+                    "{'kind': 'file', 'path': ...}",
+                )
+    for name in ("condition", "successor"):
+        member_value = params.get(name)
+        if member_value is not None and not isinstance(member_value, str):
+            raise MeerkatError("INVALID_ARGS", f"{method}: {name} must be a string")
+    return params
+
+
 def _normalize_mob_wire_members_batch_edge(
     edge: MobWireMembersBatchEdgeInput,
 ) -> dict[str, str]:
@@ -3318,7 +3370,15 @@ class MeerkatClient:
         return self._parse_models_catalog(raw)
 
     async def create_schedule(self, request: CreateScheduleRequest) -> ScheduleRecord:
-        raw = await self._request("schedule/create", _wire_params(request))
+        """Create a schedule.
+
+        The request may name ``expires_at_utc`` and ``overdue``; one that
+        names neither is sent as before. An ``overdue`` value this SDK
+        does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/create", _schedule_write_params(request, "schedule/create")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/create response")
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -3360,7 +3420,17 @@ class MeerkatClient:
         }
 
     async def update_schedule(self, request: UpdateScheduleParams) -> ScheduleRecord:
-        raw = await self._request("schedule/update", _wire_params(request))
+        """Update a schedule.
+
+        The update may name ``expires_at_utc`` and ``overdue``; a member
+        left out keeps what the schedule has. A dataclass member that is
+        ``None`` is left out, so to remove the expiry pass the update as
+        a mapping with ``"expires_at_utc": None``. An ``overdue`` value
+        this SDK does not know is refused and nothing is sent.
+        """
+        raw = await self._request(
+            "schedule/update", _schedule_write_params(request, "schedule/update")
+        )
         return self._parse_schedule_record(raw, "Invalid schedule/update response")
 
     async def pause_schedule(self, schedule_id: str) -> ScheduleRecord:
@@ -7434,8 +7504,69 @@ class MeerkatClient:
                 "deleted_at_utc": MeerkatClient._optional_string_field(
                     raw, "deleted_at_utc", context
                 ),
+                "expires_at_utc": MeerkatClient._optional_string_field(
+                    raw, "expires_at_utc", context
+                ),
+                "ended": MeerkatClient._parse_schedule_ended(raw, context),
+                # Open on a read: a choice a later release added is kept
+                # as it came, and the rest of the schedule reads.
+                "overdue": MeerkatClient._optional_string_field(
+                    raw, "overdue", context
+                ),
+                "read_at_wake": MeerkatClient._parse_schedule_wake_references(
+                    raw, context
+                ),
+                "condition": MeerkatClient._optional_string_field(
+                    raw, "condition", context
+                ),
+                "successor": MeerkatClient._optional_string_field(
+                    raw, "successor", context
+                ),
             },
         )
+
+    @staticmethod
+    def _parse_schedule_wake_references(
+        raw: dict[str, Any], context: str
+    ) -> list[dict[str, Any]] | None:
+        """What a schedule's wakes read, where the answer carries a list.
+
+        Open on a read: each reference is an object with a string ``kind``,
+        and a kind a later release added is kept as it came.
+        """
+        references = raw.get("read_at_wake")
+        if references is None:
+            return None
+        if not isinstance(references, list):
+            raise MeerkatError(
+                "INVALID_RESPONSE", f"{context}: read_at_wake must be a list"
+            )
+        for reference in references:
+            if not isinstance(reference, dict) or not isinstance(
+                reference.get("kind"), str
+            ):
+                raise MeerkatError(
+                    "INVALID_RESPONSE",
+                    f"{context}: a read_at_wake reference must be an object "
+                    "with a string kind",
+                )
+        return references
+
+    @staticmethod
+    def _parse_schedule_ended(
+        raw: dict[str, Any], context: str
+    ) -> dict[str, Any] | None:
+        """The end of a schedule, where the answer carries one.
+
+        The reason is an open vocabulary (``spent``, ``expired``, and what
+        a later release adds), so it is read as a string and not narrowed.
+        """
+        if raw.get("ended") is None:
+            return None
+        ended = MeerkatClient._require_dict(raw["ended"], "ended", context)
+        MeerkatClient._require_string_field(ended, "reason", context)
+        MeerkatClient._require_string_field(ended, "at_utc", context)
+        return ended
 
     @staticmethod
     def _parse_schedule_occurrence(raw: Any, context: str) -> ScheduleOccurrenceRecord:
@@ -7472,6 +7603,17 @@ class MeerkatClient:
         if superseded_by_revision is not None:
             superseded_by_revision = MeerkatClient._require_non_negative_integer_field(
                 raw, "superseded_by_revision", context
+            )
+        missed_due_times = raw.get("missed_due_times")
+        if missed_due_times is not None:
+            missed_due_times = MeerkatClient._require_non_negative_integer_field(
+                raw, "missed_due_times", context
+            )
+        condition_not_met = raw.get("condition_not_met")
+        if condition_not_met is not None and not isinstance(condition_not_met, bool):
+            raise MeerkatError(
+                "INVALID_RESPONSE",
+                f"{context}: condition_not_met must be a boolean",
             )
         return cast(
             ScheduleOccurrenceRecord,
@@ -7548,6 +7690,11 @@ class MeerkatClient:
                     raw, "completed_at_utc", context
                 ),
                 "superseded_by_revision": superseded_by_revision,
+                "superseded_by_occurrence": MeerkatClient._optional_string_field(
+                    raw, "superseded_by_occurrence", context
+                ),
+                "missed_due_times": missed_due_times,
+                "condition_not_met": condition_not_met,
             },
         )
 

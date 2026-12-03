@@ -3645,6 +3645,54 @@ pub enum MobRespawnError {
 // console wire projection — lives in `crate::error` beside the `MobError`
 // projection (that module owns the variant→code knowledge), not here.
 
+/// The start of the mob actor's refusal of turn metadata a member's delivery
+/// lane cannot carry. The names of the fields it refuses follow it,
+/// separated by ", ".
+pub(crate) const UNREPRESENTABLE_TURN_METADATA_REASON: &str =
+    "turn metadata fields are not representable on this member delivery path: ";
+
+/// The name of the request-only turn context among those fields.
+pub(crate) const TRANSIENT_TURN_CONTEXT_FIELD: &str = "transient_turn_context";
+
+/// Whether `error` is the mob actor's refusal of a turn's request-only
+/// context on an autonomous member's delivery lane.
+///
+/// An autonomous member takes work through its inbox, which carries no turn
+/// context. The actor refuses a send that holds one when it validates the
+/// send, before anything is admitted, so a caller that gets this answer may
+/// send again without the context under the same delivery identity
+/// ([`MemberHandle::send_scheduled_wake`] does). Every other refusal answers
+/// false, another refusal of an autonomous member included.
+#[must_use]
+pub fn turn_context_refused_on_autonomous_lane(error: &MobError) -> bool {
+    match error {
+        MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::AutonomousHost,
+            reason,
+        } => reason
+            .strip_prefix(UNREPRESENTABLE_TURN_METADATA_REASON)
+            .is_some_and(|fields| {
+                fields
+                    .split(", ")
+                    .any(|field| field == TRANSIENT_TURN_CONTEXT_FIELD)
+            }),
+        _ => false,
+    }
+}
+
+/// Whether a scheduled wake's request-only context rode the turn the wake
+/// started ([`MemberHandle::send_scheduled_wake`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduledWakeContext {
+    /// The member's delivery lane carried the context to the turn.
+    Carried,
+    /// The member's delivery lane carries none (an autonomous member's
+    /// inbox delivery): the released delivery was made, with the authored
+    /// content alone.
+    NotCarried,
+}
+
 /// Receipt returned by member message delivery.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -12001,7 +12049,8 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_member_inbox`, `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_member_inbox`, `mob_member_input_cause`, `mob_member_load`,
+    /// `mob_retire_member`, `mob_wire`, `mob_unwire`,
     /// `mob_list_members`, `council` and `mob_destroy` (the members its
     /// report names).
     ///
@@ -24343,6 +24392,63 @@ impl MemberHandle {
             None,
         )
         .await
+    }
+
+    /// Submit a scheduled wake: external work under one caller-stable durable
+    /// admission identity, queued, with the request-only context its host
+    /// composed for the turn it starts.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a send when it validates it, before anything is
+    /// admitted, and this method then makes the released delivery
+    /// ([`Self::send_with_render_metadata_and_external_identity`]) under
+    /// the same identity, without the context, and answers
+    /// [`ScheduledWakeContext::NotCarried`]. Which lane carries one is the
+    /// actor's rule and is not read here.
+    pub async fn send_scheduled_wake(
+        &self,
+        content: impl Into<meerkat_core::types::ContentInput>,
+        render_metadata: Option<RenderMetadata>,
+        identity: crate::store::MobExternalDeliveryIdentity,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<ScheduledWakeContext, MobError> {
+        let content = content.into();
+        let with_context = RuntimeTurnMetadata {
+            render_metadata: render_metadata.clone(),
+            transient_turn_context: Some(context),
+            ..Default::default()
+        };
+        match self
+            .send_with_internal_turn_metadata(
+                content.clone(),
+                HandlingMode::Queue,
+                Some(with_context),
+                Some(identity.clone()),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(ScheduledWakeContext::Carried),
+            // Refused at validation, before anything was admitted: the
+            // released delivery is made under the same identity.
+            Err(error) if turn_context_refused_on_autonomous_lane(&error) => {
+                tracing::info!(
+                    member = %self.agent_identity,
+                    "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
+                );
+                self.send_with_render_metadata_and_external_identity(
+                    content,
+                    HandlingMode::Queue,
+                    render_metadata,
+                    identity,
+                )
+                .await
+                .map(|_| ScheduledWakeContext::NotCarried)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Start an external member turn with host-owned runtime options and an

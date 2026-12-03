@@ -3158,9 +3158,13 @@ impl AutoWireParentMobToolDispatcher {
             // own future, whose layout every member build computes.
             return Box::pin(self.dispatch_identity_tool(call, context)).await;
         }
-        // The inbox read checks its member argument for Meta's reserved
+        // The reads of one member (its inbox, why one of its inputs is where
+        // it is, its load) check their member argument for Meta's reserved
         // spelling first, before any member is looked up.
-        if call.name == "mob_member_inbox" {
+        if matches!(
+            call.name,
+            "mob_member_inbox" | "mob_member_input_cause" | "mob_member_load"
+        ) {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
             })?;
@@ -3176,7 +3180,11 @@ impl AutoWireParentMobToolDispatcher {
         // the caller it exists, and nothing is done to it.
         if matches!(
             call.name,
-            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+            "mob_check_member"
+                | "mob_member_inbox"
+                | "mob_member_input_cause"
+                | "mob_member_load"
+                | "mob_retire_member"
         ) && let Some(caller) = self.caller.as_ref()
         {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
@@ -3424,6 +3432,8 @@ fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str
         | "mob_spawn_member"
         | "mob_retire_member"
         | "mob_member_inbox"
+        | "mob_member_input_cause"
+        | "mob_member_load"
         | "spawn_member"
         | "retire_member"
         | "force_cancel_member"
@@ -15097,6 +15107,24 @@ impl MobRuntime {
     ) -> BTreeSet<String> {
         let now = self.console_identity_labels().await;
         earlier.identities_not_told(&now)
+    }
+
+    /// The console identities of the roster rows `rows` (each the row's mob
+    /// and its console identity) whose spawn facts cannot be told now that
+    /// the roster is read
+    /// ([`crate::console_spawn::SpawnRegistry::rows_not_told`]): the rows of
+    /// [`Self::spawn_entries_not_told`], and every row of a mob that
+    /// `earlier`, or the registry settled once more, notes as not read,
+    /// whether or not the registry holds an entry of the row. A member list
+    /// decides every row of such a mob as not told; a reader that records
+    /// the rows for the access rules records them so too.
+    pub(crate) async fn spawn_facts_not_told(
+        &self,
+        earlier: &crate::console_spawn::SpawnRegistry,
+        rows: &[(String, String)],
+    ) -> BTreeSet<String> {
+        let now = self.console_identity_labels().await;
+        earlier.rows_not_told(&now, rows)
     }
 
     pub(crate) fn implicit_delegate_retirement_overrides(

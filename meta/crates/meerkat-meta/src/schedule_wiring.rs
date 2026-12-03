@@ -2499,6 +2499,25 @@ impl crate::console_schedules::AgentScheduleAudience for ScheduleMobTargetRegist
                 .is_none_or(|default_mob| default_mob.mob_id().as_str() != callers_mob),
         }
     }
+
+    /// The target of `schedule` names the calling agent where it names
+    /// exactly the member that holds the call's session
+    /// ([`Self::target_names_member`]): a member target of it, an identity
+    /// target naming it, or a session target naming its session. A call no
+    /// member's session makes is named by no target here.
+    async fn targets_the_caller(
+        &self,
+        schedule: &meerkat::Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        match self.calling_member(context).await {
+            Some((mob_id, member)) => {
+                self.target_names_member(&schedule.target, &mob_id, &member)
+                    .await
+            }
+            None => false,
+        }
+    }
 }
 
 /// The mob and member a bridge session belongs to in `state`'s mobs.
@@ -2708,7 +2727,7 @@ struct MobIdentityScheduleToolDispatcher {
 
 /// The session a session target names: the one an exact or resumable
 /// target names, or the one a materialize-on-demand target is bound to.
-fn session_target_session(session: &SessionTargetBinding) -> Option<String> {
+pub(crate) fn session_target_session(session: &SessionTargetBinding) -> Option<String> {
     match session {
         SessionTargetBinding::ExactSession { session_id, .. }
         | SessionTargetBinding::ResumableSession { session_id, .. } => Some(session_id.to_string()),

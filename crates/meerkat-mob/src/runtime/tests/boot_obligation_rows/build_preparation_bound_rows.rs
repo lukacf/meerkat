@@ -573,3 +573,120 @@ async fn an_explicit_resume_whose_host_never_answers_a_members_build_preparation
         }
     );
 }
+
+/// A host that prepares every build and never answers the report of a built
+/// member. It counts the reports it was handed and records that the first
+/// was dropped.
+struct NeverAnswersTheBuiltReport {
+    entered: tokio::sync::Notify,
+    reported: AtomicUsize,
+    report_dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl crate::runtime::MemberBuildPreparer for NeverAnswersTheBuiltReport {
+    async fn prepare_member_build(
+        &self,
+        _request: crate::runtime::MemberBuildPreparation,
+    ) -> Result<crate::runtime::MemberBuildPrepared, crate::runtime::MemberBuildPreparationRefusal>
+    {
+        Ok(crate::runtime::MemberBuildPrepared::Prepared)
+    }
+
+    async fn member_built(&self, _report: crate::runtime::MemberBuildReport) {
+        self.reported.fetch_add(1, Ordering::SeqCst);
+        let _dropped = MarksDropped(Arc::clone(&self.report_dropped));
+        self.entered.notify_one();
+        std::future::pending::<()>().await;
+    }
+}
+
+/// What is read of a member woken beside a host that never answers the
+/// report of its build.
+#[derive(Debug, PartialEq, Eq)]
+struct BuiltBesideAnUnansweredReport {
+    /// The wake answered with the member live.
+    wake_answered_live: bool,
+    /// How many reports the host was handed.
+    reported: usize,
+    /// The host's unanswered report was dropped.
+    report_dropped: bool,
+    phase_at_the_end: Option<dsl::MemberMaterializationPhase>,
+    /// The tasks the mob counts as its work at the end.
+    work_tasks_at_the_end: usize,
+}
+
+/// A member is woken and built, and its host never answers the report of
+/// that build. The member stands built: its wake answers live whatever the
+/// host does with the report. The report is awaited for the mob's wake bound
+/// and then dropped, so the task that made it ends and the mob counts no
+/// task as its work.
+///
+/// RED without the bound on the report: the task that awaits the host stays
+/// in the mob's work for good, so the mob counts one work task and never
+/// stands idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_never_answers_the_report_of_a_built_member_leaves_no_work() {
+    let mob = CrashedStoreMob::new("boot-rows-unanswered-built-report", 2).await;
+    let (member, _session) = mob.sessions[1].clone();
+    let preparer = Arc::new(NeverAnswersTheBuiltReport {
+        entered: tokio::sync::Notify::new(),
+        reported: AtomicUsize::new(0),
+        report_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        mob.events.clone(),
+        mob.runtime_metadata.clone(),
+    ))
+    .with_session_service(mob.service.clone())
+    .notify_orchestrator_on_resume(false)
+    .with_member_build_preparer(preparer.clone())
+    .with_member_wake_timeout(HOST_ANSWER_BOUND);
+    let handle = tokio::time::timeout(ROW_STEP, Box::pin(builder.resume()))
+        .await
+        .expect("the resume answers")
+        .expect("the resume succeeds");
+    assert_eq!(preparer.reported.load(Ordering::SeqCst), 0);
+
+    let woken = tokio::time::timeout(ROW_STEP, handle.ensure_member_live(&member))
+        .await
+        .expect("the wake answers whatever the host does with the report");
+    tokio::time::timeout(ROW_STEP, preparer.entered.notified())
+        .await
+        .expect("the built member is reported to its host");
+
+    // The mob's own count of its work, read until it is none or the row's
+    // bound for it ends.
+    let mut work_tasks_at_the_end = usize::MAX;
+    let _ = tokio::time::timeout(HOST_ANSWER_BOUND * 3, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("the mob is observed");
+            work_tasks_at_the_end = observed.accounted.work_tasks;
+            if work_tasks_at_the_end == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    eprintln!("the wake answered {woken:?}");
+
+    let read = BuiltBesideAnUnansweredReport {
+        wake_answered_live: woken.is_ok(),
+        reported: preparer.reported.load(Ordering::SeqCst),
+        report_dropped: preparer.report_dropped.load(Ordering::SeqCst),
+        phase_at_the_end: phase_of(&handle, &member),
+        work_tasks_at_the_end,
+    };
+    eprintln!("{read:#?}");
+    assert_eq!(
+        read,
+        BuiltBesideAnUnansweredReport {
+            wake_answered_live: true,
+            reported: 1,
+            report_dropped: true,
+            phase_at_the_end: Some(dsl::MemberMaterializationPhase::Live),
+            work_tasks_at_the_end: 0,
+        }
+    );
+}

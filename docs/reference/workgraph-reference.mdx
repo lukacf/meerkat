@@ -742,6 +742,8 @@ for the refusal, the wait is told nothing and the wake does not age.
 Which hosts state it, and for what: `rkat-rpc`, `rkat-rest` and `rkat-mcp`
 state it for a help session that is stored and not live in the process,
 because a help session's tools exist only in the live process that made it.
+`rkat-mcp` states it also for a stored record with no session metadata, which
+no resume of the server builds from.
 The host of an `rkat` run states it for the typed facts it reads before it
 builds a session: a help session, a store without hosting claims, a record
 with no metadata, a mob member's session (a member is delivered to through
@@ -758,16 +760,30 @@ it, and nothing is admitted. Such a wake is treated exactly as one the
 session host states it will never deliver: it stays owed with that reason,
 the wait is told at every pass, and the wake ends as undeliverable at that
 host's first pass at or after the wait's deadline plus seven days. One thing
-differs: the delivery is asked again at each later pass of that host, so a
-host that can deliver after all (the session's other owner let go of it, or
-a hold on it was lifted) delivers the wake at its next pass, before it ends.
-The answer itself asks for no pass: the next one is a pass the host makes
-for another reason or, at the latest, the pass of the wait's carrier at the
-wait's deadline plus seven days. `rkat-rest` answers so for a
-stored session another runtime owner serves on the realm, and for one whose
-durable run is withheld from resume. A delivery that cannot ready the
-session right now is another case: the wake stays owed, does not age, and
-is asked for again.
+differs: the host asks the delivery again by itself, after a pause that
+doubles from one second up to fifteen minutes, until the delivery admits the
+wake or the wake ends, so a host that can deliver after all (the session's
+other owner let go of it) delivers the wake before it ends.
+
+Every host answers a wake's delivery by one rule. A cause that no later pass
+of that host mends is answered as above: the wait is told and the wake ends
+at its age. On every host that is a stored session another runtime owner
+serves on the realm, whose own host delivers the wake: `rkat-rest`,
+`rkat-mcp`, `rkat-rpc`, the host of an `rkat` run and an embedder's runtime
+host answer it so from the hosting claim's typed refusal. `rkat-mcp` answers
+so also for a mob member's session that no mob of the server owns, and the
+host of an `rkat` run for a store without hosting claims and for a record it
+does not resume; a mob member's session that is resolved as a session is
+among those records there. A cause that can be mended is answered as not
+deliverable now: the wake stays owed, does not age, and is asked for again
+after the same pause. That is a session that cannot be readied right now,
+and a stored session whose durable run is withheld from resume. The hold is
+a fact of the stored session that an operator lifts, so its wake does not
+end seven days after the deadline: it is delivered at the pass after the
+hold is lifted. A session a host cannot find is outside both classes and is
+answered by each host as it was: `rkat-rest` and `rkat-mcp` refuse it for
+good, `rkat-rpc` asks again, and the host of an `rkat` run answers it as
+not deliverable now.
 
 A wake is delivered only where a scheduled prompt would be. For a session's
 wake the host first reads what its session host states about the session,
@@ -941,12 +957,19 @@ schedule on it or retarget one to it`.
   `rkat-rest`, `rkat-mcp` and an embedder's runtime host that the host
   neither states, nor answers when the delivery is asked, as a session it
   will never deliver a wake to, asked again after a pause that doubles from
-  one second up to fifteen minutes. The two cases of `rkat-rest` named under
-  How a wake ends are not in that set: its delivery answers them as a
-  session that host does not deliver the wake to. A session
-  record the host of an `rkat` run cannot build from is refused for good by
-  that host: the wake stays owed there and that host does not ask for it
-  again by itself.
+  one second up to fifteen minutes. The causes named under How a wake ends
+  that a host answers as a session it does not deliver the wake to are not
+  in that set. A stored session whose durable run is withheld from resume is
+  in it on every host: `rkat-rest` and `rkat-mcp` read the hold's typed
+  error, the host of an `rkat` run answers so for every failure of a stored
+  session's build after its record loaded, and `rkat-rpc` and an embedder's
+  runtime host answer every refusal of the readying they do not type as an
+  error of the delivery. The limit is that a refusal which never clears is
+  asked again after every pause, with no end, because those hosts do not
+  tell it from one that will. While such a wake is owed on a host, and while
+  a wake that host answered as not delivered here is owed, the host's pause
+  stays at its length: another session's wake that fails for a moment is
+  asked again after that pause, up to fifteen minutes.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.

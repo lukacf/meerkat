@@ -418,6 +418,18 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
         &self,
         session_id: &SessionId,
     ) -> Result<ScheduledSessionAdmission, ScheduleDomainError> {
+        self.ready_runtime_session(session_id)
+            .await
+            .map_err(ScheduledSessionUnready::into_error)
+    }
+
+    /// The one body of [`Self::ensure_runtime_session_registered`], with one
+    /// refusal kept typed for the wake's answer: the materialization of a
+    /// stored session that another runtime owner serves.
+    async fn ready_runtime_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<ScheduledSessionAdmission, ScheduledSessionUnready> {
         self.ensure_session_target_exists(session_id).await?;
 
         // Rounds never change the session metadata read here, so a run that
@@ -449,7 +461,8 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 return Err(ScheduleDomainError::Internal(format!(
                     "mob-owned session {session_id} is serving an incarnation that does not match its durable owner {}/{}",
                     binding.mob_id, binding.member
-                )));
+                ))
+                .into());
             }
             let attachment = self
                 .runtime_adapter
@@ -520,7 +533,8 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                                     "{commit_error}; boundary-aware schedule attachment cleanup also failed: {cleanup_error}"
                                 ),
                                 None => commit_error.to_string(),
-                            }));
+                            })
+                            .into());
                         }
                     }
                     meerkat_runtime::EnsureRuntimeExecutorAttachment::Existing(witness) => {
@@ -566,7 +580,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                     },
                 )
                 .await
-                .map_err(schedule_internal)?;
+                .map_err(ScheduledSessionUnready::from_materialization)?;
             }
             ScheduledSessionAdmission::Ordinary
         };
@@ -1026,14 +1040,20 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
     /// scheduled prompt (a mob member's under its attachment and residency
     /// fence), and the prompt is admitted under the wake's own key. A wake
     /// delivered again under that key finds the first admission and admits
-    /// nothing.
+    /// nothing. A stored session another runtime owner serves is answered
+    /// as one this host does not deliver the wake to, from the typed
+    /// refusal of its materialization; every other refusal of the
+    /// registration is the error it is, and the wake is asked again.
     async fn deliver_wake_prompt(
         &self,
         session_id: &SessionId,
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<super::WakePromptDelivery, ScheduleDomainError> {
-        let admission = self.ensure_runtime_session_registered(session_id).await?;
+        let admission = match self.ready_runtime_session(session_id).await {
+            Ok(admission) => admission,
+            Err(unready) => return unready.into_wake_answer(session_id),
+        };
         let mut prompt_input = scheduled_prompt_input(dispatch);
         prompt_input.header.idempotency_key = Some(meerkat_runtime::IdempotencyKey::new(
             identity.idempotency_key.clone(),
@@ -1193,6 +1213,78 @@ fn schedule_internal(error: impl std::fmt::Display) -> ScheduleDomainError {
     ScheduleDomainError::Internal(error.to_string())
 }
 
+/// Why a session could not be registered for a delivery of the schedule
+/// host.
+enum ScheduledSessionUnready {
+    /// The materialization of the stored session refused because another
+    /// runtime owner serves it: the typed refusal of the hosting claim. The
+    /// text is the materialization error's own.
+    ServedElsewhere { refusal: String },
+    /// Registering it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// A refusal of the stored session's materialization, by the typed
+    /// class of the error where it has one, never by its text. Only another
+    /// runtime owner's claim is told apart: every other refusal, a stored
+    /// session whose durable run is withheld from resume among them, stays
+    /// the internal failure it was.
+    fn from_materialization(error: super::SurfaceRuntimeMaterializeError) -> Self {
+        let served_elsewhere = match &error {
+            super::SurfaceRuntimeMaterializeError::Session(session) => matches!(
+                session.primary_error(),
+                meerkat_core::service::SessionError::ServedElsewhere { .. }
+            ),
+            super::SurfaceRuntimeMaterializeError::RuntimeDriver(
+                meerkat_runtime::RuntimeDriverError::ServedElsewhere { .. },
+            ) => true,
+            _ => false,
+        };
+        if served_elsewhere {
+            Self::ServedElsewhere {
+                refusal: error.to_string(),
+            }
+        } else {
+            Self::Failed(schedule_internal(error))
+        }
+    }
+
+    /// What a delivery of a fired occurrence is answered: the internal
+    /// failure the materialization error was answered as before.
+    fn into_error(self) -> ScheduleDomainError {
+        match self {
+            Self::ServedElsewhere { refusal } => ScheduleDomainError::Internal(refusal),
+            Self::Failed(error) => error,
+        }
+    }
+
+    /// What a wake no occurrence fired is answered: a session another
+    /// runtime owner serves as one this host does not deliver the wake to
+    /// (that owner's host delivers it, and no later pass of this host mends
+    /// it), any other refusal as the error it is, so the wake stays owed
+    /// and is asked again.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<super::WakePromptDelivery, ScheduleDomainError> {
+        match self {
+            Self::ServedElsewhere { .. } => {
+                Ok(super::WakePromptDelivery::never_delivered_here(format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+                )))
+            }
+            Self::Failed(error) => Err(error),
+        }
+    }
+}
+
 /// A scheduled delivery to a session no runtime registration serves asks the
 /// session's owner first: a mob that holds the session's member dormant
 /// wakes it ([`meerkat_core::session_owner_wake`]), and the delivery then
@@ -1249,6 +1341,77 @@ mod tests {
             Err(err) => unreachable!("static skill fixture is invalid: {err}"),
         };
         SkillKey::new(SourceUuid::builtin(), skill_name)
+    }
+
+    /// What this host answers a wake whose stored session's materialization
+    /// refused, by the typed class of the refusal. Another runtime owner's
+    /// claim, as the session error or as the runtime driver's, is answered
+    /// as a session this host does not deliver the wake to. Every other
+    /// refusal is the internal failure it was, with the error's own text: a
+    /// stored session whose durable run is withheld from resume is among
+    /// them, so its wake stays owed and is asked again. A delivery of a
+    /// fired occurrence is answered that internal failure for each of them.
+    #[test]
+    fn a_wake_for_a_session_another_owner_serves_is_answered_from_the_typed_refusal() {
+        use crate::surface::{SurfaceRuntimeMaterializeError, WakePromptDelivery};
+        use meerkat_core::service::SessionError;
+
+        let session_id = SessionId::new();
+        let by_the_claim = || {
+            SurfaceRuntimeMaterializeError::Session(SessionError::ServedElsewhere {
+                id: session_id.clone(),
+            })
+        };
+        let by_the_driver = || {
+            SurfaceRuntimeMaterializeError::RuntimeDriver(
+                meerkat_runtime::RuntimeDriverError::ServedElsewhere {
+                    session_id: session_id.clone(),
+                },
+            )
+        };
+        let held = || {
+            SurfaceRuntimeMaterializeError::Session(SessionError::DurableTailHeldForRecovery {
+                id: session_id.clone(),
+            })
+        };
+        let in_words = |answer: Result<WakePromptDelivery, ScheduleDomainError>| match answer {
+            Ok(WakePromptDelivery::NeverDeliveredHere { .. }) => "never delivered here".to_string(),
+            Ok(_) => "another answer".to_string(),
+            Err(ScheduleDomainError::Internal(message)) => format!("internal: {message}"),
+            Err(_) => "another error".to_string(),
+        };
+        let the_wake = |error: SurfaceRuntimeMaterializeError| {
+            in_words(
+                ScheduledSessionUnready::from_materialization(error).into_wake_answer(&session_id),
+            )
+        };
+        let the_fire = |error: SurfaceRuntimeMaterializeError| {
+            in_words(Err(
+                ScheduledSessionUnready::from_materialization(error).into_error()
+            ))
+        };
+        let as_before = |error: SurfaceRuntimeMaterializeError| format!("internal: {error}");
+
+        assert_eq!(
+            [
+                the_wake(by_the_claim()),
+                the_wake(by_the_driver()),
+                the_wake(held()),
+                the_fire(by_the_claim()),
+                the_fire(by_the_driver()),
+                the_fire(held()),
+            ],
+            [
+                "never delivered here".to_string(),
+                "never delivered here".to_string(),
+                as_before(held()),
+                as_before(by_the_claim()),
+                as_before(by_the_driver()),
+                as_before(held()),
+            ],
+            "a wake: another owner by the claim, by the runtime driver, a durable run held \
+             from resume; a fired occurrence: the same three"
+        );
     }
 
     #[test]

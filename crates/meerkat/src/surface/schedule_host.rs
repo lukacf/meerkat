@@ -459,17 +459,28 @@ pub enum WakePromptDelivery {
     /// asking the delivery where the standing states it before one is
     /// asked: a statement about this host alone. Another host that serves
     /// the same store may still deliver the wake, and nothing says the
-    /// session ended. A session that cannot be readied right now is not this
-    /// case (that is an error of the delivery, and the wake is asked for
-    /// again), and neither is a session this host cannot find.
+    /// session ended.
+    ///
+    /// A host answers it for a cause that no later pass of this host mends
+    /// by itself: another runtime owner serves the session (that owner's
+    /// host delivers the wake), or the session's record is one this host
+    /// does not make live. A cause that can be mended is not this case: a
+    /// session that cannot be readied right now, and a stored session whose
+    /// durable run is withheld from resume until an operator lifts the
+    /// hold, are an error of the delivery
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`] where the host types
+    /// the cause, else the error the readying gave), and such a wake
+    /// stays owed, is asked for again and does not age out. A session this
+    /// host cannot find is not this case either.
     ///
     /// The wait host leaves such a wake owed and tells the wait at every
     /// pass, with the time the pass observes: once the wait's deadline plus
     /// its fixed age has passed the wait ends the wake as undeliverable, and
     /// the wait's carrier is armed for that time. Until then the delivery is
-    /// asked again at every pass, so a host that delivers after all (the
-    /// session's other owner let go of it, a hold on it was lifted) delivers
-    /// the wake before it ends.
+    /// asked again after the wait host's pause, by its own task, until it
+    /// admits the wake or the wake ends: a host that delivers after all
+    /// (the session's other owner let go of it) delivers the wake before it
+    /// ends.
     NeverDeliveredHere { detail: String },
 }
 
@@ -610,10 +621,13 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
     /// session at most once.
     ///
     /// The answer is a [`WakePromptDelivery`]: the admission, or the typed
-    /// statement that this host does not deliver the wake to this session.
-    /// A session that cannot be readied right now is an error
-    /// ([`ScheduleDomainError::DeliveryRepairDeferred`]): the wake is asked
-    /// for again under its key.
+    /// statement that this host does not deliver the wake to this session,
+    /// for a cause no later pass of this host mends. A cause that can be
+    /// mended (a session that cannot be readied right now, a stored session
+    /// whose durable run is withheld from resume) is an error of the delivery
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`] where the host types
+    /// the cause, else the error the readying gave): the wake stays
+    /// owed and is asked for again under its key.
     ///
     /// The default refuses: a session host that delivers no such wake leaves
     /// each one owed.

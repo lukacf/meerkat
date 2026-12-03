@@ -62,13 +62,18 @@ fn session_resume_required(error: &meerkat_core::service::SessionError) -> bool 
 
 /// Why the session of a due delivery is not ready for it.
 enum ScheduledSessionUnready {
-    /// This server does not make the stored session live: a help session, a
-    /// mob member's session that no mob here owns, a record with no session
-    /// metadata, a session another runtime owner serves, or one whose
-    /// durable run is withheld from resume. The delivery fails as a target
+    /// This server does not make the stored session live, and no later pass
+    /// of it mends that by itself: a help session, a mob member's session
+    /// that no mob here owns, a record with no session metadata, or a
+    /// session another runtime owner serves. The delivery fails as a target
     /// that could not be materialized, with the reason in words, and no
     /// input is admitted.
     NotMadeLive { detail: String },
+    /// This server does not make the stored session live while its durable
+    /// run is withheld from resume. The hold is a fact of the stored session
+    /// that an operator lifts. A fired occurrence ends as it does for
+    /// [`Self::NotMadeLive`]; a wake no occurrence fired stays owed.
+    HeldFromResume { detail: String },
     /// The session cannot be readied now and may be later: the occurrence
     /// stays owed and is driven again with the same identity.
     NotNow { detail: String },
@@ -91,14 +96,36 @@ impl ScheduledSessionUnready {
         materialized_session_id: Option<SessionId>,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         match self {
-            Self::NotMadeLive { detail } => Ok(meerkat::surface::immediate_delivery_failure(
-                occurrence,
-                detail,
-                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
-                Some(identity.correlation_id.clone()),
-                materialized_session_id,
-            )),
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                Ok(meerkat::surface::immediate_delivery_failure(
+                    occurrence,
+                    detail,
+                    meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+                    Some(identity.correlation_id.clone()),
+                    materialized_session_id,
+                ))
+            }
             Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What a wake no occurrence fired is answered where its session is not
+    /// ready: nothing was admitted. A cause no later pass of this server
+    /// mends is answered as a session this server does not deliver the wake
+    /// to, with the reason in words: the wait is told, and the wake ends as
+    /// undeliverable once the wait's deadline plus its fixed age has passed.
+    /// A cause that can be mended is answered as not deliverable now, so
+    /// the wake stays owed, is asked again under its key and does not age
+    /// out: a stored session whose durable run is withheld from resume
+    /// until an operator lifts the hold, and a session that cannot be
+    /// readied now. Any other failure is answered as it is.
+    fn into_wake_answer(self) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        match self {
+            Self::NotMadeLive { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
+            Self::HeldFromResume { detail } | Self::NotNow { detail } => {
+                Err(ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
             Self::Failed(error) => Err(error),
         }
     }
@@ -108,7 +135,9 @@ impl ScheduledSessionUnready {
     /// live now, in words. It fails no wake.
     fn into_make_live_refusal(self) -> ScheduleDomainError {
         match self {
-            Self::NotMadeLive { detail } => ScheduleDomainError::Internal(detail),
+            Self::NotMadeLive { detail } | Self::HeldFromResume { detail } => {
+                ScheduleDomainError::Internal(detail)
+            }
             Self::NotNow { detail } => ScheduleDomainError::DeliveryRepairDeferred { detail },
             Self::Failed(error) => error,
         }
@@ -137,7 +166,7 @@ impl ScheduledSessionUnready {
             };
         }
         if error.durable_resume_hold().is_some() {
-            return Self::NotMadeLive {
+            return Self::HeldFromResume {
                 detail: format!(
                     "the stored session {session_id} is not made live for a scheduled delivery: its durable run is withheld from resume: {error}"
                 ),
@@ -344,6 +373,57 @@ pub(crate) async fn deliver_prompt_once(
         )
         .await
         .map(|dispatch| format!("{:?}", dispatch.receipt.runtime_outcome))
+}
+
+/// One delivery of a wake no occurrence fired, with the prompt `prompt` under
+/// the key `key`, through a schedule context of `state`: what the delivery
+/// answered, in a word, and the answer's detail (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_wake_prompt_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+    key: &str,
+    prompt: &str,
+) -> (&'static str, String) {
+    let session_host = McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state));
+    let identity = ScheduleDeliveryIdentity {
+        idempotency_key: key.to_string(),
+        correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).to_string(),
+    };
+    let dispatch = ScheduledPromptDispatch {
+        prompt: ContentInput::Text(prompt.to_string()),
+        transient_turn_context: None,
+        system_prompt: None,
+        render_metadata: None,
+        skill_refs: Vec::new(),
+        additional_instructions: Vec::new(),
+        materialized_session_id: None,
+    };
+    match session_host
+        .deliver_wake_prompt(session_id, &identity, dispatch)
+        .await
+    {
+        Ok(WakePromptDelivery::Admitted(outcome)) => ("admitted", format!("{outcome:?}")),
+        Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => ("never delivered here", detail),
+        Ok(other) => ("another answer", format!("{other:?}")),
+        Err(ScheduleDomainError::DeliveryRepairDeferred { detail }) => ("deferred", detail),
+        Err(ScheduleDomainError::InvalidSchedule(detail)) => ("invalid schedule", detail),
+        Err(ScheduleDomainError::Internal(detail)) => ("internal", detail),
+        Err(other) => ("another error", other.to_string()),
+    }
+}
+
+/// What a schedule context of `state` states about the session of a wake
+/// before a delivery is asked, or the read's error (tests only).
+#[cfg(test)]
+pub(crate) async fn wake_session_standing_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+) -> Result<meerkat::surface::WakeSessionStanding, String> {
+    McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state))
+        .wake_session_standing(session_id)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Clone)]
@@ -1066,12 +1146,14 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
     /// wake ends; a committed session is present; any other session gets no
     /// such fact and is probed.
     ///
-    /// One committed session is never delivered a wake by this host: a help
-    /// session it holds only as a stored record. Its help tools exist only
-    /// in the live session that ran it, so the host does not rebuild it from
-    /// storage, and the standing states that from the pair of facts that
-    /// refusal reads: the committed record carries the help marker and this
-    /// process holds no live session for it.
+    /// Two committed sessions are never delivered a wake by this host, each
+    /// held only as a stored record that no resume of this server builds
+    /// from, and the standing states each from the committed record alone,
+    /// with this process holding no live session for it. Nothing is loaded
+    /// for a resume, woken or built for the statement. A help session: its
+    /// help tools exist only in the live session that ran it, and the record
+    /// carries the help marker. A record with no session metadata: a resume
+    /// has no settings to build it from.
     async fn wake_session_standing(
         &self,
         session_id: &SessionId,
@@ -1093,17 +1175,22 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        Ok(
-            match committed
-                .as_ref()
-                .and_then(|session| meerkat::help::HelpSessionNotResumable::check(session).err())
-            {
-                Some(refusal) => meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
-                    detail: refusal.to_string(),
-                },
-                None => standing,
-            },
-        )
+        let Some(committed) = committed else {
+            return Ok(standing);
+        };
+        if let Err(refusal) = meerkat::help::HelpSessionNotResumable::check(&committed) {
+            return Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                detail: refusal.to_string(),
+            });
+        }
+        if committed.session_metadata().is_none() {
+            return Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a wake: its record holds no session metadata to build from"
+                ),
+            });
+        }
+        Ok(standing)
     }
 
     async fn recover_session_target_identity(
@@ -1165,9 +1252,15 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
     }
 
     /// The same session delivery as [`Self::deliver_prompt`], for a wake no
-    /// occurrence fired: the session is readied as for a scheduled prompt
-    /// and the prompt is admitted under the wake's own key. A wake delivered
-    /// again under that key finds the first admission and admits nothing.
+    /// occurrence fired: the session is readied by the step a scheduled
+    /// prompt readies it by (a session this server only stores is made live
+    /// once, under the session's gate, which is held until the wake's input
+    /// is admitted) and the prompt is admitted under the wake's own key. A
+    /// wake delivered again under that key finds the first admission and
+    /// admits nothing. A session that is not ready is answered by its
+    /// cause: one no later pass of this server mends as a session it does
+    /// not deliver the wake to, one that can be mended as not deliverable
+    /// now.
     async fn deliver_wake_prompt(
         &self,
         session_id: &SessionId,
@@ -1175,12 +1268,12 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
         dispatch: ScheduledPromptDispatch,
     ) -> Result<WakePromptDelivery, ScheduleDomainError> {
         let context = &self.context;
-        context.ensure_session_target_exists(session_id).await?;
-        context
-            .ingress_context()
-            .ensure_session(session_id)
-            .await
-            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        // Held, where the delivery waited for or made a stored session live,
+        // until the input below is admitted.
+        let _gate = match context.ready_session_for_delivery(session_id).await {
+            Ok(gate) => gate,
+            Err(unready) => return unready.into_wake_answer(),
+        };
         update_peer_ingress_context(context, session_id).await?;
         admit_wake_prompt(identity, dispatch, |input| {
             context
@@ -1575,6 +1668,80 @@ mod tests {
         let preload_skills: Vec<SkillKey> = Vec::new();
 
         assert_eq!(materialized_preload_skills(&preload_skills), None);
+    }
+
+    /// What a wake no occurrence fired is answered for a session that is
+    /// not ready, by the typed fact that says why. A stored session whose
+    /// durable run is withheld from resume is answered as the deferral: an
+    /// operator lifts the hold, so the wake stays owed, is asked again and
+    /// does not age out. A session another runtime owner serves and a
+    /// record with no session metadata are answered as a session this
+    /// server does not deliver the wake to: no later pass of it mends
+    /// either. A teardown in progress and a busy session are the deferral;
+    /// a session the store does not hold is not found.
+    #[test]
+    fn a_wake_for_a_session_that_is_not_ready_is_answered_by_its_cause() {
+        use meerkat_core::service::SessionError;
+
+        let session_id = SessionId::new();
+        let said = |unready: ScheduledSessionUnready| match unready.into_wake_answer() {
+            Ok(WakePromptDelivery::NeverDeliveredHere { .. }) => "never delivered here",
+            Ok(_) => "another answer",
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. }) => "deferred",
+            Err(ScheduleDomainError::InvalidSchedule(_)) => "invalid schedule",
+            Err(_) => "another error",
+        };
+        let of_the_error =
+            |error: SessionError| ScheduledSessionUnready::from_session_error(&session_id, &error);
+        let of_the_load = |refusal: crate::McpResumeRefusal| {
+            ScheduledSessionUnready::from_resume_refusal(&session_id, refusal)
+        };
+        assert_eq!(
+            [
+                said(of_the_error(SessionError::DurableTailHeldForRecovery {
+                    id: session_id.clone(),
+                })),
+                said(of_the_error(SessionError::DurableTailRecoveryRefused {
+                    id: session_id.clone(),
+                })),
+                said(of_the_error(SessionError::DurableEvidenceQuarantined {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::Prepare(
+                    SessionError::DurableTailHeldForRecovery {
+                        id: session_id.clone(),
+                    },
+                ))),
+                said(of_the_error(SessionError::ServedElsewhere {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::NoSessionMetadata)),
+                said(of_the_error(SessionError::runtime_teardown_in_progress(
+                    "runtime stop is still in progress",
+                    "runtime-of-the-row",
+                    "stop",
+                ))),
+                said(of_the_error(SessionError::Busy {
+                    id: session_id.clone(),
+                })),
+                said(of_the_load(crate::McpResumeRefusal::NotStored)),
+            ],
+            [
+                "deferred",
+                "deferred",
+                "deferred",
+                "deferred",
+                "never delivered here",
+                "never delivered here",
+                "deferred",
+                "deferred",
+                "invalid schedule",
+            ],
+            "a durable run held for recovery, one whose recovery was refused, quarantined \
+             evidence, a hold met by the resume's load, another runtime owner, a record with \
+             no session metadata, a teardown in progress, a busy session, a session the store \
+             does not hold"
+        );
     }
 
     /// A planned first attempt (ordinal `ordinal`) whose target is the exact

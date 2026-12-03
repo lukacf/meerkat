@@ -19001,8 +19001,14 @@ impl CliHostResumedSessions {
 enum CliScheduledSessionUnready {
     /// The realm's store holds no committed record of the session.
     NotStored,
-    /// The session is stored and this host cannot make it live.
+    /// The session is stored and this host cannot make it live: its record
+    /// is one this host does not resume. No later pass mends that.
     NotResumable { detail: String },
+    /// The session's record loaded and its build failed afterwards: the
+    /// configuration, the skills, the composition or the start. A stored
+    /// session whose durable run is withheld from resume fails here. A
+    /// later pass may build it.
+    NotBuilt { detail: String },
     /// Another runtime owner serves the session: another process on the
     /// realm, or another runtime of this one. The realm's hosting claim says
     /// so, and this host builds no second live copy.
@@ -19043,7 +19049,7 @@ impl CliScheduledSessionUnready {
                 format!("session not found: {session_id}"),
                 meerkat::DeliveryFailureReason::TargetMissing,
             ),
-            Self::NotResumable { detail } => (
+            Self::NotResumable { detail } | Self::NotBuilt { detail } => (
                 detail,
                 meerkat::DeliveryFailureReason::TargetMaterializationFailed,
             ),
@@ -19073,19 +19079,61 @@ impl CliScheduledSessionUnready {
         ))
     }
 
-    /// What a wake no occurrence fired is left as when its session cannot be
-    /// readied: owed, with the reason in words. A stored session this host
-    /// does not make live (it cannot, or the realm's store cannot say
-    /// whether another process serves it) is one it delivers no wake to;
-    /// every other reason may pass, and the same wake is delivered again.
+    /// What a wake no occurrence fired is answered when its session cannot
+    /// be readied: nothing was admitted. A cause no later pass of this host
+    /// mends is answered as a session this host does not deliver the wake
+    /// to, with the reason in words, so the wait is told and the wake ends
+    /// as undeliverable once the wait's deadline plus its fixed age has
+    /// passed: a record this host does not resume, a session another
+    /// runtime owner serves (that owner's host delivers the wake itself),
+    /// and a realm whose store has no hosting claims (the store's
+    /// capability, read when it is opened). A cause that can be mended is
+    /// answered as not deliverable now, and the same wake is asked again
+    /// and does not age out: a session the store does not hold yet, one
+    /// that cannot be readied now, and one whose build failed after its
+    /// record loaded (a durable run withheld from resume fails there).
     /// Whether the session is durably gone is not judged here: the host
     /// states that in `wake_session_standing`.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+        use meerkat::surface::WakePromptDelivery;
+        match self {
+            Self::NotStored => Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("session not found: {session_id}"),
+            }),
+            Self::NotResumable { detail } => Ok(WakePromptDelivery::never_delivered_here(detail)),
+            Self::NotBuilt { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::ServedElsewhere => Ok(WakePromptDelivery::never_delivered_here(format!(
+                "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+            ))),
+            Self::NoHostingClaims => Ok(WakePromptDelivery::never_delivered_here(
+                Self::no_hosting_claims_for_a_wake(session_id),
+            )),
+            Self::NotNow { detail } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// What the reader of a wake's work item is told when the session
+    /// cannot be readied for it: this host's refusal to make the session
+    /// live, with the reason in words. It fails no wake and admits nothing.
+    /// It stands beside [`Self::into_wake_answer`] because the wake's
+    /// delivery answers for itself there, by its own rule.
     fn into_wake_refusal(self, session_id: &SessionId) -> meerkat::ScheduleDomainError {
         match self {
             Self::NotStored => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
                 detail: format!("session not found: {session_id}"),
             },
             Self::NotResumable { detail } => meerkat::ScheduleDomainError::InvalidSchedule(detail),
+            Self::NotBuilt { detail } => {
+                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }
+            }
             Self::ServedElsewhere => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
                 detail: format!(
                     "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
@@ -19112,12 +19160,17 @@ impl CliScheduledSessionUnready {
     /// record it does not resume, or a store without hosting claims. `None`
     /// for a reason that may pass. Asked only of what the hosting capability
     /// and the record's load answer: a session found unbuildable at the
-    /// build is not such a fact.
+    /// build is not such a fact, and the standing, which builds nothing,
+    /// never holds it.
     fn never_made_live_here(self, session_id: &SessionId) -> Option<String> {
         match self {
             Self::NotResumable { detail } => Some(detail),
             Self::NoHostingClaims => Some(Self::no_hosting_claims_for_a_wake(session_id)),
-            Self::NotStored | Self::ServedElsewhere | Self::NotNow { .. } | Self::Failed(_) => None,
+            Self::NotStored
+            | Self::NotBuilt { .. }
+            | Self::ServedElsewhere
+            | Self::NotNow { .. }
+            | Self::Failed(_) => None,
         }
     }
 }
@@ -19268,7 +19321,7 @@ async fn resume_stored_cli_session(
     let session = loaded
         .map_err(|refusal| CliScheduledSessionUnready::from_load_refusal(refusal, session_id))?;
 
-    let not_built = |what: &str, error: anyhow::Error| CliScheduledSessionUnready::NotResumable {
+    let not_built = |what: &str, error: anyhow::Error| CliScheduledSessionUnready::NotBuilt {
         detail: format!("the stored session {session_id} could not be {what}: {error:#}"),
     };
     let (config, config_base_dir) = load_config(scope)
@@ -19929,10 +19982,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
-        let runtime_adapter = self
-            .ready_session_for_delivery(session_id)
-            .await
-            .map_err(|unready| unready.into_wake_refusal(session_id))?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_wake_answer(session_id),
+        };
         meerkat::surface::admit_wake_prompt(identity, dispatch, |input| {
             runtime_adapter.accept_input_with_completion(session_id, input)
         })

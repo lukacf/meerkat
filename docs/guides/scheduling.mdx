@@ -1005,7 +1005,11 @@ pause does not stop the repeats: a deferred delivery is a delivery already
 dispatched, so a target that takes it inside the window gets it under the
 paused schedule too (through 0.9.19 it did not); past the window the
 occurrence waits like any other of a paused schedule, and the claim that
-follows the resume asks the late question. When the target takes the
+follows the resume asks the late question. A deferred delivery counts as
+dispatched under `"overdue": "latest_only"` too: only pending occurrences
+are ended for a later one, so an older occurrence whose delivery was
+deferred can still be delivered inside its window when the target takes it,
+beside the later one at its own time. When the target takes the
 delivery, the admission is recorded and waited for as after a first ask. The
 tick that met the deferral succeeds, and the wait belongs to that occurrence
 alone: no other schedule's occurrence waits for it. The repeats have no cap

@@ -104,6 +104,36 @@ rust_binary(
     ),
 )
 
+rust_binary(
+    name = "workgraph_audience_scene_bin",
+    aliases = aliases(package_name = "tests/fixtures/surface-build-fixtures"),
+    crate_name = "workgraph_audience_scene",
+    crate_root = "src/bin/workgraph_audience_scene.rs",
+    crate_features = [],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+    ],
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "workgraph_audience_scene",
+        "CARGO_MANIFEST_DIR": "tests/fixtures/surface-build-fixtures",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "tests/fixtures/surface-build-fixtures",
+        proc_macro = True,
+    ),
+    deps = [
+        "//crates/meerkat:meerkat",
+    ] + all_crate_deps(
+        package_name = "tests/fixtures/surface-build-fixtures",
+        normal = True,
+    ),
+)
+
 rust_test(
     name = "live_roundtrip_test",
     aliases = aliases(

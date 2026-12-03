@@ -983,6 +983,52 @@ fn bridge_pre_v0_8_10_single_domain_file(
     domain: &meerkat_sqlite::SchemaDomain,
     prepare: Option<meerkat_sqlite::MaintenancePrepareFn>,
 ) {
+    bridge_pre_v0_8_10_domain_file_with(report, database, domain, |conn| {
+        meerkat_sqlite::bridge_unledgered_domain(
+            conn,
+            domain,
+            domain.supported_version(),
+            domain.bridge_recoverable_versions,
+            prepare,
+        )
+    });
+}
+
+/// Bridge one domain with lazy steps that owns its database file outright.
+///
+/// A store that already stands on a lazy step this binary knows is no store
+/// from before the bridge's floor: it is verified, prepared like a store at
+/// the domain's head and left on its step. Every other store is bridged to
+/// the domain's head; no lazy step is taken here.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+fn bridge_pre_v0_8_10_lazy_domain_file(
+    report: &mut PreV0810RealmBridgeReport,
+    database: &Path,
+    lazy: &meerkat_sqlite::LazySchemaSteps,
+    prepare: Option<meerkat_sqlite::MaintenancePrepareFn>,
+) {
+    bridge_pre_v0_8_10_domain_file_with(report, database, lazy.domain, |conn| {
+        meerkat_sqlite::bridge_unledgered_lazy_domain(
+            conn,
+            lazy,
+            lazy.domain.bridge_recoverable_versions,
+            prepare,
+        )
+    });
+}
+
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+fn bridge_pre_v0_8_10_domain_file_with(
+    report: &mut PreV0810RealmBridgeReport,
+    database: &Path,
+    domain: &meerkat_sqlite::SchemaDomain,
+    bridge: impl FnOnce(
+        &mut meerkat_sqlite::Connection,
+    ) -> Result<
+        meerkat_sqlite::MaintenanceBridgeReport,
+        meerkat_sqlite::SqliteStoreError,
+    >,
+) {
     if !database.is_file() {
         return;
     }
@@ -1003,13 +1049,7 @@ fn bridge_pre_v0_8_10_single_domain_file(
             return;
         }
     };
-    let outcome = meerkat_sqlite::bridge_unledgered_domain(
-        &mut conn,
-        domain,
-        domain.supported_version(),
-        domain.bridge_recoverable_versions,
-        prepare,
-    );
+    let outcome = bridge(&mut conn);
     record_pre_v0_8_10_outcome(report, database, domain, ledger_before, outcome);
 }
 
@@ -1056,20 +1096,45 @@ fn census_pre_v0_8_10_domains(
     database: &Path,
     domains: &[&meerkat_sqlite::SchemaDomain],
 ) -> Result<(), PersistenceError> {
+    census_pre_v0_8_10_known_versions(
+        database,
+        domains
+            .iter()
+            .map(|domain| (domain.name, domain.supported_version())),
+    )
+}
+
+/// The census of a domain with lazy steps: a store that stands on a lazy
+/// step this binary knows is one it opens, not one from the future.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+fn census_pre_v0_8_10_lazy_domain(
+    database: &Path,
+    lazy: &meerkat_sqlite::LazySchemaSteps,
+) -> Result<(), PersistenceError> {
+    census_pre_v0_8_10_known_versions(database, [(lazy.domain.name, lazy.highest_version())])
+}
+
+/// Refuse a database that holds a domain above the highest version this
+/// binary knows for it.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+fn census_pre_v0_8_10_known_versions<'a>(
+    database: &Path,
+    known: impl IntoIterator<Item = (&'a str, i64)>,
+) -> Result<(), PersistenceError> {
     if !database.is_file() {
         return Ok(());
     }
     let conn = meerkat_sqlite::open(database, meerkat_sqlite::ConnectionProfile::ReadOnly)
         .map_err(StoreError::from)?;
-    for domain in domains {
+    for (domain, highest) in known {
         if let Some(found) =
-            meerkat_sqlite::domain_version(&conn, domain.name).map_err(StoreError::from)?
-            && found > domain.supported_version()
+            meerkat_sqlite::domain_version(&conn, domain).map_err(StoreError::from)?
+            && found > highest
         {
             return Err(PersistenceError::Store(StoreError::SchemaFromTheFuture {
-                domain: domain.name.to_string(),
+                domain: domain.to_string(),
                 found,
-                supported: domain.supported_version(),
+                supported: highest,
             }));
         }
     }
@@ -1173,9 +1238,9 @@ pub fn bridge_pre_0_8_10_realm_storage_in(
             &meerkat_store::schedule_sqlite_store::SCHEDULE_STORE_DOMAIN,
         ],
     )?;
-    census_pre_v0_8_10_domains(
+    census_pre_v0_8_10_lazy_domain(
         &paths.root.join("workgraph.sqlite3"),
-        &[&meerkat_workgraph::WORKGRAPH_DOMAIN],
+        &meerkat_workgraph::WORKGRAPH_LAZY_STEPS,
     )?;
     census_pre_v0_8_10_domains(&paths.jobs_sqlite_path, &[&meerkat_jobs::JOBS_DOMAIN])?;
     #[cfg(feature = "memory-store-session")]
@@ -1228,10 +1293,10 @@ pub fn bridge_pre_0_8_10_realm_storage_in(
         }
     }
 
-    bridge_pre_v0_8_10_single_domain_file(
+    bridge_pre_v0_8_10_lazy_domain_file(
         &mut report,
         &paths.root.join("workgraph.sqlite3"),
-        &meerkat_workgraph::WORKGRAPH_DOMAIN,
+        &meerkat_workgraph::WORKGRAPH_LAZY_STEPS,
         Some(meerkat_workgraph::prepare_pre_0_8_10_workgraph_attention),
     );
 
@@ -3032,6 +3097,123 @@ mod tests {
         assert_eq!(
             session_v2_object, 0,
             "the earlier session domain must not be migrated"
+        );
+
+        Ok(())
+    }
+
+    /// A WORKGRAPH STORE FROM BEFORE THE BRIDGE'S FLOOR IS BRIDGED TO ITS
+    /// DOMAIN'S HEAD, TAKES ITS AUDIENCE STEP AT ITS HOST'S OPT-IN, AND A
+    /// LATER BRIDGE OF THE REALM LEAVES IT ON THAT STEP. The bridge takes
+    /// no lazy step: the bridged store stands at the head and an item with
+    /// no audience leaves it there. Once the store stands on
+    /// the step, the bridge's census counts it as a store this binary
+    /// opens, so another database of the realm that is still from before
+    /// the floor is bridged, and the workgraph store keeps its version and
+    /// its confidential item.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn explicit_pre_floor_bridge_leaves_a_workgraph_store_on_its_audience_step()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let realm_id = "legacy-audience-realm";
+        let paths = realm_paths_in(temp.path(), realm_id);
+        write_builtin_manifest(&paths, realm_id, RealmBackend::Sqlite)?;
+        let workgraph_path = paths.root.join("workgraph.sqlite3");
+        create_unledgered_prefix(&workgraph_path, &[&meerkat_workgraph::WORKGRAPH_DOMAIN])?;
+
+        let head = meerkat_workgraph::WORKGRAPH_DOMAIN.supported_version();
+        let step = meerkat_workgraph::WORKGRAPH_AUDIENCE_STEP;
+        let workgraph_version = || -> Result<Option<i64>, Box<dyn std::error::Error>> {
+            let conn =
+                meerkat_sqlite::open(&workgraph_path, meerkat_sqlite::ConnectionProfile::ReadOnly)?;
+            Ok(meerkat_sqlite::domain_version(&conn, "workgraph")?)
+        };
+        let bridged = |report: &PreV0810RealmBridgeReport, domain: &str| {
+            report
+                .domains
+                .iter()
+                .find(|entry| entry.domain == domain)
+                .map(|entry| {
+                    (
+                        entry.from_version,
+                        entry.to_version,
+                        entry.ledger_established,
+                    )
+                })
+        };
+        let host = || -> Result<meerkat_workgraph::WorkGraphService, Box<dyn std::error::Error>> {
+            Ok(meerkat_workgraph::WorkGraphService::with_scope(
+                Arc::new(meerkat_workgraph::SqliteWorkGraphStore::open(
+                    &workgraph_path,
+                )?),
+                realm_id,
+                meerkat_workgraph::WorkNamespace::default(),
+            )
+            .with_audience_grant(
+                meerkat_workgraph::WorkGraphAudienceGrant::host()
+                    .assigning([meerkat_workgraph::WorkAudience::new("finance")?]),
+            ))
+        };
+
+        let fence = meerkat_store::migrate::RealmMaintenanceFence::acquire(
+            &paths.root,
+            Duration::from_secs(1),
+        )?;
+        let report = bridge_pre_0_8_10_realm_storage_in(temp.path(), realm_id, &fence)?;
+        drop(fence);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(bridged(&report, "workgraph"), Some((1, head, true)));
+        assert_eq!(workgraph_version()?, Some(head));
+
+        let confidential = {
+            let host = host()?;
+            host.create(meerkat_workgraph::CreateWorkItemRequest {
+                title: "the quarter's plan".to_string(),
+                ..Default::default()
+            })
+            .await?;
+            assert_eq!(
+                workgraph_version()?,
+                Some(head),
+                "an item with no audience moved the bridged store"
+            );
+            host.store().opt_into_named_audiences().await?;
+            assert_eq!(
+                workgraph_version()?,
+                Some(step),
+                "the host's opt-in did not take the audience step"
+            );
+            host.create_with_audience(
+                meerkat_workgraph::CreateWorkItemRequest {
+                    title: "the acquisition's price".to_string(),
+                    ..Default::default()
+                },
+                meerkat_workgraph::WorkAudience::new("finance")?,
+            )
+            .await?
+        };
+        assert_eq!(workgraph_version()?, Some(step));
+
+        // A database of the realm that is still from before the floor.
+        create_unledgered_prefix(&paths.jobs_sqlite_path, &[&meerkat_jobs::JOBS_DOMAIN])?;
+        let fence = meerkat_store::migrate::RealmMaintenanceFence::acquire(
+            &paths.root,
+            Duration::from_secs(1),
+        )?;
+        let report = bridge_pre_0_8_10_realm_storage_in(temp.path(), realm_id, &fence)?;
+        drop(fence);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(bridged(&report, "workgraph"), Some((step, step, false)));
+        assert_eq!(
+            bridged(&report, "jobs"),
+            Some((1, meerkat_jobs::JOBS_DOMAIN.supported_version(), true))
+        );
+        assert_eq!(workgraph_version()?, Some(step));
+        let read = host()?.get(None, None, confidential.id.clone()).await?;
+        assert_eq!(
+            read.audience()?,
+            Some(meerkat_workgraph::WorkAudience::new("finance")?)
         );
 
         Ok(())

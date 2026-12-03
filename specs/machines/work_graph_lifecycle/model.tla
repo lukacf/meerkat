@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkGraphLifecycleMachine.
 
-CONSTANTS BooleanValues, CancelledChildJoinPolicyValues, ChildJoinDispositionValues, FailedChildJoinPolicyValues, NatValues, SetOfWorkDependencyPathKeyValues, SetOfWorkEdgeKeyValues, SetOfWorkItemKeyValues, SetOfWorkOwnerKeyValues, WorkAdmissionDigestRefValues, WorkAdmissionKeyRefValues, WorkCloseStatusAdmissionKindValues, WorkCompletionPolicyMutationAdmissionKindValues, WorkCompletionPolicyValues, WorkConfirmationAdmissionKindValues, WorkConfirmationEvidenceObservationValues, WorkCreateCompletionPolicyAdmissionKindValues, WorkCreateStatusAdmissionKindValues, WorkDependencyPathKeyValues, WorkEdgeKeyValues, WorkEdgeKindValues, WorkEvidenceKindValues, WorkGraphErrorKindValues, WorkGraphPublicErrorClassValues, WorkItemKeyValues, WorkLifecycleStateValues, WorkOwnerKeyValues, WorkOwnerKindValues, WorkPolicyEscalationAdmissionKindValues, WorkPublicConfirmationAdmissionKindValues
+CONSTANTS BooleanValues, CancelledChildJoinPolicyValues, ChildJoinDispositionValues, FailedChildJoinPolicyValues, NatValues, SetOfWorkDependencyPathKeyValues, SetOfWorkEdgeKeyValues, SetOfWorkItemKeyValues, SetOfWorkOwnerKeyValues, WorkAdmissionDigestRefValues, WorkAdmissionKeyRefValues, WorkAudienceRefValues, WorkCloseStatusAdmissionKindValues, WorkCompletionPolicyMutationAdmissionKindValues, WorkCompletionPolicyValues, WorkConfirmationAdmissionKindValues, WorkConfirmationEvidenceObservationValues, WorkCreateCompletionPolicyAdmissionKindValues, WorkCreateStatusAdmissionKindValues, WorkDependencyPathKeyValues, WorkEdgeKeyValues, WorkEdgeKindValues, WorkEvidenceKindValues, WorkGraphErrorKindValues, WorkGraphPublicErrorClassValues, WorkItemKeyValues, WorkLifecycleStateValues, WorkOwnerKeyValues, WorkOwnerKindValues, WorkPolicyEscalationAdmissionKindValues, WorkPublicConfirmationAdmissionKindValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -25,6 +25,7 @@ WorkOwnerKeyValuesDeep == {[kind |-> "Principal", id |-> "alpha"], [kind |-> "Ag
 OptionU64Values == {None} \cup {Some(x) : x \in NatValues}
 OptionWorkAdmissionDigestRefValues == {None} \cup {Some(x) : x \in WorkAdmissionDigestRefValues}
 OptionWorkAdmissionKeyRefValues == {None} \cup {Some(x) : x \in WorkAdmissionKeyRefValues}
+OptionWorkAudienceRefValues == {None} \cup {Some(x) : x \in WorkAudienceRefValues}
 OptionWorkOwnerKeyValues == {None} \cup {Some(x) : x \in WorkOwnerKeyValues}
 OptionWorkOwnerKindValues == {None} \cup {Some(x) : x \in WorkOwnerKindValues}
 
@@ -41,9 +42,9 @@ SeqRemove(seq, value) == IF Len(seq) = 0 THEN <<>> ELSE IF Head(seq) = value THE
 RECURSIVE SeqRemoveAll(_, _)
 SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRemove(seq, Head(values)), Tail(values))
 
-VARIABLES phase, model_step_count, revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy
+VARIABLES phase, model_step_count, revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience
 
-vars == << phase, model_step_count, revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
+vars == << phase, model_step_count, revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
 
 claim_time_window_eligible(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, now_utc_ms) == ((IF (arg_due_at_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN arg_due_at_utc_ms THEN arg_due_at_utc_ms["value"] ELSE None) <= now_utc_ms)) /\ (IF (arg_not_before_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN arg_not_before_utc_ms THEN arg_not_before_utc_ms["value"] ELSE None) <= now_utc_ms)) /\ (IF (arg_snoozed_until_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN arg_snoozed_until_utc_ms THEN arg_snoozed_until_utc_ms["value"] ELSE None) <= now_utc_ms)))
 confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind) == ((arg_completion_policy = "SelfAttest") /\ (supplied_evidence_kind = "Empty"))
@@ -83,6 +84,7 @@ Init ==
     /\ reviewer_confirmation_owner_keys = {}
     /\ failed_child_join_policy = "RequireSuccess"
     /\ cancelled_child_join_policy = "RequireSuccess"
+    /\ audience = None
 
 TerminalStutter ==
     /\ phase = "Completed" \/ phase = "Cancelled" \/ phase = "Failed"
@@ -90,15 +92,16 @@ TerminalStutter ==
 
 \* Named UNCHANGED frames. One definition per distinct frame; every action
 \* that leaves those variables unchanged references the definition by name.
-UnchangedFrame_11dfc16157be893f == UNCHANGED << revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_20118334a59dd68e == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
+UnchangedFrame_08977eb8f64650a5 == UNCHANGED << revision, unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_100dcca075d89ec6 == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
 UnchangedFrame_2c72a9c9f706d66e == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_624154d7d0ffe604 == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_96e0469c31b81d90 == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_cb7c9ec2829fe2f8 == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_cdb06b1cc475a560 == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_d98d5f8c941e6bc0 == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy >>
-UnchangedFrame_ea30709c66621d98 == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys >>
+UnchangedFrame_3ea69973acb84a3a == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_7b6d60c9347d006e == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_7e76dc53b07bb58e == UNCHANGED << topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, audience >>
+UnchangedFrame_a4ebdae9c5aa0a2c == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_b2ceccbfe10ceee6 == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, terminal_at_utc_ms, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_bbd7e789219a204c == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, completion_policy, completion_supervisor_owner_key, completion_reviewer_quorum_threshold, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
+UnchangedFrame_eb9d435ac576f676 == UNCHANGED << unresolved_blocker_count, topology_item_keys, topology_edge_keys, blocks_reachability, parent_reachability, claim_owner_key, claimed_at_utc_ms, lease_expires_at_utc_ms, due_at_utc_ms, not_before_utc_ms, snoozed_until_utc_ms, terminal_at_utc_ms, evidence_count, host_confirmation_count, principal_confirmation_count, supervisor_confirmation_owner_keys, reviewer_confirmation_owner_keys, failed_child_join_policy, cancelled_child_join_policy, audience >>
 
 CreateOpen(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest) ==
     /\ phase = "Absent"
@@ -116,7 +119,7 @@ CreateOpen(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, a
     /\ completion_reviewer_quorum_threshold' = arg_completion_reviewer_quorum_threshold
     /\ failed_child_join_policy' = arg_failed_child_join_policy
     /\ cancelled_child_join_policy' = arg_cancelled_child_join_policy
-    /\ UnchangedFrame_ea30709c66621d98
+    /\ UnchangedFrame_7e76dc53b07bb58e
 
 
 CreateBlocked(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest) ==
@@ -135,7 +138,7 @@ CreateBlocked(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms
     /\ completion_reviewer_quorum_threshold' = arg_completion_reviewer_quorum_threshold
     /\ failed_child_join_policy' = arg_failed_child_join_policy
     /\ cancelled_child_join_policy' = arg_cancelled_child_join_policy
-    /\ UnchangedFrame_ea30709c66621d98
+    /\ UnchangedFrame_7e76dc53b07bb58e
 
 
 UpdateOpen(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count) ==
@@ -150,7 +153,7 @@ UpdateOpen(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoo
     /\ due_at_utc_ms' = arg_due_at_utc_ms
     /\ not_before_utc_ms' = arg_not_before_utc_ms
     /\ snoozed_until_utc_ms' = arg_snoozed_until_utc_ms
-    /\ UnchangedFrame_d98d5f8c941e6bc0
+    /\ UnchangedFrame_100dcca075d89ec6
 
 
 UpdateInProgress(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count) ==
@@ -165,7 +168,7 @@ UpdateInProgress(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, ar
     /\ due_at_utc_ms' = arg_due_at_utc_ms
     /\ not_before_utc_ms' = arg_not_before_utc_ms
     /\ snoozed_until_utc_ms' = arg_snoozed_until_utc_ms
-    /\ UnchangedFrame_d98d5f8c941e6bc0
+    /\ UnchangedFrame_100dcca075d89ec6
 
 
 UpdateBlocked(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count) ==
@@ -180,7 +183,7 @@ UpdateBlocked(expected_revision, arg_due_at_utc_ms, arg_not_before_utc_ms, arg_s
     /\ due_at_utc_ms' = arg_due_at_utc_ms
     /\ not_before_utc_ms' = arg_not_before_utc_ms
     /\ snoozed_until_utc_ms' = arg_snoozed_until_utc_ms
-    /\ UnchangedFrame_d98d5f8c941e6bc0
+    /\ UnchangedFrame_100dcca075d89ec6
 
 
 PolicyEscalateOpenAdmitted(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -193,7 +196,7 @@ PolicyEscalateOpenAdmitted(expected_revision, requested_completion_policy, reque
     /\ completion_policy' = requested_completion_policy
     /\ completion_supervisor_owner_key' = requested_completion_supervisor_owner_key
     /\ completion_reviewer_quorum_threshold' = requested_completion_reviewer_quorum_threshold
-    /\ UnchangedFrame_96e0469c31b81d90
+    /\ UnchangedFrame_eb9d435ac576f676
 
 
 PolicyEscalateOpenDenied(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -202,7 +205,7 @@ PolicyEscalateOpenDenied(expected_revision, requested_completion_policy, request
     /\ (completion_policy_escalation_admissible(completion_policy, completion_reviewer_quorum_threshold, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) = FALSE)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 PolicyEscalateInProgressAdmitted(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -215,7 +218,7 @@ PolicyEscalateInProgressAdmitted(expected_revision, requested_completion_policy,
     /\ completion_policy' = requested_completion_policy
     /\ completion_supervisor_owner_key' = requested_completion_supervisor_owner_key
     /\ completion_reviewer_quorum_threshold' = requested_completion_reviewer_quorum_threshold
-    /\ UnchangedFrame_96e0469c31b81d90
+    /\ UnchangedFrame_eb9d435ac576f676
 
 
 PolicyEscalateInProgressDenied(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -224,7 +227,7 @@ PolicyEscalateInProgressDenied(expected_revision, requested_completion_policy, r
     /\ (completion_policy_escalation_admissible(completion_policy, completion_reviewer_quorum_threshold, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) = FALSE)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 PolicyEscalateBlockedAdmitted(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -237,7 +240,7 @@ PolicyEscalateBlockedAdmitted(expected_revision, requested_completion_policy, re
     /\ completion_policy' = requested_completion_policy
     /\ completion_supervisor_owner_key' = requested_completion_supervisor_owner_key
     /\ completion_reviewer_quorum_threshold' = requested_completion_reviewer_quorum_threshold
-    /\ UnchangedFrame_96e0469c31b81d90
+    /\ UnchangedFrame_eb9d435ac576f676
 
 
 PolicyEscalateBlockedDenied(expected_revision, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -246,7 +249,7 @@ PolicyEscalateBlockedDenied(expected_revision, requested_completion_policy, requ
     /\ (completion_policy_escalation_admissible(completion_policy, completion_reviewer_quorum_threshold, requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) = FALSE)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClaimOpen(expected_revision, owner_key, now_utc_ms, arg_lease_expires_at_utc_ms, child_join_satisfied) ==
@@ -264,7 +267,7 @@ ClaimOpen(expected_revision, owner_key, now_utc_ms, arg_lease_expires_at_utc_ms,
     /\ claim_owner_key' = Some(owner_key)
     /\ claimed_at_utc_ms' = Some(now_utc_ms)
     /\ lease_expires_at_utc_ms' = arg_lease_expires_at_utc_ms
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 ClaimExpiredInProgress(expected_revision, owner_key, now_utc_ms, arg_lease_expires_at_utc_ms, child_join_satisfied) ==
@@ -285,7 +288,7 @@ ClaimExpiredInProgress(expected_revision, owner_key, now_utc_ms, arg_lease_expir
     /\ claim_owner_key' = Some(owner_key)
     /\ claimed_at_utc_ms' = Some(now_utc_ms)
     /\ lease_expires_at_utc_ms' = arg_lease_expires_at_utc_ms
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 ReleaseInProgress(expected_revision) ==
@@ -297,7 +300,7 @@ ReleaseInProgress(expected_revision) ==
     /\ claim_owner_key' = None
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 ObserveLeaseExpiryInProgress(expected_revision, observed_at_utc_ms) ==
@@ -312,7 +315,7 @@ ObserveLeaseExpiryInProgress(expected_revision, observed_at_utc_ms) ==
     /\ claim_owner_key' = None
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_join_satisfied) ==
@@ -326,7 +329,7 @@ ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_join_satisfied
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
-    /\ UnchangedFrame_2c72a9c9f706d66e
+    /\ UnchangedFrame_a4ebdae9c5aa0a2c
 
 
 BlockOpen(expected_revision) ==
@@ -338,7 +341,7 @@ BlockOpen(expected_revision) ==
     /\ claim_owner_key' = None
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 BlockInProgress(expected_revision) ==
@@ -350,7 +353,7 @@ BlockInProgress(expected_revision) ==
     /\ claim_owner_key' = None
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 BlockBlocked(expected_revision) ==
@@ -362,7 +365,7 @@ BlockBlocked(expected_revision) ==
     /\ claim_owner_key' = None
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
-    /\ UnchangedFrame_cb7c9ec2829fe2f8
+    /\ UnchangedFrame_7b6d60c9347d006e
 
 
 RefreshEligibilityOpen(arg_unresolved_blocker_count) ==
@@ -371,7 +374,7 @@ RefreshEligibilityOpen(arg_unresolved_blocker_count) ==
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
     /\ unresolved_blocker_count' = arg_unresolved_blocker_count
-    /\ UnchangedFrame_624154d7d0ffe604
+    /\ UnchangedFrame_3ea69973acb84a3a
 
 
 RefreshEligibilityInProgress(arg_unresolved_blocker_count) ==
@@ -380,7 +383,7 @@ RefreshEligibilityInProgress(arg_unresolved_blocker_count) ==
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
     /\ unresolved_blocker_count' = arg_unresolved_blocker_count
-    /\ UnchangedFrame_624154d7d0ffe604
+    /\ UnchangedFrame_3ea69973acb84a3a
 
 
 RefreshEligibilityBlocked(arg_unresolved_blocker_count) ==
@@ -389,7 +392,7 @@ RefreshEligibilityBlocked(arg_unresolved_blocker_count) ==
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
     /\ unresolved_blocker_count' = arg_unresolved_blocker_count
-    /\ UnchangedFrame_624154d7d0ffe604
+    /\ UnchangedFrame_3ea69973acb84a3a
 
 
 ValidateLink(kind, from_item_key, to_item_key, edge_key, reverse_path_key) ==
@@ -402,7 +405,7 @@ ValidateLink(kind, from_item_key, to_item_key, edge_key, reverse_path_key) ==
     /\ (IF (kind # "Parent") THEN TRUE ELSE ((reverse_path_key \in parent_reachability) = FALSE))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 CloseOpenCompleted(expected_revision, at_utc_ms) ==
@@ -416,7 +419,7 @@ CloseOpenCompleted(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseInProgressCompleted(expected_revision, at_utc_ms) ==
@@ -430,7 +433,7 @@ CloseInProgressCompleted(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseBlockedCompleted(expected_revision, at_utc_ms) ==
@@ -444,7 +447,7 @@ CloseBlockedCompleted(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseOpenCancelled(expected_revision, at_utc_ms) ==
@@ -457,7 +460,7 @@ CloseOpenCancelled(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseInProgressCancelled(expected_revision, at_utc_ms) ==
@@ -470,7 +473,7 @@ CloseInProgressCancelled(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseBlockedCancelled(expected_revision, at_utc_ms) ==
@@ -483,7 +486,7 @@ CloseBlockedCancelled(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseOpenFailed(expected_revision, at_utc_ms) ==
@@ -496,7 +499,7 @@ CloseOpenFailed(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseInProgressFailed(expected_revision, at_utc_ms) ==
@@ -509,7 +512,7 @@ CloseInProgressFailed(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 CloseBlockedFailed(expected_revision, at_utc_ms) ==
@@ -522,7 +525,7 @@ CloseBlockedFailed(expected_revision, at_utc_ms) ==
     /\ claimed_at_utc_ms' = None
     /\ lease_expires_at_utc_ms' = None
     /\ terminal_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_20118334a59dd68e
+    /\ UnchangedFrame_bbd7e789219a204c
 
 
 AddEvidenceOpen(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -537,7 +540,7 @@ AddEvidenceOpen(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 AddEvidenceInProgress(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -552,7 +555,7 @@ AddEvidenceInProgress(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 AddEvidenceBlocked(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -567,7 +570,7 @@ AddEvidenceBlocked(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 AddEvidenceCompleted(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -582,7 +585,7 @@ AddEvidenceCompleted(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 AddEvidenceCancelled(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -597,7 +600,7 @@ AddEvidenceCancelled(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 AddEvidenceFailed(expected_revision, evidence_kind, confirming_owner_key) ==
@@ -612,7 +615,7 @@ AddEvidenceFailed(expected_revision, evidence_kind, confirming_owner_key) ==
     /\ principal_confirmation_count' = IF (evidence_kind = "PrincipalConfirmation") THEN (principal_confirmation_count) + 1 ELSE principal_confirmation_count
     /\ supervisor_confirmation_owner_keys' = IF (evidence_kind = "SupervisorConfirmation") THEN (supervisor_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE supervisor_confirmation_owner_keys
     /\ reviewer_confirmation_owner_keys' = IF (evidence_kind = "ReviewerConfirmation") THEN (reviewer_confirmation_owner_keys \cup {(IF "value" \in DOMAIN confirming_owner_key THEN confirming_owner_key["value"] ELSE None)}) ELSE reviewer_confirmation_owner_keys
-    /\ UnchangedFrame_cdb06b1cc475a560
+    /\ UnchangedFrame_b2ceccbfe10ceee6
 
 
 ClassifyPublicErrorNotFoundAbsent(kind) ==
@@ -620,7 +623,7 @@ ClassifyPublicErrorNotFoundAbsent(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundOpen(kind) ==
@@ -628,7 +631,7 @@ ClassifyPublicErrorNotFoundOpen(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundInProgress(kind) ==
@@ -636,7 +639,7 @@ ClassifyPublicErrorNotFoundInProgress(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundBlocked(kind) ==
@@ -644,7 +647,7 @@ ClassifyPublicErrorNotFoundBlocked(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundCompleted(kind) ==
@@ -652,7 +655,7 @@ ClassifyPublicErrorNotFoundCompleted(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundCancelled(kind) ==
@@ -660,7 +663,7 @@ ClassifyPublicErrorNotFoundCancelled(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorNotFoundFailed(kind) ==
@@ -668,7 +671,7 @@ ClassifyPublicErrorNotFoundFailed(kind) ==
     /\ (IF (kind = "NotFound") THEN TRUE ELSE (kind = "AttentionNotFound"))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictAbsent(kind) ==
@@ -676,7 +679,7 @@ ClassifyPublicErrorConflictAbsent(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictOpen(kind) ==
@@ -684,7 +687,7 @@ ClassifyPublicErrorConflictOpen(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictInProgress(kind) ==
@@ -692,7 +695,7 @@ ClassifyPublicErrorConflictInProgress(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictBlocked(kind) ==
@@ -700,7 +703,7 @@ ClassifyPublicErrorConflictBlocked(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictCompleted(kind) ==
@@ -708,7 +711,7 @@ ClassifyPublicErrorConflictCompleted(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictCancelled(kind) ==
@@ -716,7 +719,7 @@ ClassifyPublicErrorConflictCancelled(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorConflictFailed(kind) ==
@@ -724,7 +727,7 @@ ClassifyPublicErrorConflictFailed(kind) ==
     /\ (IF (kind = "StaleRevision") THEN TRUE ELSE (kind = "Conflict"))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionAbsent(kind) ==
@@ -732,7 +735,7 @@ ClassifyPublicErrorInvalidTransitionAbsent(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionOpen(kind) ==
@@ -740,7 +743,7 @@ ClassifyPublicErrorInvalidTransitionOpen(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionInProgress(kind) ==
@@ -748,7 +751,7 @@ ClassifyPublicErrorInvalidTransitionInProgress(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionBlocked(kind) ==
@@ -756,7 +759,7 @@ ClassifyPublicErrorInvalidTransitionBlocked(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionCompleted(kind) ==
@@ -764,7 +767,7 @@ ClassifyPublicErrorInvalidTransitionCompleted(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionCancelled(kind) ==
@@ -772,7 +775,7 @@ ClassifyPublicErrorInvalidTransitionCancelled(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidTransitionFailed(kind) ==
@@ -780,7 +783,7 @@ ClassifyPublicErrorInvalidTransitionFailed(kind) ==
     /\ (kind = "InvalidTransition")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsAbsent(kind) ==
@@ -788,7 +791,7 @@ ClassifyPublicErrorInvalidArgumentsAbsent(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsOpen(kind) ==
@@ -796,7 +799,7 @@ ClassifyPublicErrorInvalidArgumentsOpen(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsInProgress(kind) ==
@@ -804,7 +807,7 @@ ClassifyPublicErrorInvalidArgumentsInProgress(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsBlocked(kind) ==
@@ -812,7 +815,7 @@ ClassifyPublicErrorInvalidArgumentsBlocked(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsCompleted(kind) ==
@@ -820,7 +823,7 @@ ClassifyPublicErrorInvalidArgumentsCompleted(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsCancelled(kind) ==
@@ -828,7 +831,7 @@ ClassifyPublicErrorInvalidArgumentsCancelled(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorInvalidArgumentsFailed(kind) ==
@@ -836,7 +839,7 @@ ClassifyPublicErrorInvalidArgumentsFailed(kind) ==
     /\ (IF (kind = "InvalidInput") THEN TRUE ELSE (IF (kind = "InvalidTimestampMillis") THEN TRUE ELSE (IF (kind = "AttentionTargetRealmMismatch") THEN TRUE ELSE (kind = "UnpairedAdmissionIdentity"))))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableAbsent(kind) ==
@@ -844,7 +847,7 @@ ClassifyPublicErrorCapabilityUnavailableAbsent(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableOpen(kind) ==
@@ -852,7 +855,7 @@ ClassifyPublicErrorCapabilityUnavailableOpen(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableInProgress(kind) ==
@@ -860,7 +863,7 @@ ClassifyPublicErrorCapabilityUnavailableInProgress(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableBlocked(kind) ==
@@ -868,7 +871,7 @@ ClassifyPublicErrorCapabilityUnavailableBlocked(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableCompleted(kind) ==
@@ -876,7 +879,7 @@ ClassifyPublicErrorCapabilityUnavailableCompleted(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableCancelled(kind) ==
@@ -884,7 +887,7 @@ ClassifyPublicErrorCapabilityUnavailableCancelled(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorCapabilityUnavailableFailed(kind) ==
@@ -892,7 +895,7 @@ ClassifyPublicErrorCapabilityUnavailableFailed(kind) ==
     /\ (kind = "UnsupportedBackend")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorAbsent(kind) ==
@@ -900,7 +903,7 @@ ClassifyPublicErrorStoreErrorAbsent(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorOpen(kind) ==
@@ -908,7 +911,7 @@ ClassifyPublicErrorStoreErrorOpen(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorInProgress(kind) ==
@@ -916,7 +919,7 @@ ClassifyPublicErrorStoreErrorInProgress(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorBlocked(kind) ==
@@ -924,7 +927,7 @@ ClassifyPublicErrorStoreErrorBlocked(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorCompleted(kind) ==
@@ -932,7 +935,7 @@ ClassifyPublicErrorStoreErrorCompleted(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorCancelled(kind) ==
@@ -940,7 +943,7 @@ ClassifyPublicErrorStoreErrorCancelled(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicErrorStoreErrorFailed(kind) ==
@@ -948,203 +951,203 @@ ClassifyPublicErrorStoreErrorFailed(kind) ==
     /\ (IF (kind = "Store") THEN TRUE ELSE (IF (kind = "BackingStoreUnavailable") THEN TRUE ELSE (IF (kind = "NamespaceAssignmentRequired") THEN TRUE ELSE (IF (kind = "SchemaMismatch") THEN TRUE ELSE (IF (kind = "AttentionMarkNotMade") THEN TRUE ELSE (kind = "CommitNotKnown"))))))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityTerminalCompleted ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityTerminalCancelled ==
     /\ phase = "Cancelled"
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityTerminalFailed ==
     /\ phase = "Failed"
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityLiveAbsent ==
     /\ phase = "Absent"
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityLiveOpen ==
     /\ phase = "Open"
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityLiveInProgress ==
     /\ phase = "InProgress"
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyTerminalityLiveBlocked ==
     /\ phase = "Blocked"
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessOpenOpen(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Open"
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessInProgressInProgress(now_utc_ms, child_join_satisfied) ==
     /\ phase = "InProgress"
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessNotClaimableAbsent(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Absent"
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessNotClaimableBlocked(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Blocked"
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessNotClaimableCompleted(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessNotClaimableCancelled(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Cancelled"
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyReadinessNotClaimableFailed(now_utc_ms, child_join_satisfied) ==
     /\ phase = "Failed"
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinAbsent(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Absent"
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinOpen(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Open"
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinInProgress(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "InProgress"
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinBlocked(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Blocked"
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinCompleted(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinCancelled(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Cancelled"
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyChildJoinFailed(active_child_count, failed_child_count, cancelled_child_count) ==
     /\ phase = "Failed"
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionAbsent(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Absent"
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionOpen(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Open"
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionInProgress(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "InProgress"
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionBlocked(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Blocked"
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionCompleted(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionCancelled(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Cancelled"
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyBlockerSatisfactionFailed(blocker_present, blocker_lifecycle_phase) ==
     /\ phase = "Failed"
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenAbsent(requested_status) ==
@@ -1152,7 +1155,7 @@ ClassifyCreateStatusAdmissionOpenAbsent(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenOpen(requested_status) ==
@@ -1160,7 +1163,7 @@ ClassifyCreateStatusAdmissionOpenOpen(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenInProgress(requested_status) ==
@@ -1168,7 +1171,7 @@ ClassifyCreateStatusAdmissionOpenInProgress(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenBlocked(requested_status) ==
@@ -1176,7 +1179,7 @@ ClassifyCreateStatusAdmissionOpenBlocked(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenCompleted(requested_status) ==
@@ -1184,7 +1187,7 @@ ClassifyCreateStatusAdmissionOpenCompleted(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenCancelled(requested_status) ==
@@ -1192,7 +1195,7 @@ ClassifyCreateStatusAdmissionOpenCancelled(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionOpenFailed(requested_status) ==
@@ -1200,7 +1203,7 @@ ClassifyCreateStatusAdmissionOpenFailed(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedAbsent(requested_status) ==
@@ -1208,7 +1211,7 @@ ClassifyCreateStatusAdmissionBlockedAbsent(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedOpen(requested_status) ==
@@ -1216,7 +1219,7 @@ ClassifyCreateStatusAdmissionBlockedOpen(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedInProgress(requested_status) ==
@@ -1224,7 +1227,7 @@ ClassifyCreateStatusAdmissionBlockedInProgress(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedBlocked(requested_status) ==
@@ -1232,7 +1235,7 @@ ClassifyCreateStatusAdmissionBlockedBlocked(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedCompleted(requested_status) ==
@@ -1240,7 +1243,7 @@ ClassifyCreateStatusAdmissionBlockedCompleted(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedCancelled(requested_status) ==
@@ -1248,7 +1251,7 @@ ClassifyCreateStatusAdmissionBlockedCancelled(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionBlockedFailed(requested_status) ==
@@ -1256,7 +1259,7 @@ ClassifyCreateStatusAdmissionBlockedFailed(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentAbsent(requested_status) ==
@@ -1264,7 +1267,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentAbsent(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentOpen(requested_status) ==
@@ -1272,7 +1275,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentOpen(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentInProgress(requested_status) ==
@@ -1280,7 +1283,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentInProgress(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentBlocked(requested_status) ==
@@ -1288,7 +1291,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentBlocked(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentCompleted(requested_status) ==
@@ -1296,7 +1299,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentCompleted(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentCancelled(requested_status) ==
@@ -1304,7 +1307,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentCancelled(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedAbsentFailed(requested_status) ==
@@ -1312,7 +1315,7 @@ ClassifyCreateStatusAdmissionDeniedAbsentFailed(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressAbsent(requested_status) ==
@@ -1320,7 +1323,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressAbsent(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressOpen(requested_status) ==
@@ -1328,7 +1331,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressOpen(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressInProgress(requested_status) ==
@@ -1336,7 +1339,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressInProgress(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressBlocked(requested_status) ==
@@ -1344,7 +1347,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressBlocked(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressCompleted(requested_status) ==
@@ -1352,7 +1355,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressCompleted(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressCancelled(requested_status) ==
@@ -1360,7 +1363,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressCancelled(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedInProgressFailed(requested_status) ==
@@ -1368,7 +1371,7 @@ ClassifyCreateStatusAdmissionDeniedInProgressFailed(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedAbsent(requested_status) ==
@@ -1376,7 +1379,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedAbsent(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedOpen(requested_status) ==
@@ -1384,7 +1387,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedOpen(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedInProgress(requested_status) ==
@@ -1392,7 +1395,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedInProgress(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedBlocked(requested_status) ==
@@ -1400,7 +1403,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedBlocked(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedCompleted(requested_status) ==
@@ -1408,7 +1411,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedCompleted(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedCancelled(requested_status) ==
@@ -1416,7 +1419,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedCancelled(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCompletedFailed(requested_status) ==
@@ -1424,7 +1427,7 @@ ClassifyCreateStatusAdmissionDeniedCompletedFailed(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledAbsent(requested_status) ==
@@ -1432,7 +1435,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledAbsent(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledOpen(requested_status) ==
@@ -1440,7 +1443,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledOpen(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledInProgress(requested_status) ==
@@ -1448,7 +1451,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledInProgress(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledBlocked(requested_status) ==
@@ -1456,7 +1459,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledBlocked(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledCompleted(requested_status) ==
@@ -1464,7 +1467,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledCompleted(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledCancelled(requested_status) ==
@@ -1472,7 +1475,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledCancelled(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedCancelledFailed(requested_status) ==
@@ -1480,7 +1483,7 @@ ClassifyCreateStatusAdmissionDeniedCancelledFailed(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedAbsent(requested_status) ==
@@ -1488,7 +1491,7 @@ ClassifyCreateStatusAdmissionDeniedFailedAbsent(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedOpen(requested_status) ==
@@ -1496,7 +1499,7 @@ ClassifyCreateStatusAdmissionDeniedFailedOpen(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedInProgress(requested_status) ==
@@ -1504,7 +1507,7 @@ ClassifyCreateStatusAdmissionDeniedFailedInProgress(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedBlocked(requested_status) ==
@@ -1512,7 +1515,7 @@ ClassifyCreateStatusAdmissionDeniedFailedBlocked(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedCompleted(requested_status) ==
@@ -1520,7 +1523,7 @@ ClassifyCreateStatusAdmissionDeniedFailedCompleted(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedCancelled(requested_status) ==
@@ -1528,7 +1531,7 @@ ClassifyCreateStatusAdmissionDeniedFailedCancelled(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateStatusAdmissionDeniedFailedFailed(requested_status) ==
@@ -1536,7 +1539,7 @@ ClassifyCreateStatusAdmissionDeniedFailedFailed(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestAbsent(arg_completion_policy) ==
@@ -1544,7 +1547,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestAbsent(arg_completion_policy) =
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestOpen(arg_completion_policy) ==
@@ -1552,7 +1555,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestInProgress(arg_completion_policy) ==
@@ -1560,7 +1563,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestInProgress(arg_completion_polic
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestBlocked(arg_completion_policy) ==
@@ -1568,7 +1571,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestBlocked(arg_completion_policy) 
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestCompleted(arg_completion_policy) ==
@@ -1576,7 +1579,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestCompleted(arg_completion_policy
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestCancelled(arg_completion_policy) ==
@@ -1584,7 +1587,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestCancelled(arg_completion_policy
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSelfAttestFailed(arg_completion_policy) ==
@@ -1592,7 +1595,7 @@ ClassifyCreateCompletionPolicyAdmissionSelfAttestFailed(arg_completion_policy) =
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedAbsent(arg_completion_policy) ==
@@ -1600,7 +1603,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedAbsent(arg_completion_policy
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedOpen(arg_completion_policy) ==
@@ -1608,7 +1611,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedOpen(arg_completion_policy) 
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedInProgress(arg_completion_policy) ==
@@ -1616,7 +1619,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedInProgress(arg_completion_po
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedBlocked(arg_completion_policy) ==
@@ -1624,7 +1627,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedBlocked(arg_completion_polic
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedCompleted(arg_completion_policy) ==
@@ -1632,7 +1635,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedCompleted(arg_completion_pol
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedCancelled(arg_completion_policy) ==
@@ -1640,7 +1643,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedCancelled(arg_completion_pol
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionHostConfirmedFailed(arg_completion_policy) ==
@@ -1648,7 +1651,7 @@ ClassifyCreateCompletionPolicyAdmissionHostConfirmedFailed(arg_completion_policy
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedAbsent(arg_completion_policy) ==
@@ -1656,7 +1659,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedAbsent(arg_completion_p
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedOpen(arg_completion_policy) ==
@@ -1664,7 +1667,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedOpen(arg_completion_pol
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedInProgress(arg_completion_policy) ==
@@ -1672,7 +1675,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedInProgress(arg_completi
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedBlocked(arg_completion_policy) ==
@@ -1680,7 +1683,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedBlocked(arg_completion_
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedCompleted(arg_completion_policy) ==
@@ -1688,7 +1691,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedCompleted(arg_completio
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedCancelled(arg_completion_policy) ==
@@ -1696,7 +1699,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedCancelled(arg_completio
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedFailed(arg_completion_policy) ==
@@ -1704,7 +1707,7 @@ ClassifyCreateCompletionPolicyAdmissionPrincipalConfirmedFailed(arg_completion_p
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorAbsent(arg_completion_policy) ==
@@ -1712,7 +1715,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorAbsent(arg_completion_policy) =
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorOpen(arg_completion_policy) ==
@@ -1720,7 +1723,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorInProgress(arg_completion_policy) ==
@@ -1728,7 +1731,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorInProgress(arg_completion_polic
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorBlocked(arg_completion_policy) ==
@@ -1736,7 +1739,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorBlocked(arg_completion_policy) 
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorCompleted(arg_completion_policy) ==
@@ -1744,7 +1747,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorCompleted(arg_completion_policy
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorCancelled(arg_completion_policy) ==
@@ -1752,7 +1755,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorCancelled(arg_completion_policy
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionSupervisorFailed(arg_completion_policy) ==
@@ -1760,7 +1763,7 @@ ClassifyCreateCompletionPolicyAdmissionSupervisorFailed(arg_completion_policy) =
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumAbsent(arg_completion_policy) ==
@@ -1768,7 +1771,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumAbsent(arg_completion_polic
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumOpen(arg_completion_policy) ==
@@ -1776,7 +1779,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumOpen(arg_completion_policy)
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumInProgress(arg_completion_policy) ==
@@ -1784,7 +1787,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumInProgress(arg_completion_p
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumBlocked(arg_completion_policy) ==
@@ -1792,7 +1795,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumBlocked(arg_completion_poli
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumCompleted(arg_completion_policy) ==
@@ -1800,7 +1803,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumCompleted(arg_completion_po
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumCancelled(arg_completion_policy) ==
@@ -1808,7 +1811,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumCancelled(arg_completion_po
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCreateCompletionPolicyAdmissionReviewerQuorumFailed(arg_completion_policy) ==
@@ -1816,7 +1819,7 @@ ClassifyCreateCompletionPolicyAdmissionReviewerQuorumFailed(arg_completion_polic
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedAbsent(requested_status) ==
@@ -1824,7 +1827,7 @@ ClassifyCloseStatusAdmissionCompletedAbsent(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedOpen(requested_status) ==
@@ -1832,7 +1835,7 @@ ClassifyCloseStatusAdmissionCompletedOpen(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedInProgress(requested_status) ==
@@ -1840,7 +1843,7 @@ ClassifyCloseStatusAdmissionCompletedInProgress(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedBlocked(requested_status) ==
@@ -1848,7 +1851,7 @@ ClassifyCloseStatusAdmissionCompletedBlocked(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedCompleted(requested_status) ==
@@ -1856,7 +1859,7 @@ ClassifyCloseStatusAdmissionCompletedCompleted(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedCancelled(requested_status) ==
@@ -1864,7 +1867,7 @@ ClassifyCloseStatusAdmissionCompletedCancelled(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCompletedFailed(requested_status) ==
@@ -1872,7 +1875,7 @@ ClassifyCloseStatusAdmissionCompletedFailed(requested_status) ==
     /\ (requested_status = "Completed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledAbsent(requested_status) ==
@@ -1880,7 +1883,7 @@ ClassifyCloseStatusAdmissionCancelledAbsent(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledOpen(requested_status) ==
@@ -1888,7 +1891,7 @@ ClassifyCloseStatusAdmissionCancelledOpen(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledInProgress(requested_status) ==
@@ -1896,7 +1899,7 @@ ClassifyCloseStatusAdmissionCancelledInProgress(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledBlocked(requested_status) ==
@@ -1904,7 +1907,7 @@ ClassifyCloseStatusAdmissionCancelledBlocked(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledCompleted(requested_status) ==
@@ -1912,7 +1915,7 @@ ClassifyCloseStatusAdmissionCancelledCompleted(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledCancelled(requested_status) ==
@@ -1920,7 +1923,7 @@ ClassifyCloseStatusAdmissionCancelledCancelled(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionCancelledFailed(requested_status) ==
@@ -1928,7 +1931,7 @@ ClassifyCloseStatusAdmissionCancelledFailed(requested_status) ==
     /\ (requested_status = "Cancelled")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedAbsent(requested_status) ==
@@ -1936,7 +1939,7 @@ ClassifyCloseStatusAdmissionFailedAbsent(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedOpen(requested_status) ==
@@ -1944,7 +1947,7 @@ ClassifyCloseStatusAdmissionFailedOpen(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedInProgress(requested_status) ==
@@ -1952,7 +1955,7 @@ ClassifyCloseStatusAdmissionFailedInProgress(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedBlocked(requested_status) ==
@@ -1960,7 +1963,7 @@ ClassifyCloseStatusAdmissionFailedBlocked(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedCompleted(requested_status) ==
@@ -1968,7 +1971,7 @@ ClassifyCloseStatusAdmissionFailedCompleted(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedCancelled(requested_status) ==
@@ -1976,7 +1979,7 @@ ClassifyCloseStatusAdmissionFailedCancelled(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionFailedFailed(requested_status) ==
@@ -1984,7 +1987,7 @@ ClassifyCloseStatusAdmissionFailedFailed(requested_status) ==
     /\ (requested_status = "Failed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentAbsent(requested_status) ==
@@ -1992,7 +1995,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentAbsent(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentOpen(requested_status) ==
@@ -2000,7 +2003,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentOpen(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentInProgress(requested_status) ==
@@ -2008,7 +2011,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentInProgress(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentBlocked(requested_status) ==
@@ -2016,7 +2019,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentBlocked(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentCompleted(requested_status) ==
@@ -2024,7 +2027,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentCompleted(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentCancelled(requested_status) ==
@@ -2032,7 +2035,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentCancelled(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedAbsentFailed(requested_status) ==
@@ -2040,7 +2043,7 @@ ClassifyCloseStatusAdmissionDeniedAbsentFailed(requested_status) ==
     /\ (requested_status = "Absent")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenAbsent(requested_status) ==
@@ -2048,7 +2051,7 @@ ClassifyCloseStatusAdmissionDeniedOpenAbsent(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenOpen(requested_status) ==
@@ -2056,7 +2059,7 @@ ClassifyCloseStatusAdmissionDeniedOpenOpen(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenInProgress(requested_status) ==
@@ -2064,7 +2067,7 @@ ClassifyCloseStatusAdmissionDeniedOpenInProgress(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenBlocked(requested_status) ==
@@ -2072,7 +2075,7 @@ ClassifyCloseStatusAdmissionDeniedOpenBlocked(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenCompleted(requested_status) ==
@@ -2080,7 +2083,7 @@ ClassifyCloseStatusAdmissionDeniedOpenCompleted(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenCancelled(requested_status) ==
@@ -2088,7 +2091,7 @@ ClassifyCloseStatusAdmissionDeniedOpenCancelled(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedOpenFailed(requested_status) ==
@@ -2096,7 +2099,7 @@ ClassifyCloseStatusAdmissionDeniedOpenFailed(requested_status) ==
     /\ (requested_status = "Open")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressAbsent(requested_status) ==
@@ -2104,7 +2107,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressAbsent(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressOpen(requested_status) ==
@@ -2112,7 +2115,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressOpen(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressInProgress(requested_status) ==
@@ -2120,7 +2123,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressInProgress(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressBlocked(requested_status) ==
@@ -2128,7 +2131,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressBlocked(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressCompleted(requested_status) ==
@@ -2136,7 +2139,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressCompleted(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressCancelled(requested_status) ==
@@ -2144,7 +2147,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressCancelled(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedInProgressFailed(requested_status) ==
@@ -2152,7 +2155,7 @@ ClassifyCloseStatusAdmissionDeniedInProgressFailed(requested_status) ==
     /\ (requested_status = "InProgress")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedAbsent(requested_status) ==
@@ -2160,7 +2163,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedAbsent(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedOpen(requested_status) ==
@@ -2168,7 +2171,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedOpen(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedInProgress(requested_status) ==
@@ -2176,7 +2179,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedInProgress(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedBlocked(requested_status) ==
@@ -2184,7 +2187,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedBlocked(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedCompleted(requested_status) ==
@@ -2192,7 +2195,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedCompleted(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedCancelled(requested_status) ==
@@ -2200,7 +2203,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedCancelled(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCloseStatusAdmissionDeniedBlockedFailed(requested_status) ==
@@ -2208,7 +2211,7 @@ ClassifyCloseStatusAdmissionDeniedBlockedFailed(requested_status) ==
     /\ (requested_status = "Blocked")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestAbsent(arg_completion_policy) ==
@@ -2216,7 +2219,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestAbsent(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestOpen(arg_completion_policy) ==
@@ -2224,7 +2227,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestInProgress(arg_completion_policy) ==
@@ -2232,7 +2235,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestInProgress(arg_completion_policy) =
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestBlocked(arg_completion_policy) ==
@@ -2240,7 +2243,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestBlocked(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestCompleted(arg_completion_policy) ==
@@ -2248,7 +2251,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestCompleted(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestCancelled(arg_completion_policy) ==
@@ -2256,7 +2259,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestCancelled(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSelfAttestFailed(arg_completion_policy) ==
@@ -2264,7 +2267,7 @@ ClassifyPublicConfirmationAdmissionSelfAttestFailed(arg_completion_policy) ==
     /\ (arg_completion_policy = "SelfAttest")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedAbsent(arg_completion_policy) ==
@@ -2272,7 +2275,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedAbsent(arg_completion_policy) ==
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedOpen(arg_completion_policy) ==
@@ -2280,7 +2283,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedInProgress(arg_completion_policy) ==
@@ -2288,7 +2291,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedInProgress(arg_completion_policy
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedBlocked(arg_completion_policy) ==
@@ -2296,7 +2299,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedBlocked(arg_completion_policy) =
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedCompleted(arg_completion_policy) ==
@@ -2304,7 +2307,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedCompleted(arg_completion_policy)
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedCancelled(arg_completion_policy) ==
@@ -2312,7 +2315,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedCancelled(arg_completion_policy)
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionHostConfirmedFailed(arg_completion_policy) ==
@@ -2320,7 +2323,7 @@ ClassifyPublicConfirmationAdmissionHostConfirmedFailed(arg_completion_policy) ==
     /\ (arg_completion_policy = "HostConfirmed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedAbsent(arg_completion_policy) ==
@@ -2328,7 +2331,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedAbsent(arg_completion_polic
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedOpen(arg_completion_policy) ==
@@ -2336,7 +2339,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedOpen(arg_completion_policy)
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedInProgress(arg_completion_policy) ==
@@ -2344,7 +2347,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedInProgress(arg_completion_p
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedBlocked(arg_completion_policy) ==
@@ -2352,7 +2355,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedBlocked(arg_completion_poli
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedCompleted(arg_completion_policy) ==
@@ -2360,7 +2363,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedCompleted(arg_completion_po
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedCancelled(arg_completion_policy) ==
@@ -2368,7 +2371,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedCancelled(arg_completion_po
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionPrincipalConfirmedFailed(arg_completion_policy) ==
@@ -2376,7 +2379,7 @@ ClassifyPublicConfirmationAdmissionPrincipalConfirmedFailed(arg_completion_polic
     /\ (arg_completion_policy = "PrincipalConfirmed")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorAbsent(arg_completion_policy) ==
@@ -2384,7 +2387,7 @@ ClassifyPublicConfirmationAdmissionSupervisorAbsent(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorOpen(arg_completion_policy) ==
@@ -2392,7 +2395,7 @@ ClassifyPublicConfirmationAdmissionSupervisorOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorInProgress(arg_completion_policy) ==
@@ -2400,7 +2403,7 @@ ClassifyPublicConfirmationAdmissionSupervisorInProgress(arg_completion_policy) =
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorBlocked(arg_completion_policy) ==
@@ -2408,7 +2411,7 @@ ClassifyPublicConfirmationAdmissionSupervisorBlocked(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorCompleted(arg_completion_policy) ==
@@ -2416,7 +2419,7 @@ ClassifyPublicConfirmationAdmissionSupervisorCompleted(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorCancelled(arg_completion_policy) ==
@@ -2424,7 +2427,7 @@ ClassifyPublicConfirmationAdmissionSupervisorCancelled(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionSupervisorFailed(arg_completion_policy) ==
@@ -2432,7 +2435,7 @@ ClassifyPublicConfirmationAdmissionSupervisorFailed(arg_completion_policy) ==
     /\ (arg_completion_policy = "Supervisor")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumAbsent(arg_completion_policy) ==
@@ -2440,7 +2443,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumAbsent(arg_completion_policy) =
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumOpen(arg_completion_policy) ==
@@ -2448,7 +2451,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumOpen(arg_completion_policy) ==
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumInProgress(arg_completion_policy) ==
@@ -2456,7 +2459,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumInProgress(arg_completion_polic
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumBlocked(arg_completion_policy) ==
@@ -2464,7 +2467,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumBlocked(arg_completion_policy) 
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumCompleted(arg_completion_policy) ==
@@ -2472,7 +2475,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumCompleted(arg_completion_policy
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumCancelled(arg_completion_policy) ==
@@ -2480,7 +2483,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumCancelled(arg_completion_policy
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyPublicConfirmationAdmissionReviewerQuorumFailed(arg_completion_policy) ==
@@ -2488,7 +2491,7 @@ ClassifyPublicConfirmationAdmissionReviewerQuorumFailed(arg_completion_policy) =
     /\ (arg_completion_policy = "ReviewerQuorum")
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedAbsent(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2496,7 +2499,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedAbsent(requested_completion_po
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedOpen(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2504,7 +2507,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedOpen(requested_completion_poli
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedInProgress(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2512,7 +2515,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedInProgress(requested_completio
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedBlocked(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2520,7 +2523,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedBlocked(requested_completion_p
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedCompleted(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2528,7 +2531,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedCompleted(requested_completion
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedCancelled(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2536,7 +2539,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedCancelled(requested_completion
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionUnchangedFailed(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2544,7 +2547,7 @@ ClassifyCompletionPolicyMutationAdmissionUnchangedFailed(requested_completion_po
     /\ ((requested_completion_policy = completion_policy) /\ (requested_completion_supervisor_owner_key = completion_supervisor_owner_key) /\ (requested_completion_reviewer_quorum_threshold = completion_reviewer_quorum_threshold))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedAbsent(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2552,7 +2555,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedAbsent(requested_completion_poli
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedOpen(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2560,7 +2563,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedOpen(requested_completion_policy
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedInProgress(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2568,7 +2571,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedInProgress(requested_completion_
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedBlocked(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2576,7 +2579,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedBlocked(requested_completion_pol
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedCompleted(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2584,7 +2587,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedCompleted(requested_completion_p
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedCancelled(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2592,7 +2595,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedCancelled(requested_completion_p
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyCompletionPolicyMutationAdmissionChangedFailed(requested_completion_policy, requested_completion_supervisor_owner_key, requested_completion_reviewer_quorum_threshold) ==
@@ -2600,7 +2603,7 @@ ClassifyCompletionPolicyMutationAdmissionChangedFailed(requested_completion_poli
     /\ (IF (requested_completion_policy # completion_policy) THEN TRUE ELSE (IF (requested_completion_supervisor_owner_key # completion_supervisor_owner_key) THEN TRUE ELSE (requested_completion_reviewer_quorum_threshold # completion_reviewer_quorum_threshold)))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2608,7 +2611,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredAbsent(arg_completion_policy, arg_
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2616,7 +2619,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredOpen(arg_completion_policy, arg_co
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2624,7 +2627,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredInProgress(arg_completion_policy, 
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2632,7 +2635,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredBlocked(arg_completion_policy, arg
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2640,7 +2643,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredCompleted(arg_completion_policy, a
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2648,7 +2651,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredCancelled(arg_completion_policy, a
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalRequiredFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2656,7 +2659,7 @@ ClassifyConfirmationAdmissionPrincipalRequiredFailed(arg_completion_policy, arg_
     /\ confirmation_denies_principal_required(arg_completion_policy, requested_principal_owner_key)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2664,7 +2667,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchAbsent(arg_completion_policy, 
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2672,7 +2675,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchOpen(arg_completion_policy, ar
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2680,7 +2683,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchInProgress(arg_completion_poli
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2688,7 +2691,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchBlocked(arg_completion_policy,
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2696,7 +2699,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchCompleted(arg_completion_polic
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2704,7 +2707,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchCancelled(arg_completion_polic
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionPrincipalKindMismatchFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2712,7 +2715,7 @@ ClassifyConfirmationAdmissionPrincipalKindMismatchFailed(arg_completion_policy, 
     /\ confirmation_denies_principal_kind_mismatch(arg_completion_policy, requested_principal_owner_key, requested_principal_kind)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2720,7 +2723,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchAbsent(arg_completion_policy, arg
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2728,7 +2731,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchOpen(arg_completion_policy, arg_c
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2736,7 +2739,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchInProgress(arg_completion_policy,
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2744,7 +2747,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchBlocked(arg_completion_policy, ar
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2752,7 +2755,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchCompleted(arg_completion_policy, 
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2760,7 +2763,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchCancelled(arg_completion_policy, 
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSupervisorMismatchFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2768,7 +2771,7 @@ ClassifyConfirmationAdmissionSupervisorMismatchFailed(arg_completion_policy, arg
     /\ confirmation_denies_supervisor_mismatch(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2776,7 +2779,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyAbsent(arg_completion_policy, arg_co
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2784,7 +2787,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyOpen(arg_completion_policy, arg_comp
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2792,7 +2795,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyInProgress(arg_completion_policy, ar
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2800,7 +2803,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyBlocked(arg_completion_policy, arg_c
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2808,7 +2811,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyCompleted(arg_completion_policy, arg
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2816,7 +2819,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyCancelled(arg_completion_policy, arg
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionSelfAttestEmptyFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2824,7 +2827,7 @@ ClassifyConfirmationAdmissionSelfAttestEmptyFailed(arg_completion_policy, arg_co
     /\ confirmation_denies_self_attest_empty(arg_completion_policy, supplied_evidence_kind)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2832,7 +2835,7 @@ ClassifyConfirmationAdmissionEvidenceKindAbsent(arg_completion_policy, arg_compl
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2840,7 +2843,7 @@ ClassifyConfirmationAdmissionEvidenceKindOpen(arg_completion_policy, arg_complet
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2848,7 +2851,7 @@ ClassifyConfirmationAdmissionEvidenceKindInProgress(arg_completion_policy, arg_c
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2856,7 +2859,7 @@ ClassifyConfirmationAdmissionEvidenceKindBlocked(arg_completion_policy, arg_comp
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2864,7 +2867,7 @@ ClassifyConfirmationAdmissionEvidenceKindCompleted(arg_completion_policy, arg_co
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2872,7 +2875,7 @@ ClassifyConfirmationAdmissionEvidenceKindCancelled(arg_completion_policy, arg_co
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionEvidenceKindFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2880,7 +2883,7 @@ ClassifyConfirmationAdmissionEvidenceKindFailed(arg_completion_policy, arg_compl
     /\ confirmation_denies_evidence_kind(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedAbsent(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2888,7 +2891,7 @@ ClassifyConfirmationAdmissionAdmittedAbsent(arg_completion_policy, arg_completio
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedOpen(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2896,7 +2899,7 @@ ClassifyConfirmationAdmissionAdmittedOpen(arg_completion_policy, arg_completion_
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedInProgress(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2904,7 +2907,7 @@ ClassifyConfirmationAdmissionAdmittedInProgress(arg_completion_policy, arg_compl
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "InProgress"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedBlocked(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2912,7 +2915,7 @@ ClassifyConfirmationAdmissionAdmittedBlocked(arg_completion_policy, arg_completi
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Blocked"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedCompleted(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2920,7 +2923,7 @@ ClassifyConfirmationAdmissionAdmittedCompleted(arg_completion_policy, arg_comple
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedCancelled(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2928,7 +2931,7 @@ ClassifyConfirmationAdmissionAdmittedCancelled(arg_completion_policy, arg_comple
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 ClassifyConfirmationAdmissionAdmittedFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind) ==
@@ -2936,7 +2939,7 @@ ClassifyConfirmationAdmissionAdmittedFailed(arg_completion_policy, arg_completio
     /\ confirmation_admits(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 CreateOpenRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest) ==
@@ -2944,7 +2947,7 @@ CreateOpenRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms, ar
     /\ (IF ((admission_key # None) /\ (admission_request_digest = None)) THEN TRUE ELSE ((admission_key = None) /\ (admission_request_digest # None)))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
 
 
 CreateBlockedRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest) ==
@@ -2952,7 +2955,67 @@ CreateBlockedRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms,
     /\ (IF ((admission_key # None) /\ (admission_request_digest = None)) THEN TRUE ELSE ((admission_key = None) /\ (admission_request_digest # None)))
     /\ phase' = "Absent"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_11dfc16157be893f
+    /\ UnchangedFrame_08977eb8f64650a5
+
+
+SetAudienceOpen(expected_revision, arg_audience) ==
+    /\ phase = "Open"
+    /\ (revision = expected_revision)
+    /\ phase' = "Open"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
+
+
+SetAudienceInProgress(expected_revision, arg_audience) ==
+    /\ phase = "InProgress"
+    /\ (revision = expected_revision)
+    /\ phase' = "InProgress"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
+
+
+SetAudienceBlocked(expected_revision, arg_audience) ==
+    /\ phase = "Blocked"
+    /\ (revision = expected_revision)
+    /\ phase' = "Blocked"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
+
+
+SetAudienceCompleted(expected_revision, arg_audience) ==
+    /\ phase = "Completed"
+    /\ (revision = expected_revision)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
+
+
+SetAudienceCancelled(expected_revision, arg_audience) ==
+    /\ phase = "Cancelled"
+    /\ (revision = expected_revision)
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
+
+
+SetAudienceFailed(expected_revision, arg_audience) ==
+    /\ phase = "Failed"
+    /\ (revision = expected_revision)
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ audience' = arg_audience
+    /\ UnchangedFrame_2c72a9c9f706d66e
 
 
 Next ==
@@ -3290,6 +3353,12 @@ Next ==
     \/ (phase = "Failed") /\ \E arg_completion_policy \in WorkCompletionPolicyValues : \E arg_completion_supervisor_owner_key \in OptionWorkOwnerKeyValues : \E requested_principal_owner_key \in OptionWorkOwnerKeyValues : \E requested_principal_kind \in OptionWorkOwnerKindValues : \E supplied_evidence_kind \in WorkConfirmationEvidenceObservationValues : ClassifyConfirmationAdmissionAdmittedFailed(arg_completion_policy, arg_completion_supervisor_owner_key, requested_principal_owner_key, requested_principal_kind, supplied_evidence_kind)
     \/ (phase = "Absent") /\ \E arg_due_at_utc_ms \in OptionU64Values : \E arg_not_before_utc_ms \in OptionU64Values : \E arg_snoozed_until_utc_ms \in OptionU64Values : \E arg_completion_policy \in WorkCompletionPolicyValues : \E arg_completion_supervisor_owner_key \in OptionWorkOwnerKeyValues : \E arg_completion_reviewer_quorum_threshold \in OptionU64Values : \E arg_unresolved_blocker_count \in 0..2 : \E arg_failed_child_join_policy \in FailedChildJoinPolicyValues : \E arg_cancelled_child_join_policy \in CancelledChildJoinPolicyValues : \E admission_key \in OptionWorkAdmissionKeyRefValues : \E admission_request_digest \in OptionWorkAdmissionDigestRefValues : CreateOpenRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest)
     \/ (phase = "Absent") /\ \E arg_due_at_utc_ms \in OptionU64Values : \E arg_not_before_utc_ms \in OptionU64Values : \E arg_snoozed_until_utc_ms \in OptionU64Values : \E arg_completion_policy \in WorkCompletionPolicyValues : \E arg_completion_supervisor_owner_key \in OptionWorkOwnerKeyValues : \E arg_completion_reviewer_quorum_threshold \in OptionU64Values : \E arg_unresolved_blocker_count \in 0..2 : \E arg_failed_child_join_policy \in FailedChildJoinPolicyValues : \E arg_cancelled_child_join_policy \in CancelledChildJoinPolicyValues : \E admission_key \in OptionWorkAdmissionKeyRefValues : \E admission_request_digest \in OptionWorkAdmissionDigestRefValues : CreateBlockedRejectedUnpairedAdmission(arg_due_at_utc_ms, arg_not_before_utc_ms, arg_snoozed_until_utc_ms, arg_completion_policy, arg_completion_supervisor_owner_key, arg_completion_reviewer_quorum_threshold, arg_unresolved_blocker_count, arg_failed_child_join_policy, arg_cancelled_child_join_policy, admission_key, admission_request_digest)
+    \/ (phase = "Open") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceOpen(expected_revision, arg_audience)
+    \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceInProgress(expected_revision, arg_audience)
+    \/ (phase = "Blocked") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceBlocked(expected_revision, arg_audience)
+    \/ (phase = "Completed") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceCompleted(expected_revision, arg_audience)
+    \/ (phase = "Cancelled") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceCancelled(expected_revision, arg_audience)
+    \/ (phase = "Failed") /\ \E expected_revision \in {revision} : \E arg_audience \in OptionWorkAudienceRefValues : SetAudienceFailed(expected_revision, arg_audience)
     \/ TerminalStutter
 
 absent_has_zero_revision == (IF (phase # "Absent") THEN TRUE ELSE (revision = 0))

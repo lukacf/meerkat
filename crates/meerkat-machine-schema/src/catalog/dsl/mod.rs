@@ -6634,6 +6634,7 @@ pub fn workgraph_lifecycle_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string("WorkItemKey"),
             NamedTypeBinding::string("WorkAdmissionKeyRef"),
             NamedTypeBinding::string("WorkAdmissionDigestRef"),
+            NamedTypeBinding::string("WorkAudienceRef"),
             NamedTypeBinding::type_path_struct(
                 "WorkEdgeKey",
                 "crate::catalog::dsl::workgraph_lifecycle::WorkEdgeKey",

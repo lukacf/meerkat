@@ -8991,6 +8991,38 @@ mod tests {
         );
     }
 
+    /// Who started a turn changes no tool the turn is offered: the whole
+    /// list a caller's turn is offered is the list a wake is offered, with
+    /// `no_action` in both. The refusal on a caller's prompt is decided at
+    /// the call, never by a shorter list.
+    #[tokio::test]
+    async fn test_a_callers_turn_is_offered_the_tools_a_wake_is_offered() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+
+        // Request 0 answers the caller's first prompt in prose, request 1
+        // is the wake's and declares no action.
+        session_woken_once(&state, &llm, "nothing_to_do").await;
+        let requests = llm.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one request for the caller's first turn and one for the wake"
+        );
+        let (first_turn, wake) = (&requests[0], &requests[1]);
+        assert!(
+            wake.contains("no_action"),
+            "the wake is offered the tool: {wake:?}"
+        );
+        assert_eq!(
+            first_turn, wake,
+            "a caller's first turn is offered the tools a wake is offered"
+        );
+    }
+
     /// A session id that does not parse is refused as invalid parameters,
     /// before any session is read.
     #[tokio::test]

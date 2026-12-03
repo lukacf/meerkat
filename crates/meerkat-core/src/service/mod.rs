@@ -3317,6 +3317,50 @@ pub struct TurnToolOverlay {
 }
 
 impl TurnToolOverlay {
+    /// Whether this overlay holds nothing but statements the runtime or a
+    /// host makes about a turn or its prompt
+    /// ([`TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`],
+    /// [`OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]): it allows, blocks and
+    /// chooses no tool, and its dispatch context holds no other entry. Such
+    /// an overlay is nobody's tool selection for the turn.
+    #[must_use]
+    pub fn holds_only_turn_statements(&self) -> bool {
+        self.allowed_tools.is_none()
+            && self.blocked_tools.is_none()
+            && self.tool_choice_plan.is_empty()
+            && !self.dispatch_context.is_empty()
+            && self.dispatch_context.keys().all(|key| {
+                key == TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY
+                    || key == OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY
+            })
+    }
+
+    /// The overlay a turn takes from the overlay its turn metadata carries
+    /// and the flat overlay of its request.
+    ///
+    /// The metadata's overlay stands where the metadata has one, and the
+    /// flat overlay fills in where it has none: the rule every reader of
+    /// the two has always applied. One case is decided apart. An overlay
+    /// that holds only turn statements
+    /// ([`Self::holds_only_turn_statements`]) is nobody's tool selection,
+    /// so it does not stand in for a flat overlay: the flat overlay is
+    /// taken, and the statements are carried on it. Metadata a runtime
+    /// stamped for a prompt always holds such a statement, and a caller's
+    /// flat overlay beside it still decides the turn's tools.
+    #[must_use]
+    pub fn of_turn_metadata_or_request(metadata: Option<Self>, flat: Option<Self>) -> Option<Self> {
+        match (metadata, flat) {
+            (Some(statements), Some(mut flat)) if statements.holds_only_turn_statements() => {
+                // The statements are the metadata's to make: they stand over
+                // an entry of the same name on the flat overlay.
+                flat.dispatch_context.extend(statements.dispatch_context);
+                Some(flat)
+            }
+            (Some(metadata), _) => Some(metadata),
+            (None, flat) => flat,
+        }
+    }
+
     /// Return a wire-projectable overlay by explicitly dropping host/runtime
     /// dispatch metadata.
     ///
@@ -5905,6 +5949,155 @@ mod tests {
             TurnToolOverlayComposeError::ConflictingDispatchContext {
                 key: crate::comms::COMMS_PEER_REPLY_DISPATCH_CONTEXT_KEY.to_string(),
             }
+        );
+    }
+
+    fn overlay_of_turn_statements() -> TurnToolOverlay {
+        TurnToolOverlay {
+            dispatch_context: BTreeMap::from([(
+                TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                serde_json::json!(true),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    fn overlay_blocking(tool: &str) -> TurnToolOverlay {
+        TurnToolOverlay {
+            blocked_tools: Some(vec![crate::types::ToolName::from(tool)]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_overlay_of_turn_statements_alone_is_nobodys_tool_selection() {
+        assert!(overlay_of_turn_statements().holds_only_turn_statements());
+        assert!(
+            TurnToolOverlay {
+                dispatch_context: BTreeMap::from([
+                    (
+                        TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+                        serde_json::json!(true),
+                    ),
+                    (
+                        OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                        serde_json::json!(true),
+                    ),
+                ]),
+                ..Default::default()
+            }
+            .holds_only_turn_statements(),
+            "both statements together are still statements only"
+        );
+
+        assert!(
+            !TurnToolOverlay::default().holds_only_turn_statements(),
+            "an overlay that holds nothing holds no statement"
+        );
+        assert!(
+            !overlay_blocking("shell").holds_only_turn_statements(),
+            "a block list is a tool selection"
+        );
+        let mut with_block = overlay_of_turn_statements();
+        with_block.blocked_tools = Some(vec![crate::types::ToolName::from("shell")]);
+        assert!(!with_block.holds_only_turn_statements());
+        let mut with_allow = overlay_of_turn_statements();
+        with_allow.allowed_tools = Some(Vec::new());
+        assert!(
+            !with_allow.holds_only_turn_statements(),
+            "an empty allow list allows nothing: a tool selection"
+        );
+        let mut with_choice = overlay_of_turn_statements();
+        with_choice.tool_choice_plan = vec![crate::lifecycle::run_primitive::ToolChoice::Required];
+        assert!(!with_choice.holds_only_turn_statements());
+        let mut with_other_entry = overlay_of_turn_statements();
+        with_other_entry.dispatch_context.insert(
+            crate::comms::COMMS_PEER_REPLY_DISPATCH_CONTEXT_KEY.to_string(),
+            serde_json::json!({"deliveries": []}),
+        );
+        assert!(
+            !with_other_entry.holds_only_turn_statements(),
+            "another producer's dispatch entry is not a turn statement"
+        );
+    }
+
+    /// Metadata a runtime stamped for a prompt holds an overlay of
+    /// statements only. A request's flat overlay beside it still decides
+    /// the turn's tools, and the statements are carried on it.
+    #[test]
+    fn turn_statements_in_metadata_do_not_stand_in_for_a_requests_flat_overlay() {
+        let resolved = TurnToolOverlay::of_turn_metadata_or_request(
+            Some(overlay_of_turn_statements()),
+            Some(overlay_blocking("shell")),
+        )
+        .expect("an overlay");
+
+        assert_eq!(
+            resolved.blocked_tools,
+            Some(vec![crate::types::ToolName::from("shell")]),
+            "the flat overlay's block list is the turn's"
+        );
+        assert_eq!(
+            resolved
+                .dispatch_context
+                .get(TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the statement is carried on the flat overlay"
+        );
+    }
+
+    #[test]
+    fn a_turn_statement_in_metadata_stands_over_the_same_entry_on_a_flat_overlay() {
+        let mut flat = overlay_blocking("shell");
+        flat.dispatch_context.insert(
+            TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+            serde_json::json!(false),
+        );
+
+        let resolved = TurnToolOverlay::of_turn_metadata_or_request(
+            Some(overlay_of_turn_statements()),
+            Some(flat),
+        )
+        .expect("an overlay");
+
+        assert_eq!(
+            resolved
+                .dispatch_context
+                .get(TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the statement is the metadata's to make"
+        );
+    }
+
+    /// Everything else is read as it always was: the metadata's overlay
+    /// where the metadata has one, the flat overlay where it has none.
+    #[test]
+    fn a_tool_selection_in_metadata_still_stands_over_a_requests_flat_overlay() {
+        let mut selection = overlay_of_turn_statements();
+        selection.blocked_tools = Some(vec![crate::types::ToolName::from("from_metadata")]);
+
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(
+                Some(selection.clone()),
+                Some(overlay_blocking("from_request")),
+            ),
+            Some(selection)
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(Some(overlay_of_turn_statements()), None),
+            Some(overlay_of_turn_statements()),
+            "with no flat overlay the statements are the turn's overlay"
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(
+                None,
+                Some(overlay_blocking("from_request"))
+            ),
+            Some(overlay_blocking("from_request"))
+        );
+        assert_eq!(
+            TurnToolOverlay::of_turn_metadata_or_request(None, None),
+            None
         );
     }
 

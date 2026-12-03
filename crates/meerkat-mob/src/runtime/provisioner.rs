@@ -7249,19 +7249,47 @@ impl SessionBackend {
         Ok(input)
     }
 
-    fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
-        // The canonical `RuntimeTurnMetadata` carrier owns render metadata and
-        // skill references; only handling/overlay retain a flat fallback on
-        // `StartTurnRuntimeSemantics`.
+    /// The turn metadata a member's runtime input takes from a turn
+    /// request, for a prompt and for a flow step alike. The canonical
+    /// `RuntimeTurnMetadata` carrier owns render metadata and skill
+    /// references; only handling and overlay retain a flat fallback on
+    /// `StartTurnRuntimeSemantics`. The metadata's overlay stands before the
+    /// request's flat one, except where it holds only statements about the
+    /// turn or its prompt: those are nobody's tool selection, and the flat
+    /// overlay then decides the turn's tools.
+    fn turn_metadata_from_turn_request(
+        req: &StartTurnRequest,
+    ) -> meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
         let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
         turn_metadata.handling_mode = Some(
             turn_metadata
                 .handling_mode
                 .unwrap_or(req.runtime.handling_mode),
         );
-        if turn_metadata.turn_tool_overlay.is_none() {
-            turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-        }
+        turn_metadata.turn_tool_overlay =
+            meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+                turn_metadata.turn_tool_overlay.take(),
+                req.runtime.turn_tool_overlay.clone(),
+            );
+        turn_metadata
+    }
+
+    fn flow_step_input_from_turn_request(
+        req: &StartTurnRequest,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+    ) -> Input {
+        meerkat_runtime::mob_adapter::create_flow_step_input(
+            step_id.as_str(),
+            req.prompt.clone(),
+            &run_id.to_string(),
+            0,
+            Some(Self::turn_metadata_from_turn_request(req)),
+        )
+    }
+
+    fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
+        let mut turn_metadata = Self::turn_metadata_from_turn_request(req);
         turn_metadata
             .system_prompts
             .extend(req.system_prompt.iter().cloned());
@@ -12531,6 +12559,91 @@ mod tests {
         );
     }
 
+    /// A turn request whose metadata was stamped by the runtime carries an
+    /// overlay that holds only the runtime's statement, and its caller's
+    /// tool selection as the request's flat overlay.
+    #[cfg(feature = "runtime-adapter")]
+    fn stamped_request_with_a_flat_overlay() -> meerkat_core::service::StartTurnRequest {
+        let stamped = meerkat_runtime::runtime_stamped_prompt_turn_metadata(None);
+        assert!(
+            stamped
+                .turn_tool_overlay
+                .as_ref()
+                .is_some_and(meerkat_core::service::TurnToolOverlay::holds_only_turn_statements),
+            "stamped metadata holds an overlay of statements only"
+        );
+        meerkat_core::service::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: meerkat_core::types::ContentInput::Text("do the work".to_string()),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::new(
+                meerkat_core::types::HandlingMode::Queue,
+                Some(meerkat_core::service::TurnToolOverlay {
+                    blocked_tools: Some(vec![meerkat_core::types::ToolName::from("shell")]),
+                    ..Default::default()
+                }),
+                Some(stamped),
+            ),
+        }
+    }
+
+    /// The caller's flat tool overlay beside stamped metadata still decides
+    /// the member prompt's tools: the statements-only overlay of the
+    /// metadata does not stand in for it.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn runtime_turn_input_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::runtime_input_from_turn_request(&request)
+            .expect("the request lowers to a prompt input");
+        let meerkat_runtime::Input::Prompt(prompt) = input else {
+            panic!("member turn must lower to a prompt input");
+        };
+        let overlay = prompt
+            .turn_metadata
+            .expect("runtime metadata is always present")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the turn's tools"
+        );
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the runtime's statement is carried on it"
+        );
+    }
+
+    /// A flow step's turn metadata takes the flat overlay by the same rule.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn flow_step_turn_metadata_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::flow_step_input_from_turn_request(
+            &request,
+            &crate::RunId::new(),
+            &crate::StepId::from("review"),
+        );
+        let meerkat_runtime::Input::FlowStep(step) = input else {
+            panic!("expected a flow step input");
+        };
+        let overlay = step
+            .turn_metadata
+            .expect("flow step metadata")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the step's tools"
+        );
+    }
+
     #[cfg(feature = "runtime-adapter")]
     #[test]
     fn runtime_turn_input_rejects_noncanonical_external_correlation() {
@@ -17095,26 +17208,7 @@ impl MobProvisioner for SessionBackend {
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "start flow step")?;
         if self.runtime_adapter.is_some() {
-            let input = meerkat_runtime::mob_adapter::create_flow_step_input(
-                step_id.as_str(),
-                req.prompt.clone(),
-                &run_id.to_string(),
-                0,
-                Some({
-                    // Consume the canonical carrier; flats only backfill
-                    // handling/overlay.
-                    let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
-                    turn_metadata.handling_mode = Some(
-                        turn_metadata
-                            .handling_mode
-                            .unwrap_or(req.runtime.handling_mode),
-                    );
-                    if turn_metadata.turn_tool_overlay.is_none() {
-                        turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-                    }
-                    turn_metadata
-                }),
-            );
+            let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
             return self
                 .admit_runtime_input(&session_id, input, req.event_tx, None, None)
                 .await

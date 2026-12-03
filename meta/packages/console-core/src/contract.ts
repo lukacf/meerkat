@@ -48,6 +48,7 @@ export const CONSOLE_RPC_METHODS = {
   gatingAudit: "meta/gating/audit",
   gatingDecide: "meta/gating/decide",
   gatingQuestions: "meta/gating/questions",
+  gatingAlerts: "meta/gating/alerts",
   decisionsList: "meta/decisions/list",
   decisionsRendering: "meta/decisions/rendering",
   consoleAttention: "meta/console/attention",
@@ -199,6 +200,7 @@ export const CONSOLE_HOST_SCOPED_RPC_METHODS = [
   CONSOLE_RPC_METHODS.gatingDecide,
   CONSOLE_RPC_METHODS.gatingPending,
   CONSOLE_RPC_METHODS.gatingQuestions,
+  CONSOLE_RPC_METHODS.gatingAlerts,
 ] as const;
 
 /**
@@ -418,6 +420,7 @@ export const CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS = [
   CONSOLE_RPC_METHODS.gatingPending,
   CONSOLE_RPC_METHODS.gatingAudit,
   CONSOLE_RPC_METHODS.gatingQuestions,
+  CONSOLE_RPC_METHODS.gatingAlerts,
   CONSOLE_RPC_METHODS.consoleAttention,
   CONSOLE_RPC_METHODS.consoleAudit,
 ] as const;

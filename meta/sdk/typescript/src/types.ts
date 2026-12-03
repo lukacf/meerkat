@@ -1219,6 +1219,65 @@ export function parseGatingQuestionSetResult(
   };
 }
 
+// -- Alerts ---------------------------------------------------------------
+
+/** An open alert an agent raised with `alert_user` (`meta/gating/alerts`).
+ * `pendingId` is the id the acknowledgement takes (the id the agent's tool
+ * answered) and `subjectDigest` the digest it sends back as
+ * `presentedDigest`; `origin` names the agent that raised the alert and
+ * `text` is what it says. */
+export interface GatingAlert {
+  readonly pendingId: string;
+  readonly origin: GatingOrigin | null;
+  readonly text: string;
+  readonly createdAtMs: number | null;
+  readonly deadlineAtMs: number | null;
+  readonly subjectDigest: string;
+}
+
+/** The recorded end of an alert a person acknowledged: `kind` is `alert` and
+ * `outcome` is `acknowledged`, with the time of the acknowledgement.
+ * `acknowledged` says whether the answer is that one; an answer of another
+ * kind or outcome is kept as the gateway wrote it and is not an
+ * acknowledgement. */
+export interface GatingAlertResult {
+  readonly pendingId: string;
+  readonly kind: string;
+  readonly outcome: string;
+  readonly decidedAtMs: number | null;
+  readonly acknowledged: boolean;
+}
+
+export function parseGatingAlert(raw: unknown): GatingAlert {
+  const d = asRecord(raw);
+  const millis = (value: unknown): number | null =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? value : null;
+  return {
+    pendingId: String(d.pending_id ?? ""),
+    origin: parseGatingOrigin(d.origin),
+    text: String(d.text ?? ""),
+    createdAtMs: millis(d.created_at_ms),
+    deadlineAtMs: millis(d.deadline_at_ms),
+    subjectDigest: String(d.subject_digest ?? ""),
+  };
+}
+
+export function parseGatingAlertResult(raw: unknown): GatingAlertResult {
+  const d = asRecord(raw);
+  const kind = String(d.kind ?? "");
+  const outcome = String(d.outcome ?? "");
+  return {
+    pendingId: String(d.pending_id ?? ""),
+    kind,
+    outcome,
+    decidedAtMs: typeof d.decided_at_ms === "number"
+      && Number.isSafeInteger(d.decided_at_ms) && d.decided_at_ms >= 0
+      ? d.decided_at_ms : null,
+    acknowledged: kind === "alert" && outcome === "acknowledged",
+  };
+}
+
 // -- ReconcileEdgesReport -------------------------------------------------
 
 export interface ReconcileEdgesReport {

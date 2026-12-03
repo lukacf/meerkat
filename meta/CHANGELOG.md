@@ -777,6 +777,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch that is not answered goes on to its own start; where it keeps its
   state in the directory the running gateway holds, that start is refused
   (`-32014`). Stop the running gateway first.
+- The Console acceptance fixture (the example `console_acceptance_fixture`)
+  runs on the runtime the shipped gateways build
+  (`gateway_composition::gateway_tokio_runtime`), with their worker stacks
+  and worker count. It ran on Tokio's default runtime, whose smaller worker
+  stacks no shipped gateway has, and a development build of it could
+  overflow one when a restart restored a member. The shipped gateways are
+  unchanged.
 
 ### Security
 

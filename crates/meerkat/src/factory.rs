@@ -11060,11 +11060,22 @@ impl AgentFactory {
         // 9a. Compose tools with comms gateway.
         #[cfg(feature = "comms")]
         if let Some(ref runtime) = comms_runtime {
+            // A session over machine-prepared bindings can acknowledge its
+            // own arrivals: the authority is read from those bindings, is
+            // bound to their session and names no other. A standalone build
+            // has none, and its acknowledgement tool stays unavailable.
+            let arrival_acknowledger = match resolved_mode {
+                RuntimeBuildMode::SessionOwned(bindings) => {
+                    meerkat_runtime::session_arrival_acknowledger(bindings)
+                }
+                RuntimeBuildMode::StandaloneEphemeral => None,
+            };
             let composed = compose_tools_with_comms_and_post_commit_hooks(
                 tools,
                 tool_usage_instructions,
                 runtime.tool_material(),
                 Arc::clone(&post_commit_hooks),
+                arrival_acknowledger,
             )
             .map_err(|e| BuildAgentError::Config(format!("Failed to compose comms tools: {e}")))?;
             tools = composed.0;
@@ -27643,6 +27654,81 @@ mod tests {
             shared_runtime.peer_comms_handle().is_some(),
             "session-owned shared runtime should install the PeerComms machine handle"
         );
+    }
+
+    /// A session built over bindings its machine prepared is offered
+    /// `acknowledge_arrival`: the factory attaches that session's own
+    /// acknowledgement authority, read from those bindings. A standalone
+    /// build of the same factory has no runtime that holds its arrivals, and
+    /// is not offered the tool; the send tools stay as they were in both.
+    #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_session_over_machine_prepared_bindings_is_offered_the_acknowledgement_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let visible_names = |agent: &DynAgent| -> Vec<String> {
+            agent
+                .tool_scope()
+                .visible_tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+        let build_for = |mode: meerkat_core::RuntimeBuildMode, session: Option<Session>| {
+            let mut build = AgentBuildConfig::new("gpt-5.4");
+            build.llm_client_override = Some(Arc::new(meerkat_client::TestClient::default()));
+            build.resume_session = session;
+            build.runtime_build_mode = mode;
+            build.override_builtins = ToolCategoryOverride::Disable;
+            build
+        };
+        let factory_with = |name: &str| {
+            AgentFactory::new(temp.path().join(name))
+                .builtins(false)
+                .with_comms_runtime(Arc::new(
+                    meerkat_comms::CommsRuntime::inproc_only(&format!(
+                        "{name}-{}",
+                        meerkat_core::SessionId::new()
+                    ))
+                    .unwrap(),
+                ))
+        };
+
+        let session = Session::new();
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("session runtime bindings");
+        let owned = factory_with("session-owned")
+            .build_agent(
+                build_for(
+                    meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                    Some(session),
+                ),
+                &Config::default(),
+            )
+            .await
+            .expect("session-owned build should succeed");
+        let names = visible_names(&owned);
+        assert!(
+            names.contains(&"acknowledge_arrival".to_string()),
+            "a session over machine-prepared bindings can acknowledge: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
+
+        let standalone = factory_with("standalone")
+            .build_agent(
+                build_for(meerkat_core::RuntimeBuildMode::StandaloneEphemeral, None),
+                &Config::default(),
+            )
+            .await
+            .expect("standalone build should succeed");
+        let names = visible_names(&standalone);
+        assert!(
+            !names.contains(&"acknowledge_arrival".to_string()),
+            "a standalone build holds no acknowledgement authority: {names:?}"
+        );
+        assert!(names.contains(&"send_message".to_string()), "{names:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

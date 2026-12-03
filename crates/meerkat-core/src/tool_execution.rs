@@ -1018,6 +1018,13 @@ pub enum ToolOperationTarget {
     /// the owner of `reply_to_requester` states for the call. Its authority
     /// is Core's rule for that work, never a grant lineage.
     RequesterReply,
+    /// One acknowledgement of an arrival the session itself was shown (the
+    /// comms `acknowledge_arrival` tool): a fact recorded in the receiving
+    /// session only. It delivers nothing to any peer, reads nothing of the
+    /// arrival and stands for no later delivery, so it is neither a
+    /// [`Self::PeerSend`] nor a [`Self::PeerDirectoryRead`]. Only the comms
+    /// tools' owner produces it.
+    PeerArrivalAcknowledge,
 }
 
 /// A builtin tool operation that its registration owner states as a typed
@@ -1100,9 +1107,9 @@ impl ToolOperationTarget {
 
     /// The account the owner states this exact operation acts with: `None`
     /// for the session's own catalog control, comms deliveries, peer
-    /// directory and memory operations, which act with the session's own
-    /// identity and no account of their own, and for a builtin operation,
-    /// which acts with no account of its own.
+    /// directory, arrival acknowledgements and memory operations, which act
+    /// with the session's own identity and no account of their own, and for
+    /// a builtin operation, which acts with no account of its own.
     #[must_use]
     pub fn account(&self) -> Option<&crate::OperationAccount> {
         match self {
@@ -1115,7 +1122,8 @@ impl ToolOperationTarget {
             | Self::MemoryOperation { .. }
             | Self::BuiltinOperation { .. }
             | Self::DecisionHold { .. }
-            | Self::RequesterReply => None,
+            | Self::RequesterReply
+            | Self::PeerArrivalAcknowledge => None,
         }
     }
 }

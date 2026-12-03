@@ -2119,6 +2119,12 @@ mod tests {
                 delivery(meerkat_core::PeerSendKind::Response),
             ),
             ("peers", ToolOperationTarget::PeerDirectoryRead),
+            // An acknowledgement of the session's own arrival: the comms
+            // owner's third kind of target, as unmapped as the other two.
+            (
+                "acknowledge_arrival",
+                ToolOperationTarget::PeerArrivalAcknowledge,
+            ),
             (
                 "memory_search",
                 ToolOperationTarget::MemoryOperation {

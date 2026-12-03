@@ -166,6 +166,7 @@ impl SessionHook for ConsoleResearchHook {
                     "reply_to_peer",
                     "send_request",
                     "send_response",
+                    "acknowledge_arrival",
                 ])
                 .collect(),
         ));

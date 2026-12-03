@@ -1,6 +1,9 @@
 //! Comms tool surface - provides comms tools as a ToolDispatcher
 
 use async_trait::async_trait;
+use meerkat_comms::mcp::tools::{
+    AcknowledgedAt, ArrivalAcknowledgeFailure, ArrivalAcknowledgement, ArrivalAcknowledger,
+};
 use meerkat_comms::{
     CommsExecutionAuthority, Router, RuntimeCommsCommandHandle, ToolContext, TrustedPeersView,
     comms_tool_defs, comms_tool_unavailable_reason, handle_tools_call_typed,
@@ -89,6 +92,23 @@ impl CommsToolSurface {
             .map_or_else(ToolCallability::callable, ToolCallability::unavailable)
     }
 
+    /// Attach the session's acknowledgement authority, which makes
+    /// `acknowledge_arrival` callable. It rides on the runtime command
+    /// handle: a surface built without a runtime has nowhere to hold it and
+    /// stays as it is, with the tool unavailable.
+    #[must_use]
+    pub fn with_arrival_acknowledger(
+        mut self,
+        arrival_acknowledger: Arc<dyn ArrivalAcknowledger>,
+    ) -> Self {
+        self.tool_context.runtime = self
+            .tool_context
+            .runtime
+            .take()
+            .map(|runtime| runtime.with_arrival_acknowledger(arrival_acknowledger));
+        self
+    }
+
     /// Usage instructions for comms tools to be added to the system prompt
     pub fn usage_instructions() -> &'static str {
         r#"# Inter-agent Communication
@@ -100,8 +120,125 @@ You can communicate with other agents using these tools:
 - **send_request**: Send a structured request (intent + params) and expect a correlated response. Always include `handling_mode`.
 - **send_response**: Reply to a previous request using its ID.
 - **peers**: List all visible peers. Always check peers first to see who is available.
+- **acknowledge_arrival**: Record that you have seen an arrival, by the `Delivery ID` its notice shows, when no reply is needed. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
 
-Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply."#
+Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged."#
+    }
+}
+
+/// The acknowledgement authority of one runtime-backed session, as the comms
+/// tools' port ([`ArrivalAcknowledger`]).
+///
+/// It wraps the session's own authority
+/// ([`meerkat_runtime::SessionArrivalAcknowledger`]), which is bound to that
+/// session and can name no other. The id goes to the session as the agent
+/// wrote it; what it names is the session's to say. The session's answer and
+/// its failures are translated to the port's closed vocabulary here and
+/// nowhere else, and no runtime error text reaches the agent.
+pub struct RuntimeArrivalAcknowledger {
+    session: meerkat_runtime::SessionArrivalAcknowledger,
+}
+
+impl RuntimeArrivalAcknowledger {
+    pub fn new(session: meerkat_runtime::SessionArrivalAcknowledger) -> Self {
+        Self { session }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl ArrivalAcknowledger for RuntimeArrivalAcknowledger {
+    async fn acknowledge(
+        &self,
+        shown_id: &str,
+    ) -> Result<ArrivalAcknowledgement, ArrivalAcknowledgeFailure> {
+        match self.session.acknowledge(shown_id).await {
+            Ok(answer) => arrival_acknowledgement(answer).inspect_err(|failure| {
+                tracing::warn!(
+                    session_id = %self.session.session_id(),
+                    code = failure.code(),
+                    "the session gave an acknowledgement answer this build does not know"
+                );
+            }),
+            Err(error) => {
+                let failure = arrival_acknowledge_failure(&error);
+                // The agent reads the code alone; the host's log keeps why.
+                tracing::warn!(
+                    session_id = %self.session.session_id(),
+                    code = failure.code(),
+                    %error,
+                    "the session could not answer an arrival acknowledgement"
+                );
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// The port's answer for the session's answer. The time is the session's
+/// record, rendered in UTC as RFC 3339, with a sub-second part where the
+/// record has one.
+///
+/// # Errors
+/// `RecordFailed` for an answer this build does not know: both enums can
+/// grow, and such an answer may stand for a record this build cannot report.
+/// It is never read as an acknowledgement, and never as an answer whose text
+/// says nothing was recorded.
+fn arrival_acknowledgement(
+    answer: meerkat_runtime::ShownArrivalAcknowledgement,
+) -> Result<ArrivalAcknowledgement, ArrivalAcknowledgeFailure> {
+    use meerkat_runtime::InputAcknowledgement;
+    use meerkat_runtime::ShownArrivalAcknowledgement as Shown;
+    let at = |time: chrono::DateTime<chrono::Utc>| {
+        AcknowledgedAt::new(time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    };
+    Ok(match answer {
+        Shown::Answered(InputAcknowledgement::Acknowledged {
+            acknowledged_at, ..
+        }) => ArrivalAcknowledgement::Acknowledged {
+            at: at(acknowledged_at),
+        },
+        Shown::Answered(InputAcknowledgement::AlreadyAcknowledged {
+            acknowledged_at, ..
+        }) => ArrivalAcknowledgement::AlreadyAcknowledged {
+            at: at(acknowledged_at),
+        },
+        Shown::Answered(InputAcknowledgement::NotTold { .. }) => ArrivalAcknowledgement::NotTold,
+        Shown::Answered(InputAcknowledgement::Closed { .. }) => ArrivalAcknowledgement::Closed,
+        Shown::Ambiguous => ArrivalAcknowledgement::Ambiguous,
+        Shown::NoSuchArrival => ArrivalAcknowledgement::NoSuchArrival,
+        _ => return Err(ArrivalAcknowledgeFailure::RecordFailed),
+    })
+}
+
+/// The port's failure for a runtime error: which of the two things the
+/// session can say about itself.
+///
+/// `SessionNotReady`: the session's runtime is not serving, is stopping or
+/// being unregistered, is served elsewhere, asks its caller to back off, or
+/// no longer holds what the call read. Nothing was recorded and a later
+/// call may succeed.
+///
+/// `RecordFailed`: everything else, the failed durable commit first
+/// (`RecoveryRepairBlocked`). Nothing is known to be recorded, so an error
+/// this build cannot place is read as the write that may have failed, never
+/// as a session that is merely busy.
+fn arrival_acknowledge_failure(
+    error: &meerkat_runtime::RuntimeDriverError,
+) -> ArrivalAcknowledgeFailure {
+    use meerkat_runtime::RuntimeDriverError as E;
+    match error {
+        E::NotReady { .. }
+        | E::NotFound { .. }
+        | E::Destroyed
+        | E::ServedElsewhere { .. }
+        | E::HostingUnavailable { .. }
+        | E::UnregisterInProgress { .. }
+        | E::RuntimeStopInProgress { .. }
+        | E::RuntimeTerminalPublicationInProgress { .. }
+        | E::RecoveryBackoff { .. }
+        | E::StaleAuthority { .. } => ArrivalAcknowledgeFailure::SessionNotReady,
+        _ => ArrivalAcknowledgeFailure::RecordFailed,
     }
 }
 
@@ -117,8 +254,10 @@ impl AgentToolDispatcher for CommsToolSurface {
             .into()
     }
 
-    /// `peers` is a roster read; every other comms tool delivers a message to
-    /// another agent, which is a mutation of state outside this session.
+    /// `peers` is a roster read. `acknowledge_arrival` delivers nothing and
+    /// writes one fact of this session, its record of the arrival. Every
+    /// other comms tool delivers a message to another agent, which is a
+    /// mutation of state outside this session.
     fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
         if !self.tool_defs.iter().any(|tool| tool.name == tool_name) {
             return meerkat_core::ToolMutationClass::Unknown;
@@ -267,6 +406,215 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         assert_eq!(defined, crate::builtin::COMMS_TOOL_NAMES);
+    }
+
+    /// The session's answers reach the port one to one, the time as RFC 3339
+    /// in UTC, and nothing of the input they are about.
+    #[test]
+    fn the_sessions_answers_reach_the_port_one_to_one() {
+        use chrono::TimeZone;
+        use meerkat_runtime::InputAcknowledgement;
+        use meerkat_runtime::ShownArrivalAcknowledgement as Shown;
+
+        let input_id = meerkat_core::lifecycle::InputId::new();
+        let whole = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 30, 18, 4, 5)
+            .single()
+            .expect("a valid time");
+        let with_millis = whole + chrono::Duration::milliseconds(250);
+        for (answer, expected) in [
+            (
+                Shown::Answered(InputAcknowledgement::Acknowledged {
+                    input_id: input_id.clone(),
+                    acknowledged_at: whole,
+                }),
+                ArrivalAcknowledgement::Acknowledged {
+                    at: AcknowledgedAt::new("2026-11-30T18:04:05Z"),
+                },
+            ),
+            (
+                Shown::Answered(InputAcknowledgement::AlreadyAcknowledged {
+                    input_id: input_id.clone(),
+                    acknowledged_at: with_millis,
+                }),
+                ArrivalAcknowledgement::AlreadyAcknowledged {
+                    at: AcknowledgedAt::new("2026-11-30T18:04:05.250Z"),
+                },
+            ),
+            (
+                Shown::Answered(InputAcknowledgement::NotTold {
+                    input_id: input_id.clone(),
+                }),
+                ArrivalAcknowledgement::NotTold,
+            ),
+            (
+                Shown::Answered(InputAcknowledgement::Closed { input_id }),
+                ArrivalAcknowledgement::Closed,
+            ),
+            (Shown::Ambiguous, ArrivalAcknowledgement::Ambiguous),
+            (Shown::NoSuchArrival, ArrivalAcknowledgement::NoSuchArrival),
+        ] {
+            assert_eq!(
+                arrival_acknowledgement(answer.clone()),
+                Ok(expected),
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// A runtime error is one of the port's two failures, by what it says of
+    /// the session: not serving or stopping reads `session_not_ready`; the
+    /// failed commit, and every error this build cannot place, reads
+    /// `record_failed`.
+    #[test]
+    fn runtime_errors_reach_the_port_as_one_of_two_failures() {
+        use meerkat_runtime::RuntimeDriverError as E;
+        let runtime_id = || meerkat_runtime::LogicalRuntimeId("session-runtime".to_string());
+        for error in [
+            E::NotReady {
+                state: meerkat_runtime::RuntimeState::Destroyed,
+            },
+            E::NotFound {
+                runtime_id: runtime_id(),
+            },
+            E::Destroyed,
+            E::ServedElsewhere {
+                session_id: meerkat_core::SessionId::new(),
+            },
+            E::HostingUnavailable {
+                session_id: meerkat_core::SessionId::new(),
+            },
+            E::UnregisterInProgress {
+                runtime_id: runtime_id(),
+            },
+            E::RuntimeStopInProgress {
+                runtime_id: runtime_id(),
+            },
+            E::RuntimeTerminalPublicationInProgress {
+                runtime_id: runtime_id(),
+            },
+            E::RecoveryBackoff {
+                reason: "observation unavailable".to_string(),
+            },
+            E::StaleAuthority {
+                reason: "another owner wrote the row".to_string(),
+            },
+        ] {
+            assert_eq!(
+                arrival_acknowledge_failure(&error),
+                ArrivalAcknowledgeFailure::SessionNotReady,
+                "{error}"
+            );
+        }
+        for error in [
+            E::RecoveryRepairBlocked {
+                evidence_digest: None,
+                reason: "the durable commit failed".to_string(),
+            },
+            E::RecoveryCorruption {
+                reason: "row unreadable".to_string(),
+            },
+            E::Internal("owned acknowledgement ended without a result".to_string()),
+            E::ValidationFailed {
+                reason: "not a failure this call can meet".to_string(),
+            },
+        ] {
+            assert_eq!(
+                arrival_acknowledge_failure(&error),
+                ArrivalAcknowledgeFailure::RecordFailed,
+                "{error}"
+            );
+        }
+    }
+
+    struct QuietRuntime(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl meerkat_core::agent::CommsRuntime for QuietRuntime {
+        fn inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    fn quiet_runtime() -> Arc<dyn meerkat_core::agent::CommsRuntime> {
+        Arc::new(QuietRuntime(Arc::new(tokio::sync::Notify::new())))
+    }
+
+    fn offered(surface: &CommsToolSurface) -> Vec<String> {
+        surface
+            .tools()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    /// The tool is offered by a surface that holds a session's authority,
+    /// read from the runtime bindings a machine prepared for that session,
+    /// and by no other: not without a runtime, and not with a runtime alone.
+    /// Through the tool, an id that names nothing in the session reads as no
+    /// acknowledgeable arrival; once the session's machine is gone the call
+    /// fails with the port's code and no runtime text.
+    #[tokio::test]
+    async fn a_surface_with_the_sessions_authority_offers_the_tool_and_answers_through_it() {
+        let (router, trusted_peers) = make_tool_context();
+        let bare = CommsToolSurface::new(Arc::clone(&router), trusted_peers.clone());
+        assert!(!offered(&bare).contains(&"acknowledge_arrival".to_string()));
+        let runtime_only = CommsToolSurface::new_with_runtime(
+            Arc::clone(&router),
+            trusted_peers.clone(),
+            quiet_runtime(),
+        );
+        assert!(
+            !offered(&runtime_only).contains(&"acknowledge_arrival".to_string()),
+            "a runtime alone attaches no authority"
+        );
+
+        let machine = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+        let session_id = meerkat_core::SessionId::new();
+        let bindings = machine
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("the machine prepares bindings for its session");
+        let session = meerkat_runtime::session_arrival_acknowledger(&bindings)
+            .expect("machine-prepared bindings carry the session's authority");
+        assert_eq!(session.session_id(), &session_id);
+        let surface = CommsToolSurface::new_with_runtime(router, trusted_peers, quiet_runtime())
+            .with_arrival_acknowledger(Arc::new(RuntimeArrivalAcknowledger::new(session)));
+        assert!(
+            offered(&surface).contains(&"acknowledge_arrival".to_string()),
+            "{:?}",
+            offered(&surface)
+        );
+
+        let shown = uuid::Uuid::new_v4().to_string();
+        let args = raw_args(serde_json::json!({ "delivery_id": shown }));
+        let call = ToolCallView {
+            id: "acknowledge-1",
+            name: "acknowledge_arrival",
+            args: &args,
+        };
+        let outcome = surface
+            .dispatch(call)
+            .await
+            .expect("the session answers an id that names nothing");
+        let answer: Value =
+            serde_json::from_str(&outcome.result.text_content()).expect("a JSON answer");
+        assert_eq!(
+            answer,
+            serde_json::json!({ "kind": "no_acknowledgeable_arrival", "delivery_id": shown })
+        );
+
+        drop(bindings);
+        drop(Arc::into_inner(machine).expect("the row holds the only machine handle"));
+        let result = surface.dispatch(call).await;
+        assert!(
+            matches!(
+                &result,
+                Err(ToolError::ExecutionFailed { message })
+                    if message == "acknowledgement_failed: session_not_ready"
+            ),
+            "an authority whose machine is gone says the session is not ready: {result:?}"
+        );
     }
 
     fn make_tool_context() -> (Arc<Router>, TrustedPeersView) {

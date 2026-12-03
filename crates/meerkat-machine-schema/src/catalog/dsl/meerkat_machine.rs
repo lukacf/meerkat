@@ -3057,6 +3057,39 @@ pub enum QueuedInputAbandonDisposition {
     Untracked,
 }
 
+/// The standing of an urgent operator notice (`input_operator_notice`):
+/// pending (admitted, no turn of the member has shown it) or told (a turn
+/// showed it at least once: a run applied it, or the member acknowledged it
+/// inside its turn). Told never goes back, also when the run that showed it
+/// fails and the notice waits again. Whether the member acknowledged it is
+/// the session's one acknowledgement fact (`input_acknowledged`), not a
+/// phase of the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorNoticePhase {
+    #[default]
+    Pending,
+    Told,
+}
+
+/// What `AcknowledgeInput` did with one input: acknowledged (a run of the
+/// session had taken the input, or it is a notice a turn showed, and it is
+/// now acknowledged), already acknowledged (nothing changed), not told (no
+/// run holds it: it waits in the queue or ended without running, and it is
+/// not a notice a turn showed; nothing changed), untracked (the machine
+/// does not hold the input: never admitted here, or archived after its
+/// durable terminal; nothing changed), or closed (the runtime is not
+/// serving: it has not started or it has ended, so an input it holds
+/// unacknowledged can no longer be acknowledged; nothing changed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InputAcknowledgeDisposition {
+    Acknowledged,
+    AlreadyAcknowledged,
+    NotTold,
+    #[default]
+    Untracked,
+    Closed,
+}
+
 /// What an unregister does with inputs still queued behind the session's
 /// running turn when it stops the runtime. `BeginUnregisterSession` records
 /// it with the unregister; `ClassifyStopInputDisposition` reads it.
@@ -5154,6 +5187,34 @@ macro_rules! meerkat_catalog_machine_dsl {
             // its ends stay above the applied cursor for that run. A fact of
             // this process: never persisted, none after a restart.
             completion_agent_carried_run: Option<RunId>,
+
+            // Urgent operator notices. An input id is a key only when the
+            // input was admitted as an urgent notice of the host operator
+            // (`AdmitUrgentOperatorNotice`, whose guards are the rule: a
+            // prompt of a host origin, queued in the Queue lane). The value
+            // is the notice's standing: `Pending` until a turn shows it (a
+            // run applies the input, `MarkApplied`, or its member
+            // acknowledges it inside its turn), then `Told`, which never
+            // goes back. A notice takes its admission sequence from
+            // `next_operator_notice_seq`, which counts up from 1 and stays
+            // below every front-of-backlog token
+            // (`next_priority_admission_seq`), so notices run before all
+            // other queued work, in the order they were admitted. A notice
+            // keeps that sequence while it waits: a deferral behind the
+            // backlog and a staging refusal leave it, and it takes no
+            // front-of-backlog token.
+            // `ArchiveTerminalInput` removes the key; the stored row keeps
+            // the facts, and `RecoverOperatorNotice` re-enters them.
+            input_operator_notice: Map<String, Enum<OperatorNoticePhase>>,
+            next_operator_notice_seq: u64,
+            // The inputs the session's member acknowledged
+            // (`AcknowledgeInput`): an arrival it was told of, an urgent
+            // operator notice. One fact for every kind of input, set only
+            // for an input a run of the session took or a notice a turn
+            // showed. `ArchiveTerminalInput` removes the id; the stored row
+            // keeps the time, and `RecoverInputAcknowledgement` re-enters
+            // the id.
+            input_acknowledged: Set<String>,
             // The highest sequence of a completion on the feed that the
             // agent's boundary owes its next model request: a completion
             // whose kind wakes (a background tool operation, a detached job
@@ -5701,6 +5762,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             turn_no_action_reason = None,
             completion_agent_carried_cursor = 0,
             completion_agent_carried_run = None,
+            input_operator_notice = EmptyMap,
+            next_operator_notice_seq = 1,
+            input_acknowledged = EmptySet,
         }
 
         terminal [Destroyed]
@@ -8115,6 +8179,27 @@ macro_rules! meerkat_catalog_machine_dsl {
             // `ClassifyAgentCompletionCarryOutstanding`): the registration
             // keeps serving.
             KeepEmptyResumeForCarriedJobEnd,
+            // Admit one queued input as an urgent notice of the host
+            // operator: it takes the next notice sequence, ahead of every
+            // other queued input, and the machine records it as a pending
+            // notice. The transition's guards are the rule; the shell cannot
+            // choose it for any other input.
+            AdmitUrgentOperatorNotice {
+                input_id: String,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // The session's member acknowledges one input: the machine
+            // answers what it did (`InputAcknowledgeResolved`). Only an
+            // input a run of the session took is acknowledged.
+            AcknowledgeInput { input_id: String },
+            // Recovery re-enters the notice standing a stored row carries.
+            RecoverOperatorNotice {
+                input_id: String,
+                phase: Enum<OperatorNoticePhase>,
+                admission_sequence: Option<u64>,
+            },
+            // Recovery re-enters the acknowledgement a stored row carries.
+            RecoverInputAcknowledgement { input_id: String },
             // Whether an end is still untold: a completion whose kind wakes
             // stands on the feed above the agent's applied cursor. Asked of
             // the operations registry's own instance when a registration
@@ -9586,6 +9671,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             AgentCompletionCursorCarried { cursor: u64 },
             // The answer to `ClassifyAgentCompletionCarryOutstanding`.
             AgentCompletionCarryOutstandingClassified { outstanding: bool },
+            // The answer to `AcknowledgeInput`: what the machine did with
+            // the input.
+            InputAcknowledgeResolved {
+                input_id: String,
+                disposition: Enum<InputAcknowledgeDisposition>,
+            },
             // The answer to `ClassifyCompletionNoticeOwed`.
             CompletionNoticeOwedClassified { owed: bool },
         }
@@ -9896,6 +9987,9 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition AgentCompletionToldThrough => local seam SurfaceResultAlignment,
         disposition AgentCompletionCursorCarried => local seam SurfaceResultAlignment,
         disposition AgentCompletionCarryOutstandingClassified => local seam SurfaceResultAlignment,
+        // The driver that asks the machine to acknowledge an input reads the
+        // answer from its own transition.
+        disposition InputAcknowledgeResolved => local seam SurfaceResultAlignment,
         disposition CompletionNoticeOwedClassified => local seam SurfaceResultAlignment,
 
         // =====================================================================
@@ -28152,6 +28246,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
                 && self.input_lane.contains_key(input_id)
             }
+            // An urgent operator notice waits in the Queue lane for its
+            // member's next run: its lane does not change.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
             update {
                 self.input_lane.insert(input_id, new_lane);
                 self.input_recovery_lanes.insert(input_id, new_lane);
@@ -28166,7 +28265,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input PrioritizeInput { input_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
-            guard "priority_sequence_available" { self.next_priority_admission_seq > 0 }
+            // An urgent operator notice already stands ahead of every
+            // front-of-backlog token: it takes none.
+            guard "not_an_operator_notice" {
+                !self.input_operator_notice.contains_key(input_id)
+            }
+            // The front tokens count down and the notice sequences count
+            // up: neither may reach the other.
+            guard "priority_sequence_available" {
+                self.next_priority_admission_seq > self.next_operator_notice_seq
+            }
             update {
                 self.input_admission_seq.insert(input_id, self.next_priority_admission_seq);
                 self.next_priority_admission_seq -= 1;
@@ -28183,8 +28291,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input DeferInputBehindBacklog { input_id, cancelled_run_id }
             guard "input_queued" { self.input_lane.contains_key(input_id) }
             update {
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // An urgent operator notice is not deferred: it keeps its
+                // sequence, so it is still the next input, ahead of the
+                // notices admitted after it and of all ordinary work. The
+                // stage-attempt budget bounds a notice that can never run.
+                // The step stays total for a notice: a guard rejection here
+                // would stop the failed batch's sweep.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
             }
             to Idle
         }
@@ -28664,8 +28780,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.input_attempt_counts.increment(input_id, 1);
-                self.input_admission_seq.insert(input_id, self.next_admission_seq);
-                self.next_admission_seq += 1;
+                // As for DeferInputBehindBacklog: an urgent operator
+                // notice keeps its sequence; the attempt still counts.
+                if !self.input_operator_notice.contains_key(input_id) {
+                    self.input_admission_seq.insert(input_id, self.next_admission_seq);
+                    self.next_admission_seq += 1;
+                }
                 self.input_live_boundary_delivery.remove(input_id);
             }
             to Idle
@@ -28738,6 +28858,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.input_phases.insert(input_id, InputPhase::Applied);
                 self.input_live_boundary_delivery.remove(input_id);
+                // A run applied an urgent operator notice: its turn was
+                // told of it.
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
             }
             to Idle
             emit InputLifecycleNotice
@@ -29516,6 +29641,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_runtime_execution_kind.remove(input_id);
                 self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
                 self.input_is_prompt.remove(input_id);
+                self.input_operator_notice.remove(input_id);
+                self.input_acknowledged.remove(input_id);
                 self.input_lane.remove(input_id);
                 self.input_recovery_lanes.remove(input_id);
                 self.admission_authorized_lanes.remove(input_id);
@@ -45412,6 +45539,189 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_no_action_reason = Some(reason);
             }
             to Running
+        }
+
+        // AdmitUrgentOperatorNotice: a queued prompt of the host operator
+        // becomes an urgent notice. The guards are the rule: a host origin
+        // (the operator's own send, or the system origin a keyed host send is
+        // delivered with; never a peer's, a flow's or an external one), a
+        // prompt, queued in the Queue lane, not a notice yet. The notice
+        // takes the next notice sequence, which sorts before every
+        // front-of-backlog token and every ordinary admission sequence, so
+        // the member's next run takes it first; two notices keep the order
+        // they were admitted in.
+        transition AdmitUrgentOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AdmitUrgentOperatorNotice { input_id, input_origin }
+            guard "host_origin" {
+                input_origin == AdmissionInputOriginKind::Operator
+                || input_origin == AdmissionInputOriginKind::System
+            }
+            guard "input_queued_in_the_queue_lane" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                && self.input_lane.get_cloned(input_id) == Some(InputLane::Queue)
+            }
+            guard "input_is_a_prompt" {
+                self.input_is_prompt.get_cloned(input_id) == Some(true)
+            }
+            guard "not_yet_a_notice" { !self.input_operator_notice.contains_key(input_id) }
+            guard "notice_sequence_available" {
+                self.next_operator_notice_seq < self.next_priority_admission_seq
+            }
+            update {
+                self.input_operator_notice.insert(input_id, OperatorNoticePhase::Pending);
+                self.input_admission_seq.insert(input_id, self.next_operator_notice_seq);
+                self.next_operator_notice_seq += 1;
+            }
+            to Idle
+        }
+
+        // RecoverOperatorNotice: recovery re-enters the notice standing of
+        // a stored row, after `RecoverInputLifecycle` restored the input and
+        // its admission sequence. The notice counter moves past a recovered
+        // notice's sequence, so a notice admitted after the restart stays
+        // behind the recovered ones.
+        transition RecoverOperatorNotice {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverOperatorNotice { input_id, phase, admission_sequence }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_operator_notice.insert(input_id, phase);
+                if admission_sequence != None {
+                    if self.next_operator_notice_seq <= admission_sequence.get("value") {
+                        self.next_operator_notice_seq = admission_sequence.get("value") + 1;
+                    }
+                }
+            }
+            to Idle
+        }
+
+        // RecoverInputAcknowledgement: recovery re-enters the acknowledgement
+        // a stored row carries.
+        transition RecoverInputAcknowledgement {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecoverInputAcknowledgement { input_id }
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            update {
+                self.input_acknowledged.insert(input_id);
+            }
+            to Idle
+        }
+
+        // AcknowledgeInput: the session's member acknowledges one input.
+        // Five transitions answer it, one per case, so the machine always
+        // says what it did. An input a run of the session took is
+        // acknowledged (staged, applied, or consumed and still held), and
+        // so is an urgent operator notice a turn already showed (`Told`),
+        // wherever it stands now. Acknowledging a notice makes it `Told` in
+        // the same step: the member answers what its turn showed it, also
+        // when the run's boundary is applied later or never. An ordinary
+        // input that waits in the queue (a failed run returned it there,
+        // or no run took it yet) or ended without running answers "not
+        // told"; a `Told` notice never does.
+        //
+        // The machine acknowledges only while the runtime serves. In
+        // Initializing and Destroyed an input it holds unacknowledged
+        // answers `Closed` and nothing is written.
+        transition AcknowledgeInput {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // Keeps this arm apart from the untracked arm: a notice's
+            // standing is held only for an input the machine tracks.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {
+                self.input_acknowledged.insert(input_id);
+                if self.input_operator_notice.contains_key(input_id) {
+                    self.input_operator_notice.insert(input_id, OperatorNoticePhase::Told);
+                }
+            }
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Acknowledged
+            }
+        }
+
+        transition AcknowledgeInputAlreadyAcknowledged {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "already_acknowledged" { self.input_acknowledged.contains(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::AlreadyAcknowledged
+            }
+        }
+
+        transition AcknowledgeInputNotTold {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "no_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Queued)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Superseded)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Coalesced)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Abandoned)
+            }
+            guard "not_a_told_notice" {
+                self.input_operator_notice.get_cloned(input_id)
+                    != Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::NotTold
+            }
+        }
+
+        transition AcknowledgeInputUntracked {
+            per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            guard "input_untracked" { !self.input_phases.contains_key(input_id) }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Untracked
+            }
+        }
+
+        // The acknowledging arm's case where the runtime does not serve:
+        // the same guards, no write, a typed answer.
+        transition AcknowledgeInputClosed {
+            per_phase [Initializing, Destroyed]
+            on input AcknowledgeInput { input_id }
+            guard "not_yet_acknowledged" { !self.input_acknowledged.contains(input_id) }
+            // As for the acknowledging arm: apart from the untracked arm.
+            guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "a_run_took_the_input" {
+                self.input_phases.get_cloned(input_id) == Some(InputPhase::Staged)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Applied)
+                || self.input_phases.get_cloned(input_id)
+                    == Some(InputPhase::AppliedPendingConsumption)
+                || self.input_phases.get_cloned(input_id) == Some(InputPhase::Consumed)
+                || self.input_operator_notice.get_cloned(input_id)
+                    == Some(OperatorNoticePhase::Told)
+            }
+            update {}
+            to Idle
+            emit InputAcknowledgeResolved {
+                input_id: input_id,
+                disposition: InputAcknowledgeDisposition::Closed
+            }
         }
     }
         }

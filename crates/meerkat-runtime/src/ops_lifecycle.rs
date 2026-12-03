@@ -6724,6 +6724,114 @@ mod tests {
         );
     }
 
+    /// How long a terminal transition holds the registry's lock, measured:
+    /// the transition's own duration, with a persistence worker on its own
+    /// thread writing every snapshot through `store`, as in production. The
+    /// transition takes the lock, captures the snapshot, hands it to the
+    /// worker and waits for the store's answer before it lets the lock go.
+    /// The snapshot grows with every round (ended operations are kept), so
+    /// the later rounds are the longer ones.
+    ///
+    /// The quiescence read waits for this lock up to a bound
+    /// (`OPERATIONS_REGISTRY_READ_WAIT`); the figures printed here are what
+    /// that bound was chosen from. Nothing is asserted on them: a slow host
+    /// makes a read answer "could not be read", never a wrong word.
+    fn measure_terminal_persist_hold<S>(label: &str, make_store: impl FnOnce() -> S)
+    where
+        S: crate::store::RuntimeStore + 'static,
+    {
+        const ROUNDS: usize = 200;
+        let store = Arc::new(make_store());
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let (tx, mut rx) =
+            crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(&SessionId::new());
+        let worker = std::thread::spawn(move || {
+            let worker = crate::tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("worker runtime");
+            worker.block_on(async move {
+                while let Some(request) = rx.recv().await {
+                    let result = crate::store::RuntimeStore::persist_ops_lifecycle(
+                        store.as_ref(),
+                        &runtime_id,
+                        request.snapshot(),
+                    )
+                    .await
+                    .map_err(|error| OpsLifecycleError::Internal(error.to_string()));
+                    request.complete(result);
+                }
+            });
+        });
+
+        let mut holds = Vec::with_capacity(ROUNDS);
+        for round in 0..ROUNDS {
+            let spec = background_spec(&format!("measured-{round}"));
+            let op_id = spec.id.clone();
+            registry.register_operation(spec).unwrap();
+            registry.provisioning_succeeded(&op_id).unwrap();
+            let started = std::time::Instant::now();
+            registry
+                .complete_operation(
+                    &op_id,
+                    OperationResult {
+                        id: op_id.clone(),
+                        content: "done".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                )
+                .expect("durable terminal transition");
+            holds.push(started.elapsed());
+        }
+        drop(registry);
+        worker.join().expect("persistence worker");
+
+        // The snapshot holds every operation kept so far, so the first
+        // rounds (a registry with few operations) and the last ones (about
+        // two hundred) are told apart.
+        fn median_and_longest(
+            holds: &[std::time::Duration],
+        ) -> (std::time::Duration, std::time::Duration) {
+            let mut sorted = holds.to_vec();
+            sorted.sort_unstable();
+            (
+                sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+                sorted.last().copied().unwrap_or_default(),
+            )
+        }
+        let (first_median, first_longest) = median_and_longest(holds.get(..20).unwrap_or_default());
+        let (last_median, last_longest) =
+            median_and_longest(holds.get(ROUNDS - 20..).unwrap_or_default());
+        let (median, longest) = median_and_longest(&holds);
+        eprintln!(
+            "ROW the hold of a terminal persist, {label}: transitions 1 to 20: median {first_median:?}, longest {first_longest:?}; transitions {} to {ROUNDS}: median {last_median:?}, longest {last_longest:?}; all {ROUNDS}: median {median:?}, longest {longest:?}",
+            ROUNDS - 19,
+        );
+    }
+
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_in_memory_store() {
+        measure_terminal_persist_hold("in-memory store", crate::store::InMemoryRuntimeStore::new);
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    #[test]
+    fn the_hold_of_a_terminal_persist_is_measured_on_the_sqlite_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runtime.sqlite3");
+        measure_terminal_persist_hold("SQLite store", move || {
+            crate::store::SqliteRuntimeStore::new(path).expect("sqlite runtime store")
+        });
+    }
+
     #[tokio::test]
     async fn terminal_transition_rolls_back_publication_when_persistence_fails() {
         let registry = RuntimeOpsLifecycleRegistry::new();

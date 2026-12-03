@@ -893,6 +893,8 @@ pub(crate) enum MeerkatMachineCommand {
         /// The delivery marks the claim of a peer message held, kept on the
         /// accepted input's row. Empty for every other input.
         peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+        /// Set by the host's urgent operator notice entries only.
+        operator_notice: Option<crate::input::OperatorNoticeMark>,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -1769,6 +1771,17 @@ meerkat_machine_later_runtime_internal_inputs!(
     // still taken by no completed run: the registration keeps serving.
     SessionUnregisterDrainLifecycle => [
         KeepEmptyResumeForCarriedJobEnd,
+    ],
+    // The urgent operator notice and the acknowledgement of an input,
+    // applied by the session's driver: the notice's admission beside the
+    // queue admission, the acknowledgement through
+    // `MeerkatMachine::acknowledge_input`, and the two recovery inputs when
+    // a stored row carries the facts.
+    InputQueueLifecycle => [
+        AdmitUrgentOperatorNotice,
+        AcknowledgeInput,
+        RecoverOperatorNotice,
+        RecoverInputAcknowledgement,
     ],
     // Whether an end is still untold (a completion that wakes stands on the
     // feed above the agent's applied cursor), asked by the operations

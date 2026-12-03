@@ -513,6 +513,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `op_starter_delivery_refused`: `Set<String>`
 - `completion_agent_carried_cursor`: `u64`
 - `completion_agent_carried_run`: `Option<RunId>`
+- `input_operator_notice`: `Map<String, OperatorNoticePhase>`
+- `next_operator_notice_seq`: `u64`
+- `input_acknowledged`: `Set<String>`
 - `completion_notice_owed_through`: `u64`
 - `op_end_told_from_record`: `Set<String>`
 
@@ -986,6 +989,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CommitAgentCarriedCompletions`(run_id: RunId)
 - `ClassifyAgentCompletionCarryOutstanding`
 - `KeepEmptyResumeForCarriedJobEnd`
+- `AdmitUrgentOperatorNotice`(input_id: String, input_origin: AdmissionInputOriginKind)
+- `AcknowledgeInput`(input_id: String)
+- `RecoverOperatorNotice`(input_id: String, phase: OperatorNoticePhase, admission_sequence: Option<u64>)
+- `RecoverInputAcknowledgement`(input_id: String)
 - `ClassifyCompletionNoticeOwed`
 - `ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd`(session_id: SessionId, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>)
 
@@ -1280,6 +1287,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AgentCompletionToldThrough`(cursor: u64, first_told_after: u64)
 - `AgentCompletionCursorCarried`(cursor: u64)
 - `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
+- `InputAcknowledgeResolved`(input_id: String, disposition: InputAcknowledgeDisposition)
 - `CompletionNoticeOwedClassified`(owed: Bool)
 
 ## Helpers
@@ -13436,6 +13444,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Idle`
 
 ### `ChangeLaneAttached`
@@ -13444,6 +13453,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Attached`
 
 ### `ChangeLaneRunning`
@@ -13452,6 +13462,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Running`
 
 ### `ChangeLaneRetired`
@@ -13460,6 +13471,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Retired`
 
 ### `ChangeLaneStopped`
@@ -13468,6 +13480,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_queued`
+  - `not_an_operator_notice`
 - To: `Stopped`
 
 ### `PrioritizeInputIdle`
@@ -13475,6 +13488,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Idle`
 
@@ -13483,6 +13497,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Attached`
 
@@ -13491,6 +13506,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Running`
 
@@ -13499,6 +13515,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Retired`
 
@@ -13507,6 +13524,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `PrioritizeInput`(input_id)
 - Guards:
   - `input_queued`
+  - `not_an_operator_notice`
   - `priority_sequence_available`
 - To: `Stopped`
 
@@ -33519,6 +33537,390 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_calling_llm`
 - To: `Running`
+
+### `AdmitUrgentOperatorNoticeIdle`
+- From: `Idle`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Idle`
+
+### `AdmitUrgentOperatorNoticeAttached`
+- From: `Attached`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Attached`
+
+### `AdmitUrgentOperatorNoticeRunning`
+- From: `Running`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Running`
+
+### `AdmitUrgentOperatorNoticeRetired`
+- From: `Retired`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Retired`
+
+### `AdmitUrgentOperatorNoticeStopped`
+- From: `Stopped`
+- On: `AdmitUrgentOperatorNotice`(input_id, input_origin)
+- Guards:
+  - `host_origin`
+  - `input_queued_in_the_queue_lane`
+  - `input_is_a_prompt`
+  - `not_yet_a_notice`
+  - `notice_sequence_available`
+- To: `Stopped`
+
+### `RecoverOperatorNoticeIdle`
+- From: `Idle`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Idle`
+
+### `RecoverOperatorNoticeAttached`
+- From: `Attached`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Attached`
+
+### `RecoverOperatorNoticeRunning`
+- From: `Running`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Running`
+
+### `RecoverOperatorNoticeRetired`
+- From: `Retired`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Retired`
+
+### `RecoverOperatorNoticeStopped`
+- From: `Stopped`
+- On: `RecoverOperatorNotice`(input_id, phase, admission_sequence)
+- Guards:
+  - `input_tracked`
+- To: `Stopped`
+
+### `RecoverInputAcknowledgementIdle`
+- From: `Idle`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Idle`
+
+### `RecoverInputAcknowledgementAttached`
+- From: `Attached`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Attached`
+
+### `RecoverInputAcknowledgementRunning`
+- From: `Running`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Running`
+
+### `RecoverInputAcknowledgementRetired`
+- From: `Retired`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Retired`
+
+### `RecoverInputAcknowledgementStopped`
+- From: `Stopped`
+- On: `RecoverInputAcknowledgement`(input_id)
+- Guards:
+  - `input_tracked`
+- To: `Stopped`
+
+### `AcknowledgeInputIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputAlreadyAcknowledgedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputAlreadyAcknowledgedIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputAlreadyAcknowledgedAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputAlreadyAcknowledgedRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputAlreadyAcknowledgedRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputAlreadyAcknowledgedStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputAlreadyAcknowledgedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `already_acknowledged`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputNotToldInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputNotToldIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputNotToldAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputNotToldRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputNotToldRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputNotToldStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputNotToldDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `no_run_took_the_input`
+  - `not_a_told_notice`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputUntrackedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputUntrackedIdle`
+- From: `Idle`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Idle`
+
+### `AcknowledgeInputUntrackedAttached`
+- From: `Attached`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Attached`
+
+### `AcknowledgeInputUntrackedRunning`
+- From: `Running`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Running`
+
+### `AcknowledgeInputUntrackedRetired`
+- From: `Retired`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Retired`
+
+### `AcknowledgeInputUntrackedStopped`
+- From: `Stopped`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Stopped`
+
+### `AcknowledgeInputUntrackedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_untracked`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
+
+### `AcknowledgeInputClosedInitializing`
+- From: `Initializing`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Initializing`
+
+### `AcknowledgeInputClosedDestroyed`
+- From: `Destroyed`
+- On: `AcknowledgeInput`(input_id)
+- Guards:
+  - `not_yet_acknowledged`
+  - `input_tracked`
+  - `a_run_took_the_input`
+- Emits: `InputAcknowledgeResolved`
+- To: `Destroyed`
 
 ## Coverage
 ### Code Anchors

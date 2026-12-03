@@ -2537,6 +2537,70 @@ impl std::fmt::Display for InputAbandonReason {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum InputAcknowledgeDisposition {
+    #[default]
+    #[serde(rename = "Acknowledged")]
+    Acknowledged,
+    #[serde(rename = "AlreadyAcknowledged")]
+    AlreadyAcknowledged,
+    #[serde(rename = "NotTold")]
+    NotTold,
+    #[serde(rename = "Untracked")]
+    Untracked,
+    #[serde(rename = "Closed")]
+    Closed,
+}
+impl InputAcknowledgeDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Acknowledged => "Acknowledged",
+            Self::AlreadyAcknowledged => "AlreadyAcknowledged",
+            Self::NotTold => "NotTold",
+            Self::Untracked => "Untracked",
+            Self::Closed => "Closed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for InputAcknowledgeDisposition {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Acknowledged" => Ok(Self::Acknowledged),
+            "AlreadyAcknowledged" => Ok(Self::AlreadyAcknowledged),
+            "NotTold" => Ok(Self::NotTold),
+            "Untracked" => Ok(Self::Untracked),
+            "Closed" => Ok(Self::Closed),
+            other => Err(format!(
+                "invalid InputAcknowledgeDisposition value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for InputAcknowledgeDisposition {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for InputAcknowledgeDisposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum InputDurabilityKind {
     #[default]
     #[serde(rename = "Durable")]
@@ -7210,6 +7274,56 @@ impl std::convert::TryFrom<String> for OperationTerminalOutcomeKind {
     }
 }
 impl std::fmt::Display for OperationTerminalOutcomeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum OperatorNoticePhase {
+    #[default]
+    #[serde(rename = "Pending")]
+    Pending,
+    #[serde(rename = "Told")]
+    Told,
+}
+impl OperatorNoticePhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Told => "Told",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for OperatorNoticePhase {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Pending" => Ok(Self::Pending),
+            "Told" => Ok(Self::Told),
+            other => Err(format!("invalid OperatorNoticePhase value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for OperatorNoticePhase {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for OperatorNoticePhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -15334,6 +15448,9 @@ pub struct State {
     pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
     pub completion_agent_carried_cursor: u64,
     pub completion_agent_carried_run: Option<RunId>,
+    pub input_operator_notice: std::collections::BTreeMap<String, OperatorNoticePhase>,
+    pub next_operator_notice_seq: u64,
+    pub input_acknowledged: std::collections::BTreeSet<String>,
     pub completion_notice_owed_through: u64,
     pub op_end_told_from_record: std::collections::BTreeSet<String>,
 }
@@ -17005,6 +17122,9 @@ impl std::fmt::Debug for State {
                 "completion_agent_carried_run",
                 &self.completion_agent_carried_run,
             )
+            .field("input_operator_notice", &self.input_operator_notice)
+            .field("next_operator_notice_seq", &self.next_operator_notice_seq)
+            .field("input_acknowledged", &self.input_acknowledged)
             .field(
                 "completion_notice_owed_through",
                 &self.completion_notice_owed_through,
@@ -20076,6 +20196,25 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct KeepEmptyResumeForCarriedJobEnd {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AdmitUrgentOperatorNotice {
+        pub input_id: String,
+        pub input_origin: AdmissionInputOriginKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AcknowledgeInput {
+        pub input_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverOperatorNotice {
+        pub input_id: String,
+        pub phase: OperatorNoticePhase,
+        pub admission_sequence: Option<u64>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverInputAcknowledgement {
+        pub input_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyCompletionNoticeOwed {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd {
@@ -20557,6 +20696,10 @@ pub enum Input {
     CommitAgentCarriedCompletions(inputs::CommitAgentCarriedCompletions),
     ClassifyAgentCompletionCarryOutstanding(inputs::ClassifyAgentCompletionCarryOutstanding),
     KeepEmptyResumeForCarriedJobEnd(inputs::KeepEmptyResumeForCarriedJobEnd),
+    AdmitUrgentOperatorNotice(inputs::AdmitUrgentOperatorNotice),
+    AcknowledgeInput(inputs::AcknowledgeInput),
+    RecoverOperatorNotice(inputs::RecoverOperatorNotice),
+    RecoverInputAcknowledgement(inputs::RecoverInputAcknowledgement),
     ClassifyCompletionNoticeOwed(inputs::ClassifyCompletionNoticeOwed),
     ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(
         inputs::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
@@ -21211,6 +21354,10 @@ impl Input {
                 InputKind::ClassifyAgentCompletionCarryOutstanding
             }
             Self::KeepEmptyResumeForCarriedJobEnd(_) => InputKind::KeepEmptyResumeForCarriedJobEnd,
+            Self::AdmitUrgentOperatorNotice(_) => InputKind::AdmitUrgentOperatorNotice,
+            Self::AcknowledgeInput(_) => InputKind::AcknowledgeInput,
+            Self::RecoverOperatorNotice(_) => InputKind::RecoverOperatorNotice,
+            Self::RecoverInputAcknowledgement(_) => InputKind::RecoverInputAcknowledgement,
             Self::ClassifyCompletionNoticeOwed(_) => InputKind::ClassifyCompletionNoticeOwed,
             Self::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd(_) => {
                 InputKind::ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd
@@ -21676,6 +21823,10 @@ pub enum InputKind {
     CommitAgentCarriedCompletions,
     ClassifyAgentCompletionCarryOutstanding,
     KeepEmptyResumeForCarriedJobEnd,
+    AdmitUrgentOperatorNotice,
+    AcknowledgeInput,
+    RecoverOperatorNotice,
+    RecoverInputAcknowledgement,
     ClassifyCompletionNoticeOwed,
     ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd,
 }
@@ -23545,6 +23696,11 @@ pub mod effects {
         pub outstanding: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InputAcknowledgeResolved {
+        pub input_id: String,
+        pub disposition: InputAcknowledgeDisposition,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct CompletionNoticeOwedClassified {
         pub owed: bool,
     }
@@ -23842,6 +23998,7 @@ pub enum Effect {
     AgentCompletionToldThrough(effects::AgentCompletionToldThrough),
     AgentCompletionCursorCarried(effects::AgentCompletionCursorCarried),
     AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
+    InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
     CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24124,6 +24281,7 @@ pub enum EffectKind {
     AgentCompletionToldThrough,
     AgentCompletionCursorCarried,
     AgentCompletionCarryOutstandingClassified,
+    InputAcknowledgeResolved,
     CompletionNoticeOwedClassified,
 }
 
@@ -27784,6 +27942,49 @@ pub enum TransitionId {
     KeepEmptyResumeForCarriedJobEndRunning,
     KeepEmptyResumeForCarriedJobEndRetired,
     KeepEmptyResumeForCarriedJobEndStopped,
+    AdmitUrgentOperatorNoticeIdle,
+    AdmitUrgentOperatorNoticeAttached,
+    AdmitUrgentOperatorNoticeRunning,
+    AdmitUrgentOperatorNoticeRetired,
+    AdmitUrgentOperatorNoticeStopped,
+    RecoverOperatorNoticeIdle,
+    RecoverOperatorNoticeAttached,
+    RecoverOperatorNoticeRunning,
+    RecoverOperatorNoticeRetired,
+    RecoverOperatorNoticeStopped,
+    RecoverInputAcknowledgementIdle,
+    RecoverInputAcknowledgementAttached,
+    RecoverInputAcknowledgementRunning,
+    RecoverInputAcknowledgementRetired,
+    RecoverInputAcknowledgementStopped,
+    AcknowledgeInputIdle,
+    AcknowledgeInputAttached,
+    AcknowledgeInputRunning,
+    AcknowledgeInputRetired,
+    AcknowledgeInputStopped,
+    AcknowledgeInputAlreadyAcknowledgedInitializing,
+    AcknowledgeInputAlreadyAcknowledgedIdle,
+    AcknowledgeInputAlreadyAcknowledgedAttached,
+    AcknowledgeInputAlreadyAcknowledgedRunning,
+    AcknowledgeInputAlreadyAcknowledgedRetired,
+    AcknowledgeInputAlreadyAcknowledgedStopped,
+    AcknowledgeInputAlreadyAcknowledgedDestroyed,
+    AcknowledgeInputNotToldInitializing,
+    AcknowledgeInputNotToldIdle,
+    AcknowledgeInputNotToldAttached,
+    AcknowledgeInputNotToldRunning,
+    AcknowledgeInputNotToldRetired,
+    AcknowledgeInputNotToldStopped,
+    AcknowledgeInputNotToldDestroyed,
+    AcknowledgeInputUntrackedInitializing,
+    AcknowledgeInputUntrackedIdle,
+    AcknowledgeInputUntrackedAttached,
+    AcknowledgeInputUntrackedRunning,
+    AcknowledgeInputUntrackedRetired,
+    AcknowledgeInputUntrackedStopped,
+    AcknowledgeInputUntrackedDestroyed,
+    AcknowledgeInputClosedInitializing,
+    AcknowledgeInputClosedDestroyed,
     ClassifyCompletionNoticeOwedOwedIdle,
     ClassifyCompletionNoticeOwedOwedAttached,
     ClassifyCompletionNoticeOwedOwedRunning,
@@ -28378,6 +28579,9 @@ pub fn initial_state() -> State {
         op_starter_delivery_refused: Default::default(),
         completion_agent_carried_cursor: 0,
         completion_agent_carried_run: None,
+        input_operator_notice: Default::default(),
+        next_operator_notice_seq: 1,
+        input_acknowledged: Default::default(),
         completion_notice_owed_through: 0,
         op_end_told_from_record: Default::default(),
     }

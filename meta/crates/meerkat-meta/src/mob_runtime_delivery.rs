@@ -159,10 +159,11 @@ impl MobRuntimeDelivery {
     /// once armed, the delivery owner commits each notice that approval owner
     /// owes the hosting domain of this inbox's store into this inbox, and
     /// confirms it against that owner when a governed runtime admits it
-    /// (Meerkat's `ConsentNoticeProjector`). It also installs the runtime's
-    /// runless-terminal hint on this delivery's bindings, so a parked consent
-    /// whose admitted notice input ended without a run is settled by the next
-    /// round. The gateway passes exactly the issuer of the host's review
+    /// (Meerkat's `ConsentNoticeProjector`). The armed owner hears the
+    /// runtime's runless-terminal hint on this delivery's bindings, with or
+    /// without an issuer, so a parked consent whose admitted notice input
+    /// ended without a run is settled by the next round. The gateway passes
+    /// exactly the issuer of the host's review
     /// (`BoundOperationReview::consent_notice_issuer`). A store without a
     /// hosting domain scopes no consent, so nothing is owed there and nothing
     /// is composed. Without an issuer, the default, no consent notice is
@@ -298,17 +299,20 @@ impl MobRuntimeDelivery {
             None,
         )
         .with_continuation_bindings(Arc::clone(&self.bindings));
+        // Each terminal the runtime makes readable without a run (a queued
+        // input cancelled, superseded or coalesced, a stop, a retirement
+        // with no run in flight) is routed into the source changes this
+        // owner subscribes to, whether or not a consent notice issuer is
+        // composed: no run settles and no attachment commits then, so
+        // nothing else would retry a delivery the owner holds blocked. The
+        // hint holds these bindings weakly.
+        self.bindings.announce_runless_input_terminals_of(&runtime);
         // The same owner, over the same inbox, also projects the consent
-        // notices the host's issuer owes, when there is one.
+        // notices the host's issuer owes, when there is one. A round that
+        // settles a parked consent whose admitted notice input ended without
+        // a run starts on that same hint.
         let host = Arc::new(match self.consent_notice_projector(&runtime) {
-            Some(projector) => {
-                // A round that settles a parked consent whose admitted notice
-                // input ended without a run starts on the runtime's runless
-                // terminal hint, routed into the source changes this owner
-                // subscribes to. The hint holds these bindings weakly.
-                self.bindings.announce_runless_input_terminals_of(&runtime);
-                host.with_consent_notices(projector)
-            }
+            Some(projector) => host.with_consent_notices(projector),
             None => host,
         });
         let handle = self
@@ -1906,5 +1910,162 @@ mod tests {
             "both notices are receipted with the inputs they were admitted as"
         );
         runtime.handle().shutdown().await.expect("shutdown");
+    }
+
+    /// The armed owner hears its runtime's runless input terminals whether
+    /// or not a consent notice issuer is composed.
+    mod runless_terminals_without_an_issuer {
+        use super::*;
+
+        /// A continuation for `key`, queued for its owner.
+        fn continuation(key: &str) -> meerkat::ContinuationDelivery {
+            meerkat::ContinuationDelivery {
+                key: meerkat::ContinuationKey::new(key).expect("key"),
+                result: meerkat::ContinuationResultRef {
+                    producer: meerkat::ContinuationProducer::Host {
+                        namespace: "tasks".into(),
+                    },
+                    producer_id: "op-1".into(),
+                    result_digest: "sha256:result".into(),
+                    summary: None,
+                },
+                body: "result".into(),
+                handling: meerkat::ContinuationHandling::Queue,
+            }
+        }
+
+        /// A delivery the owner holds blocked is retried when an accepted
+        /// input of its runtime ends without a run, on a delivery composed
+        /// without a consent notice issuer. The row commits a continuation
+        /// for a member address no session serves, which the owner holds
+        /// blocked, and has a second continuation admitted into a registered
+        /// session no executor serves, where it stays a queued input. Once
+        /// the owner is quiet, the runtime cancels that queued input: no run
+        /// settles, no attachment commits and nothing is committed to the
+        /// inbox, so only the runtime's runless-terminal hint can wake the
+        /// owner, whose next pass asks for the blocked address again.
+        #[tokio::test]
+        async fn a_blocked_delivery_is_retried_when_a_queued_input_ends_without_a_run() {
+            let dir = tempfile::tempdir().expect("temp");
+            let fixture = memory_fixture(dir.path());
+            let session = meerkat_core::types::SessionId::new();
+            fixture
+                .machine
+                .register_session(session.clone())
+                .await
+                .expect("register the destination session");
+            let runtime = MobRuntime::bootstrap(fixture.spec)
+                .await
+                .expect("first boot");
+            let mut passes = owner_passes(&fixture.delivery);
+
+            let unserved = meerkat::member_delivery_address(
+                "team",
+                "6a1d3c58-2f0e-4b7a-9c41-8e5d2b0f7a13"
+                    .parse()
+                    .expect("canonical mob incarnation id"),
+                "worker",
+                1,
+            )
+            .expect("address");
+            fixture
+                .delivery
+                .inbox()
+                .submit(
+                    &unserved,
+                    meerkat_runtime::RuntimeDeliverySubmission::new(
+                        meerkat_runtime::RuntimeDeliveryId::new("continuation:member").expect("id"),
+                        meerkat_runtime::RuntimeDeliveryKind::Continuation,
+                        "host:tasks",
+                        1,
+                        "task-unserved",
+                        serde_json::to_vec(&continuation("task-unserved")).expect("encode"),
+                    )
+                    .expect("submission"),
+                )
+                .await
+                .expect("commit the row for the unserved address");
+            tokio::time::timeout(
+                EVENT_GUARD,
+                passes.wait_for(|pass| pass.blocked_runtimes.contains(&unserved)),
+            )
+            .await
+            .expect("the owner holds the unserved address blocked")
+            .expect("owner pass channel open");
+
+            let continuations = meerkat::ContinuationOwnerService::new(
+                fixture.delivery.inbox(),
+                Arc::new(meerkat::SessionAddressResolver),
+                Arc::clone(&fixture.machine),
+            );
+            let owner = meerkat::ContinuationOwner::Session {
+                session_id: session.clone(),
+            };
+            continuations
+                .submit(&owner, continuation("task-queued"), 1)
+                .await
+                .expect("commit the continuation for the registered session");
+            let queued_input = tokio::time::timeout(EVENT_GUARD, async {
+                loop {
+                    if let meerkat::ContinuationStatus::Applied { input, .. } = continuations
+                        .continuation_status(
+                            &owner,
+                            &meerkat::ContinuationKey::new("task-queued").expect("key"),
+                        )
+                        .await
+                        .expect("status")
+                    {
+                        break input;
+                    }
+                    passes.changed().await.expect("owner pass channel open");
+                }
+            })
+            .await
+            .expect("the owner admits the continuation into the registered session");
+            assert_eq!(
+                input_terminal(&fixture.machine, &session, &queued_input).await,
+                None,
+                "no executor serves the session: the admitted input stays queued"
+            );
+
+            owner_settled(&mut passes).await;
+            let quiet = passes.borrow_and_update().clone();
+            assert!(
+                quiet.blocked_runtimes.contains(&unserved),
+                "the unserved address is still held blocked: {quiet:?}"
+            );
+
+            assert!(
+                fixture
+                    .machine
+                    .cancel_input_if_present(&session, &queued_input, "the work was withdrawn")
+                    .await
+                    .expect("cancel the queued input"),
+                "the queued input is observed"
+            );
+            assert_eq!(
+                input_terminal(&fixture.machine, &session, &queued_input).await,
+                Some(
+                    meerkat_runtime::input_state::InputTerminalOutcome::Abandoned {
+                        reason: meerkat_runtime::input_state::InputAbandonReason::Cancelled,
+                    }
+                ),
+                "the runtime abandoned the queued input without a run"
+            );
+            let retried = tokio::time::timeout(
+                EVENT_GUARD,
+                passes.wait_for(|pass| pass.generation > quiet.generation),
+            )
+            .await
+            .expect("the runless terminal wakes the owner, which retries what it holds blocked")
+            .expect("owner pass channel open")
+            .clone();
+            assert!(
+                retried.blocked_runtimes.contains(&unserved),
+                "the retry asked for the unserved address again and it is still not served: \
+                 {retried:?}"
+            );
+            runtime.handle().shutdown().await.expect("shutdown");
+        }
     }
 }

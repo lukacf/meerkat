@@ -764,7 +764,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   registered anything for included, as the lists decide it; such a member
   was recorded whole from its row before. The
   cost: a caller with a deny on agents by role or by label is not shown
-  such a member until a request that can tell its spawn facts. An
+  such a member until a request that can tell its spawn facts, and no
+  longer reads an agent that has ended, which the records hold without its
+  spawn facts (a deny by role, or by a label the ended agent does not
+  hold, refused it before; a deny by a label it holds with another value
+  does now). An
   administrator, and a caller no such rule concerns, see the member as
   before. The lists of a mob whose journal is read are unchanged.
 - A launch of `meta_gateway` with `--resume-from-registry` is answered by a

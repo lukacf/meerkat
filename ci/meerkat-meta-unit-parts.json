@@ -166,6 +166,7 @@
       "console_mob_listing::tests",
       "console_schedules::tests",
       "console_schedules::whole_answer_rows",
+      "console_spawn::spawn_evidence_rows",
       "console_spawn::spawn_registry_settle_tests",
       "detached_delivery_route_tests",
       "document_mcp_marker::tests",

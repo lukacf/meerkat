@@ -872,6 +872,7 @@ impl AgentBuilder {
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
             turn_output_form_required: false,
+            turn_answers_operator_prompt: false,
             tools_config: self.tools_config,
             owned_releases: Vec::new(),
         };

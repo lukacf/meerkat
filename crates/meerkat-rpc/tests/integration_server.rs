@@ -1392,6 +1392,205 @@ async fn in_session_model_switch_via_turn_start() {
     server_handle.await.unwrap().unwrap();
 }
 
+/// A model that calls `no_action` on the next request after it is armed and
+/// answers every other request in prose. It keeps the tools each request
+/// offered and the text of each tool result it was sent.
+#[derive(Default)]
+struct DeclaringClient {
+    declare: Mutex<Option<&'static str>>,
+    offered: Mutex<Vec<Vec<String>>>,
+    tool_results: Mutex<Vec<String>>,
+}
+
+const DECLARING_CLIENT_PROSE: &str = "The build is green.";
+
+impl DeclaringClient {
+    fn declare_next(&self, reason: &'static str) {
+        *self.declare.lock().expect("declare lock") = Some(reason);
+    }
+
+    fn offered(&self) -> Vec<Vec<String>> {
+        self.offered.lock().expect("offered lock").clone()
+    }
+
+    fn tool_results(&self) -> Vec<String> {
+        self.tool_results.lock().expect("tool results lock").clone()
+    }
+}
+
+#[async_trait]
+impl LlmClient for DeclaringClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>>
+    {
+        self.offered.lock().expect("offered lock").push(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+        );
+        if let Some(meerkat_core::Message::ToolResults { results, .. }) = request.messages.last() {
+            self.tool_results
+                .lock()
+                .expect("tool results lock")
+                .extend(results.iter().map(meerkat_core::ToolResult::text_content));
+        }
+        let declared = self.declare.lock().expect("declare lock").take();
+        let (event, stop_reason) = match declared {
+            Some(reason) => (
+                meerkat_client::LlmEvent::ToolCallComplete {
+                    id: "call_no_action".to_string(),
+                    name: "no_action".to_string(),
+                    args: serde_json::json!({ "reason": reason }),
+                    meta: None,
+                },
+                StopReason::ToolUse,
+            ),
+            None => (
+                meerkat_client::LlmEvent::TextDelta {
+                    delta: DECLARING_CLIENT_PROSE.to_string(),
+                    meta: None,
+                },
+                StopReason::EndTurn,
+            ),
+        };
+        Box::pin(stream::iter(vec![
+            Ok(event),
+            Ok(meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    provider_for_successful_rpc_test_model(&request.model),
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            }),
+            Ok(meerkat_client::LlmEvent::Done {
+                outcome: meerkat_client::LlmDoneOutcome::success(stop_reason),
+            }),
+        ]))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Other
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// A caller's prompt is answered. On the first turn of `session/create` and
+/// on a later `turn/start`, a model that declares `no_action` is refused
+/// with the typed word and asked again, so the result's text is its prose
+/// and the session keeps no record. The tool stays among the tools every
+/// request is offered.
+#[tokio::test]
+async fn a_callers_prompt_is_answered_and_does_not_end_by_a_declaration_of_no_action() {
+    let client = Arc::new(DeclaringClient::default());
+    let (mut writer, mut reader, server_handle) = spawn_test_server_with_client(client.clone());
+
+    client.declare_next("nothing_to_do");
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/create",
+            "params": {"prompt": "What is the state of the build?", "enable_builtins": true}
+        }),
+    )
+    .await;
+    let created = read_response(&mut reader).await;
+    assert!(
+        created["error"].is_null(),
+        "session/create failed: {created}"
+    );
+    assert_eq!(
+        created["result"]["text"], DECLARING_CLIENT_PROSE,
+        "the create's first turn answers the caller in prose: {created}"
+    );
+    let session_id = created["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    client.declare_next("already_done");
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "turn/start",
+            "params": {"session_id": session_id, "prompt": "And the nightly check?"}
+        }),
+    )
+    .await;
+    let turned = read_response(&mut reader).await;
+    assert!(turned["error"].is_null(), "turn/start failed: {turned}");
+    assert_eq!(
+        turned["result"]["text"], DECLARING_CLIENT_PROSE,
+        "a later turn answers the caller in prose: {turned}"
+    );
+
+    let offered = client.offered();
+    assert_eq!(
+        offered.len(),
+        4,
+        "each turn asks the model twice: the refused declaration and the answer"
+    );
+    for tools in &offered {
+        assert!(
+            tools.iter().any(|tool| tool == "no_action"),
+            "the tool list does not change: {tools:?}"
+        );
+    }
+    let results = client.tool_results();
+    assert_eq!(
+        results.len(),
+        2,
+        "each declaring call is answered: {results:?}"
+    );
+    for result in &results {
+        let refusal: serde_json::Value = serde_json::from_str(result)
+            .unwrap_or_else(|error| panic!("the refusal is JSON ({error}): {result}"));
+        assert_eq!(refusal["declared"], "no_action", "{refusal}");
+        assert_eq!(refusal["recorded"], false, "{refusal}");
+        assert_eq!(refusal["refusal"], "answers_operator_prompt", "{refusal}");
+    }
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/no_action_record",
+            "params": {"session_id": session_id}
+        }),
+    )
+    .await;
+    let record = read_response(&mut reader).await;
+    assert!(
+        record["error"].is_null(),
+        "session/no_action_record failed: {record}"
+    );
+    assert!(
+        record["result"]["record"].is_null(),
+        "a refused declaration leaves nothing on record: {record}"
+    );
+
+    drop(writer);
+    server_handle.await.unwrap().unwrap();
+}
+
 // Issue 1451: actual TCP callback ownership regressions.
 mod tcp_callback_ownership {
     //! Issue 1451: real TCP connections must not share callback ownership.

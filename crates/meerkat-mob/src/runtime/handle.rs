@@ -4262,6 +4262,19 @@ fn submit_work_payload(
             contexts.push(context);
         }
     }
+    // A scheduled send is the host's statement that no person waits for
+    // this host human input's answer (`WorkSpec::as_scheduled_send`). It
+    // rides the typed carrier as the host-work mark the member's prompt is
+    // built with. It is lowered for host human input only: every other
+    // work is marked where the mob builds the member's prompt, whatever its
+    // spec states, so the statement changes nothing there.
+    if spec.scheduled_send
+        && content_attribution == crate::mob_machine::WorkContentAttribution::HostHuman
+    {
+        super::provisioner::mark_turn_metadata_as_host_work(
+            turn_metadata.get_or_insert_with(Default::default),
+        );
+    }
     Ok(Box::new(super::state::SubmitWorkPayload {
         runtime_id,
         fence_token,

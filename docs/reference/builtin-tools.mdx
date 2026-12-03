@@ -2738,6 +2738,56 @@ that says so, never with "the turn ends":
 | `output_form_required` | The turn owes an answer in a required form: the run has an output schema, or the turn is a flow step whose output is JSON | The turn goes on, and it ends with its answer in that form |
 | `no_turn_round` | The call was made outside a round of a turn: a call the host dispatches itself, an application's call, a call that runs later on a human's approval | Nothing ends; the caller gets the refusal as the call's result |
 | `not_supported` | A Rust host runs the agent on a turn-state authority of its own that records no declaration | The turn goes on; the agent answers in prose |
+| `answers_operator_prompt` | The turn answers a prompt a person or a caller sent: one of the inputs it starts with is an operator prompt | The turn goes on; the agent answers the prompt in prose |
+
+**A caller's prompt is answered.** A turn that a person or a caller starts
+with a prompt (`rkat run`, `turn/start` and a create over JSON-RPC, the REST
+session requests, the MCP server's `meerkat_run` and `meerkat_resume`, the
+first turn of a session each of them creates) cannot end by a declaration:
+whoever sent the prompt waits for an answer. The runtime knows such a turn
+by the typed origin of the input that starts it, never by its text. The tool
+stays in the list every turn is offered, so the list is the same for a
+caller's turn and a wake's; a declaration in a caller's turn is refused with
+`answers_operator_prompt`, which costs that turn one more model request, and
+the agent then answers in prose. A turn started by a schedule's or a host's
+wake, by a job's end, a peer's message, an event, a flow step or a
+continuation is not such a turn and ends by a declaration as described
+above.
+
+**In a mob** only host human input is a caller's prompt: what a host submits
+through the mob's host-human lane (the Rust `submit_host_human_input`
+family, which Meerkat Meta's Console chat uses). Everything else the mob
+gives a member keeps the declaration, as a turn woken by a peer or an event
+does: a schedule's fire to the member, another agent's message or delegated
+work, a flow step, and a person's text sent to a member through Core's own
+doors (`rkat`, `mob/member_send`), which is conversational work and not a
+host-human lane. A host states, typed, that a host human input is a
+scheduled send no person waits on (`WorkSpec::as_scheduled_send`): its turn
+then keeps the declaration too. On other work the statement changes
+nothing: that work keeps the declaration already.
+
+Limits:
+
+- A turn that starts with a caller's prompt and other inputs together (a
+  queued peer message beside the prompt) answers the caller: a declaration
+  in it is refused.
+- A caller's prompt that joins a turn already running (a steer) does not
+  make that turn the caller's: if a wake started it, it can still end by a
+  declaration.
+- The first turn of an autonomous mob member that is spawned with a prompt
+  (its kickoff) is a caller's turn.
+- A host that wakes its own agent by sending a session a prompt over one of
+  the doors above starts a caller's turn; there is no request member by
+  which such a host says the prompt is a wake.
+
+Upgrading and stepping back: a member prompt that an earlier release
+admitted and that is unfinished at the upgrade carries no mark of host work,
+so its turn is a caller's turn: a declaration in it is refused and the
+turn goes on. In the other direction, do not serve a store with the earlier
+release again while member prompts this release admitted are unfinished. The
+earlier release reads the mark as the prompt's own tool overlay: such a
+prompt does not join a running turn and takes a turn of its own, and its
+tools are handed one dispatch-context key they do not know.
 
 **Flow steps.** A step whose output is kept as text may end with a
 declaration: the step completes, with the declaring reply's text as its

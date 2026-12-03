@@ -8560,31 +8560,6 @@ async fn settle_unresumed_run(
     if authority_binding.store_fence_gap() {
         return ResumedRunAdmissionLap::Again;
     }
-    match &why {
-        UnresumedRun::Refused { detail } => tracing::warn!(
-            session_id = %authority_binding.session_id,
-            %run_id,
-            %detail,
-            "the resumed run was refused; it is settled without running"
-        ),
-        UnresumedRun::Stopped => tracing::info!(
-            session_id = %authority_binding.session_id,
-            %run_id,
-            "the suspended run was stopped; it is settled without resuming"
-        ),
-        UnresumedRun::Expired => tracing::info!(
-            session_id = %authority_binding.session_id,
-            %run_id,
-            "a run a graceful stop kept open outlived the stop's max age; it is settled instead \
-             of resumed"
-        ),
-        UnresumedRun::NothingBound => tracing::warn!(
-            session_id = %authority_binding.session_id,
-            %run_id,
-            "a resumable mark with no bound input; it is settled without resuming (nothing \
-             refused the run: there was nothing to resume)"
-        ),
-    }
     let mut runless_terminal = authority_binding.runless_terminal_announcement();
     let queue_authority_guard = match authority_binding
         .lock_current_queue_driver_authority(driver, "unresumed run settlement")
@@ -8621,21 +8596,13 @@ async fn settle_unresumed_run(
         why,
         UnresumedRun::Refused { .. } | UnresumedRun::Expired | UnresumedRun::NothingBound
     ) && settling_driver.resumable_run_stop_requested();
-    let why = if stopped_since {
-        tracing::info!(
-            session_id = %authority_binding.session_id,
-            %run_id,
-            "the run was stopped before its settlement without a resume was made; it is settled \
-             as stopped"
-        );
-        UnresumedRun::Stopped
-    } else {
-        why
-    };
     // A run settled because nothing was bound to it is settled only while
     // that still holds: with an input bound since, the run is the
-    // admission's to ask about again, and the lap goes round.
-    if matches!(why, UnresumedRun::NothingBound)
+    // admission's to ask about again, and the lap goes round. A stop read
+    // above comes first: a stopped run is settled as stopped whatever is
+    // bound to it.
+    if !stopped_since
+        && matches!(why, UnresumedRun::NothingBound)
         && !settling_driver
             .resumed_run_bound_input_ids(run_id)
             .is_empty()
@@ -8649,6 +8616,44 @@ async fn settle_unresumed_run(
         );
         return ResumedRunAdmissionLap::Again;
     }
+    // The run is settled from here on: the reason the lap came with is
+    // logged now, after the reads that can still send the lap round.
+    match &why {
+        UnresumedRun::Refused { detail } => tracing::warn!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            %detail,
+            "the resumed run was refused; it is settled without running"
+        ),
+        UnresumedRun::Stopped => tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the suspended run was stopped; it is settled without resuming"
+        ),
+        UnresumedRun::Expired => tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "a run a graceful stop kept open outlived the stop's max age; it is settled instead \
+             of resumed"
+        ),
+        UnresumedRun::NothingBound => tracing::warn!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "a resumable mark with no bound input; it is settled without resuming (nothing \
+             refused the run: there was nothing to resume)"
+        ),
+    }
+    let why = if stopped_since {
+        tracing::info!(
+            session_id = %authority_binding.session_id,
+            %run_id,
+            "the run was stopped before its settlement without a resume was made; it is settled \
+             as stopped"
+        );
+        UnresumedRun::Stopped
+    } else {
+        why
+    };
     // The kept inputs get the runtime-termination carrier in the same
     // commit; the drain below publishes a directed caller's terminal, and
     // the run's own terminal is published once the queue authority is

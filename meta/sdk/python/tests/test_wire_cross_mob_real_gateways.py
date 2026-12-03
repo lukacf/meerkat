@@ -236,6 +236,21 @@ def _free_loopback_address() -> str:
         return f"127.0.0.1:{probe.getsockname()[1]}"
 
 
+def _apart_from_the_wake_contact_address(info: dict) -> dict:
+    """``info``, a socket member's ``peer_info`` answer, without the address
+    of its mob's wake contact, which must be there as a TCP address.
+
+    The contact is the mob's own identity on a listener of the mob's. A fixed
+    member address (``member_comms_tcp(address)``) fixes the member's
+    listener only: the mobs of these rows name no address for their own, so
+    each start of a gateway binds a port the kernel picks, and a restart
+    keeps everything of the answer but that one address."""
+    kept = dict(info)
+    address = kept.pop("wake_contact_address", None)
+    assert isinstance(address, str) and address.startswith("tcp://"), info
+    return kept
+
+
 async def _gateway(
     tmp_path: Path,
     mob_id: str,
@@ -435,7 +450,10 @@ async def test_a_wire_between_gateways_with_fixed_member_addresses_survives_a_re
         other = await a.get_member("alice")
         assert other.state == MEMBER_STATE_ACTIVE, other
         assert bob["comms_name"] in other.wired_to, other
-        assert await b.peer_info("bob") == bob
+        again = await b.peer_info("bob")
+        kept_before = _apart_from_the_wake_contact_address(bob)
+        kept_after = _apart_from_the_wake_contact_address(again)
+        assert kept_after == kept_before, (bob, again)
 
         # No second wire: both directions deliver.
         assert await _exchange(fake, a, "alice", bob["peer_id"], "xgw-fixed-after-a-to-b")

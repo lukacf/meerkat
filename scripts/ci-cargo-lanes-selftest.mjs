@@ -42,6 +42,7 @@ import {
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
   PR_UNIT_BUDGET_MINUTES,
+  RELEASE_CANDIDATE_PATHS,
   ROW_DURATIONS,
   UNIT_ROWS_APART,
   UNIT_SOLO_PACKAGES,
@@ -1903,6 +1904,95 @@ for (const path of [
     if (added) spawnSync("git", ["worktree", "remove", "--force", tree], { cwd: root });
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+// Release candidates: with --candidate-only (ci.yml's change classification
+// passes it) a pull request that changes neither the version stamp nor the
+// candidate declaration is planned as a change of nothing, whatever it
+// changes, so only the jobs that run on every event run and the CI gate
+// reports. A candidate's pull request, every push and an unknown diff are
+// planned as without the flag.
+{
+  const source = "crates/meerkat-core/src/lib.rs";
+  const candidateArgs = ["--event", "pull_request", "--candidate-only"];
+  const ordinary = planFor([source, "Cargo.toml", ".github/workflows/ci.yml"], candidateArgs);
+  assert.equal(ordinary.candidate, false, "a pull request without a candidate file is no candidate");
+  assert.equal(ordinary.mode, "none");
+  assert.equal(ordinary.rust_changed, false);
+  assert.equal(
+    ordinary.reason,
+    "not a release candidate: 3 changed path(s), none of them artifacts/schemas/version.json or ci/release-candidate; no lane runs",
+  );
+  assert.deepEqual(ordinary.changed_paths, [], "no path of an ordinary pull request is planned");
+  assert.deepEqual(ordinary.packages, []);
+  assert.deepEqual(ordinary.shards, []);
+  for (const flag of [
+    "generated_contract",
+    "machine_authority",
+    "machine_posters",
+    "governance_gates",
+    "wasm",
+    "sdk_host",
+    "bazel_graph",
+    "examples_browser",
+    "example_web",
+    "example_web_wasm",
+    "docs_only",
+  ]) {
+    assert.equal(ordinary[flag], false, `an ordinary pull request sets no ${flag}`);
+  }
+  // The GitHub outputs the lanes' job conditions read select nothing.
+  const outputs = run(["--format", "github", ...candidateArgs, "--", source, "Cargo.toml"]);
+  assert.equal(outputs.status, 0, outputs.stderr);
+  const scalar = (name) =>
+    outputs.stdout
+      .split("\n")
+      .find((line) => line.startsWith(`${name}=`))
+      ?.slice(name.length + 1);
+  assert.equal(scalar("rust_changed"), "false");
+  assert.equal(scalar("mode"), "none");
+  for (const count of [
+    "shard_count",
+    "unit_shard_count",
+    "integration_count",
+    "closure_test_count",
+    "feature_check_count",
+    "floor_check_count",
+  ]) {
+    assert.equal(scalar(count), "0", `an ordinary pull request plans no ${count}`);
+  }
+  for (const flag of [
+    "closure_check",
+    "rustdoc",
+    "governed_jsonl",
+    "mcp_confinement_positive",
+    "connect_checks",
+    "governance_gates",
+    "machine_authority",
+    "generated_contract",
+    "bazel_graph",
+    "wasm",
+  ]) {
+    assert.equal(scalar(flag), "false", `an ordinary pull request runs no ${flag}`);
+  }
+  // Each candidate file makes the pull request a candidate, planned as
+  // without the flag.
+  for (const path of RELEASE_CANDIDATE_PATHS) {
+    const candidate = planFor([source, path], candidateArgs);
+    const plain = planFor([source, path], ["--event", "pull_request"]);
+    assert.equal(candidate.candidate, true, `${path} declares a candidate`);
+    assert.equal(plain.candidate, null, "without the flag no pull request is judged");
+    assert.deepEqual({ ...candidate, candidate: null }, plain, `${path}: a candidate's pull request is planned as without the flag`);
+    assertLanes(candidate, `candidate pull request (${path})`);
+  }
+  // A push is never held back, and neither is a pull request whose diff is
+  // unknown.
+  const push = planFor([source], ["--event", "push", "--candidate-only"]);
+  assert.equal(push.candidate, null);
+  assert.deepEqual(push, planFor([source], ["--event", "push"]), "a push is planned as without the flag");
+  const unknown = run(["--format", "json", ...candidateArgs]);
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.equal(JSON.parse(unknown.stdout).mode, "workspace", "an unknown diff plans the whole workspace");
 }
 
 // Generated-contract and SDK-host flags.

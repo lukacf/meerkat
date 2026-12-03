@@ -79,7 +79,13 @@ pre-commit run --hook-stage manual cargo-clippy --from-ref origin/main --to-ref 
 pre-commit run --hook-stage manual cargo-test --from-ref origin/main --to-ref HEAD
 ```
 
-In the monorepo Meta's CI is two workflows. The root CI
+In the monorepo Meta's CI is two workflows. Only a release candidate runs
+their lanes: a pull request or push that changes the version stamp
+(`artifacts/schemas/version.json`, moved by the release hook) or
+`ci/release-candidate` (edited to declare a head the candidate). Every other
+change is carried by local validation: its push starts no run, and its pull
+request starts only the root CI's jobs that run on every event, so that the
+required `CI gate` reports; no lane runs for it. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release
@@ -87,7 +93,8 @@ branch) the lib, bin and integration tests and the `openai-live` and
 `extension-state` feature suites; a pull request leaves those tests to the
 push because `meerkat-meta` compiles the `meerkat-mob` chain. Meta CI
 (`.github/workflows/meta-ci.yml`, aggregate check `Meta gate`) runs the rest
-on every pull request, push and dispatch that reaches Meta's paths
+on every pull request and push of a release candidate, and on every
+dispatch, that reaches Meta's paths
 (`scripts/ci-changes.py --monorepo`): `meta-checks`, `test-typescript` and
 lanes, of which a pull request runs only those its changed files reach:
 

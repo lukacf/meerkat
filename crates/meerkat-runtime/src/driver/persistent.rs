@@ -739,6 +739,15 @@ impl PersistentRuntimeDriver {
         self.input_state_write_fence = Some(write_fence);
     }
 
+    /// Give this driver the blob store of its session: the store the
+    /// session's owner resolved from the session's member binding
+    /// ([`meerkat_core::blob_store_of_member`]), which is the one the
+    /// session's agent reads its inputs' images back from. Until it is
+    /// given one the driver keeps the store it was made with, its machine's.
+    pub(crate) fn bind_blob_store(&mut self, blob_store: Arc<dyn BlobStore>) {
+        self.blob_store = blob_store;
+    }
+
     pub(crate) fn require_durability_ready(&self) -> Result<(), RuntimeDriverError> {
         self.execution_custody
             .as_ref()

@@ -3190,6 +3190,11 @@ pub(super) mod retirement_stage_hold {
             self.released.send_replace(true);
         }
 
+        /// Whether the held stage's effect has entered the hold.
+        pub(crate) fn was_entered(&self) -> bool {
+            *self.entered.borrow()
+        }
+
         pub(super) async fn hold(&self) {
             self.entered.send_replace(true);
             let mut released = self.released.subscribe();

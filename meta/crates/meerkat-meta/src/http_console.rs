@@ -10048,6 +10048,16 @@ pub(crate) fn gating_origin_agent_viewable(
 /// namespace, as the row's own identity and the access attribute cache name
 /// it.
 ///
+/// `registered` says whether the reading can tell what a spawn registered
+/// for the row ([`crate::console_spawn::SpawnEvidence`]). A reading that
+/// cannot tell (the registry copy notes the row's mob as not read) decides
+/// the row as the access records decide a live agent whose spawn facts are
+/// not known
+/// ([`crate::access::HeldAccessView::decide_agent_spawn_facts_not_known`]):
+/// by what its own row holds, with every rule keyed on a label the row does
+/// not carry or on another agent decided closed. Missing evidence never
+/// shows a caller a member that the evidence could have kept from it.
+///
 /// No list shows a caller what the caller's view refuses: a row whose
 /// identity the access attribute cache knows is listed only if `agent.view`
 /// on that identity, decided on the cache's entry as every agent-scoped
@@ -10059,20 +10069,22 @@ pub(crate) fn gating_origin_agent_viewable(
 /// caller's view over the cache taken once for the whole list: each row
 /// costs one decision on its own attributes and, when that allows and the
 /// cache knows the identity, one more on the cache's entry.
-fn listed_member_visible(
+pub(crate) fn listed_member_visible(
     held: &crate::access::HeldAccessView<'_>,
     resource: &AccessResource<'_>,
-    registered: Option<&BTreeMap<String, String>>,
+    registered: crate::console_spawn::SpawnEvidence<Option<&BTreeMap<String, String>>>,
     side_chat: Option<&crate::side_chat::SideChatLineage>,
     namespace: &str,
 ) -> bool {
+    use crate::console_spawn::SpawnEvidence;
+
     let Some(identity) = resource.identity else {
         // A row that names no agent has no lineage to follow.
         return held.view().decide(ACTION_AGENT_VIEW, resource).is_allow();
     };
     let mut labels = resource.labels.cloned().unwrap_or_default();
     crate::console_spawn::sanitize_unverified_lineage_labels(&mut labels);
-    if let Some(registered) = registered {
+    if let SpawnEvidence::Told(Some(registered)) = registered {
         crate::console_spawn::merge_registered_lineage_labels(&mut labels, registered);
     }
     crate::side_chat::project_side_chat_lineage(&mut labels, side_chat);
@@ -10081,17 +10093,20 @@ fn listed_member_visible(
             *parent = namespace_console_identity(parent, namespace);
         }
     }
-    held.decide_agent_with_attributes(
-        ACTION_AGENT_VIEW,
-        &AgentResourceAttributes {
-            identity: identity.to_string(),
-            agent_id: resource.agent_id.map(ToString::to_string),
-            role: resource.role.map(ToString::to_string),
-            labels,
-        },
-    )
-    .is_allow()
-        && !held.refuses_view_of_known_agent(identity)
+    let attributes = AgentResourceAttributes {
+        identity: identity.to_string(),
+        agent_id: resource.agent_id.map(ToString::to_string),
+        role: resource.role.map(ToString::to_string),
+        labels,
+    };
+    let decision = match registered {
+        SpawnEvidence::Told(_) => held.decide_agent_with_attributes(ACTION_AGENT_VIEW, &attributes),
+        // What a spawn registered is not told: decided closed.
+        SpawnEvidence::NotTold => {
+            held.decide_agent_spawn_facts_not_known(ACTION_AGENT_VIEW, &attributes)
+        }
+    };
+    decision.is_allow() && !held.refuses_view_of_known_agent(identity)
 }
 
 /// The verified side chat lineage of each of `entries`, members of
@@ -10200,8 +10215,12 @@ async fn retain_visible_member_rows(
                 labels: labels.as_ref(),
                 mob: crate::access::AccessResourceMob::default(),
             },
-            identity
-                .and_then(|identity| registered.labels_of_row(handle.mob_id().as_str(), identity)),
+            // What the registry copy tells of the row's entry: its labels,
+            // that it has none, or that it cannot tell.
+            identity.map_or(
+                crate::console_spawn::SpawnEvidence::Told(None),
+                |identity| registered.evidence_of_row(handle.mob_id().as_str(), identity),
+            ),
             side_chat,
             "",
         )
@@ -10260,7 +10279,11 @@ async fn visible_identity_records(
                 .map_or("", String::as_str);
             (
                 record,
-                registered.next().flatten(),
+                // What the record's runtime tells of what a spawn registered
+                // for it.
+                registered
+                    .next()
+                    .unwrap_or(crate::console_spawn::SpawnEvidence::Told(None)),
                 side_chats.next().flatten(),
                 namespace,
                 listed_records_nested_mob(&record.identity, &record.labels, namespace),
@@ -10269,7 +10292,9 @@ async fn visible_identity_records(
         .collect();
     let decide = |held: &crate::access::HeldAccessView<'_>,
                   record: &ConsoleIdentityRecord,
-                  registry_labels: Option<&BTreeMap<String, String>>,
+                  registry_labels: crate::console_spawn::SpawnEvidence<
+        Option<&BTreeMap<String, String>>,
+    >,
                   side_chat: Option<&crate::side_chat::SideChatLineage>,
                   namespace: &str| {
         listed_member_visible(

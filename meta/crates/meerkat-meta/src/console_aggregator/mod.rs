@@ -2765,14 +2765,20 @@ impl MetaConsoleAggregator {
 
     /// The spawn registry's labels for each record, in record order: what the
     /// agent-tool spawn path registered for the record's identity in the
-    /// record's own runtime, its `spawned_by` lineage among them. `None` for a
-    /// record the registry does not know, as for a member no agent spawned.
+    /// record's own runtime, its `spawned_by` lineage among them. Told `None`
+    /// for a record the registry does not know, as for a member no agent
+    /// spawned, and not told for a record of a mob whose entries the
+    /// runtime's registry copy cannot tell for this request
+    /// ([`crate::console_spawn::SpawnRegistry::evidence_of_row`]).
     /// Access decisions read a record's lineage here, never from its labels:
     /// an identity's declared labels can carry a lineage claim no spawn made.
     pub(crate) async fn spawn_registry_labels_for_identities(
         &self,
         identities: &[ConsoleIdentityRecord],
-    ) -> ConsoleLogResult<Vec<Option<BTreeMap<String, String>>>> {
+    ) -> ConsoleLogResult<Vec<crate::console_spawn::SpawnEvidence<Option<BTreeMap<String, String>>>>>
+    {
+        use crate::console_spawn::SpawnEvidence;
+
         let entries = self
             .inner
             .runtimes
@@ -2781,7 +2787,7 @@ impl MetaConsoleAggregator {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        let mut registered = vec![None; identities.len()];
+        let mut registered = vec![SpawnEvidence::Told(None); identities.len()];
         for entry in entries {
             let registry = entry
                 .runtime
@@ -2803,11 +2809,15 @@ impl MetaConsoleAggregator {
                     .get("source_mob_id")
                     .map(String::as_str)
                     .unwrap_or(own_mob.as_str());
-                registered[index] =
-                    namespace_match_candidates(&record.identity, &entry.identity_namespace)
-                        .iter()
-                        .find_map(|candidate| registry.labels_of_row(record_mob, candidate))
-                        .cloned();
+                registered[index] = match registry.evidence_of_row(record_mob, &record.identity) {
+                    SpawnEvidence::NotTold => SpawnEvidence::NotTold,
+                    SpawnEvidence::Told(_) => SpawnEvidence::Told(
+                        namespace_match_candidates(&record.identity, &entry.identity_namespace)
+                            .iter()
+                            .find_map(|candidate| registry.labels_of_row(record_mob, candidate))
+                            .cloned(),
+                    ),
+                };
             }
         }
         Ok(registered)
@@ -6071,8 +6081,9 @@ impl MetaConsoleAggregator {
     /// The upload store of the member `identity` of the mob `mob`: of the
     /// mob whose console events are registered here, or (none) of the
     /// host's default mob. The member is looked for among the members of
-    /// that mob alone, and the store is that mob's runtime's: on a host,
-    /// the launch's one upload store, which every mob of the launch has
+    /// that mob alone, and the store is that mob's runtime's: the launch's
+    /// upload store for the default mob, and for a mob the host created
+    /// beside it that mob's own where the host keeps a mob's blobs apart
     /// ([`Self::binary_blob_stores_of_mob`]). A mob whose
     /// console events are not registered has no member, as a mob no host
     /// has: both answer an unknown identity, and nothing of another mob's
@@ -6116,11 +6127,15 @@ impl MetaConsoleAggregator {
     /// events are not registered has no store, and nor has a blank id: its
     /// read finds no blob, as for a blob nobody stored.
     ///
-    /// The list says whether the mob is served. Every mob of one launch
-    /// has the launch's one upload store (a hosted mob's runtime takes the
-    /// launch's process part whole), so on a host this answers the same
-    /// store for the default mob and for every registered mob. A blob's
-    /// address is its content's.
+    /// The list is the stores of the mob's own runtime. Where the host
+    /// keeps a mob's blobs apart
+    /// ([`crate::host_blob_stores::HostBlobStores`]) a mob the host created
+    /// has a store of its own there: a file its member uploaded is found
+    /// by that mob's read and by no other mob's, whatever address the
+    /// other's reader knows. A host that keeps one store for every mob
+    /// (an embedder's runtime that names none per mob) answers that one
+    /// store for each served mob, and there a read by address is not
+    /// fenced between its mobs.
     pub(crate) fn binary_blob_stores_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,

@@ -1395,3 +1395,589 @@ async fn the_tool_leaves_out_a_mob_of_a_planner_that_left_unless_its_caller_may_
     );
     destroy_all(&state).await;
 }
+
+/// A NAMED MEMBER READS THE SAME WHETHER ITS MOB IS LOADED OR NOT
+/// (`MobMcpState::members_standing`). The planner is quiet and read:
+/// `idle`, one member read. While its mob is NOT LOADED the answer is the
+/// same bytes: the planner is found in the stored roster and read as a
+/// member that was not woken, from what the store holds for its session,
+/// and the read loads nothing. Loaded again, the planner has not run and
+/// nothing woke it: the runtime holds no registration of its session, and
+/// the answer is the first one again, byte for byte. An answer that told
+/// the three apart would tell a caller that its member's mob was unloaded
+/// since the member last ran. Nothing is woken to answer: the mob below
+/// stays not loaded.
+///
+/// A member the stored roster does not hold is no member read: `unknown`
+/// with no cause, as for a loaded mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "named-reload", "named-reload-helper").await;
+    let named = [AgentIdentity::from("planner")];
+    let (host, mob, members) = (&state, &launch, &named);
+    let asked = || async move {
+        json!(
+            host.members_standing(mob, members)
+                .await
+                .expect("the named members' standing")
+        )
+    };
+    let read_quiet = json!({ "standing": "idle", "members_read": 1 });
+
+    let before = asked_until("the planner, its mob loaded", asked, |words| {
+        *words == read_quiet
+    })
+    .await;
+    let nobody = [AgentIdentity::from("nobody-of-this-mob")];
+    let nobody_loaded = json!(
+        state
+            .members_standing(&launch, &nobody)
+            .await
+            .expect("the named members' standing")
+    );
+
+    unload(&state, &[&launch, &helper]).await;
+    let unloaded = asked_until("the planner, its mob not loaded", asked, |words| {
+        *words == read_quiet
+    })
+    .await;
+    assert_eq!(unloaded.to_string(), before.to_string());
+    assert!(
+        not_loaded(&state, &launch).await,
+        "reading the named member loaded its mob"
+    );
+    let nobody_unloaded = json!(
+        state
+            .members_standing(&launch, &nobody)
+            .await
+            .expect("the named members' standing")
+    );
+    println!(
+        "ROW a name the roster does not hold, loaded and not: {nobody_loaded} {nobody_unloaded}"
+    );
+    assert_eq!(nobody_unloaded.to_string(), nobody_loaded.to_string());
+    assert_eq!(
+        nobody_unloaded,
+        json!({ "standing": "unknown", "members_read": 0 })
+    );
+
+    load(&state, &launch).await;
+    let after = asked_until(
+        "the planner, its mob loaded again and the planner not run since",
+        asked,
+        |words| *words == read_quiet,
+    )
+    .await;
+    assert_eq!(after.to_string(), before.to_string());
+    assert!(
+        not_loaded(&state, &helper).await,
+        "reading the named member loaded the mob below"
+    );
+    destroy_all(&state).await;
+}
+
+/// AN OWED KICKOFF IS THE NAMED MEMBER'S OWN WORK, WHETHER ITS MOB IS
+/// LOADED OR NOT. The planner is seated and quiet and its mob is unloaded.
+/// The row then writes into the mob's journal a kickoff of the planner at
+/// `pending`: the row a seat writes for a kickoff it owes, as a process
+/// that ended before the kickoff's input was admitted leaves the journal.
+/// No session holds that work: the store of the planner's session has
+/// nothing of it.
+///
+/// NOT LOADED, the planner reads `busy`, one member read, from the stored
+/// row alone, and the read loads nothing. A start would wake the planner
+/// for that kickoff, so `idle` would be said over work that is owed.
+///
+/// LOADED, the mob's machine recovers the kickoff. The host holds the
+/// planner's run starts while it recovers it (its own hold on a restored
+/// member, staged before the load), and the mob does not start a held
+/// member's kickoff: the kickoff stays owed on a session with no work of
+/// its own. Three answers are taken while the machine publishes the
+/// kickoff owed (read before and after each answer): each is the same
+/// bytes as the answer of the mob that was not loaded. Then the host
+/// releases its hold, the mob starts the kickoff, and once its outcome is
+/// recorded the planner is read from its session again and ends quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_member_with_a_kickoff_owed_reads_busy_whether_its_mob_is_loaded_or_not() {
+    use meerkat_mob::MobEventStore as _;
+    use meerkat_mob::MobMemberKickoffPhase as Phase;
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "named-kickoff", "named-kickoff-helper").await;
+    unload(&state, &[&launch, &helper]).await;
+    let planner = AgentIdentity::from("planner");
+    // The row carries the kickoff's objective, as a seat's row does: a
+    // start binds the member to it, and the kickoff cannot be marked
+    // starting without it.
+    let kickoff: meerkat_mob::MobMemberKickoffSnapshot = serde_json::from_value(json!({
+        "objective_id": meerkat_core::interaction::ObjectiveId::new(),
+        "phase": "pending",
+        "updated_at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+    }))
+    .expect("a kickoff row at pending");
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    meerkat_mob::SqliteMobStores::open(MobMcpState::persistent_storage_path(&mob_root, &launch))
+        .expect("open the launch's store")
+        .event_store()
+        .append(meerkat_mob::NewMobEvent::for_test(
+            launch.clone(),
+            meerkat_mob::MobEventKind::MemberKickoffUpdated {
+                member: planner.clone(),
+                kickoff,
+            },
+        ))
+        .await
+        .expect("record the owed kickoff");
+    let named = [planner.clone()];
+    let (host, mob, members) = (&state, &launch, &named);
+    let asked = || async move {
+        json!(
+            host.members_standing(mob, members)
+                .await
+                .expect("the named members' standing")
+        )
+    };
+    let read_busy = json!({ "standing": "busy", "members_read": 1 });
+    let read_quiet = json!({ "standing": "idle", "members_read": 1 });
+    assert!(
+        not_loaded(&state, &launch).await,
+        "the host holds the launch's mob not loaded"
+    );
+    let stored: Vec<(String, bool, Option<meerkat_core::SessionId>)> = state
+        .stored_members(&launch)
+        .await
+        .expect("the read is the console owner's")
+        .expect("the stored roster of a mob that is not loaded")
+        .iter()
+        .map(|row| {
+            (
+                row.agent_identity.to_string(),
+                row.kickoff_owed,
+                row.bridge_session_id.clone(),
+            )
+        })
+        .collect();
+    println!("ROW the stored rows: member, kickoff owed, session: {stored:?}");
+    let cold = asked().await;
+    println!("ROW the planner, a kickoff owed, its mob not loaded: {cold}");
+    let still_not_loaded = not_loaded(&state, &launch).await;
+
+    // The host holds the planner's run starts while it recovers it (its
+    // own hold on a restored member), staged before the mob is loaded: the
+    // mob does not start a held member's kickoff, so the kickoff stays
+    // owed, on a session with no work, until the row releases the hold.
+    let session = stored
+        .first()
+        .and_then(|(_, _, session)| session.clone())
+        .expect("the planner's stored session");
+    state
+        .runtime_adapter
+        .as_ref()
+        .expect("the host's runtime")
+        .stage_registration_run_start_hold_only(
+            &session,
+            meerkat_runtime::RunStartHoldReason::HostRecovery,
+        );
+    let handle = state.handle_for(&launch).await.expect("the mob loads");
+    // What the machine publishes for the planner's kickoff, read before
+    // and after every answer.
+    let owed_now = || async {
+        handle
+            .list_all_members()
+            .await
+            .iter()
+            .find(|entry| entry.agent_identity == planner)
+            .and_then(|entry| entry.kickoff.as_ref().map(|kickoff| kickoff.phase))
+            .is_some_and(|phase| matches!(phase, Phase::Pending | Phase::Starting))
+    };
+    // What the mob holds of the planner: its status, its kickoff as the
+    // machine publishes it, and whether it is seated and not materialized.
+    let entry_now = || async {
+        let status = handle
+            .member_status(&planner)
+            .await
+            .map(|snapshot| snapshot.status)
+            .map_err(|error| error.to_string());
+        let kickoff = handle
+            .list_all_members()
+            .await
+            .iter()
+            .find(|entry| entry.agent_identity == planner)
+            .and_then(|entry| {
+                entry
+                    .kickoff
+                    .as_ref()
+                    .map(|kickoff| (kickoff.phase, kickoff.error.clone()))
+            });
+        format!(
+            "status {status:?}, kickoff {kickoff:?}, not materialized {}",
+            handle.member_unmaterialized(&planner)
+        )
+    };
+    let mut while_owed = Vec::new();
+    let held = tokio::time::timeout(Duration::from_secs(30), async {
+        while while_owed.len() < 3 {
+            let before = owed_now().await;
+            let words = asked().await;
+            if before && owed_now().await {
+                while_owed.push(words.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    println!(
+        "ROW the planner, its mob loaded and its run starts held, the answers while its \
+         machine held the kickoff owed: {while_owed:?}"
+    );
+    println!("ROW the planner's entry while held: {}", entry_now().await);
+
+    // The gate opens: the host releases its hold, the mob starts the
+    // kickoff, and once its outcome is recorded the planner is read from
+    // its session again.
+    let released = handle
+        .release_member_run_starts(&planner, meerkat_mob::HostRunStartHoldReason::HostRecovery)
+        .await;
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let words = asked().await;
+            if !owed_now().await && words == read_quiet {
+                break words;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    println!(
+        "ROW the planner, the hold released ({released:?}) and the kickoff's outcome recorded: \
+         {settled:?}"
+    );
+    println!(
+        "ROW the planner's entry after the release: {}; its last answer: {}",
+        entry_now().await,
+        asked().await
+    );
+
+    // Every check is judged, and the failure names each one that failed.
+    let busy = read_busy.to_string();
+    let checks = [
+        (
+            "the stored row marks the kickoff owed",
+            stored
+                .iter()
+                .map(|(member, owed, _)| (member.as_str(), *owed))
+                .collect::<Vec<_>>()
+                == [("planner", true)],
+        ),
+        ("not loaded: busy, one member read", cold == read_busy),
+        ("not loaded: the read loaded nothing", still_not_loaded),
+        (
+            "loaded and held: an answer was taken while the kickoff was owed",
+            held.is_ok() && !while_owed.is_empty(),
+        ),
+        (
+            "loaded and held: every such answer is busy, one member read",
+            while_owed.iter().all(|words| *words == busy),
+        ),
+        (
+            "loaded and not loaded: the same bytes",
+            while_owed.first() == Some(&cold.to_string()),
+        ),
+        ("the host's release is taken", released.is_ok()),
+        (
+            "after the release: the kickoff's outcome is recorded and the planner reads quiet",
+            settled.is_ok(),
+        ),
+    ];
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(check, _)| *check)
+        .collect();
+    assert!(failed.is_empty(), "the checks that failed: {failed:#?}");
+    drop(handle);
+    destroy_all(&state).await;
+}
+
+/// WHAT THE NAMED MEMBERS' WORD IS FOR A MOB THAT IS NOT SERVED AND NOT
+/// SIMPLY NOT LOADED. A mob of the id exists and its store may not be read
+/// now (its unload or its load is in flight, it is held, quarantined or
+/// was replaced, or the set is not complete): `unknown` with
+/// `sessions_not_readable` and no member read, never idle and never the
+/// set's own word, which would tell the caller the mob's load state. The
+/// read of a mob that is not served is never handed a served mob's
+/// observation, and answers it as it answers the rest. An id the set holds
+/// no mob of, and a mob this state destroyed, keep the set's word.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, _helper) =
+        planner_owning_a_quiet_helper(&state, "named-states", "named-states-helper").await;
+    let named = [AgentIdentity::from("planner")];
+    let observed = state
+        .mob_idle_observation(&launch)
+        .await
+        .expect("the served mob's observation");
+    assert!(
+        matches!(observed, crate::HostedMobIdle::Observed(_)),
+        "the launch mob is served: {observed:?}"
+    );
+    // Every answer is printed before the first is judged.
+    let mut unknowns = Vec::new();
+    for unserved in [
+        observed,
+        crate::HostedMobIdle::Unloading,
+        crate::HostedMobIdle::Held,
+        crate::HostedMobIdle::Quarantined,
+        crate::HostedMobIdle::Loading,
+        crate::HostedMobIdle::Changed,
+        crate::HostedMobIdle::SetIncomplete,
+    ] {
+        let name = match &unserved {
+            crate::HostedMobIdle::Observed(_) => "Observed".to_string(),
+            other => format!("{other:?}"),
+        };
+        let answered = json!(
+            state
+                .unserved_members_standing(&launch, &named, &unserved)
+                .await
+        );
+        println!("ROW the named members, the mob {name}: {answered}");
+        unknowns.push((name, answered));
+    }
+    let absent = json!(
+        state
+            .unserved_members_standing(&launch, &named, &crate::HostedMobIdle::Absent)
+            .await
+    );
+    println!("ROW the named members, no mob of the id: {absent}");
+    let destroyed = json!(
+        state
+            .unserved_members_standing(&launch, &named, &crate::HostedMobIdle::Destroyed)
+            .await
+    );
+    println!("ROW the named members, a mob this state destroyed: {destroyed}");
+    for (name, answered) in &unknowns {
+        assert_eq!(
+            *answered,
+            json!({
+                "standing": "unknown",
+                "causes": ["sessions_not_readable"],
+                "members_read": 0
+            }),
+            "{name}"
+        );
+    }
+    assert_eq!(absent, json!({ "standing": "absent", "members_read": 0 }));
+    assert_eq!(
+        destroyed,
+        json!({ "standing": "finished", "members_read": 0 })
+    );
+    destroy_all(&state).await;
+}
+
+/// What a roster row holds that a store's journal holds too, in one
+/// order, for comparing a cold row with a loaded one.
+type RosterFacts = (
+    AgentIdentity,
+    meerkat_mob::Generation,
+    ProfileName,
+    std::collections::BTreeMap<String, String>,
+    Option<AgentIdentity>,
+    Option<meerkat_core::ForkBuildSource>,
+    Option<SessionId>,
+);
+
+/// THE STORED ROSTER OF A MOB THAT IS NOT LOADED IS READ WITHOUT LOADING
+/// IT (`MobMcpState::stored_members`). While the mob is loaded there is no
+/// dormant store to read and the read answers nothing: a loaded mob's
+/// roster is its handle's. Once the mob is not loaded the read answers its
+/// members as the journal holds them, and each cold row holds the facts
+/// the loaded roster's entry held: identity, generation, role, labels,
+/// spawner, fork source and session. The read loads nothing: the mob and
+/// the mob below are still not loaded after it, and the set holds no
+/// handle of either. An id the set does not know answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_it() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "stored-roster", "stored-roster-helper").await;
+    let loaded: Vec<RosterFacts> = state
+        .handle_for(&launch)
+        .await
+        .expect("the launch's handle")
+        .list_all_members()
+        .await
+        .iter()
+        .map(|entry| {
+            (
+                entry.agent_identity.clone(),
+                entry.generation,
+                entry.role.clone(),
+                entry.labels.clone(),
+                entry.spawned_by.clone(),
+                entry.fork_source.clone(),
+                entry.bridge_session_id().cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(loaded.len(), 1, "the planner alone: {loaded:?}");
+    assert_eq!(
+        state
+            .stored_members(&launch)
+            .await
+            .expect("the read is the console owner's"),
+        None,
+        "a loaded mob has no dormant store to read"
+    );
+
+    unload(&state, &[&launch, &helper]).await;
+    let planner_session = loaded
+        .first()
+        .and_then(|facts| facts.6.clone())
+        .expect("the planner's session");
+    // The unload ends the planner's session here; its teardown may still
+    // run when the unload answers, so wait for its comms runtime to go. A
+    // session that stayed live could not show a wake, and the row says so.
+    let mut live_before = true;
+    for _ in 0..200 {
+        live_before = state
+            .session_service
+            .comms_runtime(&planner_session)
+            .await
+            .is_some();
+        if !live_before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    println!("ROW the planner's session live before the stored read: {live_before}");
+    assert!(
+        !live_before,
+        "the unload left the planner's session live: the row could not show a wake"
+    );
+    let opens_before = state.store_opens_for_test();
+    let stored = state
+        .stored_members(&launch)
+        .await
+        .expect("the read is the console owner's")
+        .expect("the stored roster of a mob that is not loaded");
+    println!("ROW the stored roster of a mob that is not loaded: {stored:?}");
+    assert_eq!(
+        state.store_opens_for_test() - opens_before,
+        1,
+        "one open of that one store, and no other store opened"
+    );
+    let live_after = state
+        .session_service
+        .comms_runtime(&planner_session)
+        .await
+        .is_some();
+    println!("ROW the planner's session live after the stored read: {live_after}");
+    assert!(
+        !live_after,
+        "reading the stored roster woke the planner's session"
+    );
+    let cold: Vec<RosterFacts> = stored
+        .iter()
+        .map(|member| {
+            (
+                member.agent_identity.clone(),
+                member.generation,
+                member.role.clone(),
+                member.labels.clone(),
+                member.spawned_by.clone(),
+                member.fork_source.clone(),
+                member.bridge_session_id.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(cold, loaded, "a cold row holds the loaded entry's facts");
+    assert!(
+        stored.iter().all(|member| !member.retirement_started),
+        "no retirement of the planner was begun: {stored:?}"
+    );
+
+    // Nothing was loaded for it, and no actor was built.
+    assert!(
+        not_loaded(&state, &launch).await,
+        "reading the stored roster loaded the mob"
+    );
+    assert!(
+        not_loaded(&state, &helper).await,
+        "reading the stored roster loaded the mob below"
+    );
+    let handles = state.mob_handles_snapshot().await.unwrap_or_default();
+    assert!(
+        handles
+            .iter()
+            .all(|(mob_id, _)| *mob_id != launch && *mob_id != helper),
+        "reading the stored roster built an actor"
+    );
+    assert_eq!(
+        state
+            .stored_members(&MobId::from("stored-roster-no-such-mob"))
+            .await
+            .expect("the read is the console owner's"),
+        None
+    );
+    destroy_all(&state).await;
+}
+
+/// A STORE THAT COULD NOT BE READ IS AN ERROR, NOT "NO STORE". The mob is
+/// not loaded and its stored roster reads. Then its store file no longer
+/// holds a store. The read answers an error: a caller is not told what it
+/// is told for an id the host has no mob of, or for a loaded mob (`None`),
+/// and never an empty roster. An id the host does not know still answers
+/// `None`, and nothing was loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_roster_whose_store_cannot_be_read_is_an_error() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) = planner_owning_a_quiet_helper(
+        &state,
+        "stored-roster-unreadable",
+        "stored-roster-unreadable-helper",
+    )
+    .await;
+    unload(&state, &[&launch, &helper]).await;
+    assert!(
+        state
+            .stored_members(&launch)
+            .await
+            .expect("the read is the console owner's")
+            .is_some(),
+        "the control: the store reads"
+    );
+
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    let store = MobMcpState::persistent_storage_path(&mob_root, &launch);
+    std::fs::write(&store, b"not a sqlite database").expect("overwrite the mob's store");
+    for sidecar in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{sidecar}", store.display()));
+    }
+
+    let answered = state.stored_members(&launch).await;
+    println!("ROW the stored roster of a store that cannot be read: {answered:?}");
+    assert!(
+        answered.is_err(),
+        "a store that could not be read answered {answered:?}"
+    );
+    assert_eq!(
+        state
+            .stored_members(&MobId::from("stored-roster-unreadable-no-such-mob"))
+            .await
+            .expect("the read is the console owner's"),
+        None
+    );
+    assert!(
+        not_loaded(&state, &launch).await,
+        "reading the stored roster loaded the mob"
+    );
+}

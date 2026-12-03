@@ -1041,7 +1041,9 @@ impl TestPeerIngressRuntimeFinalizer {
         let message_marks = claim.message_marks().clone();
         if claim.class() == meerkat_core::PeerInputClass::ActionableMessage {
             crate::peer_attachments::attach_notice_lines(
-                self.machine.peer_attachment_blob_store(),
+                self.machine
+                    .peer_attachment_blob_store_of(&self.session_id)
+                    .as_ref(),
                 &mut input,
                 &message_marks,
             )

@@ -1433,6 +1433,7 @@ pub(crate) mod scoped_context;
 mod service_call;
 pub use service_call::{ServiceCall, ServiceCallAuditError, ServiceCallOutcome};
 mod predecessor_settlement;
+mod session_blob_store;
 mod session_management;
 mod session_mutation_gate;
 mod terminal_receipt;
@@ -12578,6 +12579,14 @@ pub struct MeerkatMachineShared {
     execution_custody: Option<Arc<crate::store::RuntimeStoreExecutionClaim>>,
     /// Blob store used by persistent drivers for durable input externalization.
     blob_store: Option<Arc<dyn BlobStore>>,
+    /// The blob store each session's owner gave its driver
+    /// ([`MeerkatMachine::bind_session_blob_store`]), by the session's
+    /// runtime id. A later registration of the session makes its driver
+    /// with it, so a session keeps the store its owner resolved whenever
+    /// its registration is replaced. Handles, not facts: each is what the
+    /// owner resolved from the session's member binding, and the owner
+    /// resolves it again at every build.
+    session_blob_stores: StdMutex<HashMap<LogicalRuntimeId, Arc<dyn BlobStore>>>,
     /// The scoped tool grant service over this machine's store (a
     /// process-local in-memory store when it has none). Shell composition,
     /// NOT machine state: each grant's lifecycle is its own
@@ -14823,6 +14832,7 @@ impl MeerkatMachine {
                 store: None,
                 execution_custody: None,
                 blob_store: None,
+                session_blob_stores: StdMutex::new(HashMap::new()),
                 tool_grant_service,
                 tool_grant_deadlines,
                 llm_reconfigure_host: StdRwLock::new(None),
@@ -15118,6 +15128,7 @@ impl MeerkatMachine {
                 store: Some(store),
                 execution_custody,
                 blob_store: Some(blob_store.unwrap_or_else(|| Arc::new(UnavailableBlobStore))),
+                session_blob_stores: StdMutex::new(HashMap::new()),
                 llm_reconfigure_host: StdRwLock::new(None),
                 reconfigure_host_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 member_observation_host: StdRwLock::new(None),
@@ -15859,11 +15870,21 @@ impl MeerkatMachine {
                         "persistent runtime driver construction requires the registration cold-install durability handle"
                             .to_string(),
                     ))?;
+                // The store the session's owner gave it, when it gave one
+                // to an earlier registration of the session; otherwise
+                // the machine's own until the owner does.
+                let blob_store = self
+                    .session_blob_stores
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&runtime_id)
+                    .cloned()
+                    .unwrap_or_else(|| blob_store.clone());
                 let mut driver =
                     PersistentRuntimeDriver::new_with_control_health_and_execution_custody(
                         runtime_id,
                         store.clone(),
-                        blob_store.clone(),
+                        blob_store,
                         control_projection,
                         dsl_authority,
                         quiescence,

@@ -523,6 +523,7 @@ pub enum CompletionCursorConsumer {
 /// generated machine answers it
 /// ([`OpsLifecycleRegistry::classify_completion_told_through`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompletionToldThrough {
     /// The asking run lists the completion-feed entries above this sequence:
     /// its own carry when it carries, and otherwise what completed runs have
@@ -531,6 +532,22 @@ pub struct CompletionToldThrough {
     /// An entry above this sequence has been placed in no request before; an
     /// entry at or below it is told again.
     pub first_told_after: crate::completion_feed::CompletionSeq,
+}
+
+impl CompletionToldThrough {
+    /// The answer of a registry's machine: `cursor` is where the asking run
+    /// lists from, `first_told_after` the sequence above which no request has
+    /// held an entry. The type is non-exhaustive, so a registry outside this
+    /// crate builds its answer here.
+    pub fn new(
+        cursor: crate::completion_feed::CompletionSeq,
+        first_told_after: crate::completion_feed::CompletionSeq,
+    ) -> Self {
+        Self {
+            cursor,
+            first_told_after,
+        }
+    }
 }
 
 /// What claiming the host event of one ended operation answered

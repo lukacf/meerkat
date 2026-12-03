@@ -5305,6 +5305,11 @@ const WORKER_STACK_BUDGET: usize = 1_572_864;
 /// features, the form of the `closure-tests` rows; a build of this package
 /// alone needs 1,191,936.
 ///
+/// At this change the scenario needs 1,196,032 bytes, 28,672 under this
+/// target: the notices refresh of the agent's model boundary
+/// (`refresh_calling_llm_boundary_notices` of `meerkat-core`) is built and
+/// boxed in its own frame.
+///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see. Take the growth off the path where it arose (box
 /// the payload or the future at its definition; the size row

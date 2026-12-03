@@ -257,9 +257,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer, as before. `docs/api/rpc.mdx` no longer says that a change made
   between the resume's write and the resume shows in the answer.
 - Docs: the RPC reference says what becomes of a tracked turn that a graceful shutdown of the gateway cuts (`docs/api/rpc.mdx`, under `meta/turn_result`). The shutdown does not end a durable member's turn: Meerkat keeps the turn's input for the member's next start, which is when the restarted gateway builds the member again, and when that start comes within the stop's requeue max age the member runs the turn then, from its prompt when no round of it was committed and from its last committed round otherwise. The turn's ticket is not carried over, so the restarted gateway answers `unknown` for it, as the reference already said of a restart. Nothing changes in behaviour, in an error code or in an SDK.
+- **A mob the host creates beside its launch mob keeps its blobs in a store of its own.** A blob is read by its address, which is its content's, so with one store for every mob a reader of one mob's blobs could read another mob's blob by an address it knew. The sessions of the members of a mob the host created, and of every mob one of its members created, now write that mob's own store: on a host whose launch store is a directory (`rpc_gateway --persistent`) it is `<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`, and on a host whose blobs are in memory it is a store in memory. The launch's store takes nothing new of them, and the launch mob's readers and another host-created mob's read nothing of the mob's own store. The launch mob, the mobs its members created and a mob no member and no host created use the launch's store as before.
+  - A read of such a mob that does not find a blob in the mob's own store reads the launch's store. What the mob wrote there on an earlier release is still read by it, at its sessions and at the Console's blob read. Nothing is moved, and a delete by the mob removes nothing from the launch's store. A member of a host-created mob can therefore still read a blob of the launch's store by its address, as every mob could.
+  - The Console's upload for a mob writes that mob's store: a file a member of a host-created mob uploads from now on is found by that mob's read and not by the launch mob's, whatever address the reader knows.
+  - A mob's own store is made by its first write. What an earlier mob of the same id left in a store of its own is released before a mob is created under that id, and a release that fails refuses the create.
+  - While the launch's record has not decided whose a mob's members are (a creation on the way to it is not read yet), they use the launch's store, as before; from the decision on their reads and writes go to the store it names. A session's runtime driver has the launch's store until the session is built and given its own.
+  - Where the launch's blob store was given by the embedder, a mob the host creates uses the store the embedder's answers for it (`BlobStore::store_of_mob`), and where it answers none, the embedder's store itself, as before.
+  - Peer attachments read the same store: a member attaches from, and is shown, what its mob's store reads. A reference to a blob only a host-created mob's own store holds reads `not readable here` for a member of another mob.
 
 ### Fixed
 
+- Members' schedule tools: the whole answer of a schedule write
+  (`meerkat_schedule_create` or `meerkat_schedule_update` with
+  `answer: "full"`) is the calling member's own read of the written
+  schedule, asked right after the write through the same schedule tools;
+  where that read is not answered, the answer is the write's receipt
+  without `target`. A successful answer of either tool that is no JSON
+  object is refused and not passed on: the write may have been made, so
+  read the schedules before writing again. (Shown by tests over a stand-in
+  for the schedule tools.)
 - Scheduled deliveries for a mob a gateway does not serve itself (a mob a member created, which Meerkat's own mob host holds under the gateway's two schedule lanes): two questions a schedule host asks beside a delivery now reach that host. One is the redelivery of a fire whose earlier attempt recorded its dispatch, the other is which session an identity is in. The two lanes (the launch mob's, and the lanes of the other mobs the gateway serves) left three provided methods of the schedule mob host unanswered, so the methods' defaults answered for the lane alone: a late fire whose admission nothing in the lane proves was answered as never admitted, and its occurrence ended misfired, without the wrapped host's own record being asked; and the wrapped host was not asked to resolve a session (Meerkat's own mob host resolves none today, so that forward changes no answer yet).
   - A redelivery is split by which host delivered the fire. A lane itself delivers two forms to a mob the gateway serves: a message for a member, and a plain prompt for a member's identity (one that brings no system prompt, skills or further instructions of its own). For those a lane keeps the default: an admitted fire is delivered again through the lane's own delivery, whose stable-key admission answers a replay, and a late fire nothing in the lane proves was admitted is never delivered fresh and loads no mob. Every other redelivery goes to the wrapped host, the host its delivery hands that fire to: one for a mob the mob set says the gateway does not serve, one for an identity that names no member of a mob, and, also for a mob the gateway serves, a flow's run, a helper, an identity prompt that brings a system prompt, skills or instructions of its own, and an identity target whose action is not a prompt. The one exception, a mob set that cannot be read, has its own point in this entry. One limit: a message or a plain prompt for a member name the lane finds no identity and no roster entry for is handed to the wrapped host's delivery after the lookup, and its late unproven redelivery still keeps the lane's default (never admitted).
   - Which session an identity is in stays split by the mob: a lane resolves none for a member of a mob the gateway serves, or of a mob the mob set cannot be read for.
@@ -695,6 +711,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- A profile's deny of an identity tool is a deny of a known name on every
+  member build, whether or not the identity tools are mounted for that
+  build, so an agent whose profile denies one is woken and a member whose
+  profile denies one is restored. A member is offered the eight identity
+  tools (`identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`,
+  `identity_get`, `identity_directory`) only while the host's identity
+  surface is mounted on its session, so a member build can come without
+  them. On such a build a `tools.deny` entry that named one named a tool
+  in none of the profile's tool vocabularies, and the build was refused:
+  `profile '<name>' denies tool 'identity_archive', which is in none of its tool vocabularies`.
+  A host on 0.9.19 with such a profile sees one of two things (both run
+  at that tag). An agent whose profile denies one from the start is not
+  woken: its wake, a send to it and a respawn of it answer that nothing
+  was spawned and that the wake can be retried (the Console's
+  `meta/respawn` with the kind `identity_wake_retryable`), each time with
+  that message. A member whose profile came to deny one after the member
+  was built (by a declared mob definition update) and that held a turn
+  its host's stop kept is listed `broken` with that message after the
+  next start. The Console's same-session respawn (`meta/respawn`) on the
+  running gateway brings that member back in the session it had; its kept
+  turn then runs when the stop is less than fifteen minutes old, and is
+  settled as expired without running when the stop is older. The hook
+  every member build passes now declares the eight names to the build as
+  names of the host's tools, beside `ask_user`. A deny of one is inert on
+  a build that carries no tool of that name, and hides and refuses the
+  tool where it is mounted, as before. Such an agent is woken, and such a
+  member is restored by the next start as a member of any other profile
+  is: its kept turn runs when that start comes inside the fifteen minutes
+  the stop keeps a turn for, and is settled as expired past them. No
+  member's offered or callable tools change, and a deny of a name that no
+  vocabulary declares is still refused. Shown by rows of the library with
+  a scripted model: five build a member's request through that hook with
+  no identity tool on the build, and three restart a mob of two agents
+  that each hold a kept turn, as two launches in one process over the
+  same stores (a profile that comes to deny `identity_archive` by a
+  declared update, one that denies it from the start, and the Console's
+  same-session respawn of the restored member). Two more rows, ignored
+  because they wait fifteen and a half minutes of real time, hold the
+  expired case. Not shown by a row: a restart across the end of a
+  process, and a respawn of a member with a turn in flight.
+- The Console's member lists (`meta/list_members`, `meta/find_members`,
+  `meta/console/list_identities` and `GET /console/identities`) decide a
+  member whose spawn facts cannot be told for the request as the access
+  records decide such an agent. A request cannot tell them for the members
+  of a mob whose member lifecycle journal it could not read to its head.
+  Such a member was decided as a member no spawn registered anything for: by
+  its own row alone. It is now decided by its own row with every rule keyed
+  on a label the row does not carry, or on another agent, decided closed:
+  such a deny applies and such an allow does not reach it. An administrator,
+  and a caller no such rule concerns, see the member as before. The lists of
+  a mob whose journal is read are unchanged.
+- A launch of `meta_gateway` with `--resume-from-registry` is answered by a
+  running gateway only where three more launch settings agree: the scoped
+  tool grants' maximum lifetime (`tool_grants`), the mob announcement
+  settings (`mob_announcements`) and the identity substrate switch
+  (`identity_first`). They were no part of the registry's resume key, so
+  such a launch was answered `resumed` with the running gateway's values in
+  force and its own dropped. The effective values are compared: naming a
+  default is the same as leaving it out, and a launch that sets none of the
+  three keeps its key. Of the announcement declarations only a sidecar
+  file's path joins the key, never their content, which
+  `meta/mob_announcements/declarations/apply` changes after launch. A
+  launch that is not answered goes on to its own start; where it keeps its
+  state in the directory the running gateway holds, that start is refused
+  (`-32014`). Stop the running gateway first.
 
 ### Security
 

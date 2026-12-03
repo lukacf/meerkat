@@ -4282,6 +4282,23 @@ async fn prepare_placed_spawn_recovery(
     classify_placed_spawn_recovery(mob_id, &mob_events[epoch_start..], &carriers)
 }
 
+/// How many seat rows a start of the mob would first write into its journal
+/// from the placed-spawn carriers (a committed placed member whose seat row
+/// a crash lost): the start's own classification
+/// ([`prepare_placed_spawn_recovery`]), read and not applied. An error is
+/// the one a start would stop on. A cold read of the stored roster asks
+/// this, so that it never answers the journal's shorter roster as the
+/// mob's.
+#[cfg(feature = "runtime-adapter")]
+pub(crate) async fn placed_seat_rows_a_start_would_repair(
+    runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+    mob_id: &MobId,
+    mob_events: &[crate::event::MobEvent],
+) -> Result<usize, MobError> {
+    let (_, repairs) = prepare_placed_spawn_recovery(runtime_metadata, mob_id, mob_events).await?;
+    Ok(repairs.len())
+}
+
 #[cfg(feature = "runtime-adapter")]
 fn validate_repaired_placed_spawn_machine_authority(
     authority: &crate::machines::mob_machine::MobMachineAuthority,
@@ -5940,19 +5957,11 @@ fn recover_pending_member_retirements(
     let ledger = respawn_topology_ledger(events)?;
     let mut ended = Vec::new();
 
-    let completed = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            MobEventKind::MemberRetired {
-                agent_identity,
-                generation,
-                ..
-            } => Some((agent_identity.as_str().to_string(), generation.get())),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let mut recovered_starts = BTreeSet::new();
-    for event in events {
+    // The pairing of started and ended retirements is the roster module's:
+    // a cold read of the stored roster marks the same retirements.
+    let completed = crate::roster::completed_retirements(events);
+    let pending_starts = crate::roster::pending_retirement_starts(events);
+    for (at, event) in events.iter().enumerate() {
         match &event.kind {
             MobEventKind::MemberRetirementStarted {
                 agent_identity,
@@ -5964,8 +5973,7 @@ fn recover_pending_member_retirements(
                 preserve_machine_topology,
                 ..
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
-                if completed.contains(&key) || !recovered_starts.insert(key) {
+                if !pending_starts.contains(&at) {
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -10109,10 +10117,7 @@ impl MobBuilder {
                 &mut mob_events,
             )
             .await?;
-            let repaired_epoch_start = mob_events
-                .iter()
-                .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-                .map_or(0, |pos| pos + 1);
+            let repaired_epoch_start = crate::roster::last_epoch_start(&mob_events);
             // The identities the replayed respawn abandonments ended: their
             // grants end once the preview handle below exists.
             let recovered_ends = if matches!(
@@ -10163,16 +10168,18 @@ impl MobBuilder {
             // created also takes its descriptive inputs from the row: an
             // update after the seat applies at the first build.
             for (identity, spec) in &recovered_created_rows.specs {
-                if recovered_created_rows
-                    .label_restamps_owed
-                    .contains(identity)
-                    || (recovered_created_rows
-                        .adopted_from_roster
-                        .contains(identity)
-                        && roster.seat_is_as_adopted(identity))
-                {
-                    roster.set_store_owned_seat_labels(identity, &spec.labels);
-                }
+                roster.follow_identity_row_labels(
+                    identity,
+                    &crate::identity::SeatLabelRow {
+                        labels: &spec.labels,
+                        label_restamp_owed: recovered_created_rows
+                            .label_restamps_owed
+                            .contains(identity),
+                        adopted_from_roster: recovered_created_rows
+                            .adopted_from_roster
+                            .contains(identity),
+                    },
+                );
                 if super::boot_plan::domain_member_seat_session_unborn(
                     initial_dsl_authority.state(),
                     identity,
@@ -19628,6 +19635,223 @@ mod tests {
         assert!(repairs.is_empty());
     }
 
+    /// A metadata store written by hand for one row: it lists the
+    /// placed-spawn carriers it was given and holds nothing else.
+    struct CarrierListingStore(Vec<crate::store::MobPlacedSpawnCarrierRecord>);
+
+    #[async_trait::async_trait]
+    impl crate::store::MobRuntimeMetadataStore for CarrierListingStore {
+        async fn load_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Option<crate::store::SupervisorAuthorityRecord>, crate::store::MobStoreError>
+        {
+            Ok(None)
+        }
+
+        async fn put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn compare_and_put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn put_supervisor_authority_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn delete_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityDeletionAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn list_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::ExternalBindingOverlayRecord>, crate::store::MobStoreError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn put_external_binding_overlay_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn upsert_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _agent_identity: &AgentIdentity,
+            _generation: Generation,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn list_placed_spawns(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::MobPlacedSpawnCarrierRecord>, crate::store::MobStoreError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// THE COLD READ OF A STORED ROSTER NEVER ANSWERS A SHORTER ROSTER THAN
+    /// THE MOB'S. A start first writes the seat row of a committed placed
+    /// member whose row a crash lost, from the member's carrier. The cold
+    /// read (`MobStorage::stored_roster`) asks the start's own
+    /// classification of the carriers and writes nothing:
+    ///
+    /// - no carrier: the journal's roster is answered (here, empty);
+    /// - a committed carrier and no seat row: an error that says a seat
+    ///   row is owed, where the journal alone would answer no member;
+    /// - the seat row a start writes is in the journal: the member is
+    ///   answered.
+    #[tokio::test]
+    async fn a_stored_roster_refuses_a_journal_that_owes_a_placed_members_seat_row() {
+        let definition = MobDefinition::explicit("stored-roster-placed-repair");
+        let identity = AgentIdentity::from("placed-worker");
+        let record = test_placed_carrier(
+            &definition.id,
+            &identity,
+            Generation::INITIAL,
+            FenceToken::new(41),
+            crate::ids::PlacedSpawnId::new(),
+            true,
+        );
+        let events = Arc::new(InMemoryMobEventStore::new());
+        let storage = |carriers: Vec<crate::store::MobPlacedSpawnCarrierRecord>| {
+            crate::MobStorage::custom_with_runtime_metadata(
+                events.clone(),
+                Arc::new(crate::store::InMemoryMobRunStore::new()),
+                Arc::new(crate::store::InMemoryMobSpecStore::new()),
+                Arc::new(CarrierListingStore(carriers)),
+                Arc::new(crate::store::InMemoryMobIdentityStore::new()),
+                Arc::new(crate::store::InMemoryMobIdentityStatusStore::new()),
+            )
+        };
+
+        let no_carrier = storage(Vec::new())
+            .stored_roster(&definition.id)
+            .await
+            .expect("a journal with no carrier is read");
+        assert!(no_carrier.is_empty(), "{no_carrier:?}");
+
+        let owed = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await;
+        println!("ROW a committed carrier with no seat row: {owed:?}");
+        let refused = owed.expect_err("a journal that owes a seat row is not a roster");
+        assert!(
+            refused
+                .to_string()
+                .contains("lacks the seat row of 1 placed member"),
+            "{refused}"
+        );
+
+        let seat_row = repaired_placed_spawn_event(&definition.id, &record)
+            .expect("the seat row a start writes from the carrier");
+        events
+            .append(seat_row)
+            .await
+            .expect("the seat row is appended");
+        let repaired = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the repaired journal is read");
+        println!("ROW the seat row is in the journal: {repaired:?}");
+        assert_eq!(
+            repaired
+                .iter()
+                .map(|member| member.agent_identity.clone())
+                .collect::<Vec<_>>(),
+            vec![identity.clone()]
+        );
+
+        // ANOTHER MOB'S ROWS IN THE SAME JOURNAL take no part, as in a
+        // start: its seat row is no member of this mob, and this mob's
+        // rows are no members of it.
+        let other_mob = MobDefinition::explicit("stored-roster-other-mob").id;
+        let stranger = AgentIdentity::from("stranger");
+        events
+            .append(NewMobEvent {
+                mob_id: other_mob.clone(),
+                timestamp: None,
+                kind: MobEventKind::MemberSpawned(
+                    crate::event::MemberSpawnedEvent::new(
+                        stranger.clone(),
+                        Generation::INITIAL,
+                        FenceToken::new(1),
+                        AgentRuntimeId::initial(stranger.clone()),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(
+                        crate::event::MemberRef::from_bridge_session_id(
+                            meerkat_core::SessionId::new(),
+                        ),
+                    )),
+                ),
+            })
+            .await
+            .expect("another mob's seat row is appended");
+        let identities = |members: Vec<crate::StoredRosterMember>| {
+            members
+                .into_iter()
+                .map(|member| member.agent_identity)
+                .collect::<Vec<_>>()
+        };
+        let own = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the mob's own rows are read");
+        let others = storage(Vec::new())
+            .stored_roster(&other_mob)
+            .await
+            .expect("the other mob's rows are read");
+        println!("ROW two mobs in one journal: {own:?} and {others:?}");
+        assert_eq!(identities(own), vec![identity]);
+        assert_eq!(identities(others), vec![stranger]);
+    }
+
     #[test]
     fn committed_missing_event_repairs_deterministically_and_reseeds_fence() {
         let definition = MobDefinition::explicit("placed-event-repair");
@@ -20019,6 +20243,141 @@ mod tests {
         assert!(authority.state().member_kickoff_pending.contains(
             &crate::machines::mob_machine::AgentIdentity::from_domain(&identity,)
         ));
+    }
+
+    /// THE KICKOFF MARK OF A COLD ROW IS THE START'S OWN FACT. Each journal
+    /// is replayed into MobMachine as a start replays it, and read cold.
+    /// The journals end at each kickoff phase, and two go on to a reset row
+    /// of an older store, at which a start drops the kickoff it held.
+    /// The cold row says a kickoff is owed exactly when the machine then
+    /// holds the member's kickoff pending or starting: the two it counts as
+    /// work of the mob and wakes the member for.
+    #[test]
+    fn a_cold_row_marks_a_kickoff_owed_exactly_where_a_start_holds_it() {
+        use MobMemberKickoffPhase as Phase;
+        let definition = MobDefinition::explicit("test-mob");
+        let identity = AgentIdentity::from("worker");
+        let session = meerkat_core::types::SessionId::new();
+        let seat = MobEventKind::MemberSpawned(
+            MemberSpawnedEvent::new(
+                identity.clone(),
+                Generation::INITIAL,
+                FenceToken::new(1),
+                AgentRuntimeId::initial(identity.clone()),
+                ProfileName::from("worker"),
+            )
+            .with_bridge_member_ref(Some(
+                crate::event::MemberRef::from_bridge_session_id(session),
+            )),
+        );
+        let kickoff = |phase: Phase| MobEventKind::MemberKickoffUpdated {
+            member: identity.clone(),
+            kickoff: MobMemberKickoffSnapshot {
+                objective_id: None,
+                phase,
+                error: (phase == Phase::Failed).then(|| "refused".to_string()),
+                updated_at: UNIX_EPOCH,
+            },
+        };
+        let reset = MobEventKind::MemberReset {
+            agent_identity: identity.clone(),
+            previous_generation: Generation::INITIAL,
+            new_generation: Generation::new(1),
+            fence_token: FenceToken::new(2),
+            agent_runtime_id: AgentRuntimeId::new(identity.clone(), Generation::new(1)),
+        };
+        let journals: Vec<(&str, Vec<MobEventKind>)> = vec![
+            ("no kickoff row", vec![]),
+            ("pending", vec![kickoff(Phase::Pending)]),
+            (
+                "starting",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Starting)],
+            ),
+            (
+                "started",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                ],
+            ),
+            (
+                "callback pending",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::CallbackPending),
+                ],
+            ),
+            (
+                "failed",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Failed),
+                ],
+            ),
+            (
+                "cancelled",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Cancelled)],
+            ),
+            // A reset row of an older store (no path writes it now): a
+            // start's replay of it clears every kickoff it held for the
+            // member.
+            (
+                "pending, then a reset",
+                vec![kickoff(Phase::Pending), reset.clone()],
+            ),
+            (
+                "starting, then a reset",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    reset.clone(),
+                ],
+            ),
+        ];
+        let dsl_identity = crate::machines::mob_machine::AgentIdentity::from_domain(&identity);
+        let mut readings = Vec::new();
+        for (journal, tail) in journals {
+            let events: Vec<MobEvent> = std::iter::once(seat.clone())
+                .chain(tail)
+                .zip(1..)
+                .map(|(kind, cursor)| MobEvent {
+                    cursor,
+                    timestamp: Utc::now(),
+                    mob_id: definition.id.clone(),
+                    kind,
+                })
+                .collect();
+            let mut authority = seed_mob_authority();
+            seed_mob_authority_sync_from_events(
+                &mut authority,
+                &events,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .unwrap_or_else(|error| panic!("{journal}: a start replays the journal: {error}"));
+            let state = authority.state();
+            let held = state.member_kickoff_pending.contains(&dsl_identity)
+                || state.member_kickoff_starting.contains(&dsl_identity);
+            let rows = crate::roster::Roster::stored_members(&events, &[]);
+            assert_eq!(rows.len(), 1, "{journal}: {rows:?}");
+            readings.push((journal, held, rows[0].kickoff_owed));
+        }
+        println!("ROW journal, the start holds the kickoff owed, the cold row: {readings:?}");
+        for (journal, held, cold) in &readings {
+            assert_eq!(cold, held, "{journal}: {readings:?}");
+        }
+        assert_eq!(
+            readings
+                .iter()
+                .map(|(_, held, _)| *held)
+                .collect::<Vec<_>>(),
+            [false, true, true, false, false, false, false, false, false],
+            "what a start holds, the control: {readings:?}"
+        );
     }
 
     /// The endpoint of `identity` that carries the key `key` under the

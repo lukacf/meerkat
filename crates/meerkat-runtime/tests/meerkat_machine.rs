@@ -855,6 +855,343 @@ async fn persistent_adapter_accept() {
     assert!(outcome.is_accepted());
 }
 
+/// `make_prompt` with one inline image whose address is
+/// `image_prompt_blob_id(label)`.
+fn make_image_prompt(label: &str) -> Input {
+    let Input::Prompt(mut prompt) = make_prompt("look") else {
+        unreachable!("make_prompt makes a prompt input");
+    };
+    prompt.content = meerkat_core::types::ContentInput::Blocks(vec![
+        meerkat_core::types::ContentBlock::Text {
+            text: "look".to_string(),
+        },
+        meerkat_core::types::ContentBlock::Image {
+            media_type: "image/png".to_string(),
+            data: meerkat_core::types::ImageData::Inline {
+                data: format!("base64-{label}"),
+            },
+        },
+    ]);
+    Input::Prompt(prompt)
+}
+
+fn image_prompt_blob_id(label: &str) -> meerkat_core::BlobId {
+    meerkat_core::blob::content_blob_id("image/png", &format!("base64-{label}"))
+}
+
+/// A session whose owner gave its registration the session's own blob
+/// store keeps the images of the inputs its driver admits in that store,
+/// and nothing of them in the store the machine was made with.
+#[tokio::test]
+async fn a_session_given_its_own_blob_store_keeps_its_admitted_images_there() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await,
+        "the registered session has a driver to give the store to"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("bound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("bound");
+    assert!(
+        of_the_session.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must be in the session's own store"
+    );
+    assert!(
+        !of_the_machine.exists(&blob_id).await.unwrap(),
+        "the admitted input's image must not be in the machine's store"
+    );
+}
+
+/// Control: a session nobody gave a store keeps its admitted images in the
+/// store the machine was made with, as before; and a session the machine
+/// has no registration for has no driver to be given one.
+#[tokio::test]
+async fn a_session_given_no_blob_store_keeps_its_admitted_images_in_the_machines() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_another_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    assert!(
+        !adapter
+            .bind_session_blob_store(&SessionId::new(), of_another_session.clone())
+            .await,
+        "a session with no registration has no driver"
+    );
+
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("unbound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+
+    let blob_id = image_prompt_blob_id("unbound");
+    assert!(of_the_machine.exists(&blob_id).await.unwrap());
+    assert!(!of_another_session.exists(&blob_id).await.unwrap());
+}
+
+/// A session keeps the store its owner gave it: a session given one before
+/// it is registered is made with it, and so is a later registration of the
+/// session after its first one is gone.
+#[tokio::test]
+async fn a_sessions_blob_store_is_kept_for_its_later_registrations() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    assert!(
+        !adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await,
+        "no registration stands yet"
+    );
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("first-registration"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    let blob_id = image_prompt_blob_id("first-registration");
+    assert!(of_the_session.exists(&blob_id).await.unwrap());
+    assert!(!of_the_machine.exists(&blob_id).await.unwrap());
+
+    adapter
+        .unregister_session(&sid)
+        .await
+        .expect("unregister session");
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session again");
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("later-registration"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    let blob_id = image_prompt_blob_id("later-registration");
+    assert!(
+        of_the_session.exists(&blob_id).await.unwrap(),
+        "the later registration's driver must keep the session's own store"
+    );
+    assert!(!of_the_machine.exists(&blob_id).await.unwrap());
+}
+
+/// A blob store that takes nothing: what a host that must not let an
+/// unbound session write the machine's own store makes the machine with.
+struct TakesNothingBlobStore;
+
+#[async_trait::async_trait]
+impl BlobStore for TakesNothingBlobStore {
+    async fn put_image(
+        &self,
+        _media_type: &str,
+        _data: &str,
+    ) -> Result<meerkat_core::BlobRef, meerkat_core::BlobStoreError> {
+        Err(meerkat_core::BlobStoreError::Unsupported(
+            "no owner gave this session a blob store".to_string(),
+        ))
+    }
+
+    async fn get(
+        &self,
+        blob_id: &meerkat_core::BlobId,
+    ) -> Result<meerkat_core::BlobPayload, meerkat_core::BlobStoreError> {
+        Err(meerkat_core::BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn delete(
+        &self,
+        _blob_id: &meerkat_core::BlobId,
+    ) -> Result<(), meerkat_core::BlobStoreError> {
+        Ok(())
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+}
+
+/// On a machine made with a store that takes nothing, a session no owner
+/// gave a store is refused an input that carries an image, and nothing of
+/// it is kept; an input with no image is admitted as ever; and once the
+/// session's owner gives it its store, the image is admitted and kept there.
+#[tokio::test]
+async fn a_session_given_no_blob_store_is_refused_an_image_where_the_machines_store_takes_none() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, Arc::new(TakesNothingBlobStore))
+            .expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    adapter
+        .register_session(sid.clone())
+        .await
+        .expect("register session");
+
+    let text = adapter.accept_input(&sid, make_prompt("no image")).await;
+    assert!(
+        text.as_ref().is_ok_and(|outcome| outcome.is_accepted()),
+        "an input with no image needs no blob store: {text:?}"
+    );
+    let refused = adapter
+        .accept_input(&sid, make_image_prompt("unbound"))
+        .await;
+    assert!(
+        refused.is_err(),
+        "an image input of a session with no store must be refused: {refused:?}"
+    );
+    assert_eq!(
+        adapter.list_active_inputs(&sid).await.unwrap().len(),
+        1,
+        "the refused input must not be admitted"
+    );
+
+    assert!(
+        adapter
+            .bind_session_blob_store(&sid, of_the_session.clone())
+            .await
+    );
+    let outcome = adapter
+        .accept_input(&sid, make_image_prompt("bound"))
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    assert!(
+        of_the_session
+            .exists(&image_prompt_blob_id("bound"))
+            .await
+            .unwrap()
+    );
+}
+
+/// The store a session's peer attachments are read from is the one its
+/// owner gave it, and the machine's own for a session no owner gave one: a
+/// blob only the session's store holds is found for that session and not
+/// for the other, and a blob only the machine's store holds is found for
+/// the other and not for that session.
+#[tokio::test]
+async fn a_sessions_peer_attachments_are_read_from_the_store_its_owner_gave_it() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let given_a_store = SessionId::new();
+    let given_none = SessionId::new();
+    adapter
+        .bind_session_blob_store(&given_a_store, of_the_session.clone())
+        .await;
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_the_session = adapter
+        .peer_attachment_blob_store_of(&given_a_store)
+        .expect("the session's own store");
+    assert!(for_the_session.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        !for_the_session.exists(&in_the_machines).await.unwrap(),
+        "a session with a store of its own is not shown the machine's blobs"
+    );
+    let for_the_other = adapter
+        .peer_attachment_blob_store_of(&given_none)
+        .expect("the machine's own store");
+    assert!(for_the_other.exists(&in_the_machines).await.unwrap());
+    assert!(
+        !for_the_other.exists(&in_the_sessions).await.unwrap(),
+        "a session no owner gave a store is not shown another session's blobs"
+    );
+}
+
+/// The store a session's sends read what they attach from is asked at each
+/// read: made before the session's owner gave the session its store, it
+/// finds the machine's blobs; from the moment the owner gives the store it
+/// finds that store's and no longer the machine's; and once the machine is
+/// gone it finds none.
+#[tokio::test]
+async fn a_sessions_store_for_its_sends_is_asked_at_each_read() {
+    let store = Arc::new(meerkat_runtime::store::InMemoryRuntimeStore::new());
+    let of_the_machine = Arc::new(MemoryBlobStore::new());
+    let of_the_session = Arc::new(MemoryBlobStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent(store, of_the_machine.clone()).expect("persistent machine"),
+    );
+    let sid = SessionId::new();
+    let in_the_sessions = of_the_session
+        .put_image("image/png", "base64-of-the-session")
+        .await
+        .unwrap()
+        .blob_id;
+    let in_the_machines = of_the_machine
+        .put_image("image/png", "base64-of-the-machine")
+        .await
+        .unwrap()
+        .blob_id;
+
+    let for_sends = adapter.peer_attachment_blob_store_for_sends(&sid);
+    assert!(for_sends.exists(&in_the_machines).await.unwrap());
+    assert!(!for_sends.exists(&in_the_sessions).await.unwrap());
+
+    adapter
+        .bind_session_blob_store(&sid, of_the_session.clone())
+        .await;
+    assert!(for_sends.exists(&in_the_sessions).await.unwrap());
+    assert!(
+        for_sends
+            .get_with_encoded_limit(&in_the_sessions, usize::MAX)
+            .await
+            .is_ok()
+    );
+    assert!(
+        !for_sends.exists(&in_the_machines).await.unwrap(),
+        "once the session has its own store its sends read no blob of the machine's"
+    );
+
+    drop(adapter);
+    assert!(matches!(
+        for_sends.get(&in_the_sessions).await,
+        Err(meerkat_core::BlobStoreError::NotFound(_))
+    ));
+}
+
 #[tokio::test]
 async fn lifecycle_commit_failure_restores_pre_retire_authority() {
     let store = Arc::new(HarnessRuntimeStore::failing_lifecycle_commit());

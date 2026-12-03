@@ -12023,6 +12023,235 @@ mod tests {
         );
     }
 
+    /// A placed member, Live on a bound host: the owner bridge and the
+    /// host's binding are recovered, then the member's committed placed
+    /// spawn.
+    fn seat_placed_member(authority: &mut MobMachineAuthority, name: &str) -> SeatedMember {
+        let host = HostId(format!("{name}-host"));
+        let owner_session = SessionId(format!("{name}-owner-session"));
+        authority
+            .apply_signal(MobMachineSignal::RecoverOwnerBridgeSession {
+                bridge_session_id: owner_session.clone(),
+                destroy_on_owner_archive: false,
+                implicit_delegation_mob: false,
+            })
+            .expect("the owner bridge session is recovered");
+        authority
+            .apply_signal(MobMachineSignal::RecoverHostBinding {
+                host_id: host.clone(),
+                pubkey: PeerSigningKey([8; 32]),
+                endpoint: PeerAddress(format!("tcp://{name}-host.test:4100")),
+                epoch: 1,
+                binding_generation: 1,
+                protocol_min: 4,
+                protocol_max: 4,
+                engine_version: "placed-test-engine".to_string(),
+                durable_sessions: true,
+                autonomous_members: true,
+                hard_cancel_member: true,
+                tracked_input_cancel: true,
+                memory_store: true,
+                mcp: true,
+                resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
+                approval_forwarding: false,
+                live_endpoint: None,
+            })
+            .expect("the host's binding is recovered");
+        let member = SeatedMember {
+            identity: AgentIdentity(name.to_string()),
+            runtime_id: AgentRuntimeId(format!("{name}:0")),
+            session_id: SessionId(format!("{name}-session")),
+            fence_token: FenceToken(7),
+        };
+        authority
+            .apply_signal(MobMachineSignal::RecoverCommittedPlacedSpawn {
+                spawn_id: PlacedSpawnId(format!("{name}-spawn")),
+                agent_identity: member.identity.clone(),
+                agent_runtime_id: member.runtime_id.clone(),
+                generation: Generation(0),
+                fence_token: member.fence_token,
+                host_id: host,
+                host_binding_generation: 1,
+                member_session_id: member.session_id.clone(),
+                member_peer_endpoint: MemberPeerEndpoint::new(
+                    PeerName(format!("mob/worker/{name}")),
+                    PeerId(format!("{name}-peer")),
+                    PeerAddress(format!("tcp://{name}-member.test:4200")),
+                    PeerSigningKey([3; 32]),
+                ),
+                profile_name: "worker".to_string(),
+                runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                external_addressable: true,
+                provision_operation_id: format!("{name}-operation"),
+                operation_owner_session_id: owner_session,
+            })
+            .expect("the committed placed member is recovered");
+        assert!(
+            authority
+                .state()
+                .member_placement
+                .contains_key(&member.identity),
+            "the member is placed"
+        );
+        member
+    }
+
+    /// The unscoped release verdict for `member`.
+    fn release_verdict(
+        authority: &mut MobMachineAuthority,
+        member: &SeatedMember,
+    ) -> Option<MemberReleaseVerdict> {
+        MobMachineMutator::apply(
+            authority,
+            MobMachineInput::ClassifyMemberRelease {
+                agent_identity: member.identity.clone(),
+                scope_agent_runtime_id: None,
+                scope_fence_token: None,
+                scope_session_id: None,
+            },
+        )
+        .expect("the release verdict answers")
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            MobMachineEffect::MemberReleaseClassified { verdict, .. } => Some(*verdict),
+            _ => None,
+        })
+    }
+
+    /// A placed member takes no close of a release: its member host owns
+    /// its materialization, and it holds no registration here. The begin
+    /// of a close that names a placed member's current, Live incarnation
+    /// under its fence is refused and changes nothing, so no report of a
+    /// closed registration finds a mark to record the placed member Dormant
+    /// by.
+    ///
+    /// RED: drop the begin's `member_is_local` guard. The begin marks the
+    /// placed member, and the closed report then records it Dormant.
+    #[test]
+    fn a_placed_member_takes_no_release_close() {
+        let mut authority = MobMachineAuthority::new();
+        let placed = seat_placed_member(&mut authority, "close-placed");
+        assert_eq!(
+            residency(&authority, &placed),
+            Some(MemberMaterializationPhase::Live)
+        );
+        assert_eq!(
+            release_verdict(&mut authority, &placed),
+            Some(MemberReleaseVerdict::HostOwned)
+        );
+        let seated = authority.state().clone();
+
+        let begun = MobMachineMutator::apply(&mut authority, begin_release_close(&placed));
+        assert!(
+            begun.is_err(),
+            "the close of a placed member's release is refused"
+        );
+        assert_eq!(
+            authority.state(),
+            &seated,
+            "a refused begin changes nothing"
+        );
+
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&placed))
+            .expect("a closed report without a mark is accepted");
+        assert!(
+            closed.effects().is_empty(),
+            "a closed report without a mark says nothing"
+        );
+        assert_eq!(
+            residency(&authority, &placed),
+            Some(MemberMaterializationPhase::Live),
+            "a placed member is never Dormant"
+        );
+        assert_eq!(authority.state(), &seated);
+    }
+
+    /// A closed registration leaves a marked member that a wiring edge
+    /// joins to a placed member Dormant and owed a wake (`PlacedPeerWired`),
+    /// which the owner's retry timer realizes: a placed member cannot wake
+    /// it through an inproc route. The edge here is recorded after the
+    /// close began, so the release's verdict saw no pin. The release route
+    /// then answers that registration's release Stale for the pin, and the
+    /// close's report cannot refuse a registration that is closed.
+    ///
+    /// RED: leave the owed wake out of `ResolveMemberReleaseClosed`. The
+    /// member ends Dormant, joined to a placed member, with nothing owed.
+    #[test]
+    fn a_closed_registration_joined_to_a_placed_member_owes_its_wake() {
+        let (mut authority, member, epoch) = releasable_member("close-pinned", 56);
+        let placed = seat_placed_member(&mut authority, "close-pinning-peer");
+        assert_eq!(
+            release_verdict(&mut authority, &member),
+            Some(MemberReleaseVerdict::Release),
+            "no edge joins the member to a placed one when its release is classified"
+        );
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+
+        let edge = WiringEdge::new(member.identity.clone(), placed.identity.clone());
+        MobMachineMutator::apply(&mut authority, MobMachineInput::WireMembers { edge })
+            .expect("a wiring of the marked member to a placed member is admitted");
+        assert!(
+            release_closing(&authority, &member),
+            "a wiring ends no mark"
+        );
+        assert_eq!(
+            release_verdict(&mut authority, &member),
+            Some(MemberReleaseVerdict::PinnedByPlacedPeer)
+        );
+        let routed = authority
+            .apply_signal(MobMachineSignal::ReleaseMemberMaterialization {
+                agent_runtime_id: Some(member.runtime_id.clone()),
+                fence_token: Some(member.fence_token),
+                runtime_epoch_id: Some(epoch),
+                cause: MemberMaterializationLossCause::RegistrationReleased,
+            })
+            .expect("the routed release is answered");
+        assert!(
+            routed.effects().iter().any(|effect| matches!(
+                effect,
+                MobMachineEffect::MemberMaterializationReleased {
+                    outcome: MemberMaterializationReleaseOutcome::Stale,
+                    ..
+                }
+            )),
+            "the release route refuses a member pinned by a placed peer"
+        );
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Live)
+        );
+        assert!(
+            !authority
+                .state()
+                .member_boot_obligation_owed
+                .contains_key(&member.identity),
+            "a Live member owes no wake"
+        );
+
+        MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("the close reports the registration closed");
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Dormant)
+        );
+        assert!(!release_closing(&authority, &member));
+        assert_eq!(
+            authority
+                .state()
+                .member_boot_obligation_owed
+                .get(&member.identity),
+            Some(&MemberBootObligationCause::PlacedPeerWired),
+            "a Dormant member joined to a placed member is owed its wake"
+        );
+        assert_eq!(
+            residency(&authority, &placed),
+            Some(MemberMaterializationPhase::Live),
+            "the placed member is as it was"
+        );
+    }
+
     /// The two ends of a close are total: without a mark of the incarnation
     /// they name, each is accepted and changes nothing, and neither ends the
     /// mark of another incarnation.

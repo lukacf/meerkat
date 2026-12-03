@@ -4122,22 +4122,22 @@ async fn the_consoles_stream_reads_no_agent_of_a_host_created_mob_as_the_launch_
     );
 }
 
-/// Every mob of a launch has the launch's ONE upload store, and a blob
-/// read of a mob says only whether that mob is served. On a launch with an
-/// upload store, an agent of a mob the host serves beside its launch mob
-/// uploads a file:
+/// A mob the host created beside its launch mob has an upload store of its
+/// own, and the launch's store holds nothing of it. On a launch that keeps
+/// a mob's blobs apart, an agent of such a mob uploads a file:
 ///
 /// - the upload store the console finds for that agent, in its own mob, is
-///   the launch's store itself;
-/// - the file is found by the blob read of the agent's mob and by the
-///   launch mob's, by its address (its content's): the launch's store
-///   serves both reads;
+///   NOT the launch's store;
+/// - the file is found by the blob read of the agent's mob;
+/// - it is NOT found by the launch mob's blob read, by its address (its
+///   content's): a caller who may read only the launch mob's blobs reads
+///   no blob of the other mob, whatever address it knows;
 /// - the blob read of a mob whose console events are not registered, and
 ///   of a blank id, walks no store and finds nothing, as for a blob nobody
 ///   stored.
 #[tokio::test]
-async fn a_hosted_mobs_uploaded_file_is_in_the_launchs_one_upload_store() {
-    use crate::blob_store::{BinaryBlobStore, ObjectStoreBlobStore};
+async fn a_hosted_mobs_uploaded_file_is_in_that_mobs_own_upload_store() {
+    use crate::blob_store::{Base64BlobStoreAdapter, BinaryBlobStore, ObjectStoreBlobStore};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let uploads: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
@@ -4148,8 +4148,10 @@ async fn a_hosted_mobs_uploaded_file_is_in_the_launchs_one_upload_store() {
         meerkat::Config::default(),
         |_| (),
         move |mut spec| {
-            spec.binary_blob_store = Some(of_the_launch);
-            spec
+            spec.binary_blob_store = Some(Arc::clone(&of_the_launch));
+            spec.with_host_blob_stores(crate::host_blob_stores::HostBlobStores::in_memory(
+                Arc::new(Base64BlobStoreAdapter::new(of_the_launch)),
+            ))
         },
     )
     .await;
@@ -4180,10 +4182,9 @@ async fn a_hosted_mobs_uploaded_file_is_in_the_launchs_one_upload_store() {
     let mut reads = Vec::new();
     match found {
         Ok(Some(store)) => {
-            if !std::ptr::addr_eq(Arc::as_ptr(&store), Arc::as_ptr(&uploads)) {
+            if std::ptr::addr_eq(Arc::as_ptr(&store), Arc::as_ptr(&uploads)) {
                 wrong.push(
-                    "the hosted mob's agent's upload store is not the launch's own store"
-                        .to_string(),
+                    "the hosted mob's agent's upload store is the launch's own store".to_string(),
                 );
             }
             match store
@@ -4220,10 +4221,10 @@ async fn a_hosted_mobs_uploaded_file_is_in_the_launchs_one_upload_store() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(
         reads,
-        ["1 stores, found", "1 stores, found", "0 stores", "0 stores"],
+        ["1 stores, found", "1 stores", "0 stores", "0 stores"],
         "the blob reads of the file, in order: by the agent's own mob; by the launch mob (no \
-         mob named): the launch's store serves both reads; by a mob whose console events are \
-         not registered; by a blank id"
+         mob named): not found, the launch's store holds nothing of the other mob; by a mob \
+         whose console events are not registered; by a blank id"
     );
 }
 

@@ -888,7 +888,7 @@ pub fn spawn_comms_drain(
                             // receiving agent by this host, as host context
                             // before the message's own notice.
                             crate::peer_attachments::attach_notice_lines(
-                                adapter.peer_attachment_blob_store(),
+                                adapter.peer_attachment_blob_store_of(&session_id).as_ref(),
                                 &mut input,
                                 &message_marks,
                             )

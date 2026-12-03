@@ -7159,7 +7159,31 @@ where
     /// record; the result's
     /// text is what the declaring assistant message said, empty when it said
     /// nothing. `turns` counts the declaring model turn.
-    async fn complete_declared_no_action(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the end's state lives on the heap, so
+    /// the frames of a turn that reach it reserve a pointer for it, whether
+    /// or not the turn declares no action.
+    #[inline(never)]
+    fn complete_declared_no_action<'a>(
+        &'a mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &'a RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.complete_declared_no_action_unboxed(
+            declaration,
+            run_id,
+            turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::complete_declared_no_action`], awaited through its boxed form.
+    async fn complete_declared_no_action_unboxed(
         &mut self,
         declaration: crate::no_action::NoActionDeclaration,
         run_id: &RunId,
@@ -7236,7 +7260,30 @@ where
     ///
     /// `carried_turn_count` is the cursor's count, which includes the
     /// declaring model turn.
-    async fn end_resumed_declared_no_action(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::complete_declared_no_action`].
+    #[inline(never)]
+    fn end_resumed_declared_no_action<'a>(
+        &'a mut self,
+        run_id: &'a RunId,
+        reason: crate::no_action::KnownNoActionReason,
+        carried_turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.end_resumed_declared_no_action_unboxed(
+            run_id,
+            reason,
+            carried_turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::end_resumed_declared_no_action`], awaited through its boxed
+    /// form.
+    async fn end_resumed_declared_no_action_unboxed(
         &mut self,
         run_id: &RunId,
         reason: crate::no_action::KnownNoActionReason,
@@ -7668,14 +7715,15 @@ where
         // no request is prepared and no turn limit is weighed for a turn that
         // has already ended in everything but its terminal.
         if let Some(reason) = self.pending_resumed_no_action.take() {
-            return Box::pin(self.end_resumed_declared_no_action(
-                &run_id,
-                reason,
-                turn_count,
-                tool_call_count,
-                &event_tx,
-            ))
-            .await;
+            return self
+                .end_resumed_declared_no_action(
+                    &run_id,
+                    reason,
+                    turn_count,
+                    tool_call_count,
+                    &event_tx,
+                )
+                .await;
         }
 
         // Helper to conditionally emit events (only when listener exists).
@@ -8091,7 +8139,22 @@ where
     }
     /// Boundary steps 0–3b: auth/MCP/background-job synthetic notice
     /// refresh and completion-feed delivery admission.
-    async fn refresh_calling_llm_boundary_notices(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the refresh's state lives on the
+    /// heap, so the boundary's frame, which stays under the model call and
+    /// the tool phase of every turn, reserves a pointer for it.
+    #[inline(never)]
+    fn refresh_calling_llm_boundary_notices<'a>(
+        &'a mut self,
+        ctx: &'a mut CallingLlmTurnCtx<'_>,
+    ) -> BoxedAgentFuture<'a, Result<CallingLlmBoundaryGate, AgentError>> {
+        Box::pin(self.refresh_calling_llm_boundary_notices_unboxed(ctx))
+    }
+
+    /// [`Self::refresh_calling_llm_boundary_notices`], awaited through its
+    /// boxed form.
+    async fn refresh_calling_llm_boundary_notices_unboxed(
         &mut self,
         ctx: &mut CallingLlmTurnCtx<'_>,
     ) -> Result<CallingLlmBoundaryGate, AgentError> {

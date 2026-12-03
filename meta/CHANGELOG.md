@@ -259,6 +259,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Members' schedule tools: the whole answer of a schedule write
+  (`meerkat_schedule_create` or `meerkat_schedule_update` with
+  `answer: "full"`) is the calling member's own read of the written
+  schedule, asked right after the write through the same schedule tools;
+  where that read is not answered, the answer is the write's receipt
+  without `target`. A successful answer of either tool that is no JSON
+  object is refused and not passed on: the write may have been made, so
+  read the schedules before writing again. (Shown by tests over a stand-in
+  for the schedule tools.)
 - Scheduled deliveries for a mob a gateway does not serve itself (a mob a member created, which Meerkat's own mob host holds under the gateway's two schedule lanes): two questions a schedule host asks beside a delivery now reach that host. One is the redelivery of a fire whose earlier attempt recorded its dispatch, the other is which session an identity is in. The two lanes (the launch mob's, and the lanes of the other mobs the gateway serves) left three provided methods of the schedule mob host unanswered, so the methods' defaults answered for the lane alone: a late fire whose admission nothing in the lane proves was answered as never admitted, and its occurrence ended misfired, without the wrapped host's own record being asked; and the wrapped host was not asked to resolve a session (Meerkat's own mob host resolves none today, so that forward changes no answer yet).
   - A redelivery is split by which host delivered the fire. A lane itself delivers two forms to a mob the gateway serves: a message for a member, and a plain prompt for a member's identity (one that brings no system prompt, skills or further instructions of its own). For those a lane keeps the default: an admitted fire is delivered again through the lane's own delivery, whose stable-key admission answers a replay, and a late fire nothing in the lane proves was admitted is never delivered fresh and loads no mob. Every other redelivery goes to the wrapped host, the host its delivery hands that fire to: one for a mob the mob set says the gateway does not serve, one for an identity that names no member of a mob, and, also for a mob the gateway serves, a flow's run, a helper, an identity prompt that brings a system prompt, skills or instructions of its own, and an identity target whose action is not a prompt. The one exception, a mob set that cannot be read, has its own point in this entry. One limit: a message or a plain prompt for a member name the lane finds no identity and no roster entry for is handed to the wrapped host's delivery after the lookup, and its late unproven redelivery still keeps the lane's default (never admitted).
   - Which session an identity is in stays split by the mob: a lane resolves none for a member of a mob the gateway serves, or of a mob the mob set cannot be read for.
@@ -735,15 +744,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   because they wait fifteen and a half minutes of real time, hold the
   expired case. Not shown by a row: a restart across the end of a
   process, and a respawn of a member with a turn in flight.
-- Members' schedule tools: the whole answer of a schedule write
-  (`meerkat_schedule_create` or `meerkat_schedule_update` with
-  `answer: "full"`) is the calling member's own read of the written
-  schedule, asked right after the write through the same schedule tools;
-  where that read is not answered, the answer is the write's receipt
-  without `target`. A successful answer of either tool that is no JSON
-  object is refused and not passed on: the write may have been made, so
-  read the schedules before writing again. (Shown by tests over a stand-in
-  for the schedule tools.)
+- The Console's member lists (`meta/list_members`, `meta/find_members`,
+  `meta/console/list_identities` and `GET /console/identities`) decide a
+  member whose spawn facts cannot be told for the request as the access
+  records decide such an agent. A request cannot tell them for the members
+  of a mob whose member lifecycle journal it could not read to its head.
+  Such a member was decided as a member no spawn registered anything for: by
+  its own row alone. It is now decided by its own row with every rule keyed
+  on a label the row does not carry, or on another agent, decided closed:
+  such a deny applies and such an allow does not reach it. An administrator,
+  and a caller no such rule concerns, see the member as before. The lists of
+  a mob whose journal is read are unchanged.
 
 ### Security
 

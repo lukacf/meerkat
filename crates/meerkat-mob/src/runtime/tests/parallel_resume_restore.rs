@@ -1420,3 +1420,40 @@ async fn a_wake_whose_new_session_create_fails_with_structured_data_keeps_it() {
     }
     resumed.shutdown().await.expect("shut the resume down");
 }
+
+/// The future of the public [`MobBuilder::resume`] keeps its auto traits: it
+/// is `Send`, and it is not `Sync`. The function builds its body in a frame
+/// of its own, behind a boxed `dyn Future + Send`. A later change of that
+/// box, or of the function's form, that takes `Send` from a caller's future
+/// or changes whether the future is `Sync` stops this row at compile time; a
+/// compare of the public items sees nothing, because an auto trait of an
+/// `async fn`'s future is no item.
+///
+/// The future was not `Sync` before the box either: the body holds the
+/// futures of `async_trait` store calls across their awaits. A change that
+/// makes it `Sync` is welcome; it turns the `is_not_sync` line into an
+/// ambiguity error, and the line then becomes a `Sync` bound.
+#[test]
+fn the_builders_resume_future_is_send_and_not_sync() {
+    /// Implemented for every type with the marker `()`, and for a `Sync`
+    /// type with the marker `u8` as well: a use that leaves the marker to
+    /// inference compiles only for a type that is not `Sync`.
+    trait NotSync<Marker> {}
+    impl<T: ?Sized> NotSync<()> for T {}
+    impl<T: ?Sized + Sync> NotSync<u8> for T {}
+    fn is_not_sync<T: ?Sized + NotSync<Marker>, Marker>(_: &T) {}
+    fn is_send<T: Send>(_: &T) {}
+    fn auto_traits(builder: MobBuilder) {
+        let future = builder.resume();
+        is_send(&future);
+        is_not_sync(&future);
+    }
+    // The assertions are that function's type-check; taking its address
+    // keeps it compiled.
+    let row: fn(MobBuilder) = auto_traits;
+    assert_eq!(
+        std::mem::size_of_val(&row),
+        std::mem::size_of::<usize>(),
+        "a function pointer"
+    );
+}

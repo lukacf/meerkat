@@ -589,6 +589,11 @@ pub struct OwnedMob {
     /// when the session is archived, and whether it is the session's
     /// implicit delegation mob.
     pub owner: meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority,
+    /// Whether the mob's host kept it past its owner session's archive
+    /// ([`MobHandle::clear_owner_archive_cleanup`]): the record in `owner`
+    /// is as the mob was created with, and the mob no longer ends with that
+    /// archive.
+    pub owner_archive_cleanup_cleared: bool,
     /// The class of the mob's quarantine, when its store is quarantined:
     /// the owner record was read from the store all the same, and the mob
     /// has no actor. A lookup of such a mob is answered its quarantine, a
@@ -597,6 +602,21 @@ pub struct OwnedMob {
     /// (`store_unavailable`) has the store's restore tried again first, for
     /// a caller with authority over the mob.
     pub quarantined: Option<meerkat_mob::MobQuarantineClass>,
+}
+
+impl OwnedMob {
+    /// Whether the mob still ends with its owner session's archive, as the
+    /// restore of the mob decides it
+    /// ([`meerkat_mob::runtime::OwnerBridgeSessionLifecycle::destroys_at_owner_archive`]):
+    /// its owner record says it is destroyed then, and its host has not
+    /// kept it.
+    pub fn destroys_at_owner_archive(&self) -> bool {
+        meerkat_mob::runtime::OwnerBridgeSessionLifecycle::new(
+            self.owner.clone(),
+            self.owner_archive_cleanup_cleared,
+        )
+        .destroys_at_owner_archive()
+    }
 }
 
 /// One mob whose owner record [`MobMcpState::mobs_owned_by_bridge_session`]
@@ -631,6 +651,188 @@ pub enum OwnerNotKnownCause {
     /// not be decoded, or its history is one a resume refuses. A read that
     /// met a load or a destroy in flight passes when it is asked again.
     ReadFailed,
+}
+
+/// How a release named the member it releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseAddress {
+    /// The member that holds the seat when the call is handled.
+    Occupant,
+    /// The seat's occupant, only while it is on the session the caller
+    /// expects.
+    ExpectedSession,
+}
+
+/// What a conditioned release decided from its reads of a member's seat
+/// ([`MobMcpState::conditioned_release_decision`]).
+///
+/// A value grants nothing, and neither does one built by hand: the release
+/// is judged again when it is applied
+/// ([`MobHandle::release_member_at_scope`], whose scope MobMachine checks in
+/// the step of the mob that releases).
+///
+/// Answers may be added: match it with a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConditionedRelease {
+    /// The seat's occupant is on the expected session: the scope to release
+    /// it at.
+    AtScope(meerkat_mob::MemberDeliveryScope),
+    /// The seat was read, and its occupant is on another session or the
+    /// seat is empty (also the seat a retired member left): nobody is
+    /// released.
+    Stale,
+}
+
+/// The session a conditioned release expects the seat's occupant to be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseExpectation<'a> {
+    /// Exactly this session.
+    Session(&'a SessionId),
+    /// A value that is no session id: the session of no member, which no
+    /// occupant is on.
+    NoSession,
+}
+
+/// What the roster answered when a conditioned release asked it whether a
+/// member holds the seat. It is asked only when the read of the seat's
+/// occupant answered that the member has no session binding: that answer is
+/// given for a member that holds the seat without a session (a peer-only
+/// member, or a member whose retire is under way) and for a seat whose
+/// member was retired, and only the roster tells them apart.
+#[derive(Debug)]
+enum SeatRoster {
+    /// Not asked: the read of the occupant answered without it.
+    NotAsked,
+    /// A member holds the seat: what the read of the seat's occupant
+    /// answered when it was made again, after the roster's answer.
+    Member(Result<meerkat_mob::MemberDeliveryScope, MobError>),
+    /// No member holds the seat.
+    NoMember,
+    /// The roster could not be read: why.
+    Failed(MobError),
+}
+
+/// What the keep step of a release did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum KeepStep {
+    /// The mob's journal records that the host keeps the mob.
+    Kept,
+    /// There was nothing to record, or the call did not go on to the keep.
+    NothingOwed,
+    /// The keep was owed and this call did not record it.
+    NotRecorded(meerkat_contracts::MobKeepNotRecordedReason),
+}
+
+impl KeepStep {
+    /// What the mob's answer to the keep means for the release that asked
+    /// it. An error of the keep itself (the mob's actor is gone or stopped,
+    /// its admission is closed, the machine's commit failed after a durable
+    /// append) leaves the outcome unknown to this call. It is never answered
+    /// as kept; it is answered as not recorded with the reason outcome
+    /// unknown. The error goes to the host's log.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn of(mob_id: &MobId, answer: Result<meerkat_mob::OwnerArchiveCleanupClear, MobError>) -> Self {
+        use meerkat_mob::OwnerArchiveCleanupClear;
+        match answer {
+            Ok(OwnerArchiveCleanupClear::Cleared) => Self::Kept,
+            Ok(OwnerArchiveCleanupClear::NothingToClear) => Self::NothingOwed,
+            Ok(OwnerArchiveCleanupClear::NotRecorded(reason)) => Self::NotRecorded(reason),
+            Ok(_) => {
+                Self::NotRecorded(meerkat_contracts::MobKeepNotRecordedReason::RecordOutcomeUnknown)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    error = %error,
+                    "the record that the host keeps a mob answered an error after its member's release; its outcome is unknown to this call"
+                );
+                Self::NotRecorded(meerkat_contracts::MobKeepNotRecordedReason::RecordOutcomeUnknown)
+            }
+        }
+    }
+}
+
+/// What the host's release of a member answered
+/// ([`MobMcpState::mob_release_member_expecting`]). Two facts, answered
+/// apart: what the call did to the member, and whether the call recorded
+/// that the host keeps the member's mob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MobMemberRelease {
+    /// What the call did to the member: its live registration was closed
+    /// (`Released`); the call released nothing, because the member held
+    /// nothing live or this host closes no member (`NothingToRelease`); or
+    /// the session the caller expected is not the seat's current one and
+    /// the call did nothing at all (`Stale`).
+    pub release: meerkat_contracts::MobReleaseOutcome,
+    /// The session of the member the call addressed, unless `release` is
+    /// `Stale`, for a caller that holds [`ControlScope::List`] on the mob
+    /// (the scope a member's session is read under). A release without an
+    /// expectation answers it only when the call read the same session for
+    /// the seat before and after the release: a member with no session
+    /// binding (a peer-only member) has none. The ordinary release of such
+    /// a member is refused when it is live here (a release requires a
+    /// session-backed member), and answers `NothingToRelease` with no
+    /// session when nothing of it is materialized here.
+    pub released_session: Option<SessionId>,
+    /// The members the release leaves refused until each is released
+    /// ([`MobMcpState::mob_members_reporting_to`], read before the release).
+    /// Empty when `release` is `Stale`.
+    pub reporting_members: Vec<(MobId, AgentIdentity)>,
+    /// This release recorded that the member's mob stands although the
+    /// session of the member that created it is archived
+    /// ([`MobHandle::clear_owner_archive_cleanup`]). False in every other
+    /// answer: there was nothing to record (the mob was not created by a
+    /// member, its creator's session is not archived, or an earlier release
+    /// recorded it), the call did not go on to the keep, or the call did
+    /// not record it (`keep_not_recorded` then says why).
+    pub mob_kept: bool,
+    /// The call went on to the keep, the member's mob was created by a
+    /// member whose session is archived, and this call did not record that
+    /// the host keeps the mob: why. It says what this call did not record,
+    /// and nothing of what a later start of the host does.
+    pub keep_not_recorded: Option<meerkat_contracts::MobKeepNotRecorded>,
+}
+
+impl MobMemberRelease {
+    /// The answer of a call that released nobody and did nothing else: the
+    /// session the caller expected is not the seat's current one, or the
+    /// seat is empty.
+    fn stale() -> Self {
+        Self {
+            release: meerkat_contracts::MobReleaseOutcome::Stale,
+            released_session: None,
+            reporting_members: Vec::new(),
+            mob_kept: false,
+            keep_not_recorded: None,
+        }
+    }
+
+    /// This answer on the wire, for the member the call named.
+    pub fn into_wire(
+        self,
+        mob_id: String,
+        agent_identity: String,
+    ) -> meerkat_contracts::MobReleaseMemberResult {
+        meerkat_contracts::MobReleaseMemberResult {
+            mob_id,
+            agent_identity,
+            release: self.release,
+            session_id: self.released_session.map(|session| session.to_string()),
+            reporting_members: self
+                .reporting_members
+                .into_iter()
+                .map(|(mob_id, member)| meerkat_contracts::MobReportingMember {
+                    mob_id: mob_id.to_string(),
+                    agent_identity: member.to_string(),
+                })
+                .collect(),
+            mob_kept: self.mob_kept,
+            keep_not_recorded: self.keep_not_recorded,
+        }
+    }
 }
 
 /// One quarantined persisted mob, as [`MobMcpState::mob_inventory`] reports
@@ -6975,12 +7177,12 @@ impl MobMcpState {
     /// created again under the same id lies at the same file: it is asked
     /// as the store from before would be.
     ///
-    /// The list can be missing when the sweep runs: the call that ran the
-    /// set's pass was dropped after the pass had finished and before the
-    /// list was taken, while it loaded the mobs whose members hold work.
-    /// The set then reads as finished and no later call takes the list.
-    /// Such a set is swept as before: over every store that is dormant
-    /// when the sweep first runs.
+    /// The list is taken by the call that ran the set's start loads to
+    /// their end. A call dropped while they ran leaves it untaken, and the
+    /// next call runs them and takes it; the sweep is started only by a
+    /// call that came through that step, so an on-demand set has its list
+    /// when the sweep runs. A set that has none is swept over every store
+    /// that is dormant when the sweep first runs.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_stores_from_before(&self, reask_unit: Duration) -> DormantSweep {
         self.sweep_stores(SweepList::StoresFromBefore, reask_unit)
@@ -9426,7 +9628,8 @@ impl MobMcpState {
 
     /// The restore gate of a persisted mob, decided from durable facts before
     /// any actor exists:
-    /// - a mob that is not a child destroyed with its owner resumes as before;
+    /// - a mob that is not a child destroyed with its owner resumes as before,
+    ///   and so does a child whose owner-archive cleanup the host cleared;
     /// - a child whose history leaves a destroy to recover (an admitted
     ///   destroy or a durable Destroy quiesce) resumes into that recovery,
     ///   whatever the owner now reads as;
@@ -9444,10 +9647,18 @@ impl MobMcpState {
         let Some(definition) = definition else {
             return Ok(ChildMobRestoreGate::Resume);
         };
-        let Some(owner) = storage.owner_bridge_binding().await? else {
+        let Some(lifecycle) = storage.owner_bridge_lifecycle().await? else {
             return Ok(ChildMobRestoreGate::Resume);
         };
+        let destroys_at_owner_archive = lifecycle.destroys_at_owner_archive();
+        let owner = lifecycle.authority;
         if !child_tool_policy::is_child_mob(owner.destroy_on_owner_archive) {
+            return Ok(ChildMobRestoreGate::Resume);
+        }
+        // A child the host kept past its owner's archive no longer waits on
+        // its owner: it resumes as a mob the host created does. It is still
+        // a child mob for what its members are built with.
+        if !destroys_at_owner_archive {
             return Ok(ChildMobRestoreGate::Resume);
         }
         match storage.destroy_recovery_pending().await {
@@ -10916,37 +11127,65 @@ impl MobMcpState {
         self.persistent_storage_setup()?;
         {
             let _one_pass = self.restore_lock.lock().await;
-            if !self.hosted.pass_finished() {
+            // An on-demand set owes its start loads until it has taken the
+            // list of stores from before, which it takes once, right after
+            // those loads. A verb dropped while they ran (its caller went
+            // away) leaves the list untaken, so the next verb runs them:
+            // they are the start's work, not one caller's.
+            #[cfg(not(target_arch = "wasm32"))]
+            let start_loads_owed = self.mob_restore_policy == MobRestorePolicy::OnDemand
+                && self.stores_from_before.get().is_none();
+            #[cfg(target_arch = "wasm32")]
+            let start_loads_owed = false;
+            let pass_finished = self.hosted.pass_finished();
+            if !pass_finished || start_loads_owed {
                 // A restore registers mobs: held until it is done.
                 let _admission = self.admit("restore")?;
-                // The set begins the pass and says whether it is the
-                // first. The host's one forked-participant table is
-                // settled before the first pass binds any mob to a table,
-                // and only then: a pass that failed midway and runs again
-                // has bound mobs to this state's own table already, and a
-                // table adopted now would be a second one.
-                let first = self.hosted.begin_pass();
+                // When only the start loads are owed, the stores are not
+                // listed again: a listing finds a quarantined store afresh,
+                // and a quarantine is not lifted here. One record is this
+                // step's to settle: a start load whose caller was dropped
+                // in the middle of it (a state without its self-reference
+                // runs a load inside its caller) ended without an outcome,
+                // and its store is dormant again for the loads below.
                 #[cfg(not(target_arch = "wasm32"))]
-                if first == Some(true) {
-                    self.reopen_declared_custody_table();
+                if pass_finished {
+                    self.hosted.write().await.find_abandoned_loads_afresh();
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = first;
-                // Built in its own frame: every caller of `ensure_restored`
-                // (each mob verb) would otherwise reserve the restore
-                // future's debug frame even on the already-restored path.
-                meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.restore_from_persistent_storage()
-                })
-                .await?;
-                // Every store file of the root has its record now, loaded
-                // or not: the pass ran to its end and the census is
-                // complete.
-                self.hosted.finish_pass();
+                if !pass_finished {
+                    // The set begins the pass and says whether it is the
+                    // first. The host's one forked-participant table is
+                    // settled before the first pass binds any mob to a
+                    // table, and only then: a pass that failed midway and
+                    // runs again has bound mobs to this state's own table
+                    // already, and a table adopted now would be a second
+                    // one.
+                    let first = self.hosted.begin_pass();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if first == Some(true) {
+                        self.reopen_declared_custody_table();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = first;
+                    // Built in its own frame: every caller of
+                    // `ensure_restored` (each mob verb) would otherwise
+                    // reserve the restore future's debug frame even on the
+                    // already-restored path.
+                    meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        self.restore_from_persistent_storage()
+                    })
+                    .await?;
+                    // Every store file of the root has its record now,
+                    // loaded or not: the pass ran to its end and the census
+                    // is complete. A wake that arrives from here on waits
+                    // for the verb that holds the set; it is answered as
+                    // retryable only while the stores are being listed.
+                    self.hosted.finish_pass();
+                }
                 // An on-demand set loads, before it is ready, exactly the
                 // mobs whose members hold work.
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.mob_restore_policy == MobRestorePolicy::OnDemand {
+                if start_loads_owed {
                     meerkat_runtime::stack_relief::box_in_own_frame(|| {
                         self.load_mobs_with_start_obligations()
                     })
@@ -10955,12 +11194,14 @@ impl MobMcpState {
                     // loaded now are the stores from before, and only they
                     // are the launch's sweep's to ask: the list is taken
                     // here, once, not when that sweep's task first runs.
+                    // Taking it ends what the start owes.
                     let _ = self
                         .stores_from_before
                         .set(self.hosted.stores_a_pass_may_load().await);
                 }
             }
         }
+
         // The restore lock is released BEFORE scheduling, and the sweep runs
         // on its own task, so recovery can use the ordinary mob verbs (which
         // call back into `ensure_restored`) without recursion or deadlock.
@@ -13701,6 +13942,633 @@ impl MobMcpState {
         handle.retire_with_descendants(identity).await
     }
 
+    /// Release a member's live materialization in this process
+    /// ([`MobHandle::release_member`]). The member stays seated at its
+    /// session, generation and fence, and its next delivery wakes it. A
+    /// woken member reports its work to its own session, so a member seated
+    /// under another session whose registration has ended (its dispatches
+    /// answer `operation owner is retired`) serves again after a release and
+    /// its next delivery, on the same session.
+    ///
+    /// Asks [`ControlScope::Retire`]. The member must be quiescent: one with
+    /// work in flight, one being woken and one whose runtime binding has not
+    /// landed are refused retryably
+    /// ([`MobError::LifecycleOperationPending`]), and nothing is closed or
+    /// interrupted. On a session service that keeps no durable sessions the
+    /// member stays materialized: the call answers and nothing is released.
+    ///
+    /// This is the host's explicit release, the same act as
+    /// [`Self::mob_release_member_reporting`], whose answer it drops: it
+    /// also records that the member's mob stands when the session of the
+    /// member that created the mob is archived. [`MobHandle::release_member`]
+    /// alone records nothing.
+    ///
+    /// Because it drops the answer, `Ok(())` does not tell of a keep that
+    /// was owed and not recorded: an applied release whose keep was not
+    /// recorded answers `Ok(())` here too. A host that needs to know calls
+    /// [`Self::mob_release_member_reporting`], which answers it
+    /// (`keep_not_recorded`).
+    pub async fn mob_release_member(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<(), MobError> {
+        self.mob_release_member_reporting(mob_id, identity)
+            .await
+            .map(|_| ())
+    }
+
+    /// The members whose dispatched work reports to the session of
+    /// `identity` in `mob_id`, as `(mob, member)`: members that member
+    /// seated with its member tools, in its own mob and in every other mob
+    /// this state has loaded ([`MobHandle::members_reporting_to_session`]).
+    /// Once that member is retired, or released on a host that keeps durable
+    /// sessions, their dispatches are refused until the host releases each
+    /// of them ([`Self::mob_release_member`]).
+    ///
+    /// A read: it acts on nothing. It asks [`ControlScope::List`] on
+    /// `mob_id`, the mob the member is named in: a caller that may not list
+    /// that mob is refused ([`MobError::ScopeDenied`]). It is not answered an
+    /// empty list, and it is told no names from the other mobs it may list.
+    /// The scope is read from the mob's committed state, as it is for the
+    /// mobs that contribute names: a grant or a revoke that is still queued
+    /// in the mob is seen once it is committed. The read asks nothing of the
+    /// mob's actor, so it answers also for a mob whose actor has ended.
+    /// A mob contributes its members only when the caller holds
+    /// [`ControlScope::List`] on it, the scope the member list asks; members
+    /// of any other mob are left out and not counted, and so are the members
+    /// of a mob that is held, quarantined or not loaded. A member that does
+    /// not exist or has no session answers an empty list. Sorted by mob and
+    /// member.
+    pub async fn mob_members_reporting_to(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<Vec<(MobId, AgentIdentity)>, MobError> {
+        let handle = self.handle_for(mob_id).await?;
+        self.require_console_scope(&handle, ControlScope::List)?;
+        Ok(self.members_reporting_to_member_of(&handle, identity).await)
+    }
+
+    /// [`Self::mob_members_reporting_to`] for a member of the mob `handle`
+    /// serves.
+    async fn members_reporting_to_member_of(
+        &self,
+        handle: &MobHandle,
+        identity: &AgentIdentity,
+    ) -> Vec<(MobId, AgentIdentity)> {
+        let Some(owner_session_id) = handle.resolve_bridge_session_id(identity).await else {
+            return Vec::new();
+        };
+        let mut reporting = Vec::new();
+        for (mob_id, managed) in self.loaded_view().await {
+            let listed = managed
+                .handle
+                .with_command_authority(CommandAuthority::principal(
+                    self.console_principal.clone(),
+                ));
+            if self
+                .require_console_scope(&listed, ControlScope::List)
+                .is_err()
+            {
+                continue;
+            }
+            for member in listed.members_reporting_to_session(&owner_session_id).await {
+                reporting.push((mob_id.clone(), member));
+            }
+        }
+        reporting.sort_by_key(|(mob_id, member)| (mob_id.to_string(), member.to_string()));
+        reporting
+    }
+
+    /// The host's release of a member ([`MobHandle::release_member`] under
+    /// [`ControlScope::Retire`]), answering what it did
+    /// ([`MobMemberRelease`]): [`Self::mob_release_member_expecting`] with no
+    /// expectation, the ordinary release of the member that holds the seat
+    /// when the call is handled.
+    pub async fn mob_release_member_reporting(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<MobMemberRelease, MobError> {
+        self.mob_release_member_expecting(mob_id, identity, None)
+            .await
+    }
+
+    /// The host's release of a member under [`ControlScope::Retire`],
+    /// answering what it did ([`MobMemberRelease`]).
+    ///
+    /// `expected_session`: without it the call releases the member that
+    /// holds the seat when the call is handled
+    /// ([`MobHandle::release_member`]). With it the call releases that
+    /// member only while it is on exactly that session
+    /// ([`MobHandle::release_member_at_scope`], whose scope MobMachine
+    /// checks in the actor step that releases): when the seat's occupant is
+    /// on another session, or the seat is empty, the call releases nobody
+    /// and does nothing else (`release` is `Stale`). `Stale` is answered
+    /// only for a seat the call read and found on another session or empty
+    /// (also the seat a retired member left). A member that holds the seat
+    /// and has no session binding (a peer-only member, or a member whose
+    /// retire is under way) has no session to compare: a conditioned
+    /// release of it is refused with
+    /// [`MobError::DeliveryScopeUnavailable`], with nothing released and
+    /// nothing recorded. The seat is read a second time before the call
+    /// answers so, and a caller that is refused reads the seat again. A
+    /// read of the seat that fails in any other way is
+    /// answered as that error, never as `Stale`. A matching call is a
+    /// release in its own right, admitted like any other; nothing records
+    /// who released a member before, so a match is no evidence of an
+    /// earlier release.
+    ///
+    /// `reporting_members` are the members the release leaves refused until
+    /// each is released ([`Self::mob_members_reporting_to`], read before the
+    /// release). The list is information for the host: nothing is released
+    /// or re-owned for the members it names. On a session service that keeps
+    /// no durable sessions the release closes nothing, so the list is empty.
+    ///
+    /// `mob_kept`: a mob a member created is destroyed at the host's next
+    /// start once that member's session is archived. When the released
+    /// member sits in such a mob and its creator's session is confirmed
+    /// archived, this release also records, in the mob, that the host keeps
+    /// it ([`MobHandle::clear_owner_archive_cleanup`]): the mob then resumes
+    /// at every later start like a mob the host created, and stays a mob a
+    /// member created for what its members are built with. Only this
+    /// explicit release records it: no retire (of one member, or of every
+    /// member with [`MobHandle::retire_all`]), restore, upgrade or agent
+    /// tool does. A creator's session that is absent or cannot be observed
+    /// records nothing and is answered as nothing to record: only a
+    /// confirmed archive would end the mob.
+    ///
+    /// Which calls go on to the keep is decided in one place
+    /// (`release_attempts_keep`). The ordinary release does
+    /// whenever it answers, also for a member that held nothing live. The
+    /// conditioned release does only when it closed the member's live
+    /// registration: a member it found already dormant gets no keep written
+    /// on the strength of the match. An answer of a call that did not go on
+    /// to the keep (`NothingToRelease` or `Stale`, with `mob_kept` false and
+    /// no `keep_not_recorded`) does not say whether the mob still owes a
+    /// keep: such a call reads nothing of it.
+    ///
+    /// `keep_not_recorded`: the keep is recorded after the release. When
+    /// the call went on to the keep, the keep was owed and the call did not
+    /// record it, the call still answers the release, with why the keep was
+    /// not recorded; it is never refused for that. On a mob that is running
+    /// the ordinary release made again records the keep. After
+    /// `record_outcome_unknown` with the journal unreadable the mob's actor
+    /// has stopped: a release made again is refused in that process until
+    /// the host's next start, which decides from the journal alone.
+    ///
+    /// # Errors
+    /// The refusals of the release itself, with nothing released and
+    /// nothing recorded; for a conditioned release also the errors of its
+    /// read of the seat, as above. A release answer this host does not know
+    /// is [`MobError::Internal`]: that error does not say what the release
+    /// did.
+    pub async fn mob_release_member_expecting(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        expected_session: Option<&SessionId>,
+    ) -> Result<MobMemberRelease, MobError> {
+        use meerkat_contracts::MobReleaseOutcome;
+        use meerkat_mob::MemberReleaseDetail;
+        let handle = self
+            .admitted_handle_for(mob_id, ControlScope::Retire)
+            .await?;
+        // Each form reads the seat's occupant first. The conditioned release
+        // is decided by its reads of the seat; the ordinary release takes
+        // from its read only the occupant's session, when it answered one.
+        let (address, detail, reporting, addressed_session) = match expected_session {
+            // The ordinary release, of the member that holds the seat when
+            // the mob's actor handles it.
+            None => {
+                let read = handle.capture_member_delivery_scope(identity).await;
+                let reporting = self.members_reporting_to_member_of(&handle, identity).await;
+                let detail = handle.release_member_detailed(identity).await?;
+                let before = read.ok().map(|scope| scope.session_id().clone());
+                (ReleaseAddress::Occupant, detail, reporting, before)
+            }
+            // The conditioned release, of the occupant this call read, only
+            // while it is on the expected session: MobMachine checks its
+            // scope in the actor step that releases, so an occupant that
+            // changed since this read is answered stale there.
+            Some(expected) => {
+                let Some(scope) = Self::conditioned_release_read(
+                    &handle,
+                    identity,
+                    ReleaseExpectation::Session(expected),
+                )
+                .await?
+                else {
+                    return Ok(MobMemberRelease::stale());
+                };
+                let reporting = self.members_reporting_to_member_of(&handle, identity).await;
+                let detail = handle.release_member_at_scope_detailed(&scope).await?;
+                (
+                    ReleaseAddress::ExpectedSession,
+                    detail,
+                    reporting,
+                    Some(expected.clone()),
+                )
+            }
+        };
+        let release = match detail {
+            MemberReleaseDetail::Released => MobReleaseOutcome::Released,
+            MemberReleaseDetail::NothingToRelease => MobReleaseOutcome::NothingToRelease,
+            // The scope is not the seat's current occupant any more:
+            // nothing was done.
+            MemberReleaseDetail::Stale => return Ok(MobMemberRelease::stale()),
+            // An answer this host does not know says nothing of the seat,
+            // and is not answered as one that does.
+            other => {
+                return Err(MobError::Internal(format!(
+                    "the release of member '{identity}' answered a detail this host does not know: {other:?}"
+                )));
+            }
+        };
+        // The session of the member the call addressed: the expected one,
+        // or the one the seat held before and after an ordinary release.
+        // For the ordinary release that is the session the seat held at
+        // both reads (one before the release, one after it), not the
+        // releasing step's own answer. It is right while a seat does not
+        // return to a session it left. A read that did not answer a session
+        // (a member with no session binding, or a read that failed) leaves
+        // it absent.
+        let released_session = match address {
+            ReleaseAddress::ExpectedSession => addressed_session,
+            ReleaseAddress::Occupant => {
+                let after = handle
+                    .capture_member_delivery_scope(identity)
+                    .await
+                    .ok()
+                    .map(|scope| scope.session_id().clone());
+                addressed_session.filter(|before| after.as_ref() == Some(before))
+            }
+        }
+        .filter(|_| {
+            self.require_console_scope(&handle, ControlScope::List)
+                .is_ok()
+        });
+        let keep = if Self::release_attempts_keep(address, release) {
+            self.keep_mob_of_archived_creator(&handle).await
+        } else {
+            KeepStep::NothingOwed
+        };
+        let (mob_kept, keep_not_recorded) = match keep {
+            KeepStep::Kept => (true, None),
+            KeepStep::NothingOwed => (false, None),
+            KeepStep::NotRecorded(reason) => (
+                false,
+                Some(meerkat_contracts::MobKeepNotRecorded { reason }),
+            ),
+        };
+        let reporting_members = if self.session_service.supports_persistent_sessions() {
+            reporting
+        } else {
+            Vec::new()
+        };
+        Ok(MobMemberRelease {
+            release,
+            released_session,
+            reporting_members,
+            mob_kept,
+            keep_not_recorded,
+        })
+    }
+
+    /// [`Self::mob_release_member_expecting`] with the expectation as a
+    /// surface receives it (`expected_session_id`). A value that is no
+    /// session id is the session of no member: no occupant is on it, so the
+    /// call, admitted like any release, releases nobody. It reads the seat
+    /// like any conditioned release and answers by the same rule: `Stale`
+    /// for a seat it read (any occupant with a session, or none), the
+    /// refusal for a member that holds the seat with no session binding,
+    /// and otherwise the read's error.
+    pub async fn mob_release_member_expecting_wire(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        expected_session_id: Option<&str>,
+    ) -> Result<MobMemberRelease, MobError> {
+        match expected_session_id.map(SessionId::parse) {
+            None => {
+                self.mob_release_member_expecting(mob_id, identity, None)
+                    .await
+            }
+            Some(Ok(expected)) => {
+                self.mob_release_member_expecting(mob_id, identity, Some(&expected))
+                    .await
+            }
+            Some(Err(_)) => {
+                let handle = self
+                    .admitted_handle_for(mob_id, ControlScope::Retire)
+                    .await?;
+                // No occupant is on the session of no member, so there is
+                // never a scope to release at: what is left to decide is
+                // stale or a read's own error.
+                Self::conditioned_release_read(&handle, identity, ReleaseExpectation::NoSession)
+                    .await
+                    .map(|_| MobMemberRelease::stale())
+            }
+        }
+    }
+
+    /// The decision of a conditioned release, for a caller that holds a
+    /// mob's handle: whether the member `identity` is released at a scope,
+    /// or the call is stale. It reads the seat and decides; it releases
+    /// nobody and records nothing. [`Self::mob_release_member_expecting`]
+    /// and [`Self::mob_release_member_expecting_wire`] decide by these same
+    /// reads and this same rule.
+    ///
+    /// This function decides the condition only. The host's release forms
+    /// also read the members that report to the released member and go on
+    /// to the keep when the release closed the member's live registration:
+    /// neither is made here, nor by a caller that composes this function
+    /// with the handle's release ([`MobHandle::release_member_at_scope`]).
+    ///
+    /// `expected_session_id` is the expectation as a surface receives it. A
+    /// value that is no session id is the session of no member: no occupant
+    /// is on it, so the answer is never a scope.
+    ///
+    /// This function admits nothing. It asks no control scope of the
+    /// handle's principal, and neither do its reads
+    /// ([`MobHandle::capture_member_delivery_scope`], [`MobHandle::member`]),
+    /// which answer every holder of the handle. Whether the caller may
+    /// release the member is the caller's own admission, to be made before
+    /// it acts on the answer: the host's own release asks
+    /// [`ControlScope::Retire`] ([`MobHandle::admit_control_scope`]) before
+    /// it reads.
+    ///
+    /// The rule. [`ConditionedRelease::Stale`] is a fact that was read: the
+    /// seat's occupant is on another session than the expected one, or the
+    /// seat is empty. An empty seat is read in two forms: the scope read
+    /// answers [`MobError::MemberNotFound`] for an identity that never held
+    /// a member, and "no session binding"
+    /// ([`MobError::DeliveryScopeUnavailable`]) for a seat whose member was
+    /// retired, which the roster then answers with no member. When the
+    /// roster answers that a member holds the seat, the call is judged by
+    /// the seat read once more, like a first read: an occupant on the
+    /// expected session is the scope to release at
+    /// ([`ConditionedRelease::AtScope`]), an occupant on another session is
+    /// stale, and so is a second read that answers that no member holds
+    /// the name ([`MobError::MemberNotFound`]). A second read that again
+    /// answers "no session binding" is the refusal: a member that still
+    /// holds the seat with no session binding (a peer-only member, or a
+    /// member whose retire is under way) has no session to compare, and
+    /// the seat of a member whose retire completed after the roster's
+    /// answer reads the same. The call is refused with the scope read's
+    /// error. A caller that is refused reads the seat again (for a seat
+    /// its member has left by then, the call made again answers stale): a
+    /// release without an expectation would release whoever holds the seat
+    /// by then. A read that failed in any other way, of the scope or of
+    /// the roster, established nothing about the seat, and its error is
+    /// answered as it is. Without the roster's answer "no session binding"
+    /// is never stale.
+    ///
+    /// The reads. These are up to three reads (the scope, the roster, the
+    /// scope again), not one snapshot, and nothing is released on the
+    /// strength of any of them: the release itself is judged again in the
+    /// step of the mob that releases. What a change between them answers:
+    /// - a retire that completes between the first scope read and the
+    ///   roster read: stale, the seat is empty when the roster is read;
+    /// - a seating between the first scope read and the roster read (the
+    ///   first read saw the seat a retired member left, the roster sees the
+    ///   new member): the new member's own answer, from the second scope
+    ///   read (released at its scope on the expected session, stale on
+    ///   another);
+    /// - a retire that starts or completes between the roster read and the
+    ///   second scope read: the refusal, while the retire is under way (the
+    ///   member still holds the seat and has no session binding) and also
+    ///   once it completed (the seat a retired member left reads "no
+    ///   session binding" too, and the roster is not asked again); the
+    ///   caller reads the seat again, and the call made again answers
+    ///   stale once the retire completed;
+    /// - a seating between the roster read and the second scope read: the
+    ///   new member's own answer, as above.
+    ///
+    /// # Errors
+    /// [`MobError::DeliveryScopeUnavailable`], the refusal, where the rule
+    /// says so, and the error of any read that failed in another way. A
+    /// seat on another session, and a seat the reads found empty, are no
+    /// error: they are [`ConditionedRelease::Stale`].
+    pub async fn conditioned_release_decision(
+        handle: &MobHandle,
+        identity: &AgentIdentity,
+        expected_session_id: &str,
+    ) -> Result<ConditionedRelease, MobError> {
+        let parsed = SessionId::parse(expected_session_id);
+        let expected = match &parsed {
+            Ok(session) => ReleaseExpectation::Session(session),
+            Err(_) => ReleaseExpectation::NoSession,
+        };
+        Self::conditioned_release_answer(
+            Self::conditioned_release_read(handle, identity, expected).await,
+        )
+    }
+
+    /// What [`Self::conditioned_release_decision`] answers for what the
+    /// reads decided: a scope is [`ConditionedRelease::AtScope`], no scope
+    /// is [`ConditionedRelease::Stale`], and an error (the refusal, or a
+    /// read's own failure) is that error, never `Stale`.
+    fn conditioned_release_answer(
+        decided: Result<Option<meerkat_mob::MemberDeliveryScope>, MobError>,
+    ) -> Result<ConditionedRelease, MobError> {
+        match decided {
+            Ok(Some(scope)) => Ok(ConditionedRelease::AtScope(scope)),
+            Ok(None) => Ok(ConditionedRelease::Stale),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The reads of a conditioned release and its decision over them: the
+    /// first read of the seat's occupant, the roster's answer where that
+    /// read said "no session binding" (with the second read of the seat
+    /// when a member holds it), and what
+    /// [`Self::conditioned_release_scope`] decides from them. The one place
+    /// that makes these reads: the host's two release forms and
+    /// [`Self::conditioned_release_decision`] call it.
+    async fn conditioned_release_read(
+        handle: &MobHandle,
+        identity: &AgentIdentity,
+        expected: ReleaseExpectation<'_>,
+    ) -> Result<Option<meerkat_mob::MemberDeliveryScope>, MobError> {
+        let read = handle.capture_member_delivery_scope(identity).await;
+        let roster = Self::seat_roster_after(handle, identity, &read).await;
+        Self::conditioned_release_scope(read, expected, roster)
+    }
+
+    /// What the roster answers a conditioned release whose read of the seat
+    /// said "no session binding" ([`MobHandle::member`]); not asked after
+    /// any other answer of that read. When the roster holds a member, the
+    /// seat is read once more: the member the roster sees may not be the
+    /// one the first read saw.
+    async fn seat_roster_after(
+        handle: &MobHandle,
+        identity: &AgentIdentity,
+        read: &Result<meerkat_mob::MemberDeliveryScope, MobError>,
+    ) -> SeatRoster {
+        if !matches!(read, Err(MobError::DeliveryScopeUnavailable { .. })) {
+            return SeatRoster::NotAsked;
+        }
+        match handle.member(identity).await {
+            Ok(_) => SeatRoster::Member(handle.capture_member_delivery_scope(identity).await),
+            Err(MobError::MemberNotFound(_)) => SeatRoster::NoMember,
+            Err(error) => SeatRoster::Failed(error),
+        }
+    }
+
+    /// What a conditioned release does with its read of the seat
+    /// ([`MobHandle::capture_member_delivery_scope`]) and, where that read
+    /// said "no session binding", with what the roster answered
+    /// ([`Self::seat_roster_after`]): the scope to release at, `None` when
+    /// the call is stale, or the error the call answers. The one place that
+    /// decides it. The rule it decides by, and what a change between the
+    /// reads answers, are said once, where an outside caller reads them:
+    /// [`Self::conditioned_release_decision`].
+    fn conditioned_release_scope(
+        read: Result<meerkat_mob::MemberDeliveryScope, MobError>,
+        expected: ReleaseExpectation<'_>,
+        roster: SeatRoster,
+    ) -> Result<Option<meerkat_mob::MemberDeliveryScope>, MobError> {
+        match (read, roster) {
+            // "No session binding", and the roster holds no member: the
+            // seat a retired member left is empty.
+            (Err(MobError::DeliveryScopeUnavailable { .. }), SeatRoster::NoMember) => Ok(None),
+            // "No session binding", and the roster could not be read: the
+            // roster read's own error.
+            (Err(MobError::DeliveryScopeUnavailable { .. }), SeatRoster::Failed(error)) => {
+                Err(error)
+            }
+            // "No session binding", and the roster holds a member: judged
+            // by the seat read again, which may be another member's.
+            (Err(MobError::DeliveryScopeUnavailable { .. }), SeatRoster::Member(again)) => {
+                Self::scope_read_answer(again, expected)
+            }
+            // Any other answer of the first read, and "no session binding"
+            // with a roster that was not asked: the first read's own.
+            (read, _) => Self::scope_read_answer(read, expected),
+        }
+    }
+
+    /// What one read of the seat's occupant answers a conditioned release
+    /// by itself: the scope to release at, `None` when the call is stale,
+    /// or the read's error ("no session binding" among them).
+    fn scope_read_answer(
+        read: Result<meerkat_mob::MemberDeliveryScope, MobError>,
+        expected: ReleaseExpectation<'_>,
+    ) -> Result<Option<meerkat_mob::MemberDeliveryScope>, MobError> {
+        match (read, expected) {
+            // The occupant is on the expected session: the scope to
+            // release at.
+            (Ok(scope), ReleaseExpectation::Session(expected))
+                if scope.session_id() == expected =>
+            {
+                Ok(Some(scope))
+            }
+            // The read answered the seat: an occupant on another session,
+            // or no member at all.
+            (Ok(_) | Err(MobError::MemberNotFound(_)), _) => Ok(None),
+            // A member that holds the seat with no session binding, or a
+            // read that failed: the read's own error.
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Whether a release call goes on to record that the host keeps the
+    /// member's mob. The one place that decides it.
+    fn release_attempts_keep(
+        address: ReleaseAddress,
+        release: meerkat_contracts::MobReleaseOutcome,
+    ) -> bool {
+        use meerkat_contracts::MobReleaseOutcome;
+        match (address, release) {
+            // The ordinary release goes on whenever it answers, also for a
+            // member that held nothing live: what it has always done.
+            (
+                ReleaseAddress::Occupant,
+                MobReleaseOutcome::Released | MobReleaseOutcome::NothingToRelease,
+            ) => true,
+            // The conditioned release goes on only when it closed the
+            // member's live registration: the keep is that release's own
+            // effect.
+            (ReleaseAddress::ExpectedSession, MobReleaseOutcome::Released) => true,
+            // A match that found the member dormant applied no release, and
+            // writes no keep on the strength of the match.
+            (ReleaseAddress::ExpectedSession, MobReleaseOutcome::NothingToRelease) => false,
+            // Nothing was done.
+            (_, MobReleaseOutcome::Stale) => false,
+        }
+    }
+
+    /// The second part of the host's release: when the mob `handle` serves
+    /// is destroyed with its owner session and that session is confirmed
+    /// archived (the read the restore's teardown decides on,
+    /// [`Self::resolve_child_mob_owner`]), record that the host keeps the
+    /// mob. An owner that is still committed, absent or cannot be observed
+    /// records nothing: only a confirmed archive would destroy the mob.
+    ///
+    /// It runs after the release answered, so it never refuses: a keep
+    /// that was owed and not recorded is answered with why.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn keep_mob_of_archived_creator(&self, handle: &MobHandle) -> KeepStep {
+        let Some(owner) = handle.owner_bridge_session_lifecycle() else {
+            return KeepStep::NothingOwed;
+        };
+        if !owner.destroys_at_owner_archive() || owner.authority.implicit_delegation_mob {
+            return KeepStep::NothingOwed;
+        }
+        if !matches!(
+            self.resolve_child_mob_owner(&owner.authority.bridge_session_id)
+                .await,
+            Ok(true)
+        ) {
+            return KeepStep::NothingOwed;
+        }
+        KeepStep::of(handle.mob_id(), handle.clear_owner_archive_cleanup().await)
+    }
+
+    /// The browser runtime keeps no durable sessions and restores no mobs:
+    /// nothing is recorded there.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::unused_async)]
+    async fn keep_mob_of_archived_creator(&self, _handle: &MobHandle) -> KeepStep {
+        KeepStep::NothingOwed
+    }
+
+    /// [`Self::mob_retire`], answering the members the retire leaves refused
+    /// until each is released ([`Self::mob_members_reporting_to`], read
+    /// before the retire). A member that was retired with it (a member it
+    /// spawned as its fork) is not in the list. The list is information for
+    /// the host: nothing is released or re-owned for the members it names.
+    pub async fn mob_retire_reporting(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+    ) -> Result<Vec<(MobId, AgentIdentity)>, MobError> {
+        let handle = self
+            .admitted_handle_for(mob_id, ControlScope::Retire)
+            .await?;
+        let reporting = self
+            .members_reporting_to_member_of(&handle, &identity)
+            .await;
+        Self::mob_retire_on(&handle, identity).await?;
+        let mut left = Vec::new();
+        for (reporting_mob_id, member) in reporting {
+            let seated = match self.loaded_view().await.get(&reporting_mob_id) {
+                Some(managed) => managed
+                    .handle
+                    .resolve_bridge_session_id_observation(&member)
+                    .await
+                    .is_some(),
+                None => false,
+            };
+            if seated {
+                left.push((reporting_mob_id, member));
+            }
+        }
+        Ok(left)
+    }
+
     pub async fn mob_identity_intent(
         &self,
         mob_id: &MobId,
@@ -14218,6 +15086,28 @@ impl MobMcpState {
                 render_metadata,
                 delivery_identity,
             )
+            .await
+    }
+
+    /// [`Self::mob_member_send_with_external_identity`] for a scheduled wake
+    /// that carries the request-only context its host composed for the
+    /// member's turn. The mob decides whether the member's lane carries it
+    /// ([`meerkat_mob::MemberHandle::send_scheduled_wake`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn mob_member_send_scheduled_wake(
+        &self,
+        mob_id: &MobId,
+        identity: AgentIdentity,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: meerkat_mob::MobExternalDeliveryIdentity,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<meerkat_mob::ScheduledWakeContext, MobError> {
+        self.admitted_handle_for_work(mob_id, ControlScope::SendCommand)
+            .await?
+            .member(&identity)
+            .await?
+            .send_scheduled_wake(content, render_metadata, delivery_identity, context)
             .await
     }
 
@@ -16025,6 +16915,14 @@ impl MobMcpState {
     ///   filed under another id than its mob's is not counted: its load
     ///   refuses it, so its mob is never served from it.
     ///
+    /// Each mob read as the session's says whether its host kept it past
+    /// its owner session's archive
+    /// ([`OwnedMob::owner_archive_cleanup_cleared`]), read where its owner
+    /// record is read: in the same snapshot of the machine state, or in the
+    /// same read of its store's journal. A held mob was not kept.
+    /// [`OwnedMob::destroys_at_owner_archive`] says of the owner record and
+    /// the keep together whether the mob still ends with that archive.
+    ///
     /// A record that cannot be read is never read as "the session does not
     /// own this mob": the mob is listed in
     /// [`BridgeSessionOwnedMobs::not_known`] with the cause. A store file
@@ -16055,13 +16953,17 @@ impl MobMcpState {
                     if handle.status_observation_snapshot() == MobState::Destroyed {
                         continue;
                     }
-                    if let Some(owner) = handle
-                        .owner_bridge_session_lifecycle_authority()
-                        .filter(|owner| owner.bridge_session_id == *bridge_session_id)
+                    // The owner record and the host's keep, in one snapshot
+                    // of the machine state.
+                    if let Some(lifecycle) =
+                        handle.owner_bridge_session_lifecycle().filter(|lifecycle| {
+                            lifecycle.authority.bridge_session_id == *bridge_session_id
+                        })
                     {
                         read.owned.push(OwnedMob {
                             mob_id,
-                            owner,
+                            owner: lifecycle.authority,
+                            owner_archive_cleanup_cleared: lifecycle.owner_archive_cleanup_cleared,
                             quarantined: None,
                         });
                     }
@@ -16075,6 +16977,10 @@ impl MobMcpState {
                                 destroy_on_owner_archive: true,
                                 implicit_delegation_mob: false,
                             },
+                            // A mob its host kept is never held: the hold
+                            // waits on the owner of a mob that still ends
+                            // with its archive.
+                            owner_archive_cleanup_cleared: false,
                             quarantined: None,
                         });
                     }
@@ -16119,6 +17025,7 @@ impl MobMcpState {
         let error = match MobStorage::read_stored_owner_bridge_binding(path).await {
             Ok(None) => return,
             Ok(Some(stored)) => {
+                let owner_archive_cleanup_cleared = stored.owner_archive_cleanup_cleared;
                 let Some(owner) = stored
                     .owner
                     .filter(|owner| owner.bridge_session_id == *bridge_session_id)
@@ -16137,6 +17044,7 @@ impl MobMcpState {
                 read.owned.push(OwnedMob {
                     mob_id: stored.mob_id,
                     owner,
+                    owner_archive_cleanup_cleared,
                     quarantined,
                 });
                 return;
@@ -16202,10 +17110,10 @@ impl MobMcpState {
         mobs.iter()
             .filter_map(|(id, m)| {
                 if m.handle
-                    .owner_bridge_session_lifecycle_authority()
-                    .is_some_and(|authority| {
-                        authority.destroy_on_owner_archive
-                            && authority.bridge_session_id == bridge_session_id
+                    .owner_bridge_session_lifecycle()
+                    .is_some_and(|lifecycle| {
+                        lifecycle.destroys_at_owner_archive()
+                            && lifecycle.authority.bridge_session_id == bridge_session_id
                     })
                 {
                     Some(id.clone())
@@ -16607,9 +17515,9 @@ impl MobMcpState {
             mobs.iter()
                 .filter_map(|(id, m)| {
                     m.handle
-                        .owner_bridge_session_lifecycle_authority()
-                        .filter(|authority| authority.destroy_on_owner_archive)
-                        .map(|authority| (id.clone(), authority.bridge_session_id))
+                        .owner_bridge_session_lifecycle()
+                        .filter(|lifecycle| lifecycle.destroys_at_owner_archive())
+                        .map(|lifecycle| (id.clone(), lifecycle.authority.bridge_session_id))
                 })
                 .collect()
         };
@@ -20521,6 +21429,364 @@ mod tests {
     // The lineage of a mob and of a member across the hosted set.
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
+
+    /// What a conditioned release does with each answer of its read of the
+    /// seat and of the roster (`MobMcpState::conditioned_release_scope`).
+    /// The answers are given as the reads type them: a machine state with a
+    /// session binding that is no session id, a member seated with no
+    /// session binding, and a roster that cannot be read are not states the
+    /// hosted mobs of this crate's tests reach. The seat a retired member
+    /// left is also run through the host's own calls, in
+    /// `tests/survivor_after_seating_member_retired.rs`.
+    mod conditioned_release_read {
+        use super::*;
+
+        const MEMBER: &str = "occupant";
+
+        /// A scope of `MEMBER` on `session`, decoded from its persisted
+        /// form: a scope is not constructible from parts.
+        fn scope_on(session: &SessionId) -> meerkat_mob::MemberDeliveryScope {
+            meerkat_mob::MemberDeliveryScope::from_json_value(json!({
+                "version": 1,
+                "runtime_id": meerkat_mob::AgentRuntimeId::new(
+                    AgentIdentity::from(MEMBER),
+                    meerkat_mob::Generation::INITIAL,
+                ),
+                "fence_token": meerkat_mob::FenceToken::new(1),
+                "session_id": session,
+            }))
+            .expect("a persisted scope decodes")
+        }
+
+        /// The read's answer for a seat no member holds.
+        fn empty_seat() -> Result<meerkat_mob::MemberDeliveryScope, MobError> {
+            Err(MobError::MemberNotFound(AgentIdentity::from(MEMBER)))
+        }
+
+        /// The read's answer for a member with no session binding.
+        fn no_session_binding() -> Result<meerkat_mob::MemberDeliveryScope, MobError> {
+            Err(MobError::DeliveryScopeUnavailable {
+                agent_identity: AgentIdentity::from(MEMBER),
+                reason: "member has no session binding to scope a delivery to".to_string(),
+            })
+        }
+
+        /// The read's answer for a session binding that is no session id.
+        fn failed_read() -> Result<meerkat_mob::MemberDeliveryScope, MobError> {
+            Err(MobError::Internal(
+                "MobMachine has invalid current session binding".to_string(),
+            ))
+        }
+
+        /// What the decision answered, as a row prints it.
+        fn shown(decision: &Result<Option<meerkat_mob::MemberDeliveryScope>, MobError>) -> String {
+            match decision {
+                Ok(Some(scope)) => format!("release at session {}", scope.session_id()),
+                Ok(None) => "stale".to_string(),
+                Err(error) => format!("error: {error}"),
+            }
+        }
+
+        /// The roster's own failure, when it was asked.
+        fn roster_failed() -> SeatRoster {
+            SeatRoster::Failed(MobError::Internal(
+                "the roster could not be read".to_string(),
+            ))
+        }
+
+        #[test]
+        fn a_conditioned_release_whose_read_of_the_seat_failed_answers_that_failure() {
+            let expected = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                failed_read(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(&decision, Err(MobError::Internal(text)) if text.contains("invalid current session binding")),
+                "a read that failed is not a fact about the seat: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_of_a_member_with_no_session_binding_is_refused() {
+            let expected = SessionId::new();
+            // The roster answers that a member holds the seat and the seat,
+            // read again, still has no session binding; or the roster was
+            // not asked: without its answer "no session binding" is never
+            // stale.
+            for roster in [
+                SeatRoster::Member(no_session_binding()),
+                SeatRoster::NotAsked,
+            ] {
+                let asked = format!("{roster:?}");
+                let decision = MobMcpState::conditioned_release_scope(
+                    no_session_binding(),
+                    ReleaseExpectation::Session(&expected),
+                    roster,
+                );
+                let Err(error) = &decision else {
+                    panic!(
+                        "a member with no session has no session to compare (roster {asked}): {}",
+                        shown(&decision)
+                    );
+                };
+                assert!(
+                    matches!(error, MobError::DeliveryScopeUnavailable { agent_identity, .. } if agent_identity.as_str() == MEMBER),
+                    "the refusal is the read's own error (roster {asked}): {error:?}"
+                );
+                // What the surfaces answer for it.
+                assert_eq!(
+                    error.wire_error_code(),
+                    Some(meerkat_contracts::ErrorCode::CapabilityUnavailable)
+                );
+            }
+        }
+
+        #[test]
+        fn a_conditioned_release_reads_the_seat_again_before_it_refuses() {
+            // The first read saw no session binding and the roster holds a
+            // member: a member may have been seated between the two, so the
+            // call is judged by the seat read again, not by the first read.
+            let expected = SessionId::new();
+            let other = SessionId::new();
+
+            // The member seated since is on another session: stale, not the
+            // refusal, which is untrue of the member that holds the seat.
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::Member(Ok(scope_on(&other))),
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the occupant read again is on another session: {}",
+                shown(&decision)
+            );
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::NoSession,
+                SeatRoster::Member(Ok(scope_on(&other))),
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "no occupant is on the session of no member: {}",
+                shown(&decision)
+            );
+
+            // The occupant read again is on the expected session: the scope
+            // the call releases at.
+            let occupant = scope_on(&expected);
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::Member(Ok(occupant.clone())),
+            );
+            assert!(
+                matches!(&decision, Ok(Some(scope)) if *scope == occupant),
+                "the occupant read again is on the expected session: {}",
+                shown(&decision)
+            );
+
+            // The second read answers that no member holds the name
+            // (`MemberNotFound`): stale. This is the input as the scope
+            // read types it, not what the seat a retired member left
+            // reads: that seat reads "no session binding", which a second
+            // read answers as the refusal (the row
+            // a_conditioned_release_of_a_member_with_no_session_binding_is_refused).
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::Member(empty_seat()),
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the seat read again is empty: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_whose_second_read_of_the_seat_failed_answers_that_failure() {
+            let expected = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::Member(failed_read()),
+            );
+            assert!(
+                matches!(&decision, Err(MobError::Internal(text)) if text.contains("invalid current session binding")),
+                "the second read's failure is not the first read's: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn the_public_decision_answers_an_error_as_that_error_never_as_stale() {
+            // What the public function answers for what the reads decided
+            // (`MobMcpState::conditioned_release_answer`): the refusal and
+            // a read's own failure stay errors.
+            let refused = MobMcpState::conditioned_release_answer(no_session_binding().map(Some));
+            assert!(
+                matches!(&refused, Err(MobError::DeliveryScopeUnavailable { agent_identity, .. }) if agent_identity.as_str() == MEMBER),
+                "the refusal is answered as the refusal: {refused:?}"
+            );
+            let failed = MobMcpState::conditioned_release_answer(failed_read().map(Some));
+            assert!(
+                matches!(&failed, Err(MobError::Internal(text)) if text.contains("invalid current session binding")),
+                "a read's failure is answered as that failure: {failed:?}"
+            );
+            // A scope and no scope are the two answers of the type.
+            let session = SessionId::new();
+            let occupant = scope_on(&session);
+            let at_scope = MobMcpState::conditioned_release_answer(Ok(Some(occupant.clone())));
+            assert!(
+                matches!(&at_scope, Ok(ConditionedRelease::AtScope(scope)) if *scope == occupant),
+                "a scope is the scope to release at: {at_scope:?}"
+            );
+            let stale = MobMcpState::conditioned_release_answer(Ok(None));
+            assert!(
+                matches!(stale, Ok(ConditionedRelease::Stale)),
+                "no scope is stale: {stale:?}"
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_of_an_empty_seat_is_stale() {
+            let expected = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                empty_seat(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the read answered that no member holds the seat: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_of_a_seat_its_member_left_is_stale() {
+            // A retired member's seat reads "no session binding"; the roster
+            // answers that no member holds it.
+            let expected = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::NoMember,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the roster answered that no member holds the seat: {}",
+                shown(&decision)
+            );
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::NoSession,
+                SeatRoster::NoMember,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the same for an expectation that is no session id: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_whose_read_of_the_roster_failed_answers_that_failure() {
+            let expected = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::Session(&expected),
+                roster_failed(),
+            );
+            assert!(
+                matches!(&decision, Err(MobError::Internal(text)) if text.contains("roster could not be read")),
+                "a roster read that failed is not a fact about the seat: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn a_conditioned_release_of_an_occupant_on_another_session_is_stale() {
+            let expected = SessionId::new();
+            let other = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                Ok(scope_on(&other)),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the occupant is on another session: {}",
+                shown(&decision)
+            );
+            // The control: the occupant on the expected session is the
+            // scope the call releases at.
+            let occupant = scope_on(&expected);
+            let decision = MobMcpState::conditioned_release_scope(
+                Ok(occupant.clone()),
+                ReleaseExpectation::Session(&expected),
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(&decision, Ok(Some(scope)) if *scope == occupant),
+                "the occupant on the expected session is released: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn an_expectation_that_is_no_session_id_with_a_failed_read_answers_the_failure() {
+            let decision = MobMcpState::conditioned_release_scope(
+                failed_read(),
+                ReleaseExpectation::NoSession,
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(decision, Err(MobError::Internal(_))),
+                "a read that failed is not a fact about the seat: {}",
+                shown(&decision)
+            );
+            let decision = MobMcpState::conditioned_release_scope(
+                no_session_binding(),
+                ReleaseExpectation::NoSession,
+                SeatRoster::Member(no_session_binding()),
+            );
+            assert!(
+                matches!(decision, Err(MobError::DeliveryScopeUnavailable { .. })),
+                "a member with no session is refused: {}",
+                shown(&decision)
+            );
+        }
+
+        #[test]
+        fn an_expectation_that_is_no_session_id_is_stale_for_a_seat_that_was_read() {
+            let session = SessionId::new();
+            let decision = MobMcpState::conditioned_release_scope(
+                Ok(scope_on(&session)),
+                ReleaseExpectation::NoSession,
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "no occupant is on the session of no member: {}",
+                shown(&decision)
+            );
+            let decision = MobMcpState::conditioned_release_scope(
+                empty_seat(),
+                ReleaseExpectation::NoSession,
+                SeatRoster::NotAsked,
+            );
+            assert!(
+                matches!(decision, Ok(None)),
+                "the seat is empty: {}",
+                shown(&decision)
+            );
+        }
+    }
 
     // The wake lifecycle of the WorkGraph Flow reconciler.
     #[cfg(not(target_arch = "wasm32"))]
@@ -27860,6 +29126,18 @@ mod tests {
         root: &std::path::Path,
         mob_name: &str,
     ) -> (Arc<MockSessionSvc>, MobId, SessionId, SessionId) {
+        seat_child_worker_then_exit_keeping(svc, root, mob_name, false).await
+    }
+
+    /// [`seat_child_worker_then_exit`]; with `keep` the host's keep of the
+    /// child mob past its owner's archive is recorded in the mob's journal
+    /// before the host exits.
+    async fn seat_child_worker_then_exit_keeping(
+        svc: &Arc<MockSessionSvc>,
+        root: &std::path::Path,
+        mob_name: &str,
+        keep: bool,
+    ) -> (Arc<MockSessionSvc>, MobId, SessionId, SessionId) {
         let state = Arc::new(
             MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
                 .expect("runtime custody")
@@ -27894,6 +29172,18 @@ mod tests {
             .await
             .expect("resolve bridge session")
             .expect("worker bridge session");
+        if keep {
+            let kept = state
+                .handle_for(&mob_id)
+                .await
+                .expect("predecessor mob handle")
+                .clear_owner_archive_cleanup()
+                .await;
+            assert!(
+                matches!(kept, Ok(meerkat_mob::OwnerArchiveCleanupClear::Cleared)),
+                "setup: the host's keep is recorded: {kept:?}"
+            );
+        }
         state
             .handle_for(&mob_id)
             .await
@@ -28283,6 +29573,171 @@ mod tests {
             1,
             "the held child's storage remains"
         );
+    }
+
+    /// What the host makes of the mob's answer to the keep that follows an
+    /// applied release ([`KeepStep::of`]): a pin of the mapping as it is. A
+    /// keep the mob recorded is kept; nothing to clear is nothing owed; each
+    /// typed not-recorded answer keeps its own reason. Every error of the
+    /// keep itself (the mob's actor gone, its reply dropped, its admission
+    /// closed, a shutdown in progress, an internal error such as a commit
+    /// that failed after the append) is answered as outcome unknown, and
+    /// never as kept. The step has no text member: the error's text goes to
+    /// the host's log and cannot reach the caller through it.
+    #[test]
+    fn the_keep_step_answers_outcome_unknown_for_every_error_of_the_keep() {
+        use meerkat_contracts::MobKeepNotRecordedReason as Reason;
+        use meerkat_mob::OwnerArchiveCleanupClear as Clear;
+
+        let mob_id = MobId::from("keep-step");
+        let answers = [
+            ("cleared", Clear::Cleared, KeepStep::Kept),
+            (
+                "nothing to clear",
+                Clear::NothingToClear,
+                KeepStep::NothingOwed,
+            ),
+            (
+                "not recorded, record_failed",
+                Clear::NotRecorded(Reason::RecordFailed),
+                KeepStep::NotRecorded(Reason::RecordFailed),
+            ),
+            (
+                "not recorded, record_outcome_unknown",
+                Clear::NotRecorded(Reason::RecordOutcomeUnknown),
+                KeepStep::NotRecorded(Reason::RecordOutcomeUnknown),
+            ),
+            (
+                "not recorded, lifecycle_quiesce_open",
+                Clear::NotRecorded(Reason::LifecycleQuiesceOpen),
+                KeepStep::NotRecorded(Reason::LifecycleQuiesceOpen),
+            ),
+            (
+                "not recorded, mob_not_running",
+                Clear::NotRecorded(Reason::MobNotRunning),
+                KeepStep::NotRecorded(Reason::MobNotRunning),
+            ),
+        ];
+        for (case, answer, expected) in answers {
+            let step = KeepStep::of(&mob_id, Ok(answer));
+            println!("KEEP STEP | the mob answered: {case} | the host's step: {step:?}");
+            assert_eq!(step, expected, "{case}");
+        }
+
+        let errors = [
+            (
+                "the actor's command channel is closed",
+                MobError::ActorCommandChannelClosed,
+            ),
+            (
+                "the actor dropped its reply",
+                MobError::ActorReplyChannelClosed,
+            ),
+            (
+                "the mob's admission is closed",
+                MobError::AdmissionClosed {
+                    mob_id: mob_id.clone(),
+                    reason: meerkat_mob::MobAdmissionCloseReason::Shutdown,
+                },
+            ),
+            (
+                "the mob is shutting down",
+                MobError::ShutdownInProgress {
+                    mob_id: mob_id.clone(),
+                },
+            ),
+            (
+                "an internal error",
+                MobError::Internal("the commit failed after the append".to_string()),
+            ),
+        ];
+        for (case, error) in errors {
+            let text = error.to_string();
+            let step = KeepStep::of(&mob_id, Err(error));
+            println!(
+                "KEEP STEP | the keep answered an error: {case} ({text}) | the host's step: \
+                 {step:?}"
+            );
+            assert_ne!(
+                step,
+                KeepStep::Kept,
+                "{case}: an error is never answered as kept"
+            );
+            assert_eq!(
+                step,
+                KeepStep::NotRecorded(Reason::RecordOutcomeUnknown),
+                "{case}"
+            );
+        }
+    }
+
+    /// A child mob the host kept is not held at a start where its owner
+    /// cannot be observed, or is absent: the host does not wait on the owner
+    /// of a mob it kept, and the mob resumes. The same start without the keep
+    /// holds the mob.
+    #[tokio::test]
+    async fn restored_child_mob_the_host_kept_is_not_held_when_its_owner_cannot_be_observed() {
+        let worker = AgentIdentity::from("worker-1");
+        for (case, reason) in [
+            ("owner unobservable", "owner_unobservable"),
+            ("owner absent", "owner_absent"),
+        ] {
+            let mut shown = Vec::new();
+            for keep in [false, true] {
+                let svc = Arc::new(MockSessionSvc::new());
+                let root = tempfile::tempdir().expect("tempdir");
+                let mob_name = format!("{reason}-{}", if keep { "kept" } else { "bare" });
+                let (svc, mob_id, owner, _worker_session) =
+                    seat_child_worker_then_exit_keeping(&svc, root.path(), &mob_name, keep).await;
+                svc.script_observation(
+                    &owner,
+                    if reason == "owner_absent" {
+                        Ok(meerkat_mob::LiveDurableSourceObservation::Absent)
+                    } else {
+                        Err("owner authority unreadable".to_string())
+                    },
+                );
+                let restored = restored_state(&svc, root.path());
+                let handle = restored.handle_for(&mob_id).await;
+                let held = restored
+                    .held_child_mobs()
+                    .await
+                    .expect("the held child mobs read");
+                shown.push(format!(
+                    "keep recorded={keep}: mob hosted={} held child mobs={}",
+                    handle.is_ok(),
+                    held.len()
+                ));
+                if keep {
+                    assert!(
+                        handle.is_ok(),
+                        "{case}: the kept mob resumes: {:?}",
+                        handle.err()
+                    );
+                    assert!(
+                        held.is_empty(),
+                        "{case}: the kept mob is not held: {held:?}"
+                    );
+                    let status = restored
+                        .mob_member_status(&mob_id, &worker)
+                        .await
+                        .expect("the kept mob's member is read");
+                    assert_eq!(
+                        status.status,
+                        meerkat_mob::MobMemberStatus::Active,
+                        "{case}"
+                    );
+                } else {
+                    assert_held_before_activation(handle, reason);
+                    assert_eq!(held.len(), 1, "{case}: without the keep the mob is held");
+                }
+            }
+            println!(
+                "KEPT CHILD MOB AT A START, {} | {}",
+                case.to_uppercase(),
+                shown.join(" | ")
+            );
+        }
     }
 
     /// A create by a member's session records that member as its creator,
@@ -37654,6 +39109,78 @@ mod tests {
             AgentMobRefusal::Whole(error) => mob_error_forms(error),
             AgentMobRefusal::NotShown { class, .. } => format!("not shown, class {class:?}"),
         }
+    }
+
+    /// The typed refusal of a retired operation owner is not listed in the
+    /// classifier of what an agent is told. From a mob with a member tool
+    /// audience an agent is answered the fixed text with no class, exactly
+    /// as it was answered the internal error this refusal used to be; from
+    /// a mob with no audience the refusal is passed on whole. The host's
+    /// mob tools answer it as an execution failure with its data, which
+    /// names no one.
+    #[test]
+    fn a_retired_operation_owner_is_answered_an_agent_as_the_internal_error_was() {
+        let mob_id = MobId::from("guarded-mob");
+        let named = AgentIdentity::from("named-worker");
+        let answer = |has_audience: bool, error: MobError| {
+            mob_refusal_for_agent("mob_send_member", &mob_id, has_audience, &[&named], error)
+        };
+        let before = answer(
+            true,
+            MobError::Internal("operation owner is retired".into()),
+        );
+        let after = answer(true, MobError::MemberOperationOwnerEnded);
+        for answered in [&before, &after] {
+            assert!(
+                matches!(
+                    answered,
+                    AgentMobRefusal::NotShown {
+                        class: None,
+                        retryable: false,
+                    }
+                ),
+                "an agent of a mob with a member tool audience is answered the fixed text alone: {answered:?}"
+            );
+        }
+        assert!(
+            matches!(
+                answer(false, MobError::MemberOperationOwnerEnded),
+                AgentMobRefusal::Whole(MobError::MemberOperationOwnerEnded)
+            ),
+            "a mob with no member tool audience passes the refusal on whole"
+        );
+
+        let raw = serde_json::value::RawValue::from_string("{}".to_string()).expect("raw args");
+        let tool_before = map_mob_err(
+            mk_call("mob_send_member", &raw),
+            MobError::Internal("operation owner is retired".into()),
+        );
+        assert!(
+            tool_before.structured_data().is_none(),
+            "the host's mob tools answered the internal error with no data"
+        );
+        let tool_error = map_mob_err(
+            mk_call("mob_send_member", &raw),
+            MobError::MemberOperationOwnerEnded,
+        );
+        assert_eq!(
+            tool_error.error_code(),
+            tool_before.error_code(),
+            "the tool error's code is unchanged"
+        );
+        assert_eq!(
+            tool_error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "member_operation_owner_ended",
+                "retryable": false,
+            }))
+        );
+        assert!(
+            tool_error
+                .to_string()
+                .contains("operation owner is retired"),
+            "{tool_error}"
+        );
     }
 
     /// The decision for a refusal a mob answers an agent's tool call. From
@@ -49530,6 +51057,159 @@ mod tests {
             );
         }
 
+        /// What [`MobMcpState::mobs_owned_by_bridge_session`] reads of each
+        /// mob `session` owns: its owner record, whether its host kept it
+        /// past its owner's archive, and whether it still ends with that
+        /// archive. Every mob's owner is read.
+        async fn owned_and_kept_by(
+            state: &MobMcpState,
+            session: &SessionId,
+        ) -> Vec<(
+            MobId,
+            meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority,
+            bool,
+            bool,
+        )> {
+            let read = state
+                .mobs_owned_by_bridge_session(session)
+                .await
+                .expect("the owned mobs read");
+            assert!(
+                read.not_known.is_empty(),
+                "every mob's owner is read: {:?}",
+                read.not_known
+            );
+            read.owned
+                .into_iter()
+                .map(|owned| {
+                    let ends_with_archive = owned.destroys_at_owner_archive();
+                    (
+                        owned.mob_id,
+                        owned.owner,
+                        owned.owner_archive_cleanup_cleared,
+                        ends_with_archive,
+                    )
+                })
+                .collect()
+        }
+
+        /// Both reads of whose a mob is say the keep. A mob its host kept
+        /// past its owner session's archive is still counted among its
+        /// owner's mobs, with the owner record it was created with, and is
+        /// read as kept and as not ending with that archive: while it is
+        /// loaded, from its machine state, and once it is not loaded, from
+        /// its store. A mob of the same owner that was not kept reads as
+        /// ending with the archive, as before. Then the owner session is
+        /// archived: the host's scavenge tears down the mob that was not
+        /// kept, and the kept mob stands.
+        #[tokio::test]
+        async fn a_kept_mob_is_read_as_not_ending_with_its_owners_archive_loaded_or_not() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let owner = SessionId::new();
+            svc.insert_persisted_session(Session::with_id(owner.clone()))
+                .await;
+            let bare = lazy
+                .mob_create_definition_with_owner_bridge_session(
+                    explicit_definition("owned-bare"),
+                    owner.clone(),
+                    true,
+                    false,
+                )
+                .await
+                .expect("create the mob that is not kept");
+            let kept = lazy
+                .mob_create_definition_with_owner_bridge_session(
+                    explicit_definition("owned-kept"),
+                    owner.clone(),
+                    true,
+                    false,
+                )
+                .await
+                .expect("create the mob the host keeps");
+            let keep = lazy
+                .handle_for(&kept)
+                .await
+                .expect("the handle of the mob the host keeps")
+                .clear_owner_archive_cleanup()
+                .await;
+            assert!(
+                matches!(keep, Ok(meerkat_mob::OwnerArchiveCleanupClear::Cleared)),
+                "setup: the host's keep is recorded: {keep:?}"
+            );
+
+            // The owner record both mobs were created with, and what the
+            // read says of each, in mob id order.
+            let record = meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
+                bridge_session_id: owner.clone(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            };
+            let expected = vec![
+                (bare.clone(), record.clone(), false, true),
+                (kept.clone(), record.clone(), true, false),
+            ];
+            let loaded = owned_and_kept_by(&lazy, &owner).await;
+
+            let unloaded = finished(unload_pass(&lazy), "the unload pass").await;
+            assert_eq!(
+                sorted(unloaded),
+                vec![bare.clone(), kept.clone()],
+                "setup: both mobs are unloaded"
+            );
+            let activated = count_activations(&lazy);
+            let not_loaded = owned_and_kept_by(&lazy, &owner).await;
+            println!(
+                "OWNED MOBS READ | (mob, owner record, kept, ends with its owner's archive) | \
+                 loaded: {loaded:?} | not loaded: {not_loaded:?}"
+            );
+            assert_eq!(loaded, expected, "while the mobs are loaded");
+            assert_eq!(not_loaded, expected, "once the mobs are not loaded");
+            assert_eq!(
+                (
+                    sorted(inventory(&lazy).await.dormant),
+                    activations(&activated)
+                ),
+                (vec![bare.clone(), kept.clone()], Vec::new()),
+                "the read loaded no mob"
+            );
+
+            // The owner session is archived while the host runs.
+            svc.script_observation(
+                &owner,
+                Ok(meerkat_mob::LiveDurableSourceObservation::Archived),
+            );
+            let torn_down = tokio::time::timeout(
+                Duration::from_mins(1),
+                lazy.scavenge_orphaned_bridge_session_scoped_mobs(),
+            )
+            .await
+            .expect("the scavenge finishes");
+            let after_the_archive = owned_and_kept_by(&lazy, &owner).await;
+            let kept_served = lazy.mob_status(&kept).await.is_ok();
+            println!(
+                "OWNER SESSION ARCHIVED | torn down: {torn_down:?} | owned mobs read: \
+                 {after_the_archive:?} | the kept mob is served: {kept_served}"
+            );
+            assert_eq!(
+                torn_down,
+                vec![bare],
+                "the mob that was not kept ends with its owner's archive"
+            );
+            assert_eq!(
+                after_the_archive,
+                vec![(kept, record, true, false)],
+                "the kept mob is still its owner's and does not end with the archive"
+            );
+            assert!(kept_served, "the kept mob stands after its owner's archive");
+            assert_eq!(
+                mob_store_files(root.path()),
+                1,
+                "the kept mob's store is the one that is left"
+            );
+        }
+
         /// A mob whose one load is in flight is counted among its owner's
         /// mobs from its store: the read does not wait for the load, the
         /// mob is not served yet when it answers, and the load ends as it
@@ -56328,6 +58008,405 @@ mod tests {
                 "a scan that cannot tell loads every dormant mob"
             );
             assert!(inventory.dormant.is_empty(), "{:?}", inventory.dormant);
+        }
+
+        /// Poll the first verb of `lazy` until the start scan was read and
+        /// the verb is still pending, then drop it: its caller went away
+        /// while the start was loading the mobs the scan names.
+        async fn drop_the_first_verb_after_the_start_scan(lazy: &MobMcpState) {
+            let first = lazy.mob_inventory();
+            tokio::pin!(first);
+            let mut polls = 0_u32;
+            loop {
+                polls += 1;
+                let step = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx))
+                })
+                .await;
+                assert!(
+                    step.is_pending(),
+                    "the first verb ended at poll {polls} before it could be dropped"
+                );
+                let scan_read = lazy
+                    .start_obligations_script
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_none();
+                if scan_read {
+                    break;
+                }
+                assert!(polls < 1_000_000, "the start scan was never read");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// A start scan that cannot tell: every dormant mob is owed a load.
+        fn a_start_scan_that_cannot_tell() -> meerkat_runtime::RuntimeBootObligations {
+            meerkat_runtime::RuntimeBootObligations {
+                recovery_work: meerkat_runtime::RuntimeRecoveryWork::Unobserved(
+                    meerkat_runtime::RuntimeRecoveryWorkUnobserved::RecoveryScanUnsupported,
+                ),
+                pending_deliveries: std::iter::empty().collect(),
+            }
+        }
+
+        /// [`lazy_state`] as a host shares it (`into_shared`): the state holds
+        /// its self-reference, so a load runs to its end as the state's own
+        /// task and a dropped caller does not cancel it.
+        fn lazy_shared_state(
+            svc: &Arc<MockSessionSvc>,
+            root: &std::path::Path,
+        ) -> Arc<MobMcpState> {
+            MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
+                .expect("runtime custody")
+                .with_persistent_storage_root(Some(root.to_path_buf()))
+                .with_mob_restore_policy(MobRestorePolicy::OnDemand)
+                .into_shared()
+        }
+
+        /// How a row's state is built: owned by one `Arc` with no
+        /// self-reference (every load runs inline in its caller), or shared
+        /// as a host shares it (a load is the state's own task).
+        #[derive(Clone, Copy, Debug)]
+        enum StateShape {
+            Inline,
+            Shared,
+        }
+
+        fn lazy_state_of(
+            shape: StateShape,
+            svc: &Arc<MockSessionSvc>,
+            root: &std::path::Path,
+        ) -> Arc<MobMcpState> {
+            match shape {
+                StateShape::Inline => lazy_state(svc, root),
+                StateShape::Shared => lazy_shared_state(svc, root),
+            }
+        }
+
+        /// Read the set until it manages exactly `expected` (a load left to
+        /// run as the state's own task may still be in flight when a verb
+        /// answers), and answer the inventory then.
+        async fn inventory_once_managing(state: &MobMcpState, expected: &[MobId]) -> MobInventory {
+            tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    let read = inventory(state).await;
+                    if managed_ids(&read) == expected {
+                        break read;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the set never managed exactly {expected:?}"))
+        }
+
+        /// The first verb of an on-demand set is dropped while the start
+        /// loads the mobs its scan names. The loads are the start's, not
+        /// that caller's: the next verb takes them up, every mob the scan
+        /// names is loaded, and the list of stores from before is taken.
+        async fn dropped_first_verb_leaves_the_start_loads_to_the_next(shape: StateShape) {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = sorted(
+                mobs_of_an_earlier_process(&svc, root.path(), &["owed-load-a", "owed-load-b"])
+                    .await,
+            );
+            let lazy = lazy_state_of(shape, &svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            drop_the_first_verb_after_the_start_scan(&lazy).await;
+            assert_eq!(
+                lazy.hosted.stores_a_pass_may_load().await.len() + 1,
+                mobs.len(),
+                "one start load was in flight when the first verb was dropped"
+            );
+
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let after_the_next_verb = inventory(&lazy).await;
+            let after = inventory_once_managing(&lazy, &mobs).await;
+            eprintln!(
+                "{shape:?}: after the next verb: managed {:?}, dormant {:?}; store opens: {}",
+                managed_ids(&after_the_next_verb),
+                after_the_next_verb.dormant,
+                lazy.store_opens_for_test()
+            );
+            assert!(after.dormant.is_empty(), "{:?}", after.dormant);
+            assert_eq!(
+                lazy.stores_from_before.get().map(Vec::len),
+                Some(0),
+                "the list of stores from before is taken once the start loads were run"
+            );
+            if matches!(shape, StateShape::Shared) {
+                assert_eq!(
+                    lazy.store_opens_for_test(),
+                    mobs.len(),
+                    "a load left to run as the state's own task is not cancelled and not run again"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_first_verb_dropped_during_the_start_loads_leaves_them_to_the_next_verb() {
+            dropped_first_verb_leaves_the_start_loads_to_the_next(StateShape::Inline).await;
+        }
+
+        #[tokio::test]
+        async fn a_first_verb_dropped_during_the_start_loads_of_a_shared_state_leaves_them_to_the_next_verb()
+         {
+            dropped_first_verb_leaves_the_start_loads_to_the_next(StateShape::Shared).await;
+        }
+
+        /// The same drop with a start scan that names one mob of two: the
+        /// next verb loads exactly the named mob, leaves the other dormant,
+        /// and takes the list of stores from before, which holds the dormant
+        /// one.
+        async fn the_next_verb_loads_the_named_mobs_and_lists_the_rest(shape: StateShape) {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["named-by-the-scan", "not-named"],
+            )
+            .await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let (named, incarnation, _) = staffed[0].clone();
+            let (not_named, _, _) = staffed[1].clone();
+            let scan = || {
+                let address = meerkat_runtime::LogicalRuntimeId::for_member(
+                    &meerkat_runtime::MemberDeliveryAddress {
+                        mob_id: named.to_string(),
+                        incarnation: Some(incarnation.clone()),
+                        identity: "worker-1".to_string(),
+                        generation: 0,
+                    },
+                )
+                .expect("a member delivery address");
+                meerkat_runtime::RuntimeBootObligations {
+                    recovery_work: meerkat_runtime::RuntimeRecoveryWork::Observed(
+                        std::iter::empty().collect(),
+                    ),
+                    pending_deliveries: [address].into_iter().collect(),
+                }
+            };
+            let lazy = lazy_state_of(shape, &svc, root.path());
+            lazy.script_start_obligations_for_test(scan());
+            drop_the_first_verb_after_the_start_scan(&lazy).await;
+            assert_eq!(
+                lazy.hosted
+                    .stores_a_pass_may_load()
+                    .await
+                    .into_iter()
+                    .map(|(mob_id, _)| mob_id)
+                    .collect::<Vec<_>>(),
+                vec![not_named.clone()],
+                "the named mob's start load was in flight when the first verb was dropped"
+            );
+
+            // A state that owns tasks sweeps the stores from before once
+            // their list is taken, and the sweep's read of a dormant store
+            // opens it. That sweep is parked after it has listed them, so
+            // the opens counted below are the loads' own.
+            let _parked_sweep = park_next_sweep(&lazy);
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(scan());
+            let after_the_next_verb = inventory(&lazy).await;
+            let after = inventory_once_managing(&lazy, std::slice::from_ref(&named)).await;
+            eprintln!(
+                "{shape:?}: after the next verb: managed {:?}, dormant {:?}; store opens: {}",
+                managed_ids(&after_the_next_verb),
+                after_the_next_verb.dormant,
+                lazy.store_opens_for_test()
+            );
+            assert_eq!(
+                after.dormant,
+                vec![not_named.clone()],
+                "a mob the scan does not name stays dormant"
+            );
+            assert_eq!(
+                lazy.stores_from_before.get().map(|stores| {
+                    stores
+                        .iter()
+                        .map(|(mob_id, _)| mob_id.clone())
+                        .collect::<Vec<_>>()
+                }),
+                Some(vec![not_named]),
+                "the list of stores from before holds the mob left dormant"
+            );
+            if matches!(shape, StateShape::Shared) {
+                assert_eq!(
+                    lazy.store_opens_for_test(),
+                    1,
+                    "a load left to run as the state's own task is not cancelled and not run again"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_verb_after_a_dropped_first_verb_loads_the_named_mobs_and_lists_the_rest() {
+            the_next_verb_loads_the_named_mobs_and_lists_the_rest(StateShape::Inline).await;
+        }
+
+        #[tokio::test]
+        async fn the_verb_after_a_dropped_first_verb_of_a_shared_state_loads_the_named_mobs_and_lists_the_rest()
+         {
+            the_next_verb_loads_the_named_mobs_and_lists_the_rest(StateShape::Shared).await;
+        }
+
+        /// A store the start's own load quarantined keeps its quarantine
+        /// when the next verb takes up the start loads of a dropped first
+        /// verb: it is not listed afresh and not loaded a second time. The
+        /// first verb here is dropped once the unreadable store's load has
+        /// failed; the next verb loads the healthy mob and leaves the
+        /// quarantined store as it is.
+        #[tokio::test]
+        async fn a_store_the_start_quarantined_stays_quarantined_when_the_next_verb_takes_up_the_loads()
+         {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            // The ids order the start loads: the unreadable store is first.
+            let healthy = mobs_of_an_earlier_process(&svc, root.path(), &["z-healthy"]).await;
+            let broken = MobId::from("a-unreadable");
+            let mob_root = MobMcpState::persistent_mob_root(root.path());
+            let broken_store = MobMcpState::persistent_storage_path(&mob_root, &broken);
+            std::fs::write(&broken_store, b"not a sqlite database")
+                .expect("write the unreadable store");
+            let lazy = lazy_state(&svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+
+            // The first verb, one poll at a time, dropped at its first
+            // pending poll after the unreadable store's load has failed.
+            let quarantine = |lazy: Arc<MobMcpState>, broken: MobId| async move {
+                lazy.hosted.read().await.quarantined(&broken).map(|store| {
+                    let row = store.quarantine_row();
+                    (row.class, row.retrying, row.attempts)
+                })
+            };
+            {
+                let first = lazy.mob_inventory();
+                tokio::pin!(first);
+                let mut polls = 0_u32;
+                loop {
+                    polls += 1;
+                    let step = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx))
+                    })
+                    .await;
+                    assert!(
+                        step.is_pending(),
+                        "the first verb ended at poll {polls} before it could be dropped"
+                    );
+                    // A bounded read: the verb is not polled meanwhile, so a
+                    // read that would wait on it is given up and asked
+                    // again after the next poll.
+                    let quarantined = tokio::time::timeout(
+                        Duration::from_millis(20),
+                        quarantine(Arc::clone(&lazy), broken.clone()),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    if quarantined.is_some() {
+                        break;
+                    }
+                    assert!(
+                        polls < 1_000_000,
+                        "the unreadable store was never quarantined"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+            let quarantined_at_the_drop = quarantine(Arc::clone(&lazy), broken.clone()).await;
+            let opens_at_the_drop = lazy.store_opens_for_test();
+            assert_eq!(
+                quarantined_at_the_drop,
+                Some((meerkat_mob::MobQuarantineClass::StoreUnreadable, false, 0)),
+                "the start's own load quarantined the unreadable store"
+            );
+
+            // The store's scan answers the next verb as it answered the first.
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let after = inventory_once_managing(&lazy, &healthy).await;
+            eprintln!(
+                "store opens at the drop: {opens_at_the_drop}, after the next verb: {}; quarantined: {:?}",
+                lazy.store_opens_for_test(),
+                quarantine(Arc::clone(&lazy), broken.clone()).await
+            );
+            assert!(after.dormant.is_empty(), "{:?}", after.dormant);
+            assert_eq!(
+                after
+                    .quarantined
+                    .iter()
+                    .map(|row| (row.mob_id.clone(), row.class, row.retrying, row.attempts))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    broken.clone(),
+                    meerkat_mob::MobQuarantineClass::StoreUnreadable,
+                    false,
+                    0
+                )],
+                "the quarantined store keeps its quarantine"
+            );
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens_at_the_drop + 1,
+                "the next verb opened the healthy mob's store and not the quarantined one"
+            );
+        }
+
+        /// A wake of a member's session that arrives while the start loads
+        /// run waits for the start, as it waits for any verb that holds the
+        /// set, and goes on when the loads have ended. It is answered as
+        /// retryable only while the stores are still being listed.
+        #[tokio::test]
+        async fn a_wake_that_arrives_during_the_start_loads_waits_for_them() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &["woken-at-start"]).await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let (mob_id, _incarnation, session) = staffed[0].clone();
+            let lazy = lazy_shared_state(&svc, root.path());
+            lazy.script_start_obligations_for_test(a_start_scan_that_cannot_tell());
+            let hold = Arc::new(InsertHold::default());
+            park_resumes(&lazy, Some(&hold));
+
+            // The first verb, driven here until its start load is parked.
+            let first = inventory(&lazy);
+            tokio::pin!(first);
+            tokio::select! {
+                biased;
+                () = reached(&hold) => {}
+                _ = &mut first => panic!("the first verb ended before its start load parked"),
+            }
+
+            let wake = lazy.wake_unserved_member_session(&session);
+            tokio::pin!(wake);
+            tokio::select! {
+                biased;
+                answered = &mut wake => panic!(
+                    "a wake that arrives while the start loads run was answered {answered:?}; it waits for them"
+                ),
+                _ = &mut first => panic!("the first verb ended while its start load was parked"),
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+
+            park_resumes(&lazy, None);
+            hold.release.notify_one();
+            let (after, answer) =
+                tokio::time::timeout(Duration::from_mins(1), async { tokio::join!(first, wake) })
+                    .await
+                    .expect("the start and the wake end");
+            assert_eq!(
+                managed_ids(&after),
+                vec![mob_id],
+                "the start loaded the mob the scan names"
+            );
+            assert!(
+                answer.is_ok(),
+                "the wake goes on when the start loads have ended: {answer:?}"
+            );
         }
 
         /// A start scan that names a session with work whose stored member

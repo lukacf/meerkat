@@ -37,7 +37,7 @@ function anthropicModel() {
   return (
     process.env.SMOKE_MODEL_ANTHROPIC ||
     process.env.SMOKE_MODEL ||
-    "claude-sonnet-4-5"
+    "claude-sonnet-4-6"
   );
 }
 

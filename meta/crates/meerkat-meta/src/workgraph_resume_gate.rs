@@ -370,9 +370,18 @@ fn realm_service_of(host: &WorkGraphService, mob_id: &meerkat_mob::MobId) -> Wor
 }
 
 impl WorkGraphResumeGate {
+    /// The gate over `service`'s realm. The gate decides for the host
+    /// whether a run continues and hands no item to any party, so its own
+    /// copy of the service reads as the host does: every audience. A claim
+    /// on an item confidential to a named audience is the worker's claim
+    /// all the same, and a projected item with an audience still exists;
+    /// read as a reader of no audience the first would never be seen and
+    /// the second would end a live run. It also reads each page with one
+    /// list of the store. The grant is this value's alone: the service the
+    /// launch hands to callers is not changed.
     pub(crate) fn new(service: WorkGraphService) -> Self {
         Self {
-            service,
+            service: service.with_audience_grant(meerkat::WorkGraphAudienceGrant::host()),
             superseded: SupersededRuns::default(),
         }
     }
@@ -1470,6 +1479,99 @@ mod tests {
         assert_eq!(after.claim, None, "the lapsed claim is observed");
     }
 
+    /// A realm of a store that keeps named audiences, as its host opted it
+    /// in: the value a launch hands the gate (it states no grant, so read
+    /// through it nothing confidential is given), the value a host that
+    /// assigns the audience writes through, and the audience.
+    async fn a_realm_that_keeps_audiences()
+    -> (WorkGraphService, WorkGraphService, meerkat::WorkAudience) {
+        let store = MemoryWorkGraphStore::new();
+        store
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let handed =
+            WorkGraphService::with_scope(Arc::new(store), mob_realm(), WorkNamespace::default());
+        let finance = meerkat::WorkAudience::new("finance").expect("an audience name");
+        let assigning = handed.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        (handed, assigning, finance)
+    }
+
+    /// The gate's claim scan sees a claim on an item confidential to a
+    /// named audience. The worker's claim on such an item lapses; the gate
+    /// is built over the value a launch hands it, through which a caller is
+    /// answered that the item does not exist. The gate reads as the host:
+    /// it observes the lapsed claim and supersedes the run. Read as its
+    /// caller it would have found no claim and let the run continue.
+    #[tokio::test]
+    async fn a_claim_scan_sees_a_claim_on_an_item_with_an_audience() {
+        let (handed, assigning, finance) = a_realm_that_keeps_audiences().await;
+        let worker = Worker::named(WORKER);
+        let hidden = assigning
+            .create_with_audience(
+                serde_json::from_value(serde_json::json!({ "title": "confidential work" }))
+                    .expect("create request"),
+                finance,
+            )
+            .await
+            .expect("the item with an audience");
+        claim(&assigning, &hidden, member_key(WORKER), lapsing_soon()).await;
+        assert!(
+            handed.get(None, None, hidden.id.clone()).await.is_err(),
+            "the value a launch hands on is given nothing of the item"
+        );
+        let_the_lease_lapse().await;
+
+        let gate = WorkGraphResumeGate::new(handed);
+        let check = gate.check_worker(worker.resuming(None)).await;
+        assert!(superseded_reason(&check).contains("lapsed"), "{check:?}");
+        let after = assigning
+            .get(None, None, hidden.id.clone())
+            .await
+            .expect("read the item as the host");
+        assert_eq!(after.claim, None, "the lapsed claim is observed");
+    }
+
+    /// A projected item that is confidential to a named audience still
+    /// exists: the worker that holds it resumes. Read as a caller the gate
+    /// would have been answered that the item is gone and would have ended
+    /// a live run.
+    #[tokio::test]
+    async fn a_projected_item_with_an_audience_the_worker_still_holds_resumes() {
+        let (handed, assigning, finance) = a_realm_that_keeps_audiences().await;
+        let worker = Worker::named(WORKER);
+        let (item, projection) = goal_for(
+            &assigning,
+            GoalAttentionTarget::Owner {
+                owner_key: member_key(WORKER),
+            },
+        )
+        .await;
+        let claimed = claim(&assigning, &item, member_key(WORKER), in_an_hour()).await;
+        assigning
+            .set_audience(
+                None,
+                None,
+                claimed.id.clone(),
+                claimed.revision,
+                Some(finance),
+            )
+            .await
+            .expect("the goal's item, moved into the audience");
+        assert!(
+            handed.get(None, None, item.id.clone()).await.is_err(),
+            "the value a launch hands on is given nothing of the item"
+        );
+
+        let gate = WorkGraphResumeGate::new(handed);
+        assert_eq!(
+            gate.check_worker(worker.resuming(Some(&projection))).await,
+            ResumeCheck::Continue
+        );
+    }
+
     #[tokio::test]
     async fn a_workgraph_read_fault_is_unavailable() {
         let disabled = WorkGraphService::with_scope(
@@ -1849,6 +1951,29 @@ mod tests {
             1,
             "the lapsed claim's expiry went through this store"
         );
+    }
+
+    /// The gate's claim scan makes one list of the store for each page it
+    /// reads. The store here cannot say that it never held an audience, so
+    /// a reader that some audience could hide something from is judged
+    /// with a second read beside every page; the gate reads as the host,
+    /// which no audience hides anything from, and reads each page once.
+    #[tokio::test]
+    async fn a_claim_scan_makes_one_store_list_for_each_page() {
+        let store = SlowListStore::new();
+        let direct = store.direct();
+        let live = plain_item(&direct).await;
+        claim(&direct, &live, member_key(WORKER), in_an_hour()).await;
+        let gate = WorkGraphResumeGate::new(store.service());
+        let worker = Worker::named(WORKER);
+
+        // Counts the lists from here on and slows none of them.
+        store.slow_from(usize::MAX, Duration::ZERO);
+        assert_eq!(
+            gate.check_worker(worker.resuming(None)).await,
+            ResumeCheck::Continue
+        );
+        assert_eq!(store.lists(), 1, "one page of items, one list of the store");
     }
 
     /// A scan dropped after its first page draws no verdict, whatever that

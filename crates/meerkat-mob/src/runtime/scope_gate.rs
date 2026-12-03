@@ -161,6 +161,9 @@ impl MobCommand {
             // Release discards the member's live materialization in place
             // (it stays seated), the same destructive class as a reload.
             | Self::ReleaseMember { .. }
+            // Keeping the mob past its owner's archive is part of the
+            // host's release of a member whose seating member was retired.
+            | Self::ClearOwnerArchiveCleanup { .. }
             | Self::Stop { .. }
             // Closing admission is a mob-lifecycle mutation like Stop.
             | Self::CloseIfIdle { .. }
@@ -524,7 +527,9 @@ impl MobCommand {
             | Self::SetOperatorInstruction { .. }
             | Self::RevokeOperatorInstruction { .. }
             // The build preparation the host asked to retry is the host's.
-            | Self::ResolveMemberBuildPreparation { .. } => AgentLaneAdmission::HostOnly,
+            | Self::ResolveMemberBuildPreparation { .. }
+            // Only the host keeps a mob past its owner's archive.
+            | Self::ClearOwnerArchiveCleanup { .. } => AgentLaneAdmission::HostOnly,
             // No agent grants a member tools.
             #[cfg(feature = "runtime-adapter")]
             Self::GrantMemberTool { .. } => AgentLaneAdmission::HostOnly,
@@ -809,6 +814,9 @@ impl MobCommand {
                 let _ = reply_tx.send(Err(error));
             }
             Self::ResolveMemberBuildPreparation { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(error));
+            }
+            Self::ClearOwnerArchiveCleanup { reply_tx } => {
                 let _ = reply_tx.send(Err(error));
             }
             Self::PlanDormantSeats { reply_tx, .. } => {

@@ -56,7 +56,9 @@ use crate::definition::MobDefinition;
 use crate::error::IncarnationInconsistency;
 use crate::error::MobError;
 use crate::event::{
-    MobEvent, MobEventKind, NewMobEvent, decode_stored_mob_event, encode_stored_mob_event,
+    MobEvent, MobEventKind, MobJournal, MobJournalRecord, NewMobEvent, NewMobJournalRecord,
+    StoredJournalRow, decode_stored_journal_row, encode_stored_mob_event,
+    encode_stored_mob_journal_record,
 };
 use crate::forked_participant::{
     ForkedParticipantCapabilityId, ForkedParticipantRef, ForkedParticipantRequestId,
@@ -3252,6 +3254,103 @@ pub fn seed_identity_census_rows_for_test(path: &Path) -> Result<(), MobError> {
     Ok(())
 }
 
+/// How [`fail_next_owner_archive_cleanup_cleared_append_for_test`] fails the
+/// append.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAppendFaultForTest {
+    /// The append fails and writes nothing.
+    BeforeWrite,
+    /// The append commits its record, and its acknowledgement is lost: the
+    /// caller is answered an error.
+    AfterWrite,
+    /// [`Self::BeforeWrite`], and the next whole read of that store's
+    /// journal (`replay_journal`) fails too.
+    BeforeWriteReadBackFails,
+    /// [`Self::AfterWrite`], and the next whole read of that store's
+    /// journal (`replay_journal`) fails too.
+    AfterWriteReadBackFails,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl KeepAppendFaultForTest {
+    /// Whether the append writes nothing.
+    fn before_write(self) -> bool {
+        matches!(self, Self::BeforeWrite | Self::BeforeWriteReadBackFails)
+    }
+
+    /// Whether the next whole replay of the journal fails too.
+    fn read_back_fails(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeWriteReadBackFails | Self::AfterWriteReadBackFails
+        )
+    }
+}
+
+/// Test-support seam: the next append of the keep's record
+/// (`MobJournalRecordKind::MobOwnerArchiveCleanupCleared`)
+/// for `mob_id` to a SQLite mob event store of this process fails as
+/// `fault` says. The seam fires once, for that mob only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_owner_archive_cleanup_cleared_append_for_test(
+    mob_id: &crate::ids::MobId,
+    fault: KeepAppendFaultForTest,
+) {
+    keep_append_fault::arm(mob_id, fault);
+}
+
+/// The seam behind
+/// [`fail_next_owner_archive_cleanup_cleared_append_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+mod keep_append_fault {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use super::KeepAppendFaultForTest;
+    use crate::ids::MobId;
+
+    /// The store files whose next whole replay fails.
+    fn failing_read_backs() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+        static ARMED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail the next whole replay of the journal in the store at `path`.
+    pub(super) fn arm_read_back_failure(path: &Path) {
+        failing_read_backs().insert(path.to_path_buf());
+    }
+
+    /// Whether the next whole replay of the store at `path` fails,
+    /// disarming it.
+    pub(super) fn take_read_back_failure(path: &Path) -> bool {
+        failing_read_backs().remove(path)
+    }
+
+    fn armed() -> MutexGuard<'static, BTreeMap<MobId, KeepAppendFaultForTest>> {
+        static ARMED: OnceLock<Mutex<BTreeMap<MobId, KeepAppendFaultForTest>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn arm(mob_id: &MobId, fault: KeepAppendFaultForTest) {
+        armed().insert(mob_id.clone(), fault);
+    }
+
+    /// The fault armed for this mob, disarming it.
+    pub(super) fn take(mob_id: &MobId) -> Option<KeepAppendFaultForTest> {
+        armed().remove(mob_id)
+    }
+}
+
 /// Test-support seam: the next store operation that opens the mob database
 /// at `path` read-only parks right after its connection opened, before its
 /// first statement, until the returned park is released or dropped. Only a
@@ -3685,30 +3784,83 @@ fn poll_events_sync(
     poll_events_from_connection(&conn, after_cursor, limit)
 }
 
+/// The whole journal in one pass: its events and its records, each in
+/// cursor order. Every row must decode.
+fn replay_journal_sync(path: &Path) -> Result<MobJournal, MobStoreError> {
+    let conn = open_existing_read_connection(path)?;
+    let mut stmt = conn
+        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .map_err(engine_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(engine_error)?;
+    let mut events = Vec::new();
+    let mut records = Vec::new();
+    for row in rows {
+        let bytes = row.map_err(engine_error)?;
+        match decode_journal_row(&bytes)? {
+            StoredJournalRow::Event(event) => events.push(event),
+            StoredJournalRow::Record(record) => records.push(record),
+        }
+    }
+    Ok(MobJournal::new(events, records))
+}
+
+/// Decode one stored journal row, with a store read's error.
+fn decode_journal_row(bytes: &[u8]) -> Result<StoredJournalRow, MobStoreError> {
+    decode_stored_journal_row(bytes)
+        .map_err(|error| MobStoreError::Serialization(error.to_string()))
+}
+
+/// Decode one stored journal row for a read that answers events: `None`
+/// for a host's record, which is in the journal and is not an event. A row
+/// that does not decode fails the read, as before.
+fn decode_event_row(bytes: &[u8]) -> Result<Option<MobEvent>, MobStoreError> {
+    Ok(match decode_journal_row(bytes)? {
+        StoredJournalRow::Event(event) => Some(event),
+        StoredJournalRow::Record(_) => None,
+    })
+}
+
+/// The events after `after_cursor`, up to `limit` of them. The limit counts
+/// events: a host's record in the range is passed over and the read goes on
+/// until it has `limit` events or the journal ends, so a page shorter than
+/// the limit means no further event.
 fn poll_events_from_connection(
     conn: &Connection,
     after_cursor: u64,
     limit: usize,
 ) -> Result<Vec<MobEvent>, MobStoreError> {
     let mut stmt = conn
-        .prepare("SELECT event_json FROM mob_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2")
-        .map_err(engine_error)?;
-    let rows = stmt
-        .query_map(
-            params![
-                cursor_to_i64(after_cursor)?,
-                i64::try_from(limit).map_err(|_| se("limit exceeds i64::MAX"))?
-            ],
-            |row| row.get::<_, Vec<u8>>(0),
+        .prepare(
+            "SELECT cursor, event_json FROM mob_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2",
         )
         .map_err(engine_error)?;
     let mut result = Vec::new();
-    for row in rows {
-        let bytes = row.map_err(engine_error)?;
-        result.push(
-            decode_stored_mob_event(&bytes)
-                .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
-        );
+    let mut after = cursor_to_i64(after_cursor)?;
+    while result.len() < limit {
+        let wanted = limit - result.len();
+        let rows = stmt
+            .query_map(
+                params![
+                    after,
+                    i64::try_from(wanted).map_err(|_| se("limit exceeds i64::MAX"))?
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(engine_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(engine_error)?;
+        let read = rows.len();
+        for (cursor, bytes) in rows {
+            after = cursor;
+            if let Some(event) = decode_event_row(&bytes)? {
+                result.push(event);
+            }
+        }
+        if read < wanted {
+            break;
+        }
     }
     Ok(result)
 }
@@ -5718,6 +5870,25 @@ fn read_definition_journal_at_sync(
     Ok(read_mob_store_file(path, query_member_binding_events)?)
 }
 
+/// Read the whole journal of the persistent mob store at `path`, its events
+/// and its host records, each in cursor order, with no running mob, for
+/// [`crate::MobStorage::read_stored_owner_bridge_binding`]: opened and read
+/// as [`read_definition_journal_at`] reads the events, in one read
+/// transaction.
+pub(crate) async fn read_stored_journal_at(
+    path: PathBuf,
+) -> Result<MobJournal, crate::MobDefinitionSnapshotReadError> {
+    spawn_store_work(move || read_stored_journal_at_sync(&path))
+        .await
+        .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
+}
+
+fn read_stored_journal_at_sync(
+    path: &Path,
+) -> Result<MobJournal, crate::MobDefinitionSnapshotReadError> {
+    Ok(read_mob_store_file(path, query_journal)?)
+}
+
 /// Read one page of the journal of the persistent mob store at `path`, with
 /// no running mob, for [`crate::MobStorage::read_stored_events`]: the mob
 /// the journal belongs to, the events whose cursor is greater than
@@ -5768,9 +5939,10 @@ fn journal_mob_from_connection(conn: &Connection) -> Result<Option<MobId>, MobSt
         .map_err(se)?;
     first
         .map(|bytes| {
-            decode_stored_mob_event(&bytes)
-                .map(|event| event.mob_id)
-                .map_err(|error| MobStoreError::Serialization(error.to_string()))
+            decode_journal_row(&bytes).map(|row| match row {
+                StoredJournalRow::Event(event) => event.mob_id,
+                StoredJournalRow::Record(record) => record.mob_id,
+            })
         })
         .transpose()
 }
@@ -5996,6 +6168,27 @@ fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobSt
     query_member_binding_events_from(conn, 0)
 }
 
+/// Every journal row, in cursor order: the events and the host records.
+/// Every row must decode.
+fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
+    let mut statement = conn
+        .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
+        .map_err(se)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(se)?;
+    let mut events = Vec::new();
+    let mut records = Vec::new();
+    for row in rows {
+        let bytes = row.map_err(se)?;
+        match decode_journal_row(&bytes)? {
+            StoredJournalRow::Event(event) => events.push(event),
+            StoredJournalRow::Record(record) => records.push(record),
+        }
+    }
+    Ok(MobJournal::new(events, records))
+}
+
 /// The journal events whose cursor is at least `from_cursor`, in cursor
 /// order, read through the cursor key; every row must decode.
 fn query_member_binding_events_from(
@@ -6013,10 +6206,10 @@ fn query_member_binding_events_from(
     let mut events = Vec::new();
     for row in rows {
         let bytes = row.map_err(se)?;
-        events.push(
-            decode_stored_mob_event(&bytes)
-                .map_err(|error| MobStoreError::Serialization(error.to_string()))?,
-        );
+        // A host's record is no member binding event.
+        if let Some(event) = decode_event_row(&bytes)? {
+            events.push(event);
+        }
     }
     Ok(events)
 }
@@ -6201,7 +6394,7 @@ fn query_identity_structural_event_log(
             });
             continue;
         }
-        let decoded = match decode_stored_mob_event(&raw_bytes) {
+        let decoded = match decode_stored_journal_row(&raw_bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
                 resettable_malformed.get_or_insert_with(|| {
@@ -6213,32 +6406,39 @@ fn query_identity_structural_event_log(
                 continue;
             }
         };
-        if decoded.mob_id != *mob_id {
+        let (decoded_mob_id, decoded_cursor) = match &decoded {
+            StoredJournalRow::Event(event) => (&event.mob_id, event.cursor),
+            StoredJournalRow::Record(record) => (&record.mob_id, record.cursor),
+        };
+        if decoded_mob_id != mob_id {
             if physical_route.is_some() {
                 resettable_malformed.get_or_insert_with(|| {
                     (
                         evidence_digest,
                         format!(
-                            "mob event physical mob route '{}' differs from payload mob '{}'",
-                            mob_id, decoded.mob_id
+                            "mob event physical mob route '{mob_id}' differs from payload mob '{decoded_mob_id}'",
                         ),
                     )
                 });
             }
             continue;
         }
-        if decoded.cursor != cursor {
+        if decoded_cursor != cursor {
             resettable_malformed.get_or_insert_with(|| {
                 (
                     evidence_digest,
                     format!(
-                        "mob event row cursor mismatch: physical={cursor} payload={}",
-                        decoded.cursor
+                        "mob event row cursor mismatch: physical={cursor} payload={decoded_cursor}",
                     ),
                 )
             });
             continue;
         }
+        // A host's record is a well-formed journal row and no structural
+        // event: it is neither evidence of a malformed log nor part of it.
+        let StoredJournalRow::Event(decoded) = decoded else {
+            continue;
+        };
         if matches!(&decoded.kind, MobEventKind::MobReset) {
             // A valid, physically ordered reset is a content epoch boundary.
             // Earlier target-routed or unattributable structural garbage can
@@ -10589,10 +10789,12 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
             let mut events = Vec::new();
             for row in rows {
                 let bytes = row.map_err(se)?;
-                events.push(
-                    decode_stored_mob_event(&bytes)
-                        .map_err(|error| MobStoreError::Serialization(error.to_string()))?,
-                );
+                // The mob's event head is its last event: a host's record
+                // after it does not move the head, here or where the
+                // authority's expected head is read.
+                if let Some(existing) = decode_event_row(&bytes)? {
+                    events.push(existing);
+                }
             }
             drop(stmt);
 
@@ -11581,8 +11783,10 @@ impl MobEventStore for SqliteMobEventStore {
                 .map_err(se)?;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if existing.mob_id == mob_id
                     && terminal_event_identity(&existing.kind).is_some_and(
                         |(existing_run_id, existing_flow_id)| {
@@ -11647,8 +11851,10 @@ impl MobEventStore for SqliteMobEventStore {
             let mut exact_replay = false;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if existing.mob_id != mob_id {
                     continue;
                 }
@@ -11717,8 +11923,10 @@ impl MobEventStore for SqliteMobEventStore {
             let mut scan = super::ForkJobTerminalScan::new(&event)?;
             for row in rows {
                 let bytes = row.map_err(se)?;
-                let existing = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is none of the events this scan looks for.
+                let Some(existing) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 scan.observe(&existing);
             }
             drop(stmt);
@@ -11800,24 +12008,79 @@ impl MobEventStore for SqliteMobEventStore {
     async fn replay_all(&self) -> Result<Vec<MobEvent>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_existing_read_connection(&path)?;
-            let mut stmt = conn
-                .prepare("SELECT event_json FROM mob_events ORDER BY cursor")
-                .map_err(engine_error)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(engine_error)?;
-            let mut result = Vec::new();
-            for row in rows {
-                let bytes = row.map_err(engine_error)?;
-                result.push(
-                    decode_stored_mob_event(&bytes)
-                        .map_err(|e| MobStoreError::Serialization(e.to_string()))?,
-                );
-            }
-            Ok(result)
+            replay_journal_sync(&path).map(|journal| journal.events)
         })
         .await
+    }
+
+    async fn append_record(
+        &self,
+        record: NewMobJournalRecord,
+    ) -> Result<MobJournalRecord, MobStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let keep_fault = match record.kind {
+            crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared => {
+                keep_append_fault::take(&record.mob_id)
+            }
+            // The fault is the keep's: a record of another kind takes none.
+            crate::event::MobJournalRecordKind::MemberOperationOwnerRecorded(_) => None,
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(KeepAppendFaultForTest::read_back_fails) {
+            keep_append_fault::arm_read_back_failure(&self.path);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(KeepAppendFaultForTest::before_write) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store owner-archive cleanup clearing failure before append"
+                    .to_string(),
+            ));
+        }
+
+        let path = self.path.clone();
+        let stored = run_sqlite_task(self.observer_owner(), move || {
+            let mut conn = open_connection(&path)?;
+            let tx = begin_immediate(&mut conn)?;
+            // A record takes the journal's next cursor, as an event does.
+            let cursor = next_event_cursor(&tx)?;
+            let stored = MobJournalRecord {
+                cursor,
+                timestamp: record.timestamp.unwrap_or_else(Utc::now),
+                mob_id: record.mob_id,
+                kind: record.kind,
+            };
+            let encoded = encode_stored_mob_journal_record(&stored)
+                .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+                params![cursor_to_i64(cursor)?, stored.mob_id.as_str(), encoded],
+            )
+            .map_err(se)?;
+            set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+            tx.commit().map_err(se)?;
+            Ok(stored)
+        })
+        .await?;
+        // A record is not an event: nothing is sent to event subscribers.
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_fault.is_some_and(|fault| !fault.before_write()) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store owner-archive cleanup clearing lost append acknowledgement"
+                    .to_string(),
+            ));
+        }
+        Ok(stored)
+    }
+
+    async fn replay_journal(&self) -> Result<MobJournal, MobStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if keep_append_fault::take_read_back_failure(&self.path) {
+            return Err(MobStoreError::Internal(
+                "forced mob event store journal replay failure".to_string(),
+            ));
+        }
+        let path = self.path.clone();
+        run_sqlite_task(self.observer_owner(), move || replay_journal_sync(&path)).await
     }
 
     async fn latest_cursor(&self) -> Result<u64, MobStoreError> {
@@ -11877,8 +12140,11 @@ impl MobEventStore for SqliteMobEventStore {
 
             let mut removed = 0u64;
             for (cursor_val, bytes) in rows {
-                let event: MobEvent = decode_stored_mob_event(&bytes)
-                    .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                // A host's record is never pruned: it is replayed into the
+                // mob's machine state at every start.
+                let Some(event) = decode_event_row(&bytes)? else {
+                    continue;
+                };
                 if event.timestamp < older_than
                     && !identity_structural_projection_is_anchor(&event.kind)
                 {
@@ -15519,6 +15785,322 @@ mod tests {
                 .unwrap();
         }
         storage
+    }
+
+    /// Every read of the journal's table in this store that decodes its
+    /// rows, run over a journal that holds a host's record between events.
+    /// None fails, and each answers the events it answers without the
+    /// record. The compiler names none of these reads: each decodes a row
+    /// and says what it does with a record, and this row runs each. Every
+    /// answer is printed before any is judged. (The definition epoch append
+    /// has a row of its own beside the storage that drives it.)
+    #[tokio::test]
+    async fn every_scan_of_the_journal_reads_a_journal_that_holds_a_host_record() {
+        let (_dir, path) = temp_db_path();
+        let mob_id = MobId::from("journal-with-a-host-record");
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let events = SqliteMobStores::open(&path)
+            .expect("open the mob store")
+            .event_store();
+        let event_of = |kind: MobEventKind, timestamp: Option<DateTime<Utc>>| NewMobEvent {
+            mob_id: mob_id.clone(),
+            timestamp,
+            kind,
+        };
+        events
+            .append(event_of(MobEventKind::MobCompleted, Some(old)))
+            .await
+            .expect("append the first event");
+        let record = events
+            .append_record(NewMobJournalRecord {
+                mob_id: mob_id.clone(),
+                timestamp: Some(old),
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+            .expect("append the record");
+        events
+            .append(event_of(MobEventKind::MobStopped, Some(old)))
+            .await
+            .expect("append the second event");
+        assert_eq!(record.cursor, 2, "the record sits between the two events");
+
+        // A second journal whose first row is a record.
+        let (_other_dir, record_first) = temp_db_path();
+        SqliteMobStores::open(&record_first)
+            .expect("open the second store")
+            .event_store()
+            .append_record(NewMobJournalRecord {
+                mob_id: mob_id.clone(),
+                timestamp: None,
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+            .expect("append the record");
+
+        let shown = |error: &dyn std::fmt::Display| {
+            error
+                .to_string()
+                .split(", expected one of")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut answers: Vec<(&'static str, Result<String, String>)> = Vec::new();
+
+        answers.push((
+            "poll",
+            events
+                .poll(0, 10)
+                .await
+                .map(|page| format!("events at cursors {:?}", cursors_of(&page)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "replay_all",
+            events
+                .replay_all()
+                .await
+                .map(|all| format!("events at cursors {:?}", cursors_of(&all)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "replay_journal",
+            events
+                .replay_journal()
+                .await
+                .map(|journal| {
+                    format!(
+                        "events at cursors {:?}, records at cursors {:?}",
+                        cursors_of(&journal.events),
+                        journal
+                            .records
+                            .iter()
+                            .map(|record| record.cursor)
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "stored events page (the journal's mob from its first row, an event)",
+            read_stored_events_at(path.clone(), 0, 10)
+                .await
+                .map(|(mob, page, latest)| {
+                    format!(
+                        "mob {:?}, events at cursors {:?}, latest cursor {latest}",
+                        mob.map(|mob| mob.to_string()),
+                        cursors_of(&page)
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "stored events page (the journal's mob from its first row, a record)",
+            read_stored_events_at(record_first.clone(), 0, 10)
+                .await
+                .map(|(mob, page, latest)| {
+                    format!(
+                        "mob {:?}, events at cursors {:?}, latest cursor {latest}",
+                        mob.map(|mob| mob.to_string()),
+                        cursors_of(&page)
+                    )
+                })
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "member binding journal",
+            open_existing_read_connection(&path)
+                .and_then(|conn| query_member_binding_events(&conn))
+                .map(|binding| format!("events at cursors {:?}", cursors_of(&binding)))
+                .map_err(|error| shown(&error)),
+        ));
+        answers.push((
+            "identity structural log",
+            open_existing_read_connection(&path)
+                .and_then(|conn| query_identity_structural_event_log(&conn, &mob_id))
+                .map_err(|error| shown(&error))
+                .and_then(|log| match log {
+                    IdentityStructuralEventLog::Valid(log) => {
+                        Ok(format!("valid, events at cursors {:?}", cursors_of(&log)))
+                    }
+                    IdentityStructuralEventLog::Malformed { detail, .. } => {
+                        Err(format!("malformed: {}", shown(&detail)))
+                    }
+                }),
+        ));
+
+        // The three appends that first scan the journal for an event of
+        // their own kind: each appends once and finds its event the second
+        // time.
+        let run_id = RunId::new();
+        let twice = |first: Result<Option<MobEvent>, MobStoreError>,
+                     second: Result<Option<MobEvent>, MobStoreError>| {
+            match (first, second) {
+                (Ok(Some(appended)), Ok(None)) => Ok(format!(
+                    "appended at cursor {}, then found present",
+                    appended.cursor
+                )),
+                (first, second) => Err(format!(
+                    "first: {}; second: {}",
+                    first
+                        .map(|event| format!("{:?}", event.map(|event| event.cursor)))
+                        .unwrap_or_else(|error| shown(&error)),
+                    second
+                        .map(|event| format!("{:?}", event.map(|event| event.cursor)))
+                        .unwrap_or_else(|error| shown(&error)),
+                )),
+            }
+        };
+        let terminal = || {
+            event_of(
+                MobEventKind::FlowCompleted {
+                    run_id: run_id.clone(),
+                    flow_id: FlowId::from("flow-a"),
+                    structured_output: None,
+                },
+                None,
+            )
+        };
+        answers.push((
+            "terminal event if absent",
+            twice(
+                events.append_terminal_event_if_absent(terminal()).await,
+                events.append_terminal_event_if_absent(terminal()).await,
+            ),
+        ));
+        let step_failed = || {
+            event_of(
+                MobEventKind::StepFailed {
+                    run_id: run_id.clone(),
+                    step_id: StepId::from("step-1"),
+                    reason: "failed".to_string(),
+                },
+                None,
+            )
+        };
+        answers.push((
+            "step failed event if absent",
+            twice(
+                events
+                    .append_step_failed_event_if_absent(step_failed())
+                    .await,
+                events
+                    .append_step_failed_event_if_absent(step_failed())
+                    .await,
+            ),
+        ));
+        let outcome = serde_json::json!({ "done": true });
+        let owner_session_id = meerkat_core::SessionId::new();
+        let fork_terminal = || {
+            event_of(
+                MobEventKind::ForkJobTerminal(crate::event::ForkJobTerminalEvent {
+                    job_id: "job-1".to_string(),
+                    child: AgentIdentity::from("fork-child"),
+                    owner_session_id: owner_session_id.clone(),
+                    retained_work: None,
+                    status: meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+                    outcome: outcome.clone(),
+                    result_digest: crate::event::detached_outcome_digest(&outcome),
+                }),
+                None,
+            )
+        };
+        answers.push((
+            "fork job terminal if absent",
+            twice(
+                events
+                    .append_fork_job_terminal_if_absent(fork_terminal())
+                    .await,
+                events
+                    .append_fork_job_terminal_if_absent(fork_terminal())
+                    .await,
+            ),
+        ));
+
+        // The prune removes the two old events and keeps the record, which
+        // is as old.
+        let pruned = events
+            .prune(Utc::now() - chrono::Duration::minutes(1))
+            .await;
+        let after_prune = events.replay_journal().await;
+        answers.push((
+            "prune",
+            match (pruned, after_prune) {
+                (Ok(removed), Ok(journal)) => Ok(format!(
+                    "removed {removed} events; left events at cursors {:?}, records at cursors {:?}",
+                    cursors_of(&journal.events),
+                    journal
+                        .records
+                        .iter()
+                        .map(|record| record.cursor)
+                        .collect::<Vec<_>>()
+                )),
+                (pruned, journal) => Err(format!(
+                    "prune: {}; journal after it: {}",
+                    pruned
+                        .map(|removed| removed.to_string())
+                        .unwrap_or_else(|error| shown(&error)),
+                    journal
+                        .map(|_| "read".to_string())
+                        .unwrap_or_else(|error| shown(&error)),
+                )),
+            },
+        ));
+
+        for (scan, answer) in &answers {
+            match answer {
+                Ok(answer) => println!("scan over a journal with a record: {scan}: {answer}"),
+                Err(error) => {
+                    println!("scan over a journal with a record: {scan}: FAILED: {error}");
+                }
+            }
+        }
+        let expected = [
+            ("poll", "events at cursors [1, 3]"),
+            ("replay_all", "events at cursors [1, 3]"),
+            (
+                "replay_journal",
+                "events at cursors [1, 3], records at cursors [2]",
+            ),
+            (
+                "stored events page (the journal's mob from its first row, an event)",
+                "mob Some(\"journal-with-a-host-record\"), events at cursors [1, 3], latest cursor 3",
+            ),
+            (
+                "stored events page (the journal's mob from its first row, a record)",
+                "mob Some(\"journal-with-a-host-record\"), events at cursors [], latest cursor 1",
+            ),
+            ("member binding journal", "events at cursors [1, 3]"),
+            ("identity structural log", "valid, events at cursors [1, 3]"),
+            (
+                "terminal event if absent",
+                "appended at cursor 4, then found present",
+            ),
+            (
+                "step failed event if absent",
+                "appended at cursor 5, then found present",
+            ),
+            (
+                "fork job terminal if absent",
+                "appended at cursor 6, then found present",
+            ),
+            (
+                "prune",
+                "removed 2 events; left events at cursors [4, 5, 6], records at cursors [2]",
+            ),
+        ];
+        assert_eq!(
+            answers
+                .iter()
+                .map(|(scan, answer)| (*scan, answer.clone()))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(scan, answer)| (*scan, Ok((*answer).to_string())))
+                .collect::<Vec<_>>(),
+            "every scan reads the journal and answers its events"
+        );
     }
 
     fn cursors_of(events: &[MobEvent]) -> Vec<u64> {

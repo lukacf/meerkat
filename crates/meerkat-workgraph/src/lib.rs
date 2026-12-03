@@ -88,8 +88,9 @@ pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
     AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
-    WorkGraphAttributedStore, WorkGraphAudienceHistory, WorkGraphEventFilter,
-    WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
+    WorkGraphAttributedStore, WorkGraphAudienceHistory, WorkGraphAudienceKeeping,
+    WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind,
+    WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
@@ -146,9 +147,10 @@ pub use types::{
 pub use wait::{
     ObserveWaitDeadlineRequest, OpenWorkWaitRequest, RecordWaitWakeDeliveredRequest,
     WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkWait, WorkWaitCondition, WorkWaitDeadlineObservation,
-    WorkWaitDeadlineOutcome, WorkWaitId, WorkWaitMachineState, WorkWaitPage, WorkWaitPageCursor,
-    WorkWaitStatus, WorkWaitUnreadable, WorkWaitWake, WorkWaitWakeDeliveryOutcome,
-    WorkWaitWakeReason, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeState,
+    WorkWaitDeadlineOutcome, WorkWaitId, WorkWaitMachineState, WorkWaitOn, WorkWaitPage,
+    WorkWaitPageCursor, WorkWaitStatus, WorkWaitUnreadable, WorkWaitWake,
+    WorkWaitWakeDeliveryOutcome, WorkWaitWakeReason, WorkWaitWakeRecipient,
+    WorkWaitWakeRecipientKind, WorkWaitWakeState,
 };
 pub use wait_host::{
     WorkWaitHost, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitReceipt, WorkWaitSweep,
@@ -156,10 +158,12 @@ pub use wait_host::{
     WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitWakeDelivery,
     WorkWaitWakePage, WorkWaitWakeTargetKind,
 };
-pub use wait_machine::{WorkWaitConditionOutcome, WorkWaitDescriptor, WorkWaitMachine};
+pub use wait_machine::{
+    WorkWaitConditionOutcome, WorkWaitDescriptor, WorkWaitEvidenceOutcome, WorkWaitMachine,
+};
 pub use wait_status::{
-    WORK_WAIT_STATUS_DEFAULT_LIMIT, WORK_WAIT_STATUS_MAX_LIMIT, WorkWaitState, WorkWaitStatusPage,
-    WorkWaitStatusRequest, WorkWaitStatusRow,
+    WORK_WAIT_STATUS_DEFAULT_LIMIT, WORK_WAIT_STATUS_MAX_LIMIT, WorkWaitEndedBy, WorkWaitState,
+    WorkWaitStatusPage, WorkWaitStatusRequest, WorkWaitStatusRow,
 };
 
 pub const WORKGRAPH_CAPABILITY_DISABLED_DESCRIPTION: &str =

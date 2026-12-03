@@ -75,6 +75,9 @@ import {
   type StopRunResult,
   type CompactSessionResult,
   type MobCompactMemberResult,
+  type MobReportingMember,
+  type MobRetireMemberResult,
+  type MobReleaseMemberResult,
   type WireCompactionRequestOutcome,
   type RecallInputResult,
   type WireQueuedInputRecall,
@@ -1642,7 +1645,7 @@ export class MeerkatClient {
    * @example
    * ```ts
    * const session = await client.createSession("Summarise this project", {
-   *   model: "claude-sonnet-4-5",
+   *   model: "claude-sonnet-5-5",
    * });
    * console.log(session.text);
    * ```
@@ -3633,6 +3636,153 @@ export class MeerkatClient {
     await this.request("mob/retire", {
       mob_id: mobId,
       agent_identity: agentIdentity,
+    });
+  }
+
+  /**
+   * Retire a mob member (`mob/retire`) and resolve the answer.
+   * `retireMobMember` makes the same call and resolves nothing.
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the retired member's session (members it seated with
+   * its member tools). Their dispatches are refused until the host releases
+   * each (`releaseMobMember`); the retire released none of them. Only
+   * members of mobs the caller may list are named.
+   */
+  async retireMobMemberWithResult(
+    mobId: string,
+    agentIdentity: string,
+  ): Promise<MobRetireMemberResult> {
+    const result = await this.request("mob/retire", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+    });
+    const context = "Invalid mob/retire response";
+    if (typeof result.retired !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing retired`);
+    }
+    return {
+      retired: result.retired,
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+    };
+  }
+
+  /**
+   * Release an idle member's live session in the host process
+   * (`mob/release_member`). The member stays seated on its session,
+   * generation and fence, and its next delivery wakes it on that session, as
+   * its own operation owner. The member must be idle: one with work in
+   * flight is refused with a retryable error and nothing is interrupted.
+   *
+   * `reporting_members` of the answer names the members whose dispatched
+   * work reported to the released member's session. Their dispatches are
+   * refused until the host releases each of them too, after this member;
+   * this release released none of them. Only members of mobs the caller may
+   * list are named.
+   *
+   * Without `expectedSessionId` the call is the ordinary release of the
+   * member that holds the seat. With it the member is released only while it
+   * is on that session; otherwise the call releases nobody and does nothing
+   * else (`release` is `"stale"`).
+   *
+   * `release` of the answer says what the call did to the member:
+   * `"released"` (its live session was closed, or the release set out to
+   * close it and found it already gone or being closed by another call),
+   * `"nothing_to_release"` (it held nothing live, or the host closes no
+   * member) or `"stale"`.
+   * `session_id` is that member's session, absent for `"stale"` and for a
+   * caller that may not list the mob.
+   *
+   * `mob_kept` is true when this release recorded that the member's mob
+   * stands although the session of the member that created it is archived;
+   * such a mob is otherwise destroyed at the host's next start.
+   * `keep_not_recorded` is present when the call went on to that record and
+   * did not make it, with why (`reason`). It says what this call did not
+   * record, nothing of what a later start does. On a mob that is running
+   * the ordinary release made again records it.
+   *
+   * The words are read as the host sent them: a word this SDK does not know
+   * is passed on, never read as released or as kept.
+   */
+  async releaseMobMember(
+    mobId: string,
+    agentIdentity: string,
+    expectedSessionId?: string,
+  ): Promise<MobReleaseMemberResult> {
+    const result = await this.request("mob/release_member", {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+      ...(expectedSessionId !== undefined ? { expected_session_id: expectedSessionId } : {}),
+    });
+    const context = "Invalid mob/release_member response";
+    if (typeof result.mob_id !== "string" || typeof result.agent_identity !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing mob_id or agent_identity`);
+    }
+    if (typeof result.release !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: missing release`);
+    }
+    if (result.mob_kept !== undefined && typeof result.mob_kept !== "boolean") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: mob_kept is not a boolean`);
+    }
+    if (
+      result.session_id !== undefined &&
+      result.session_id !== null &&
+      typeof result.session_id !== "string"
+    ) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: session_id is not a string`);
+    }
+    const released: MobReleaseMemberResult = {
+      mob_id: result.mob_id,
+      agent_identity: result.agent_identity,
+      release: result.release as MobReleaseMemberResult["release"],
+      reporting_members: MeerkatClient.parseMobReportingMembers(
+        result.reporting_members,
+        context,
+      ),
+      mob_kept: result.mob_kept === true,
+    };
+    if (typeof result.session_id === "string") {
+      released.session_id = result.session_id;
+    }
+    const keep = result.keep_not_recorded as { reason?: unknown } | null | undefined;
+    if (keep !== undefined && keep !== null) {
+      if (typeof keep !== "object" || typeof keep.reason !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: keep_not_recorded carries no reason`,
+        );
+      }
+      released.keep_not_recorded = {
+        reason: keep.reason as NonNullable<
+          MobReleaseMemberResult["keep_not_recorded"]
+        >["reason"],
+      };
+    }
+    return released;
+  }
+
+  /**
+   * The `reporting_members` rows of a retire or a release answer. A host
+   * that does not send the field answers no rows.
+   */
+  private static parseMobReportingMembers(raw: unknown, context: string): MobReportingMember[] {
+    if (raw === undefined) {
+      return [];
+    }
+    if (!Array.isArray(raw)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: reporting_members is not an array`);
+    }
+    return raw.map((row, index) => {
+      const entry = MeerkatClient.requireRecord(row, `reporting_members[${index}]`, context);
+      if (typeof entry.mob_id !== "string" || typeof entry.agent_identity !== "string") {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: reporting_members[${index}] is missing mob_id or agent_identity`,
+        );
+      }
+      return { mob_id: entry.mob_id, agent_identity: entry.agent_identity };
     });
   }
 
@@ -8790,7 +8940,143 @@ export class MeerkatClient {
         data.superseded_ack_ids,
         `${context}: superseded_ack_ids`,
       ),
+      expiresAtUtc: MeerkatClient.optionalStringField(data, "expires_at_utc", context),
+      ended: MeerkatClient.parseScheduleEnded(data, context),
+      overdue: MeerkatClient.parseScheduleOverdue(data, context),
+      readAtWake: MeerkatClient.parseScheduleWakeReferences(data, context),
+      condition: MeerkatClient.optionalStringField(data, "condition", context),
+      successor: MeerkatClient.optionalStringField(data, "successor", context),
     };
+  }
+
+  /**
+   * Open on a read: each reference is an object with a string kind, and a
+   * kind a later release added is kept as it came.
+   */
+  private static parseScheduleWakeReferences(
+    data: Record<string, unknown>,
+    context: string,
+  ): Schedule["readAtWake"] {
+    const references = data.read_at_wake;
+    if (references === undefined || references === null) {
+      return undefined;
+    }
+    if (!Array.isArray(references)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: read_at_wake must be an array`);
+    }
+    for (const reference of references) {
+      if (
+        typeof reference !== "object" ||
+        reference === null ||
+        Array.isArray(reference) ||
+        typeof (reference as Record<string, unknown>).kind !== "string"
+      ) {
+        throw new MeerkatError(
+          "INVALID_RESPONSE",
+          `${context}: a read_at_wake reference must be an object with a string kind`,
+        );
+      }
+    }
+    return references as NonNullable<Schedule["readAtWake"]>;
+  }
+
+  /** Closed on a write: a reference of a kind this SDK does not know is never sent. */
+  private static scheduleWakeReferencesToSend(
+    references: unknown,
+    method: string,
+  ): Record<string, string>[] | null | undefined {
+    if (references === undefined || references === null) {
+      return references;
+    }
+    const refusal = new MeerkatError(
+      "INVALID_ARGS",
+      `${method}: readAtWake is a list of { kind: "work_item", id } or { kind: "file", path }`,
+    );
+    if (!Array.isArray(references)) {
+      throw refusal;
+    }
+    return references.map((reference) => {
+      if (typeof reference !== "object" || reference === null || Array.isArray(reference)) {
+        throw refusal;
+      }
+      const record = reference as Record<string, unknown>;
+      const member = record.kind === "work_item" ? "id" : record.kind === "file" ? "path" : undefined;
+      if (
+        member === undefined ||
+        typeof record[member] !== "string" ||
+        Object.keys(record).length !== 2
+      ) {
+        throw refusal;
+      }
+      return { kind: record.kind as string, [member]: record[member] as string };
+    });
+  }
+
+  /** A string sets the member, null removes it on an update, left out keeps it. */
+  private static scheduleNameToSend(
+    value: unknown,
+    member: string,
+    method: string,
+  ): string | null | undefined {
+    if (value === undefined || value === null || typeof value === "string") {
+      return value;
+    }
+    throw new MeerkatError("INVALID_ARGS", `${method}: ${member} must be a string`);
+  }
+
+  /** The end of a schedule, where the answer carries one. The reason is an open vocabulary. */
+  private static parseScheduleEnded(
+    data: Record<string, unknown>,
+    context: string,
+  ): Schedule["ended"] {
+    const ended = data.ended;
+    if (ended === undefined || ended === null) {
+      return undefined;
+    }
+    if (typeof ended !== "object" || Array.isArray(ended)) {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: ended must be an object`);
+    }
+    const record = ended as Record<string, unknown>;
+    return {
+      reason: MeerkatClient.requireStringField(record, "reason", context),
+      atUtc: MeerkatClient.requireStringField(record, "at_utc", context),
+      successor: MeerkatClient.optionalStringField(record, "successor", context),
+    };
+  }
+
+  /**
+   * Open on a read: a choice a later release added is kept as it came, and
+   * the rest of the schedule reads.
+   */
+  private static parseScheduleOverdue(
+    data: Record<string, unknown>,
+    context: string,
+  ): string | undefined {
+    const overdue = data.overdue;
+    if (overdue === undefined || overdue === null) {
+      return undefined;
+    }
+    if (typeof overdue !== "string") {
+      throw new MeerkatError("INVALID_RESPONSE", `${context}: overdue must be a string`);
+    }
+    return overdue;
+  }
+
+  /** Closed on a write: a choice this SDK does not know is never sent. */
+  private static scheduleOverdueToSend(
+    overdue: unknown,
+    method: string,
+  ): "each" | "latest_only" | undefined {
+    if (overdue === undefined || overdue === null) {
+      return undefined;
+    }
+    if (overdue !== "each" && overdue !== "latest_only") {
+      throw new MeerkatError(
+        "INVALID_ARGS",
+        `${method}: overdue must be "each" or "latest_only"`,
+      );
+    }
+    return overdue;
   }
 
   static parseScheduleOccurrence(raw: unknown): ScheduleOccurrencesResult["occurrences"][number] {
@@ -8897,7 +9183,36 @@ export class MeerkatClient {
         "superseded_by_revision",
         context,
       ),
+      supersededByOccurrence: MeerkatClient.optionalStringField(
+        data,
+        "superseded_by_occurrence",
+        context,
+      ),
+      missedDueTimes: MeerkatClient.optionalScheduleIntegerField(
+        data,
+        "missed_due_times",
+        context,
+      ),
+      conditionNotMet: MeerkatClient.parseOccurrenceConditionNotMet(data, context),
     };
+  }
+
+  /** Present, and true, for an occurrence its schedule's condition skipped. */
+  private static parseOccurrenceConditionNotMet(
+    data: Record<string, unknown>,
+    context: string,
+  ): boolean | undefined {
+    const conditionNotMet = data.condition_not_met;
+    if (conditionNotMet === undefined || conditionNotMet === null) {
+      return undefined;
+    }
+    if (typeof conditionNotMet !== "boolean") {
+      throw new MeerkatError(
+        "INVALID_RESPONSE",
+        `${context}: condition_not_met must be a boolean`,
+      );
+    }
+    return conditionNotMet;
   }
 
   private static parseStringArray(value: unknown, context: string): string[] {
@@ -9017,6 +9332,17 @@ export class MeerkatClient {
       labels: request.labels,
       planning_horizon_days: request.planningHorizonDays,
       planning_horizon_occurrences: request.planningHorizonOccurrences,
+      expires_at_utc: request.expiresAtUtc,
+      overdue: MeerkatClient.scheduleOverdueToSend(request.overdue, "schedule/create"),
+      read_at_wake:
+        MeerkatClient.scheduleWakeReferencesToSend(request.readAtWake, "schedule/create") ??
+        undefined,
+      condition:
+        MeerkatClient.scheduleNameToSend(request.condition, "condition", "schedule/create") ??
+        undefined,
+      successor:
+        MeerkatClient.scheduleNameToSend(request.successor, "successor", "schedule/create") ??
+        undefined,
     };
   }
 
@@ -9035,6 +9361,14 @@ export class MeerkatClient {
       planning_horizon_days: update.planningHorizonDays,
       planning_horizon_occurrences: update.planningHorizonOccurrences,
       labels: update.labels,
+      expires_at_utc: update.expiresAtUtc,
+      overdue: MeerkatClient.scheduleOverdueToSend(update.overdue, "schedule/update"),
+      read_at_wake: MeerkatClient.scheduleWakeReferencesToSend(
+        update.readAtWake,
+        "schedule/update",
+      ),
+      condition: MeerkatClient.scheduleNameToSend(update.condition, "condition", "schedule/update"),
+      successor: MeerkatClient.scheduleNameToSend(update.successor, "successor", "schedule/update"),
     };
   }
 

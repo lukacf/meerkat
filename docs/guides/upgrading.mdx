@@ -97,7 +97,11 @@ If you roll back to 0.9.19 while waits are open:
   waiter and the item's owner. Each wake is delivered once, late. A wait
   whose deadline has not passed yet is judged when its timer fires: one on
   an item that closed under 0.9.19 ends as satisfied then, at its deadline
-  and not at the close.
+  and not at the close. A wait for evidence, and a wait on a checklist, are
+  judged at the same observation by what 0.9.19 wrote: by their condition
+  when it is met (evidence 0.9.19 added, entries it completed), and
+  otherwise as ended by the close of the item, `item_closed` for a wait for
+  evidence.
 
 Callers that scan a schedule list should expect the timer schedules: one
 per open wait, each a one-off that the host armed. Do not delete them as

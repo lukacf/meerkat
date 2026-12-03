@@ -457,6 +457,100 @@ async fn reopen_restores_the_exact_export_after_each_mutating_call() {
     );
 }
 
+/// A host's record in the journal is an entry of the host store's event
+/// group under its own cursor. It is committed with the append that wrote
+/// it, whether events follow it or not, a reopen loads it, the event reads
+/// pass over it, and the journal's cursor sequence goes on past it.
+#[tokio::test]
+async fn a_host_record_in_the_journal_is_committed_and_survives_a_reopen() {
+    let keep = || crate::event::NewMobJournalRecord {
+        mob_id: MobId::from("mob"),
+        timestamp: None,
+        kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+    };
+    let cursors = |events: &[MobEvent]| events.iter().map(|event| event.cursor).collect::<Vec<_>>();
+    let host = Arc::new(MemoryHost::default());
+    let mut process = start(&host, "mob").await;
+
+    // An event, a record, an event.
+    let storage = process.stores.storage();
+    storage
+        .events
+        .append(event(MobEventKind::MobCompleted, None))
+        .await
+        .expect("append");
+    let first = storage
+        .events
+        .append_record(keep())
+        .await
+        .expect("append the record");
+    storage
+        .events
+        .append(event(MobEventKind::MobStopped, None))
+        .await
+        .expect("append");
+    assert_eq!(
+        first.cursor, 2,
+        "the record takes the journal's next cursor"
+    );
+    process = restart_and_compare(&host, "mob", process).await;
+
+    let storage = process.stores.storage();
+    let journal = storage.events.replay_journal().await.expect("the journal");
+    assert_eq!(
+        journal.records,
+        vec![first.clone()],
+        "the reopen loads the record"
+    );
+    assert_eq!(cursors(&journal.events), vec![1, 3]);
+    assert_eq!(
+        cursors(&storage.events.replay_all().await.expect("the event replay")),
+        vec![1, 3],
+        "the event replay passes over the record"
+    );
+    assert_eq!(
+        cursors(&storage.events.poll(0, 10).await.expect("a poll")),
+        vec![1, 3],
+        "a poll passes over the record"
+    );
+
+    // A record as the journal's last row: the append that wrote it commits
+    // it, with no event after it.
+    let last = storage
+        .events
+        .append_record(keep())
+        .await
+        .expect("append the record");
+    assert_eq!(last.cursor, 4);
+    assert_eq!(storage.events.latest_cursor().await.expect("latest"), 4);
+    process = restart_and_compare(&host, "mob", process).await;
+
+    let storage = process.stores.storage();
+    let journal = storage.events.replay_journal().await.expect("the journal");
+    assert_eq!(journal.records, vec![first, last]);
+    assert_eq!(storage.events.latest_cursor().await.expect("latest"), 4);
+    let next = storage
+        .events
+        .append(event(MobEventKind::MobCompleted, None))
+        .await
+        .expect("append");
+    assert_eq!(
+        next.cursor, 5,
+        "the next event takes the cursor after the record"
+    );
+    println!(
+        "host store journal after two reopens: events at cursors {:?}, records at cursors \
+         {:?}, the next event at cursor {}",
+        cursors(&journal.events),
+        journal
+            .records
+            .iter()
+            .map(|record| record.cursor)
+            .collect::<Vec<_>>(),
+        next.cursor,
+    );
+}
+
 // Unrun until the candidate's validation.
 #[tokio::test]
 async fn a_write_over_two_scopes_commits_one_batch() {
@@ -1447,7 +1541,8 @@ fn a_pre_release_event_entry_is_refused_as_such() {
         kind: MobEventKind::MobCompleted,
     };
     let entry = encode_single(&event).expect("encode the public event form");
-    let error = decode_event(&event_name(1), &entry).expect_err("the public form is refused");
+    let error =
+        decode_journal_entry(&event_name(1), &entry).expect_err("the public form is refused");
     let MobStoreError::ReadFailed(message) = &error else {
         panic!("a read failure: {error:?}");
     };
@@ -2370,5 +2465,538 @@ async fn a_change_whose_host_batch_fails_lands_nothing_on_a_host_store() {
             .expect("the receipt read"),
         None,
         "no receipt"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The last release's read of a journal entry this build wrote for a record
+// ---------------------------------------------------------------------------
+
+/// A frozen copy of the last release's read of the mob scope's journal
+/// entries, taken from tag v0.9.19. Nothing in it follows this build: it is
+/// the code a host of that release runs over a host store this build wrote.
+///
+/// From `crates/meerkat-mob/src/store/spi/mod.rs` at the tag: the entry
+/// format (line 148) and the event group (line 152); the entry envelope and
+/// its format check (`SingleOwned`, lines 288-294; `VersionOnly` and
+/// `check_version`, lines 298-312; `decode_single`, lines 344-348); the
+/// entry's decode (`StoredEventSchema`, lines 363-367; `decode_event`, lines
+/// 372-382); an entry's name (`event_name`, lines 544-546); and the loop of
+/// the mob import over the event group (`entries_with_prefix`, lines
+/// 401-407; `import_mob`, lines 1653-1671), which the open of a storage runs
+/// for its mob scope (`load`, line 1625; `open`, line 2092). The two error
+/// classes carry the release's own words (`corrupt`, lines 230-232;
+/// `serialization`, lines 234-236; `crates/meerkat-mob/src/store/mod.rs`,
+/// lines 494-495 and 600-601).
+///
+/// From `crates/meerkat-mob/src/event.rs` at the tag, for the last step of
+/// the entry's decode (`decode_stored_mob_event`, lines 2455-2858): the
+/// stored envelope and its version check (lines 2456-2482; the error they
+/// answer, lines 256-258; the version a kind's tag requires, lines
+/// 2440-2449; the version itself, line 253) and the decode of the event by
+/// the release's types (line 2858; the enum's tagging, lines 469-470, with
+/// every variant name it has at the tag and no catch-all).
+///
+/// Left out, as in this crate's row for the SQLite journal
+/// (`tests/released_reader_refuses_new_stored_event_kinds.rs`): the kinds'
+/// payloads (each variant is an empty struct variant, which takes any
+/// members, because the question is whether the TAG is known), and the
+/// replay-only members the release takes out of a kind between the version
+/// check and the decode (lines 2483-2857), each for a type tag it names or,
+/// for `bridge_member_ref` and `placed_spawn_id`, by name from a kind of any
+/// tag: the entries of the row below hold neither. Of the event's members
+/// beside the kind (lines 29-38) the copy reads the cursor, which the import
+/// compares with the entry's name; the time and the mob are not read.
+///
+/// To redo the frozen list from git objects (it prints the 67 names below,
+/// in the enum's order):
+///
+/// ```text
+/// git show v0.9.19:crates/meerkat-mob/src/event.rs | sed -n '470,1064p' \
+///     | grep -oE '^    [A-Z][A-Za-z0-9]*'
+/// ```
+mod released_host_store_reader {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use serde::Deserialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+
+    const ENTRY_FORMAT: u32 = 1;
+    const G_EVENT: &str = "ev";
+    const CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION: u32 = 9;
+    /// `meerkat-core`, `session/operator_instructions.rs:53` at the tag.
+    const OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION: u32 = 10;
+    /// `crates/meerkat-mob/src/operator_instruction.rs:357-360` at the tag.
+    const OPERATOR_INSTRUCTION_EVENT_TYPES: [&str; 2] = [
+        "operator_instruction_committed",
+        "member_instruction_targets_recorded",
+    ];
+
+    /// The release's `MobEventKind`, as far as its decoding rule for the
+    /// type tag goes: the same tagging, the same variant names, no catch-all.
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub(super) enum ReleasedMobEventKind {
+        MobCreated {},
+        MobDefinitionUpdated {},
+        MobOwnerBridgeSessionBound {},
+        MobCompleted {},
+        MobDestroying {},
+        MobDestroyStorageFinalizing {},
+        MobReset {},
+        MemberSpawned {},
+        MemberRetirementStarted {},
+        RemoteMemberRuntimeRetired {},
+        RemoteMemberSupervisorRevoked {},
+        MemberRetired {},
+        RespawnTopologyAbandoned {},
+        MemberReset {},
+        MemberSessionBindingRecovered {},
+        ForkJobTerminal {},
+        MemberKickoffUpdated {},
+        ObjectiveOwnerBound {},
+        ObjectiveConcluded {},
+        OperatorInstructionCommitted {},
+        MemberInstructionTargetsRecorded {},
+        MembersWired {},
+        MembersWiredBatch {},
+        MembersUnwired {},
+        ExternalPeerWired {},
+        ExternalPeerUnwired {},
+        FlowStarted {},
+        FlowCompleted {},
+        FlowFailed {},
+        FlowCanceled {},
+        StepDispatched {},
+        StepTargetCompleted {},
+        StepTargetFailed {},
+        RemoteTurnObligationRecorded {},
+        RemoteTurnOutcomeResolved {},
+        RemoteTurnOutcomeAcknowledged {},
+        RemoteTurnOutcomeDisposed {},
+        PlacedCompletionLifecycleQuiesceStarted {},
+        MobStopped {},
+        PlacedCompletionLifecycleQuiesceEnded {},
+        PlacedCompletionObligationRecorded {},
+        PlacedCompletionCancellationRequested {},
+        PlacedCompletionOutcomeResolved {},
+        PlacedCompletionOutcomeClosed {},
+        PlacedCompletionOutcomeAcknowledged {},
+        PlacedCompletionOutcomeDisposed {},
+        PlacedKickoffObligationRecorded {},
+        PlacedKickoffOutcomeResolved {},
+        PlacedKickoffRejectedNoEffect {},
+        PlacedKickoffOutcomeAcknowledged {},
+        PlacedKickoffOutcomeDisposed {},
+        RemoteMemberReleaseConfirmed {},
+        RemoteHostBindStarted {},
+        RemoteHostBindConfirmed {},
+        RemoteHostBindCompleted {},
+        RemoteHostBindAbortedNoEffect {},
+        RemoteHostRevokeStarted {},
+        RemoteHostRevokeConfirmed {},
+        RemoteHostRevokeCompleted {},
+        StepCompleted {},
+        StepFailed {},
+        StepSkipped {},
+        TopologyViolation {},
+        SupervisorEscalation {},
+        SupervisorEscalationFailed {},
+        OrchestratorResumeNotificationFailed {},
+        OperatorActionRecorded {},
+    }
+
+    /// The release's `MobEvent`, as far as the copy reads it.
+    #[derive(Debug, Deserialize, PartialEq)]
+    pub(super) struct ReleasedMobEvent {
+        pub(super) cursor: u64,
+        pub(super) kind: ReleasedMobEventKind,
+    }
+
+    /// The release's `MobStoreError`, the two classes this read answers.
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Refusal {
+        Serialization(String),
+        ReadFailed(String),
+    }
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Serialization(text) => write!(f, "Serialization error: {text}"),
+                Self::ReadFailed(text) => write!(f, "Read failed: {text}"),
+            }
+        }
+    }
+
+    fn corrupt(detail: impl std::fmt::Display) -> Refusal {
+        Refusal::ReadFailed(format!("host store mob data is invalid: {detail}"))
+    }
+
+    fn serialization(error: serde_json::Error) -> Refusal {
+        Refusal::Serialization(error.to_string())
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SingleOwned<V> {
+        #[allow(dead_code)]
+        v: u32,
+        d: V,
+    }
+
+    #[derive(Deserialize)]
+    struct VersionOnly {
+        v: u32,
+    }
+
+    fn check_version(bytes: &[u8]) -> Result<(), Refusal> {
+        let version: VersionOnly = serde_json::from_slice(bytes).map_err(serialization)?;
+        if version.v != ENTRY_FORMAT {
+            return Err(corrupt(format!(
+                "entry format {} is not supported (this build reads {ENTRY_FORMAT})",
+                version.v
+            )));
+        }
+        Ok(())
+    }
+
+    fn decode_single<V: DeserializeOwned>(bytes: &[u8]) -> Result<V, Refusal> {
+        check_version(bytes)?;
+        let entry: SingleOwned<V> = serde_json::from_slice(bytes).map_err(serialization)?;
+        Ok(entry.d)
+    }
+
+    #[derive(Deserialize)]
+    struct StoredEventSchema {
+        #[serde(default)]
+        schema_version: Option<Value>,
+    }
+
+    fn stored_mob_event_format_error(message: impl Into<String>) -> serde_json::Error {
+        serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message.into(),
+        ))
+    }
+
+    fn stored_mob_event_schema_version_for_type(kind_type: Option<&str>) -> u32 {
+        match kind_type {
+            Some(kind_type) if OPERATOR_INSTRUCTION_EVENT_TYPES.contains(&kind_type) => {
+                OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION
+            }
+            _ => CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION,
+        }
+    }
+
+    fn decode_stored_mob_event(bytes: &[u8]) -> Result<ReleasedMobEvent, serde_json::Error> {
+        let mut encoded: Value = serde_json::from_slice(bytes)?;
+        let encoded_object = encoded.as_object_mut().ok_or_else(|| {
+            stored_mob_event_format_error("stored mob event envelope must be an object")
+        })?;
+        let schema_version = encoded_object
+            .remove("schema_version")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| {
+                stored_mob_event_format_error(
+                    "stored mob event missing schema_version; pre-0.6 mob event history is unsupported",
+                )
+            })?;
+        let expected_schema_version = stored_mob_event_schema_version_for_type(
+            encoded_object
+                .get("event")
+                .and_then(|event| event.get("kind"))
+                .and_then(|kind| kind.get("type"))
+                .and_then(Value::as_str),
+        );
+        if schema_version != u64::from(expected_schema_version) {
+            return Err(stored_mob_event_format_error(format!(
+                "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
+            )));
+        }
+        let value = encoded_object.remove("event").ok_or_else(|| {
+            stored_mob_event_format_error("stored mob event missing event payload")
+        })?;
+        // Lines 2483-2857 at the tag are left out here (see the module's
+        // words): they take replay-only members out of kinds whose tag the
+        // release knows.
+        serde_json::from_value(value)
+    }
+
+    /// The release's decode of the event entry `name`.
+    pub(super) fn decode_event(name: &str, bytes: &[u8]) -> Result<ReleasedMobEvent, Refusal> {
+        let stored: Box<serde_json::value::RawValue> = decode_single(bytes)?;
+        let schema: StoredEventSchema =
+            serde_json::from_str(stored.get()).map_err(serialization)?;
+        if schema.schema_version.is_none() {
+            return Err(Refusal::ReadFailed(format!(
+                "host store mob event {name} was written by a pre-release 0.9.5 build in a form \
+                 this release does not read: recreate the mob"
+            )));
+        }
+        decode_stored_mob_event(stored.get().as_bytes()).map_err(serialization)
+    }
+
+    pub(super) fn event_name(cursor: u64) -> String {
+        format!("{G_EVENT}/{cursor:020}")
+    }
+
+    /// The loop of the release's mob import over the event group of a loaded
+    /// body. It answers the events only when it read every entry: the release
+    /// assigns them to its memory after the loop (lines 1680-1685), and the
+    /// first entry it refuses fails the import, the load and the open.
+    pub(super) fn import_events(
+        body: &BTreeMap<String, Arc<Vec<u8>>>,
+    ) -> Result<Vec<ReleasedMobEvent>, Refusal> {
+        let mut events: Vec<ReleasedMobEvent> = Vec::new();
+        let prefix = format!("{G_EVENT}/");
+        for (name, bytes) in body
+            .range(prefix.clone()..)
+            .take_while(|(name, _)| name.starts_with(&prefix))
+        {
+            let event = decode_event(name, bytes)?;
+            if event_name(event.cursor) != *name {
+                return Err(corrupt(format!(
+                    "event entry {name} holds cursor {}",
+                    event.cursor
+                )));
+            }
+            if events
+                .last()
+                .is_some_and(|last| last.cursor >= event.cursor)
+            {
+                return Err(corrupt("event cursors do not increase"));
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+}
+
+/// What the host answers a load of the storage's mob scope: its entries by
+/// name, read from the host as the load reads them before the mob import.
+async fn mob_scope_body_from_the_host(stores: &SpiMobStores) -> BTreeMap<String, EntryBytes> {
+    let bundle = &stores.bundle;
+    let mut guards = bundle.realm.lock_scopes(&bundle.all_scope_ids()).await;
+    let mut out = BTreeMap::new();
+    for guard in &mut guards {
+        if guard.id().family.tag != MOB_FAMILY.tag {
+            continue;
+        }
+        bundle.realm.check_scope(guard).expect("the scope serves");
+        out.extend(
+            bundle
+                .realm
+                .load_body(guard)
+                .await
+                .expect("the scope's body"),
+        );
+        out.extend(
+            bundle
+                .realm
+                .pinned_values(guard)
+                .await
+                .expect("the scope's pinned values"),
+        );
+    }
+    out
+}
+
+/// Everything the in-test host holds: every scope with its version, its
+/// commit, its head, its row window and its rows, and the number of batches
+/// the host committed.
+fn host_holdings(host: &MemoryHost) -> (String, usize) {
+    let state = host.state();
+    (format!("{:?}", state.scopes), state.batches.len())
+}
+
+/// A host of the last release over a host store whose journal holds a
+/// host's record: the open of that storage reads the mob scope's event group
+/// entry by entry and fails at the first entry it cannot decode. It skips no
+/// entry, so that storage is refused whole, as a SQLite journal with such a
+/// row is.
+///
+/// The read is a frozen copy of that release's code
+/// ([`released_host_store_reader`]); the entries are the ones this build's
+/// host store committed for an event, the record and an event, read back
+/// from the host as a load reads them. The copy reads the first entry,
+/// refuses the record's with the release's words and never reaches the
+/// third. The read writes nothing: the host holds the same scopes, heads and
+/// rows after it, this build still reads the record and the journal's last
+/// cursor, and a reopen loads the same entries.
+///
+/// What stands in: the release's read is a copy of its source, not its
+/// binary, and the host is the in-test one. What a host of the last release
+/// does with a storage whose open failed is not part of this row.
+#[tokio::test]
+async fn the_last_releases_reader_refuses_a_host_store_entry_written_for_a_host_record() {
+    use released_host_store_reader as released;
+
+    let cursors = |events: &[MobEvent]| events.iter().map(|event| event.cursor).collect::<Vec<_>>();
+    let host = Arc::new(MemoryHost::default());
+    let process = start(&host, "mob").await;
+    let storage = process.stores.storage();
+    storage
+        .events
+        .append(event(MobEventKind::MobCompleted, None))
+        .await
+        .expect("append");
+    let record = storage
+        .events
+        .append_record(crate::event::NewMobJournalRecord {
+            mob_id: MobId::from("mob"),
+            timestamp: Some(
+                "2026-01-02T03:04:05Z"
+                    .parse::<DateTime<Utc>>()
+                    .expect("a time"),
+            ),
+            kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+        })
+        .await
+        .expect("append the record");
+    storage
+        .events
+        .append(event(MobEventKind::MobStopped, None))
+        .await
+        .expect("append");
+    assert_eq!(record.cursor, 2);
+    drop(storage);
+    drop(process);
+
+    // Another process opens the storage. What the host answers a load of
+    // the mob scope is what a host of the last release would be handed.
+    let process = start(&host, "mob").await;
+    let found = host_holdings(&host);
+    let exported = full_export(&process.stores).await;
+    let body = mob_scope_body_from_the_host(&process.stores).await;
+    let names = [event_name(1), event_name(2), event_name(3)];
+    assert_eq!(
+        body.keys()
+            .filter(|name| name.starts_with("ev/"))
+            .collect::<Vec<_>>(),
+        names.iter().collect::<Vec<_>>(),
+        "the event group holds the two events and the record, each under its cursor"
+    );
+    assert_eq!(
+        names,
+        [
+            released::event_name(1),
+            released::event_name(2),
+            released::event_name(3)
+        ],
+        "the last release names an entry the same way"
+    );
+    let entry = &body[&names[1]];
+    let entry_text = std::str::from_utf8(entry).expect("the entry is text");
+    assert_eq!(
+        entry_text,
+        r#"{"v":1,"d":{"event":{"cursor":2,"kind":{"type":"mob_owner_archive_cleanup_cleared"},"mob_id":"mob","timestamp":"2026-01-02T03:04:05Z"},"schema_version":9}}"#,
+        "the entry this build's host store commits for the record"
+    );
+
+    // The copy is no blanket refusal: it reads the events' entries.
+    assert_eq!(
+        released::decode_event(&names[0], &body[&names[0]]),
+        Ok(released::ReleasedMobEvent {
+            cursor: 1,
+            kind: released::ReleasedMobEventKind::MobCompleted {},
+        })
+    );
+    assert_eq!(
+        released::decode_event(&names[2], &body[&names[2]]),
+        Ok(released::ReleasedMobEvent {
+            cursor: 3,
+            kind: released::ReleasedMobEventKind::MobStopped {},
+        })
+    );
+
+    // The record's entry is refused, and the import of the scope with it.
+    let refused = released::decode_event(&names[1], entry)
+        .expect_err("the last release does not read the record's entry");
+    let import = released::import_events(&body)
+        .expect_err("the last release's import of the mob scope fails");
+    assert_eq!(
+        import, refused,
+        "the import fails with the refusal of the record's entry"
+    );
+    let released::Refusal::Serialization(text) = &refused else {
+        panic!("the decode of the kind refuses the entry: {refused:?}");
+    };
+    let (unknown, known) = text
+        .split_once(", expected one of ")
+        .unwrap_or_else(|| panic!("serde names the kinds it knows: {text}"));
+    assert_eq!(
+        unknown,
+        "unknown variant `mob_owner_archive_cleanup_cleared`"
+    );
+    assert_eq!(
+        known.split(", ").count(),
+        67,
+        "the kinds of the last release: {known}"
+    );
+
+    // Nothing of the store is rewritten or dropped by the read.
+    assert_eq!(
+        host_holdings(&host),
+        found,
+        "the host holds what it held before the read"
+    );
+    assert_eq!(
+        mob_scope_body_from_the_host(&process.stores).await,
+        body,
+        "the host answers the same entries"
+    );
+    assert_eq!(full_export(&process.stores).await, exported);
+    let storage = process.stores.storage();
+    let journal = storage.events.replay_journal().await.expect("the journal");
+    assert_eq!(journal.records, vec![record]);
+    assert_eq!(cursors(&journal.events), vec![1, 3]);
+    assert_eq!(storage.events.latest_cursor().await.expect("latest"), 3);
+    drop(storage);
+    let process = restart_and_compare(&host, "mob", process).await;
+    assert_eq!(
+        mob_scope_body_from_the_host(&process.stores).await,
+        body,
+        "a reopen is answered the same entries"
+    );
+    assert_eq!(
+        process
+            .stores
+            .storage()
+            .events
+            .latest_cursor()
+            .await
+            .expect("latest"),
+        3
+    );
+
+    println!(
+        "host store entry {} as this build committed it for the record: {entry_text}",
+        names[1]
+    );
+    println!(
+        "the last release's read of the event group: {}: read, cursor 1; {}: REFUSED: {}, \
+         expected one of (its 67 kinds); {}: not reached, the import of the mob scope and \
+         the open of the storage fail with that refusal",
+        names[0],
+        names[1],
+        refused
+            .to_string()
+            .split(", expected one of ")
+            .next()
+            .unwrap_or_default(),
+        names[2],
+    );
+    println!(
+        "after the read: the host holds what it held (scopes: {}; batches committed: {}, \
+         none added); this build reads events at cursors {:?}, the record at cursor {}, \
+         latest cursor 3; a reopen is answered the same {} entries of the mob scope",
+        host.state().scopes.len(),
+        found.1,
+        cursors(&journal.events),
+        journal.records[0].cursor,
+        body.len(),
     );
 }

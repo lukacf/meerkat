@@ -4753,7 +4753,7 @@ fn unsupported_turn_metadata_fields(
         fields.push("system_prompts");
     }
     if !allow_transient_turn_context && metadata.transient_turn_context.is_some() {
-        fields.push("transient_turn_context");
+        fields.push(super::handle::TRANSIENT_TURN_CONTEXT_FIELD);
     }
     // Request-only context is never serialized: a remote or peer-only lane
     // would drop it on the wire, and the autonomous inbox carries no turn
@@ -4939,7 +4939,8 @@ fn validate_member_turn_carriers(
     Err(MobError::UnsupportedForMode {
         mode: entry.runtime_mode,
         reason: format!(
-            "turn metadata fields are not representable on this member delivery path: {}",
+            "{}{}",
+            super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
             unsupported.join(", ")
         ),
     })
@@ -5579,6 +5580,38 @@ pub(super) fn advance_rotating_cursor(
 pub(super) fn lifecycle_origin_fenced(state: &mob_dsl::MobMachineState) -> bool {
     state.placed_completion_lifecycle_quiescing
         || state.placed_completion_lifecycle_intent.is_some()
+}
+
+/// What the host's keep answers when MobMachine took it WITHOUT clearing
+/// the owner-archive cleanup, decided from two facts read from the machine:
+/// whether the mob owes the cleanup, and whether its lifecycle quiesce is
+/// open. The keep's handler reads both in one read of the machine's state
+/// and calls this.
+pub(super) fn keep_taken_without_clearing(
+    owed: bool,
+    lifecycle_quiesce_open: bool,
+) -> Result<super::handle::OwnerArchiveCleanupClear, MobError> {
+    use super::handle::OwnerArchiveCleanupClear;
+    use meerkat_contracts::MobKeepNotRecordedReason;
+    // Nothing was owed: there was nothing to clear.
+    if !owed {
+        return Ok(OwnerArchiveCleanupClear::NothingToClear);
+    }
+    // The cleanup is owed and the lifecycle quiesce is open, during which a
+    // running mob takes no keep.
+    if lifecycle_quiesce_open {
+        return Ok(OwnerArchiveCleanupClear::NotRecorded(
+            MobKeepNotRecordedReason::LifecycleQuiesceOpen,
+        ));
+    }
+    // Owed, no quiesce and not cleared: no arm of the machine produces this
+    // case. It is answered as a plain error, with no fail-stop. Nothing was
+    // written, yet the caller's host reads this error as outcome unknown:
+    // the answer is then weaker than the fact.
+    Err(MobError::Internal(
+        "the machine took the keep without clearing it for a reason this actor does not know"
+            .to_string(),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6251,6 +6284,14 @@ const EXACT_EVENT_RECONCILE_READ_ATTEMPTS: usize = 2;
 /// Reconcile an append error that may have happened after the write. The
 /// cursor floor distinguishes this operation from an identical structural
 /// event in an earlier wire/unwire cycle.
+///
+/// The scan reads pages of events up to the journal's latest cursor as it
+/// was when the scan began. That cursor can be a host's record's, which no
+/// page of events answers: a page with no event at or below it is then the
+/// journal's end, and the answer is "not found". Only on that branch the
+/// whole journal is read once, to tell a record at the ceiling with no event
+/// before it from a journal that no longer answers what it held, which stays
+/// an error.
 pub(super) async fn reconcile_exact_mob_event_after_cursor(
     events: &(dyn MobEventStore + 'static),
     mob_id: &MobId,
@@ -6342,6 +6383,17 @@ pub(super) async fn reconcile_exact_mob_event_after_cursor(
                 }
             }
         };
+        // No event of the page lies at or below the ceiling: the page is
+        // empty, or its first event landed after the ceiling was frozen. The
+        // ceiling is the cursor of a journal row, and a host's record is a
+        // row that is no event. When the row at the ceiling is a record and
+        // no event lies before it, the scan has read every event up to its
+        // ceiling: the append did not land.
+        if page.first().is_none_or(|event| event.cursor > scan_ceiling)
+            && only_host_records_up_to(events, after_cursor, scan_ceiling).await?
+        {
+            return Ok(None);
+        }
         if page.is_empty() {
             return Err(MobError::Internal(format!(
                 "exact event reconciliation made no progress below cursor ceiling {scan_ceiling} (stuck after {after_cursor})"
@@ -6370,6 +6422,30 @@ pub(super) async fn reconcile_exact_mob_event_after_cursor(
         }
     }
     Ok(None)
+}
+
+/// Whether a host's record stands at `ceiling` and no event lies after
+/// `after_cursor` up to `ceiling`: one read of the whole journal, made by
+/// [`reconcile_exact_mob_event_after_cursor`] only when a page of events
+/// held none in that range. It asks those two things and no more. It does
+/// not ask that every cursor of the range names a row: a journal's cursors
+/// are not dense, because a prune removes events by their timestamp and
+/// keeps records, so a range can hold cursors no row has.
+async fn only_host_records_up_to(
+    events: &(dyn MobEventStore + 'static),
+    after_cursor: u64,
+    ceiling: u64,
+) -> Result<bool, MobError> {
+    let journal = events.replay_journal().await?;
+    let record_at_ceiling = journal
+        .records
+        .iter()
+        .any(|record| record.cursor == ceiling);
+    let event_in_range = journal
+        .events
+        .iter()
+        .any(|event| event.cursor > after_cursor && event.cursor <= ceiling);
+    Ok(record_at_ceiling && !event_in_range)
 }
 
 /// Host revoke may synchronously quiesce and archive every materialized
@@ -16537,6 +16613,11 @@ impl MobActor {
             },
             "classify_placed_member_live_materialization",
         )?;
+        // The member is marked as one whose operation owner ended:
+        // MobMachine opened no revival, and nothing is materialized.
+        if Self::live_materialization_operation_owner_ended(transition.effects(), &dsl_identity) {
+            return Err(MobError::MemberOperationOwnerEnded);
+        }
         let (effect_observation, verdict, attempt) = transition
             .effects()
             .iter()
@@ -17479,6 +17560,8 @@ impl MobActor {
             session_service: self.session_service.clone(),
             #[cfg(feature = "runtime-adapter")]
             runtime_adapter: self.runtime_adapter.clone(),
+            #[cfg(feature = "runtime-adapter")]
+            session_ops_adapter: Arc::clone(&self.session_ops_adapter),
             restore_diagnostics: self.restore_diagnostics.clone(),
             supervisor_bridge: self.supervisor_bridge.clone(),
             machine_state_watch_rx: self.machine_state_watch_tx.subscribe(),
@@ -23895,7 +23978,9 @@ impl MobActor {
         // while the mob is still Stopped, so the preparation never acts on a
         // held Live member: no session read, no customizer call, no actor
         // retired for a changed binding. It keeps its live actor, session and
-        // runtime as they are. One fork serves the loop.
+        // runtime as they are. It answers a Live member marked as one whose
+        // operation owner ended there too, and the preparation leaves that
+        // member alone in the same way. One fork serves the loop.
         let mut held_probe = self.dsl_authority.fork();
         for (entry, member_ref, session_id, dormant) in listed {
             // A Dormant member is a candidate only while its session still
@@ -23907,7 +23992,10 @@ impl MobActor {
             // Dormant member's retained materialization is retired as any
             // member's is: an earlier handle left it.
             let preparation = if !dormant {
-                if Self::explicit_resume_answers_held(&mut held_probe, &entry, &session_id) {
+                if let Some(answer) =
+                    Self::explicit_resume_reserves_nothing_for(&mut held_probe, &entry, &session_id)
+                {
+                    self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
                     continue;
                 }
                 ExplicitResumePreparation::Live
@@ -23921,29 +24009,30 @@ impl MobActor {
         Ok(candidates)
     }
 
-    /// Whether MobMachine's member authorization of the explicit resume
-    /// answers `entry` held (`ExplicitResumeMemberHeld`: its host preparation
-    /// is owed), on `session_id`: while the mob is still Stopped at the
+    /// What MobMachine's member authorization of the explicit resume answers
+    /// for `entry`, on `session_id`, when it reserves nothing for it
+    /// (`ExplicitResumeMemberHeld`: its host preparation is owed;
+    /// `ExplicitResumeMemberOperationOwnerEnded`: it is marked as one whose
+    /// operation owner ended): while the mob is still Stopped at the
     /// candidate selection, and once it runs at the rebuild. A pure probe on
     /// `probe`, a fork of the authority that is never committed. One fork
-    /// serves a whole loop: the Held arms change nothing, and no member's
-    /// authorization touches another member's Held guards. The member's own
-    /// authorization runs on its rebuild.
-    fn explicit_resume_answers_held(
+    /// serves a whole loop: the arms that answer so change nothing, and no
+    /// member's authorization touches another member's guards of those
+    /// arms. The member's own authorization runs on its rebuild.
+    fn explicit_resume_reserves_nothing_for(
         probe: &mut mob_dsl::MobMachineAuthority,
         entry: &RosterEntry,
         session_id: &SessionId,
-    ) -> bool {
+    ) -> Option<member_wake::ExplicitResumeMemberNotReserved> {
         let state = probe.state();
-        let Some(attempt) = state.explicit_resume_attempt.clone() else {
-            return false;
-        };
+        let attempt = state.explicit_resume_attempt.clone()?;
         let definition_epoch = state.definition_epoch;
+        let agent_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
         mob_dsl::MobMachineMutator::apply(
             probe,
             mob_dsl::MobMachineInput::AuthorizeExplicitResumeMember {
                 attempt,
-                agent_identity: mob_dsl::AgentIdentity::from_domain(&entry.agent_identity),
+                agent_identity: agent_identity.clone(),
                 binding: mob_dsl::ResumeMemberBinding {
                     agent_runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
                     fence_token: mob_dsl::FenceToken::from_domain(entry.fence_token),
@@ -23952,13 +24041,9 @@ impl MobActor {
                 },
             },
         )
-        .is_ok_and(|transition| {
-            transition.effects().iter().any(|effect| {
-                matches!(
-                    effect,
-                    mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                )
-            })
+        .ok()
+        .and_then(|transition| {
+            Self::explicit_resume_member_not_reserved(transition.effects(), &agent_identity)
         })
     }
 
@@ -24038,8 +24123,16 @@ impl MobActor {
             // host preparation is owed: `ExplicitResumeMemberHeld`) is left as
             // the preparation left it: not repointed, recustomized or rebuilt.
             // The candidate selection already left a held Live member out;
-            // this answers a member held since.
-            if Self::explicit_resume_answers_held(&mut held_probe, &entry, &bridge_session_id) {
+            // this answers a member held since. A member the authorization
+            // answers as one whose operation owner ended
+            // (`ExplicitResumeMemberOperationOwnerEnded`) is left in the same
+            // way, until its host releases it.
+            if let Some(answer) = Self::explicit_resume_reserves_nothing_for(
+                &mut held_probe,
+                &entry,
+                &bridge_session_id,
+            ) {
+                self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
                 continue;
             }
             if let Some(superseded_session_id) = superseded_session_id.as_ref() {
@@ -24219,18 +24312,20 @@ impl MobActor {
                     failed.push((entry.agent_identity.clone(), error));
                     continue;
                 }
-                // A member whose host preparation is owed is not rebuilt.
-                Ok(effects)
-                    if effects.iter().any(|effect| {
-                        matches!(
-                            effect,
-                            mob_dsl::MobMachineEffect::ExplicitResumeMemberHeld { .. }
-                        )
-                    }) =>
-                {
-                    continue;
+                // A member whose host preparation is owed, or whose
+                // operation owner ended, is not rebuilt: nothing was
+                // reserved for it, and the resume goes on.
+                Ok(effects) => {
+                    if let Some(answer) =
+                        Self::explicit_resume_member_not_reserved(&effects, &dsl_identity)
+                    {
+                        self.note_explicit_resume_member_not_reserved(
+                            &entry.agent_identity,
+                            answer,
+                        );
+                        continue;
+                    }
                 }
-                Ok(_) => {}
             }
             // The reservation left the member Waking under one wake attempt
             // (its own, or the in-flight wake it joined): a peer or host wake
@@ -31164,6 +31259,11 @@ impl MobActor {
                 } => {
                     let _ = reply_tx.send(self.resolve_member_build_preparation(&agent_identity));
                 }
+                MobCommand::ClearOwnerArchiveCleanup { reply_tx } => {
+                    self.inline_step_watchdog
+                        .set_step("clear_owner_archive_cleanup");
+                    let _ = reply_tx.send(self.handle_clear_owner_archive_cleanup().await);
+                }
                 MobCommand::RepairOwedEdge { edge } => {
                     self.inline_step_watchdog.set_step("repair_owed_edge");
                     boxed_arm_future(|| self.repair_owed_edge(edge)).await;
@@ -33262,6 +33362,7 @@ impl MobActor {
                         flow_authority_schema_version: dsl.flow_authority_schema_version,
                         owner_bridge_session_id: dsl.owner_bridge_session_id.clone(),
                         owner_bridge_destroy_on_archive: dsl.owner_bridge_destroy_on_archive,
+                        owner_archive_cleanup_cleared: dsl.owner_archive_cleanup_cleared,
                         implicit_delegation_mob: dsl.implicit_delegation_mob,
                         supervisor_authority_peer_id: dsl.supervisor_authority_peer_id.clone(),
                         supervisor_authority_signing_key: dsl.supervisor_authority_signing_key,
@@ -57608,6 +57709,131 @@ impl MobActor {
         self.ensure_flow_tracker_alignment("handle_complete completion")
             .await?;
         Ok(())
+    }
+
+    /// The host keeps this mob past the archive of its owner session.
+    /// MobMachine decides whether there is a cleanup to clear; when it
+    /// clears one, the recovery event is appended before the machine
+    /// commits, as for every journaled lifecycle fact. Answers what this
+    /// call did: it cleared the cleanup, there was nothing to clear, or the
+    /// mob owes the cleanup and the call did not record that it is cleared.
+    /// Why MobMachine took the keep without clearing it is read from the
+    /// machine's own state, not concluded by elimination: the cleanup is
+    /// not owed, or it is owed and the machine's lifecycle quiesce is open.
+    /// A keep taken without clearing for neither reason (no arm of the
+    /// machine does that) is answered as an error, with no fail-stop.
+    ///
+    /// A failed append of the record is read back from the journal. Found:
+    /// the record is durable and the machine commits. Not found: nothing
+    /// was written, nothing is committed and the actor goes on, so a repeat
+    /// can record it. The read-back is trusted as of that moment: a store
+    /// whose failed append can still land after it answered an error would
+    /// leave a record the machine does not hold until the next start or the
+    /// next release (it errs toward keeping; a second record replays as
+    /// one). The stock SQLite store runs the append to its end before it
+    /// answers. The journal cannot be read back: the outcome is
+    /// unknown and the actor fail-stops for cold recovery, as for every
+    /// other uncertain durable mutation; the caller is answered that the
+    /// outcome is unknown before the actor stops.
+    async fn handle_clear_owner_archive_cleanup(
+        &mut self,
+    ) -> Result<super::handle::OwnerArchiveCleanupClear, MobError> {
+        use super::handle::OwnerArchiveCleanupClear;
+        use meerkat_contracts::MobKeepNotRecordedReason;
+        // One read of the machine's state: whether the mob owes the cleanup,
+        // and whether its lifecycle quiesce is open (the fact the machine's
+        // own arm for a keep during a quiesce guards on).
+        let (owed, lifecycle_quiesce_open) = {
+            let dsl = self.dsl_authority.state();
+            (
+                dsl.owner_bridge_destroy_on_archive
+                    && !dsl.owner_archive_cleanup_cleared
+                    && !dsl.implicit_delegation_mob,
+                dsl.placed_completion_lifecycle_quiescing,
+            )
+        };
+        // MobMachine takes the keep in a running mob only, as it takes the
+        // owner binding: the cleanup the mob owes stays owed, or there was
+        // nothing to clear.
+        if self.state() != MobState::Running {
+            return Ok(if owed {
+                OwnerArchiveCleanupClear::NotRecorded(MobKeepNotRecordedReason::MobNotRunning)
+            } else {
+                OwnerArchiveCleanupClear::NothingToClear
+            });
+        }
+        let prepared = self.prepare_dsl_input_transition(
+            mob_dsl::MobMachineInput::ClearOwnerArchiveCleanup,
+            "clear_owner_archive_cleanup",
+        )?;
+        let cleared = prepared.transition.effects().iter().any(|effect| {
+            matches!(
+                effect,
+                mob_dsl::MobMachineEffect::OwnerArchiveCleanupCleared
+            )
+        });
+        if !cleared {
+            // The machine took the input without clearing. Why is decided
+            // in one place, from the two facts read above.
+            return keep_taken_without_clearing(owed, lifecycle_quiesce_open);
+        }
+        // The keep is a host's record in the mob's journal, not an event: it
+        // takes the journal's next cursor and is not sent to subscribers.
+        if let Err(error) = self
+            .events
+            .append_record(crate::event::NewMobJournalRecord {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .await
+        {
+            // For this record a failed append does not fail-stop when a
+            // read-back answers: it is set once and replays as one, so a
+            // journal that answers is trusted.
+            match self.events.replay_journal().await {
+                Ok(journal)
+                    if journal.records.iter().any(|record| {
+                        record.mob_id == self.definition.id
+                            && matches!(
+                                record.kind,
+                                crate::event::MobJournalRecordKind::MobOwnerArchiveCleanupCleared
+                            )
+                    }) =>
+                {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        error = %error,
+                        "the append of the owner-archive cleanup clearing answered an error and the journal holds the record; committing it"
+                    );
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        error = %error,
+                        "the append of the owner-archive cleanup clearing failed and the journal does not hold the record; nothing is recorded"
+                    );
+                    return Ok(OwnerArchiveCleanupClear::NotRecorded(
+                        MobKeepNotRecordedReason::RecordFailed,
+                    ));
+                }
+                Err(read_back) => {
+                    self.durable_uncertainty_fail_stop
+                        .record_unreplied(MobError::Internal(format!(
+                            "the append of the owner-archive cleanup clearing was ambiguous and the journal could not be read back; actor is fail-stopping for cold recovery: {error}; read-back: {read_back}"
+                        )));
+                    return Ok(OwnerArchiveCleanupClear::NotRecorded(
+                        MobKeepNotRecordedReason::RecordOutcomeUnknown,
+                    ));
+                }
+            }
+        }
+        if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "MobOwnerArchiveCleanupCleared is durable but the machine commit failed; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        Ok(OwnerArchiveCleanupClear::Cleared)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

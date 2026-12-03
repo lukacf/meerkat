@@ -568,15 +568,17 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         "the member's model is offered the tool: {tools:?}"
     );
     // A plain member's first turn: the tools its profile gives it (comms),
-    // the handover tool every member that can be compacted has, and
-    // `ask_user`, nothing else. Mounting the tool composes no catalog
-    // control tools and moves nothing behind the tool catalog.
+    // the handover tool every member that can be compacted has, and Meta's
+    // two stock tools (`ask_user` and `alert_user`), nothing else. Mounting
+    // them composes no catalog control tools and moves nothing behind the
+    // tool catalog.
     let mut offered = tools.clone();
     offered.sort();
     assert_eq!(
         offered,
         vec![
             "acknowledge_arrival",
+            "alert_user",
             "ask_user",
             meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
             "peers",
@@ -585,7 +587,7 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
             "send_request",
             "send_response",
         ],
-        "the member's tool list is its list without the tool, plus the tool"
+        "the member's tool list is its list without the stock tools, plus the two"
     );
     assert!(asked.contains("answer_by"), "{asked}");
     assert_eq!(set["origin"], json!({ "identity": IDENTITY }), "{listed}");

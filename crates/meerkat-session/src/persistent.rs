@@ -18952,9 +18952,26 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(adapter) = adapter {
-                let _registered = adapter
+                let registered = adapter
                     .bind_session_blob_store(session_id, Arc::clone(&session_blob_store))
                     .await;
+                // A session whose store is another than this service's own
+                // (its mob's) is built on a registration its owner prepared
+                // first. Where the runtime holds none, the store is kept for
+                // the session's next registration and no driver has it yet:
+                // that order is not the one a mob's build keeps, and is said.
+                let of_its_mob = !std::ptr::addr_eq(
+                    Arc::as_ptr(&session_blob_store),
+                    Arc::as_ptr(&self.blob_store),
+                );
+                if !registered && of_its_mob {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "a session with a blob store of its mob's own was built with no \
+                         registration in the runtime; the store is kept for the session's \
+                         next registration"
+                    );
+                }
             }
         }
         let runtime_binding_session_id =

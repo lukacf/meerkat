@@ -734,9 +734,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is: its kept turn runs when that start comes inside the fifteen minutes
   the stop keeps a turn for, and is settled as expired past them. No
   member's offered or callable tools change, and a deny of a name that no
-  vocabulary declares is still refused. Shown by rows of the library with
-  a scripted model: five build a member's request through that hook with
-  no identity tool on the build, and three restart a mob of two agents
+  vocabulary declares is still refused. One refusal changes its kind: a
+  profile that puts one of the eight names behind a grant as an individual
+  tool, on a build that does not mount a tool of that name and has no
+  pending tool source, was refused as an unknown tool and is refused as a
+  tool that is not mounted, as it already was for `ask_user`; that build
+  is refused before and after (by a read of the code, no row). Shown by
+  rows of the library with a scripted model: five pass a member's request
+  through that hook (two read the names it declares, two hand a build
+  that carries no identity tool to Meerkat's factory, and one builds with
+  tools of two of the names mounted, with the names declared and
+  without), and three restart a mob of two agents
   that each hold a kept turn, as two launches in one process over the
   same stores (a profile that comes to deny `identity_archive` by a
   declared update, one that denies it from the start, and the Console's

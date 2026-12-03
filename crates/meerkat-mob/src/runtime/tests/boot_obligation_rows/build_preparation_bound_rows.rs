@@ -3,7 +3,8 @@
 //! rebuild of one wait for the host. The call is dropped then, so the
 //! member's next wake asks the host again, a retirement of the member is not
 //! held behind it, a start returns, and an explicit resume leaves no task
-//! behind in the mob's work.
+//! behind in the mob's work. The report of a built member is awaited for the
+//! same bound, so a host that never answers it leaves no task behind either.
 
 use super::*;
 

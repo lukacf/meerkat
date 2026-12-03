@@ -1773,6 +1773,9 @@ impl MobActor {
             return;
         };
         let session_service = Arc::clone(&self.session_service);
+        // How long the host's answer to the report is awaited: the mob's
+        // wake bound.
+        let bound = self.member_residency.wake_timeout;
         self.spawn_work(
             "report_member_built_to_host",
             super::super::member_build_preparer::report_member_built(
@@ -1780,6 +1783,7 @@ impl MobActor {
                 session_service,
                 identity.clone(),
                 session_id,
+                bound,
             ),
         );
     }

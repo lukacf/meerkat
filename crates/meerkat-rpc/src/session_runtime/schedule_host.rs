@@ -428,9 +428,21 @@ impl SessionRuntime {
         self: &Arc<Self>,
         session_id: &SessionId,
     ) -> Result<(), ScheduleDomainError> {
-        self.ensure_runtime_executor(session_id)
+        self.ready_session_for_scheduled_delivery_typed(session_id)
             .await
-            .map_err(rpc_to_schedule)?;
+            .map_err(ScheduledSessionUnready::into_error)
+    }
+
+    /// The one body of [`Self::ready_session_for_scheduled_delivery`], with
+    /// the hosting claim's refusal of a session another runtime owner serves
+    /// kept typed for the wake's answer.
+    async fn ready_session_for_scheduled_delivery_typed(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduledSessionUnready> {
+        self.ensure_runtime_executor_typed(session_id)
+            .await
+            .map_err(ScheduledSessionUnready::from_executor)?;
 
         let comms_rt = self.service.comms_runtime(session_id).await;
         #[cfg(feature = "comms")]
@@ -459,14 +471,25 @@ impl SessionRuntime {
     /// prompt and the prompt is admitted under the wake's own key. A wake
     /// delivered again under that key finds the first admission and admits
     /// nothing.
+    ///
+    /// A session another runtime owner serves is answered as one this host
+    /// does not deliver the wake to, from the hosting claim's typed refusal:
+    /// that owner's host delivers the wake, and no later pass of this host
+    /// mends it. Every other refusal of the readying is answered as the
+    /// error it is, so the wake stays owed and is asked again; a stored
+    /// session whose durable run is withheld from resume is among them.
     async fn deliver_wake_prompt(
         self: &Arc<Self>,
         session_id: &SessionId,
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<WakePromptDelivery, ScheduleDomainError> {
-        self.ready_session_for_scheduled_delivery(session_id)
-            .await?;
+        if let Err(unready) = self
+            .ready_session_for_scheduled_delivery_typed(session_id)
+            .await
+        {
+            return unready.into_wake_answer(session_id);
+        }
         admit_wake_prompt(identity, dispatch, |input| {
             self.runtime_adapter
                 .accept_input_with_completion(session_id, input)
@@ -635,6 +658,63 @@ impl SessionRuntime {
 
 fn rpc_to_schedule(error: crate::protocol::RpcError) -> ScheduleDomainError {
     ScheduleDomainError::Internal(error.message)
+}
+
+/// Why a session is not ready for a delivery of the schedule host.
+enum ScheduledSessionUnready {
+    /// Another runtime owner serves the session: the hosting claim's typed
+    /// refusal, kept as the session error it is.
+    ServedElsewhere(Box<meerkat_core::service::SessionError>),
+    /// Readying it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// A refusal of the executor's readying, by the typed class of the
+    /// session error where it is one, never by an error's text.
+    fn from_executor(unready: super::RuntimeExecutorUnready) -> Self {
+        match unready {
+            super::RuntimeExecutorUnready::ColdAttach(error)
+                if matches!(
+                    error.primary_error(),
+                    meerkat_core::service::SessionError::ServedElsewhere { .. }
+                ) =>
+            {
+                Self::ServedElsewhere(error)
+            }
+            other => Self::Failed(rpc_to_schedule(other.into_rpc())),
+        }
+    }
+
+    /// What a delivery of a fired occurrence is answered: the error the
+    /// readying's RPC answer carries, as before.
+    fn into_error(self) -> ScheduleDomainError {
+        match self {
+            Self::ServedElsewhere(error) => rpc_to_schedule(super::session_error_to_rpc(*error)),
+            Self::Failed(error) => error,
+        }
+    }
+
+    /// What a wake no occurrence fired is answered: a session another
+    /// runtime owner serves as one this host does not deliver the wake to,
+    /// any other refusal as the error it is.
+    fn into_wake_answer(
+        self,
+        session_id: &SessionId,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        match self {
+            Self::ServedElsewhere(_) => Ok(WakePromptDelivery::never_delivered_here(format!(
+                "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+            ))),
+            Self::Failed(error) => Err(error),
+        }
+    }
 }
 
 /// What a scheduled mob target hears while the RPC host has no mob state.

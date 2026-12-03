@@ -8677,6 +8677,12 @@ struct SpawnAdmitted {
     member_peer_endpoint: Option<TrustedPeerDescriptor>,
     transport_public_key: Option<String>,
     direct_member_fence: Option<super::bridge_protocol::BridgeDirectMemberFence>,
+    /// The kickoff a local autonomous spawn owes, as its admission recorded
+    /// it: marked pending in MobMachine in the step that committed the
+    /// membership, and journaled in the member row's own append. The
+    /// activation projects it to the roster and emits its notice; it marks
+    /// nothing again.
+    owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
 }
 
 /// Cross-phase state for the split `finalize_spawn_activate`.
@@ -8735,6 +8741,9 @@ struct SpawnActivateState {
     member_peer_endpoint: Option<TrustedPeerDescriptor>,
     transport_public_key: Option<String>,
     direct_member_fence: Option<super::bridge_protocol::BridgeDirectMemberFence>,
+    /// The owed kickoff the spawn's admission recorded
+    /// ([`SpawnAdmitted::owed_kickoff`]), taken by the membership facts step.
+    owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
     identity: crate::ids::AgentIdentity,
     dsl_identity: mob_dsl::AgentIdentity,
     /// Filled by the wiring phase; read by the kickoff-phase rollbacks.
@@ -8820,6 +8829,7 @@ impl SpawnActivateState {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence,
+            owed_kickoff,
         } = admitted;
         let identity = crate::ids::AgentIdentity::from(agent_identity.as_str());
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&identity);
@@ -8858,6 +8868,7 @@ impl SpawnActivateState {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence,
+            owed_kickoff,
             identity,
             dsl_identity,
             planned_wiring_targets: Vec::new(),
@@ -33298,7 +33309,7 @@ impl MobActor {
                     agent_identity,
                     reply_tx,
                 } => {
-                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry_armed(&agent_identity)));
+                    let _ = reply_tx.send(Ok(self.owed_member_wake_retry(&agent_identity)));
                 }
                 #[cfg(test)]
                 MobCommand::EmitKickoffNoticeForTest {
@@ -43244,6 +43255,60 @@ impl MobActor {
         Ok(())
     }
 
+    /// Close the journal incarnation of a local spawn whose membership step
+    /// failed after its member row was appended: its retired row and, when
+    /// that append recorded a kickoff as owed (`owed_kickoff`), the row that
+    /// cancels it, before the retired row and in the same append, as a
+    /// retirement records the cancellation of a kickoff still in flight. A
+    /// start that replays these rows holds no member for the identity and
+    /// owes it no kickoff. A process that ends between the failed step and
+    /// this append leaves the spawn as one cut before its activation: the
+    /// next start holds the member and runs its kickoff.
+    async fn append_failed_spawn_terminal(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        role: &ProfileName,
+        owed_kickoff: Option<&crate::roster::MobMemberKickoffSnapshot>,
+    ) -> Result<(), MobError> {
+        let retired_row = NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberRetired {
+                agent_identity: identity.clone(),
+                generation,
+                role: role.clone(),
+                session_archived: false,
+                facts: crate::event::MemberRetiredFacts::default(),
+            },
+        };
+        let Some(owed) = owed_kickoff else {
+            self.events
+                .append(retired_row)
+                .await
+                .map_err(MobError::from)?;
+            return Ok(());
+        };
+        let cancelled_kickoff_row = NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberKickoffUpdated {
+                member: identity.clone(),
+                kickoff: crate::roster::MobMemberKickoffSnapshot {
+                    objective_id: owed.objective_id,
+                    phase: crate::roster::MobMemberKickoffPhase::Cancelled,
+                    error: None,
+                    updated_at: SystemTime::now(),
+                },
+            },
+        };
+        self.events
+            .append_batch(vec![cancelled_kickoff_row, retired_row])
+            .await
+            .map_err(MobError::from)?;
+        Ok(())
+    }
+
     /// Reset the `spawn_exec` phase opened by `BeginSpawnExec` after a
     /// pre-`CommitSpawnMembership` failure, so the identity stays respawnable.
     /// Returns the original spawn error, folding any `AbortSpawnExec` failure
@@ -43282,22 +43347,69 @@ impl MobActor {
         &self,
         original_permit: Option<&crate::identity::IdentityActuationPermit>,
         mut spawned: crate::event::MemberSpawnedEvent,
+        owed_kickoff: Option<crate::roster::MobMemberKickoffSnapshot>,
     ) -> Result<(), MobError> {
         use crate::store::IdentityMemberEventCommitOutcome;
 
+        // The kickoff the spawn owes is journaled right after the member's
+        // row, in the same append: both rows or neither.
+        let kickoff_row = owed_kickoff.map(|kickoff| NewMobEvent {
+            mob_id: self.definition.id.clone(),
+            timestamp: None,
+            kind: MobEventKind::MemberKickoffUpdated {
+                member: spawned.agent_identity.clone(),
+                kickoff,
+            },
+        });
         let Some(original_permit) = original_permit else {
-            let committed = self
-                .events
-                .append(NewMobEvent {
-                    mob_id: self.definition.id.clone(),
-                    timestamp: None,
-                    kind: MobEventKind::MemberSpawned(spawned),
-                })
-                .await
-                .map_err(MobError::from)?;
+            let member_row = NewMobEvent {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MemberSpawned(spawned),
+            };
+            let committed = match kickoff_row {
+                Some(kickoff_row) => {
+                    let stored = self
+                        .events
+                        .append_batch(vec![member_row, kickoff_row])
+                        .await
+                        .map_err(MobError::from)?;
+                    #[cfg(test)]
+                    spawn_activation::record_spawn_admission_append_for_test(
+                        &self.definition.id,
+                        vec!["MemberSpawned", "MemberKickoffUpdated"],
+                    );
+                    stored.into_iter().next().ok_or_else(|| {
+                        MobError::Internal("the spawn's append answered no member row".to_string())
+                    })?
+                }
+                None => {
+                    let stored = self
+                        .events
+                        .append(member_row)
+                        .await
+                        .map_err(MobError::from)?;
+                    #[cfg(test)]
+                    spawn_activation::record_spawn_admission_append_for_test(
+                        &self.definition.id,
+                        vec!["MemberSpawned"],
+                    );
+                    stored
+                }
+            };
             self.roster.write().await.record_spawn_row(&committed);
             return Ok(());
         };
+        // A spawn under an identity's authority is an identity
+        // reconciliation spawn, whose initial prompt is suppressed: it owes
+        // no kickoff, and the identity store's member commit takes the
+        // member row alone. A kickoff beside a permit is a broken contract.
+        if kickoff_row.is_some() {
+            return Err(MobError::Internal(format!(
+                "the spawn of '{}' under an identity's authority owes a kickoff",
+                spawned.agent_identity
+            )));
+        }
         let Some(store) = self.identity_member.as_ref() else {
             return Err(
                 crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable.into(),
@@ -43325,6 +43437,11 @@ impl MobActor {
             .await?
         {
             IdentityMemberEventCommitOutcome::Applied { event } => {
+                #[cfg(test)]
+                spawn_activation::record_spawn_admission_append_for_test(
+                    &self.definition.id,
+                    vec!["MemberSpawned"],
+                );
                 self.roster.write().await.record_spawn_row(&event);
                 #[cfg(any(test, feature = "test-support"))]
                 super::trigger_identity_recovery_fail_stop(
@@ -44130,6 +44247,9 @@ impl MobActor {
                 ),
                 member_peer_endpoint: Some(member_peer_endpoint),
                 direct_member_fence: ctx.direct_member_fence.clone(),
+                // A placed member's kickoff is its carrier's: the activation
+                // marks it from the carrier's durable intent.
+                owed_kickoff: None,
             });
         }
 
@@ -44168,6 +44288,20 @@ impl MobActor {
         // in MobMachine from the commit on, so a member admitted in the next
         // actor turn is judged against it: two members of one key cannot
         // both pass while the first one's activation is still running.
+        // The kickoff a local autonomous spawn owes is recorded with its
+        // membership: MobMachine marks it pending in the step that commits
+        // the membership (which clears every kickoff fact of an incarnation
+        // it replaces), and its row is appended with the member's row below.
+        // No start then finds the member in the journal without the kickoff
+        // its spawn owes: a process that ends before the spawn's activation
+        // leaves it pending, and the next start's boot verdict wakes the
+        // member for it.
+        let owed_kickoff_mark = (runtime_mode == crate::MobRuntimeMode::AutonomousHost
+            && !ctx.suppress_autonomous_initial_prompt)
+            .then(|| mob_dsl::MobMachineInput::KickoffMarkPending {
+                member_id: dsl_identity.clone(),
+                objective_id: ctx.objective_id.unwrap_or_default().to_string(),
+            });
         let mut prepared_membership_and_endpoint = None;
         if let Some(descriptor) = member_peer_endpoint.as_ref() {
             let peer_endpoint = mob_dsl::MemberPeerEndpoint::from(descriptor);
@@ -44183,10 +44317,9 @@ impl MobActor {
                 fence_token: mob_dsl::FenceToken::from_domain(fence_token),
                 peer_endpoint,
             };
-            match self.prepare_dsl_inputs(
-                &[commit_membership, register],
-                "finalize_spawn_admit_endpoint_admission",
-            ) {
+            let mut admission = vec![commit_membership.clone(), register];
+            admission.extend(owed_kickoff_mark.clone());
+            match self.prepare_dsl_inputs(&admission, "finalize_spawn_admit_endpoint_admission") {
                 Ok(prepared) => prepared_membership_and_endpoint = Some(prepared),
                 Err(error) => {
                     let error = match key_holder {
@@ -44225,6 +44358,89 @@ impl MobActor {
                 }
             }
         }
+
+        // A member with no endpoint that owes a kickoff: its membership and
+        // its kickoff mark, in one prepared step.
+        let mut prepared_membership_and_kickoff = None;
+        if prepared_membership_and_endpoint.is_none()
+            && let Some(mark) = owed_kickoff_mark.clone()
+        {
+            match self.prepare_dsl_inputs(
+                &[commit_membership, mark],
+                "finalize_spawn_admit_kickoff_owed",
+            ) {
+                Ok(prepared) => prepared_membership_and_kickoff = Some(prepared),
+                Err(error) => {
+                    let error = self.fold_spawn_exec_abort(
+                        &dsl_identity,
+                        agent_identity,
+                        error,
+                        "finalize_spawn_admit_kickoff_owed",
+                    );
+                    if let Err(rollback_error) = provision.rollback().await {
+                        return Err(MobError::Internal(format!(
+                            "spawn kickoff record failed for '{agent_identity}': {error}; archive compensation failed: {rollback_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        // The owed kickoff's row realizes the persistence effect of the mark
+        // the prepared step holds: it names the objective MobMachine holds
+        // for the member after that step.
+        let owed_kickoff = {
+            let prepared = prepared_membership_and_endpoint
+                .as_ref()
+                .or(prepared_membership_and_kickoff.as_ref());
+            let recorded = match (owed_kickoff_mark.as_ref(), prepared) {
+                (None, _) => Ok(None),
+                (Some(_), Some(prepared))
+                    if prepared.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            mob_dsl::MobMachineEffect::PersistKickoffUpdate {
+                                member_id,
+                                phase: mob_dsl::KickoffPhase::Pending,
+                            } if member_id == &dsl_identity
+                        )
+                    }) =>
+                {
+                    required_machine_kickoff_objective_id(
+                        prepared.authority.state(),
+                        agent_identity,
+                    )
+                    .map(|objective_id| {
+                        Some(crate::roster::MobMemberKickoffSnapshot {
+                            objective_id: Some(objective_id),
+                            phase: crate::roster::MobMemberKickoffPhase::Pending,
+                            error: None,
+                            updated_at: SystemTime::now(),
+                        })
+                    })
+                }
+                (Some(_), _) => Err(MobError::Internal(format!(
+                    "the spawn of '{agent_identity}' owes a kickoff its membership step did not record"
+                ))),
+            };
+            match recorded {
+                Ok(owed_kickoff) => owed_kickoff,
+                Err(error) => {
+                    let error = self.fold_spawn_exec_abort(
+                        &dsl_identity,
+                        agent_identity,
+                        error,
+                        "finalize_spawn_admit_kickoff_owed",
+                    );
+                    if let Err(rollback_error) = provision.rollback().await {
+                        return Err(MobError::Internal(format!(
+                            "spawn kickoff record failed for '{agent_identity}': {error}; archive compensation failed: {rollback_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        };
 
         tracing::debug!(
             agent_identity = %agent_identity,
@@ -44382,10 +44598,17 @@ impl MobActor {
             super::identity_entry::respawn_rotation(self.dsl_authority.state(), &identity)
         });
         spawned_event = spawned_event.with_placed_spawn_id(None);
+        // Durable: the prompt of the kickoff the spawn owes, as a rotation's
+        // row carries it, so a start that finds the kickoff owed runs it
+        // with the prompt this spawn's own activation would admit.
+        if owed_kickoff.is_some() {
+            spawned_event = spawned_event.with_kickoff_prompt(Some(ctx.prompt.clone()));
+        }
         if let Err(append_error) = boxed_arm_future(|| {
             self.append_member_spawned_with_identity_fence(
                 ctx.identity_member_permit.as_ref(),
                 spawned_event,
+                owed_kickoff.clone(),
             )
         })
         .await
@@ -44426,16 +44649,27 @@ impl MobActor {
         // above: its membership and its endpoint, in one step. Its key's
         // wake route is published by its activation, as before (see
         // `hold_back_member_key_route`).
-        let committed = match prepared_membership_and_endpoint {
-            Some(prepared) => {
-                self.hold_back_member_key_route(&agent_runtime_id);
-                let committed = self.commit_prepared_dsl_input(prepared);
-                if committed.is_err() {
-                    self.release_member_key_route(&identity, &agent_runtime_id);
+        #[cfg(test)]
+        let membership_step_fault =
+            spawn_activation::spawn_membership_step_fault_for_test(&self.definition.id, &identity);
+        #[cfg(not(test))]
+        let membership_step_fault = Ok::<(), MobError>(());
+        let committed = match membership_step_fault {
+            Err(fault) => Err(fault),
+            Ok(()) => match prepared_membership_and_endpoint {
+                Some(prepared) => {
+                    self.hold_back_member_key_route(&agent_runtime_id);
+                    let committed = self.commit_prepared_dsl_input(prepared);
+                    if committed.is_err() {
+                        self.release_member_key_route(&identity, &agent_runtime_id);
+                    }
+                    committed
                 }
-                committed
-            }
-            None => self.commit_prepared_dsl_transition(prepared_spawn),
+                None => match prepared_membership_and_kickoff {
+                    Some(prepared) => self.commit_prepared_dsl_input(prepared),
+                    None => self.commit_prepared_dsl_transition(prepared_spawn),
+                },
+            },
         };
         if let Err(commit_error) = committed {
             let commit_error = self.fold_spawn_exec_abort(
@@ -44447,25 +44681,21 @@ impl MobActor {
             // MemberSpawned is already durable at this point. Close that
             // journal incarnation before releasing its provision so replay
             // cannot resurrect a member whose session was returned to its
-            // pre-spawn lifecycle.
+            // pre-spawn lifecycle. The kickoff the member row's append
+            // recorded as owed is cancelled in that closing append.
             let mut terminal_retry_delay = std::time::Duration::from_millis(25);
             loop {
-                match self
-                    .events
-                    .append(NewMobEvent {
-                        mob_id: self.definition.id.clone(),
-                        timestamp: None,
-                        kind: MobEventKind::MemberRetired {
-                            agent_identity: identity.clone(),
-                            generation,
-                            role: profile_name.clone(),
-                            session_archived: false,
-                            facts: crate::event::MemberRetiredFacts::default(),
-                        },
-                    })
-                    .await
+                match boxed_arm_future(|| {
+                    self.append_failed_spawn_terminal(
+                        &identity,
+                        generation,
+                        profile_name,
+                        owed_kickoff.as_ref(),
+                    )
+                })
+                .await
                 {
-                    Ok(_) => break,
+                    Ok(()) => break,
                     Err(retire_error) => {
                         // The durable MemberSpawned record already exists, so
                         // releasing this provision would make replay
@@ -44580,6 +44810,7 @@ impl MobActor {
             member_peer_endpoint,
             transport_public_key,
             direct_member_fence: ctx.direct_member_fence.clone(),
+            owed_kickoff,
         })
     }
 

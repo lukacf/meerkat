@@ -1823,7 +1823,8 @@ pub async fn adopt_schedule_mob_targets(
             crate::schedule_wiring::EndedPrivateMemberSchedules::new(
                 schedule_service.clone(),
                 default_mob,
-            ),
+            )
+            .reading(runtime.mob_runtime().private_owners()),
         ))
         .await;
     // Only the launch that speaks for its composition hands its runtime the
@@ -1941,6 +1942,20 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
         runnable_host,
         runtime.console_schedule_doors(),
     );
+    // A fire addressed to a name, a member's or a Console caller's, is not
+    // delivered when the schedule was made for a member private to a person
+    // that has ended since, and is kept undelivered where the launch's
+    // record cannot say who held the name then.
+    let ended_holders = crate::schedule_wiring::EndedHolderFires::new(
+        runtime.mob_runtime().private_owners(),
+        crate::member_key::DefaultMob::new(runtime.mob_runtime().handle().mob_id().clone()),
+    )
+    .over_host_mobs(runtime.mob_resolver());
+    let runnable_host = crate::schedule_wiring::guard_console_schedule_fires(
+        runnable_host,
+        ended_holders.clone(),
+        schedule_service.clone(),
+    );
     // A fire for a member of another mob this host serves is delivered
     // through that mob's own internal lane: the host resolves the mob at
     // the fire, with the resolver its request doors use.
@@ -1952,6 +1967,7 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
         runtime.mob_handle(),
         runtime.identity_runtime_ref().cloned(),
         Some(runtime.mob_resolver()),
+        Some(ended_holders),
         Some(runnable_host),
         workgraph_service,
         owner_id,

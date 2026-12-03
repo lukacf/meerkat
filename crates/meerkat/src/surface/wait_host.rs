@@ -27,8 +27,9 @@
 //! its owner was found and another host may still have delivered it until
 //! then. A wake whose delivery, when asked, answers the same of this host
 //! ([`WakePromptDelivery::NeverDeliveredHere`]) takes the same path from
-//! there, and its delivery is asked again at every pass until the wake
-//! ends. An owner a host
+//! there, and while it stays owed the pass asks for a redrive: the host's
+//! own task asks its delivery again after its pause, until the delivery
+//! admits the wake or the wake ends. An owner a host
 //! holds and cannot wake now is never told so and stays owed, and so does a
 //! member whose mob no host answered for (a mob host that cannot say which
 //! mobs it holds, and whose delivery takes nothing for the member): such a
@@ -345,19 +346,29 @@ pub(crate) struct WorkWaitDeliveryPass {
     /// later pass may observe that wait; a row the store cannot read is not
     /// counted here.
     observation_failed: bool,
+    /// A delivery this pass asked answered that this host does not deliver
+    /// the wake to its session, and the wake is still owed after the wait
+    /// was told. The delivery is asked again by a later pass: a host that
+    /// delivers after all delivers the wake before it ends. A wake the
+    /// session host states so about before a delivery is asked is not
+    /// counted here: no delivery is asked for it, and no pass mends it.
+    delivery_answered_not_here: bool,
 }
 
 impl WorkWaitDeliveryPass {
     /// Whether this pass left something that a later pass, with nothing
     /// else changed, may still do: a wake whose recipient cannot be woken
-    /// right now, a list that could not be read, a due wait whose
-    /// observation failed, a carrier that could not be armed, or a carrier
-    /// left as it was while an occurrence of it ran. A single wait row the
-    /// store cannot read is not such a thing, and neither is a carrier that
-    /// could not be deleted: each is reported and left.
+    /// right now, a wake whose delivery answered that this host does not
+    /// deliver it and that is still owed, a list that could not be read, a
+    /// due wait whose observation failed, a carrier that could not be
+    /// armed, or a carrier left as it was while an occurrence of it ran. A
+    /// single wait row the store cannot read is not such a thing, and
+    /// neither is a carrier that could not be deleted, nor a wake the
+    /// session host states it never delivers: each is reported and left.
     pub(crate) fn owes_a_redrive(&self) -> bool {
         self.carriers_running > 0
             || self.observation_failed
+            || self.delivery_answered_not_here
             || self.failures.iter().any(|failure| {
                 !matches!(
                     failure,
@@ -461,8 +472,9 @@ pub(crate) enum WorkWaitWakeOwedReason {
     /// ([`WakeSessionStanding::NeverDeliveredHere`]), and then no delivery
     /// is asked; or the delivery answers so when it is asked
     /// ([`WakePromptDelivery::NeverDeliveredHere`]), and then it is asked
-    /// again at every pass, so a host that delivers after all delivers the
-    /// wake before it ends. Either way the wait is told at every pass, and
+    /// again after the host's pause while the wake is owed, so a host that
+    /// delivers after all delivers the wake before it ends. Either way the
+    /// wait is told at every pass, and
     /// ends the wake as undeliverable once its deadline plus the fixed age
     /// has passed. A host whose schedule mandate gate refuses the wake
     /// leaves it owed for that refusal instead, and tells the wait nothing.
@@ -1943,6 +1955,10 @@ impl WorkGraphWaitHost {
         // wake that a pass outside an occurrence leaves as an earlier
         // occurrence found it was not asked for now.
         let mut answered_now = true;
+        // Whether this pass asked the session host's delivery for the wake.
+        // A wake the standing states this host never delivers is resolved
+        // as owed and asks no delivery.
+        let mut delivery_asked = false;
         let identity = ScheduleDeliveryIdentity {
             idempotency_key: wake.wake_key.clone(),
             correlation_id: wake_correlation_id(&wake.wake_key),
@@ -1967,6 +1983,7 @@ impl WorkGraphWaitHost {
         }
         let outcome = match resolution {
             RecipientResolution::Session(session_id) => {
+                delivery_asked = true;
                 self.deliver_to_session(&session_id, owed, &identity).await
             }
             RecipientResolution::Member {
@@ -2091,15 +2108,22 @@ impl WorkGraphWaitHost {
                     ),
                 }
             }
-            // The session host states that this host never delivers the
-            // wake: the wait is told, with the time of this pass, and
-            // decides whether the wake has been owed long enough to end.
+            // This host never delivers the wake: the session host states so,
+            // or the delivery this pass asked answered so. The wait is told,
+            // with the time of this pass, and decides whether the wake has
+            // been owed long enough to end. Where the delivery answered it
+            // and the wake is still owed, the pass asks for a redrive: the
+            // delivery is asked again after the host's pause.
             WakeOutcome::Owed {
                 reason: WorkWaitWakeOwedReason::NeverDeliveredHere,
                 detail,
             } => {
-                self.report_never_delivered_here(owed, detail, observed_at, pass)
+                let still_owed = self
+                    .report_never_delivered_here(owed, detail, observed_at, pass)
                     .await;
+                if delivery_asked && still_owed {
+                    pass.delivery_answered_not_here = true;
+                }
             }
             // No host this pass asked can find the owner at all: the wait
             // is told, with the time of this pass, and decides whether the
@@ -2234,15 +2258,16 @@ impl WorkGraphWaitHost {
     /// owed, and the wait's carrier is armed for that time; from then on it
     /// ends as undeliverable, which is its cause: its owner was found. The
     /// two ways differ in one thing, and not here: a wake whose delivery
-    /// answered so is asked for again at the next pass, while one the
-    /// standing states is asked of nobody.
+    /// answered so is asked for again after the host's pause, while one the
+    /// standing states is asked of nobody. Answers whether the wake is still
+    /// owed after the report.
     async fn report_never_delivered_here(
         &self,
         owed: &WorkWaitOwedWake,
         detail: String,
         observed_at: DateTime<Utc>,
         pass: &mut WorkWaitDeliveryPass,
-    ) {
+    ) -> bool {
         let wake = &owed.wake;
         let reason = WorkWaitWakeOwedReason::NeverDeliveredHere;
         match self
@@ -2265,17 +2290,20 @@ impl WorkGraphWaitHost {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
                 pass.ended_undeliverable.push(wake.wake_key.clone());
+                false
             }
             Ok(WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly) => {
                 // The wake ends at the first pass that asks at or after the
                 // time it may end at: the wait's carrier is armed for it.
                 pass.note_awaiting_the_age(owed);
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
             // Another report ended the wake meanwhile: it is not owed.
             Ok(_) => {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
+                false
             }
             Err(error) => {
                 tracing::warn!(
@@ -2284,6 +2312,7 @@ impl WorkGraphWaitHost {
                     "the wait could not be told that this host never delivers its wake"
                 );
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
         }
     }
@@ -2313,8 +2342,8 @@ impl WorkGraphWaitHost {
                 to: format!("session {session_id}"),
             },
             // Asked, the delivery answers that this host does not deliver
-            // the wake to the session. Nothing was admitted; the next pass
-            // asks again.
+            // the wake to the session. Nothing was admitted; the delivery is
+            // asked again after the host's pause while the wake is owed.
             Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => {
                 WakeOutcome::owed(WorkWaitWakeOwedReason::NeverDeliveredHere, detail)
             }
@@ -2799,6 +2828,12 @@ impl RedrivePause {
 /// notice, and again after a pause while the last pass left something a
 /// later pass may do. It sleeps while nothing is owed that it can deliver;
 /// it never polls an idle store.
+///
+/// A wake whose delivery answered that this host does not deliver it is
+/// such a thing while it is owed: the delivery is asked again after the
+/// pause, which grows to its cap and stays there, until the delivery admits
+/// the wake or the wake ends at its age. A wake the session host states it
+/// never delivers, before any delivery is asked, causes no further pass.
 ///
 /// The start-up pass observes the due waits, and so does every pass after
 /// one that could not: a pass of this task or a run of a reserved runnable

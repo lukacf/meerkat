@@ -116,6 +116,21 @@ fn peer_candidate_to_peer_input(
     )
 }
 
+/// The idempotency key the runtime admits a peer delivery under: the
+/// canonical peer id of the delivery's verified sender and the id of its
+/// envelope.
+///
+/// The sender is part of the key, so the row of an input is found only
+/// under the peer that sent it. A peer's later read of its own send
+/// ([`meerkat_core::ReceivedPeerInputStatusSource`]) looks the row up with
+/// this same function and the asking peer's verified id.
+pub(crate) fn peer_ingress_idempotency_key(
+    sender: meerkat_core::comms::PeerId,
+    envelope_id: meerkat_core::InteractionId,
+) -> IdempotencyKey {
+    IdempotencyKey::new(format!("peer-ingress:{sender}:{envelope_id}"))
+}
+
 fn peer_input_from_ingress_fact(
     interaction: &InboxInteraction,
     runtime_id: &LogicalRuntimeId,
@@ -143,10 +158,7 @@ fn peer_input_from_ingress_fact(
                 meerkat_core::PeerCorrelationId::from_uuid(transcript_correlation_id.0),
             )
         } else {
-            IdempotencyKey::new(format!(
-                "peer-ingress:{}:{}",
-                canonical_peer_id, interaction.id
-            ))
+            peer_ingress_idempotency_key(canonical_peer_id, interaction.id)
         },
     );
     let display_identity = ingress

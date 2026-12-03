@@ -1037,24 +1037,93 @@ async fn a_mob_follows_the_identity_that_created_it_once_it_is_seated_again() {
     destroy_all(&state).await;
 }
 
+/// The mob `launch` with its planner, and the quiet mob `helper` the host
+/// made for the planner's session as a mob that does not end with its
+/// owner, with one member seated in it. The destroy of the launch's mob
+/// ends the mobs that end with their owner's archive; this one stands on.
+/// Answers once the launch's mob stands `idle` through the composed read.
+async fn planner_with_a_helper_that_outlives_its_mob(
+    state: &Arc<MobMcpState>,
+    launch: &str,
+    helper: &str,
+) -> (MobId, MobId) {
+    let launch = state
+        .mob_create_definition(definition(launch))
+        .await
+        .expect("create the launch's mob");
+    let _tools = seat_a_planner(state, &launch).await;
+    let planner = state
+        .handle_for(&launch)
+        .await
+        .expect("the launch's handle")
+        .resolve_bridge_session_id(&AgentIdentity::from("planner"))
+        .await
+        .expect("the planner's session");
+    let helper = state
+        .mob_create_definition_with_owner_bridge_session(definition(helper), planner, false, false)
+        .await
+        .expect("the host creates the helper mob for the planner's session");
+    state
+        .mob_spawn(
+            &helper,
+            ProfileName::from("worker"),
+            AgentIdentity::from("helper-one"),
+            Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+            Some(meerkat_mob::MobBackendKind::Session),
+            None,
+        )
+        .await
+        .expect("seat a member in the helper mob");
+    composed_idle(state, &launch, "the planner owns a quiet helper mob").await;
+    (launch, helper)
+}
+
 /// A MOB ID DESTROYED AND CREATED ANEW. The planner of the launch's mob
-/// created a helper mob; the launch's mob is destroyed and a mob of the
-/// same id is created, with a planner of the same identity. The helper
-/// mob's creation record names the EARLIER incarnation of that id: it is
-/// not the new mob's. `mob/standing` of the new mob answers for itself, a
-/// bare `idle`, also while the helper mob is busy.
+/// owns a helper mob that does not end with its owner (the destroy of a
+/// mob ends the mobs its members made that do); the launch's mob is
+/// destroyed and a mob of the same id is created, with a planner of the
+/// same identity. The helper mob's creation record names the EARLIER
+/// incarnation of that id: it is not the new mob's. `mob/standing` of the
+/// new mob answers for itself, a bare `idle`, also while the helper mob is
+/// busy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mob_of_an_earlier_incarnation_is_not_below_the_mob_created_anew() {
     let root = tempfile::tempdir().expect("tempdir");
     let state = on_demand_state(root.path());
-    let (launch, helper) =
-        planner_owning_a_quiet_helper(&state, "creator-incarnation", "creator-incarnation-helper")
-            .await;
+    let (launch, helper) = planner_with_a_helper_that_outlives_its_mob(
+        &state,
+        "creator-incarnation",
+        "creator-incarnation-helper",
+    )
+    .await;
     let earlier = state
         .handle_for(&launch)
         .await
         .expect("the launch's handle")
         .incarnation();
+    let recorded = state
+        .handle_for(&helper)
+        .await
+        .expect("the helper's handle")
+        .provenance()
+        .await
+        .expect("the helper mob's creation record");
+    println!("ROW the helper mob's creation record: {recorded:?}");
+    assert!(
+        matches!(
+            &recorded,
+            MobProvenance::Member {
+                parent_mob_id,
+                parent_incarnation,
+                ..
+            } | MobProvenance::OperatorMember {
+                parent_mob_id,
+                parent_incarnation,
+                ..
+            } if *parent_mob_id == launch && *parent_incarnation == earlier
+        ),
+        "the helper mob's creation record does not name the launch's mob at its incarnation: {recorded:?}"
+    );
     state
         .mob_destroy(&launch)
         .await
@@ -1980,4 +2049,276 @@ async fn a_stored_roster_whose_store_cannot_be_read_is_an_error() {
         not_loaded(&state, &launch).await,
         "reading the stored roster loaded the mob"
     );
+}
+
+/// Record the mobs the host's after-destroy hook is called for. The hook is
+/// where a host releases what it still holds of a destroyed mob, and it is
+/// called before the destroyed mob's storage is cleaned up.
+fn record_releases(state: &Arc<MobMcpState>) -> Arc<std::sync::Mutex<Vec<MobId>>> {
+    let released: Arc<std::sync::Mutex<Vec<MobId>>> = Arc::default();
+    let seen = Arc::clone(&released);
+    state
+        .set_after_destroy(Arc::new(move |mob: &MobId| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mob.clone());
+        }))
+        .expect("bind the after-destroy hook");
+    released
+}
+
+/// The mobs the hook was called for, each once, in the order of its first
+/// call (a storage cleanup that is tried again calls the hook again).
+fn releases_in_order(released: &Arc<std::sync::Mutex<Vec<MobId>>>) -> Vec<MobId> {
+    let mut order: Vec<MobId> = Vec::new();
+    for mob in released
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        if !order.contains(mob) {
+            order.push(mob.clone());
+        }
+    }
+    order
+}
+
+/// THE DESTROY OF A MOB ENDS THE MOBS ITS MEMBERS MADE, BEFORE ANYTHING OF
+/// THE MOB IS RELEASED. The planner of the launch's mob created a helper
+/// mob, which ends with its creator's session. The host destroys the
+/// launch's mob. That destroy archives the planner's session, so the helper
+/// mob is owed its end from then on, and the destroy gives it: the helper
+/// mob is no mob of the host when the destroy answers, and the host was
+/// told to release the helper mob before it was told to release the
+/// launch's mob.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destroy_of_a_mob_ends_a_loaded_mob_its_member_made_first() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let released = record_releases(&state);
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "destroy-ends-loaded", "destroy-ends-loaded-helper")
+            .await;
+    assert!(
+        !not_loaded(&state, &helper).await,
+        "the control: the helper mob is loaded"
+    );
+
+    let answered = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the destroy of the launch's mob answered ok {}; released, in order: {order:?}",
+        answered.is_ok()
+    );
+    answered.expect("destroy the launch's mob");
+    assert!(
+        !known(&state, &helper).await,
+        "the helper mob outlived the destroy of the mob its creator sat in"
+    );
+    assert_eq!(
+        order,
+        vec![helper.clone(), launch.clone()],
+        "the helper mob was not ended before the launch's mob was released"
+    );
+    destroy_all(&state).await;
+}
+
+/// A MOB A MEMBER MADE THAT IS NOT LOADED ENDS WITH THE DESTROY TOO. Both
+/// mobs are unloaded and only the launch's mob is loaded again, as on a
+/// host that unloads its idle mobs. The destroy of the launch's mob finds
+/// the helper mob by its owner record, which the host reads without
+/// loading the mob, and ends it before the launch's mob is released.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destroy_of_a_mob_ends_a_mob_its_member_made_that_is_not_loaded() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let released = record_releases(&state);
+    let (launch, helper) = planner_owning_a_quiet_helper(
+        &state,
+        "destroy-ends-dormant",
+        "destroy-ends-dormant-helper",
+    )
+    .await;
+    unload(&state, &[&launch, &helper]).await;
+    load(&state, &launch).await;
+    assert!(
+        not_loaded(&state, &helper).await,
+        "the control: loading the launch's mob left the helper mob not loaded"
+    );
+
+    let answered = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the destroy beside a helper mob that is not loaded answered ok {}; released, in order: {order:?}",
+        answered.is_ok()
+    );
+    answered.expect("destroy the launch's mob");
+    assert!(
+        !known(&state, &helper).await,
+        "the helper mob that was not loaded outlived the destroy of the mob its creator sat in"
+    );
+    assert_eq!(
+        order,
+        vec![helper.clone(), launch.clone()],
+        "the helper mob was not ended before the launch's mob was released"
+    );
+    destroy_all(&state).await;
+}
+
+/// A MOB MADE BY A MEMBER OF A MOB A MEMBER MADE ENDS TOO. The planner of
+/// the launch's mob created a helper mob, and a member of that helper mob
+/// created a mob of its own. The destroy of the launch's mob ends the
+/// helper mob, whose own destroy ends the mob its member made: the three
+/// are released innermost first.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destroy_of_a_mob_ends_the_mobs_made_below_the_mobs_its_members_made() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let released = record_releases(&state);
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "destroy-ends-nested", "destroy-ends-nested-helper")
+            .await;
+    let helpers_tools = seat_a_planner(&state, &helper).await;
+    let innermost = a_quiet_mob_created_with(&helpers_tools, "destroy-ends-nested-innermost").await;
+    assert!(
+        known(&state, &innermost).await,
+        "the control: the innermost mob is a mob of the host"
+    );
+
+    let answered = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the destroy over two levels of mobs answered ok {}; released, in order: {order:?}",
+        answered.is_ok()
+    );
+    answered.expect("destroy the launch's mob");
+    for (mob, what) in [(&helper, "helper"), (&innermost, "innermost")] {
+        assert!(
+            !known(&state, mob).await,
+            "the {what} mob outlived the destroy of the launch's mob"
+        );
+    }
+    assert_eq!(
+        order,
+        vec![innermost.clone(), helper.clone(), launch.clone()],
+        "the mobs were not released innermost first"
+    );
+    destroy_all(&state).await;
+}
+
+/// A MOB MADE BY A MEMBER THAT WAS RETIRED BEFORE THE DESTROY ENDS WITH THE
+/// DESTROY TOO. The planner created a helper mob and was retired: the
+/// helper mob stands on, as a retire leaves it, and the planner is on no
+/// roster any more. What still says whose the helper mob is, is its
+/// creation record, which names the launch's mob at this incarnation. The
+/// destroy of the launch's mob finds the helper mob by that record and
+/// ends it before the launch's mob is released.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_destroy_of_a_mob_ends_a_mob_made_by_a_member_retired_earlier() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let released = record_releases(&state);
+    let (launch, helper) = planner_owning_a_quiet_helper(
+        &state,
+        "destroy-ends-retired",
+        "destroy-ends-retired-helper",
+    )
+    .await;
+    state
+        .mob_retire(&launch, AgentIdentity::from("planner"))
+        .await
+        .expect("retire the planner");
+    assert!(
+        known(&state, &helper).await,
+        "the control: the helper mob stands after its creator's retire"
+    );
+
+    let answered = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the destroy after the creator's retire answered ok {}; released, in order: {order:?}",
+        answered.is_ok()
+    );
+    answered.expect("destroy the launch's mob");
+    assert!(
+        !known(&state, &helper).await,
+        "the helper mob of a member retired earlier outlived the destroy of the launch's mob"
+    );
+    assert_eq!(
+        order,
+        vec![helper.clone(), launch.clone()],
+        "the helper mob was not ended before the launch's mob was released"
+    );
+    destroy_all(&state).await;
+}
+
+/// A MOB A MEMBER MADE THAT CANNOT BE ENDED KEEPS THE DESTROY INCOMPLETE,
+/// AND NOTHING OF THE DESTROYED MOB IS RELEASED MEANWHILE. A handle of the
+/// helper mob is held outside the host, so the helper mob's own destroy
+/// cannot settle its storage and answers incomplete. The destroy of the
+/// launch's mob then answers incomplete too: the host is not told to
+/// release the launch's mob, and the launch's store is still on disk. Once
+/// the handle is let go, the same caller's destroy completes: the helper
+/// mob is gone, the launch's mob is released and its store is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_a_member_made_that_cannot_be_ended_keeps_the_destroy_incomplete() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let released = record_releases(&state);
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "destroy-ends-held", "destroy-ends-held-helper")
+            .await;
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    let launch_store = MobMcpState::persistent_storage_path(&mob_root, &launch);
+    assert!(
+        launch_store.exists(),
+        "the control: the launch's mob has a store on disk"
+    );
+    let held = state
+        .handle_for(&helper)
+        .await
+        .expect("a handle of the helper mob");
+
+    let first = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the destroy beside a helper mob that cannot be ended: incomplete {}; released: {order:?}; the launch's store on disk: {}",
+        matches!(first, Err(crate::MobMcpDestroyError::Incomplete { .. })),
+        launch_store.exists()
+    );
+    assert!(
+        matches!(first, Err(crate::MobMcpDestroyError::Incomplete { .. })),
+        "the destroy did not answer incomplete beside a mob its member made that still stood: {first:?}"
+    );
+    assert!(
+        !order.contains(&launch),
+        "the host was told to release the launch's mob while a mob its member made still stood"
+    );
+    assert!(
+        launch_store.exists(),
+        "the launch's store was removed while a mob its member made still stood"
+    );
+
+    drop(held);
+    let retried = state.mob_destroy(&launch).await;
+    let order = releases_in_order(&released);
+    println!(
+        "ROW the same destroy asked again once the helper mob can be ended: ok {}; released: {order:?}; the launch's store on disk: {}",
+        retried.is_ok(),
+        launch_store.exists()
+    );
+    retried.expect("the destroy completes once the helper mob can be ended");
+    assert!(
+        !known(&state, &helper).await,
+        "the helper mob outlived the completed destroy"
+    );
+    assert!(
+        order.contains(&launch),
+        "the completed destroy did not release the launch's mob"
+    );
+    assert!(
+        !launch_store.exists(),
+        "the completed destroy left the launch's store on disk"
+    );
+    destroy_all(&state).await;
 }

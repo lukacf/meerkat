@@ -28,9 +28,10 @@ use meerkat_mob::machines::mob_machine::{
     MemberMaterializationLossCause, MemberMaterializationPhase,
     MemberMaterializationReleaseOutcome, MemberOperatorRejectKind, MemberPeerEndpoint,
     MemberRecoveryObligationKind, MemberReleaseVerdict, MemberRevivalVerdictKind,
-    MemberSessionDisposal, MemberWakeCause, MobId, MobLifecycleJournalKind, MobMachineAuthority,
-    MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal, MobMachineState,
-    MobPhase, MobSpawnMemberAdmissionKind, PeerAddress, PeerId, PeerName, PeerSigningKey,
+    MemberSessionDisposal, MemberWakeAbandonKind, MemberWakeCause, MemberWakeFeedbackVerdict,
+    MemberWakeRetryableKind, MobId, MobLifecycleJournalKind, MobMachineAuthority, MobMachineEffect,
+    MobMachineInput, MobMachineMutator, MobMachineSignal, MobMachineState, MobPhase,
+    MobSpawnMemberAdmissionKind, PeerAddress, PeerId, PeerInputClass, PeerName, PeerSigningKey,
     PlacedCompletionLifecycleIntentKind, PlacedSpawnId, PrincipalId, RemoteTurnObligation,
     RouteInstallObligation, RouteObligationKind, RunId, RuntimeEpochId, SessionId, SpawnExecPhase,
     SpawnPolicyRuntimeMode, StepId, SubmitWorkRejectReasonKind, WiringEdge, WorkContentAttribution,
@@ -3588,6 +3589,217 @@ fn assert_wiring_wakes_dormant_member(placed: &str, local: &str, trust: bool) {
         "the wake is owed until Live, so a retryable failure is retried ({shape})"
     );
     assert!(authority.state().wiring_edges.contains(&edge));
+}
+
+/// How a local member's wake ends when it returns the member to Dormant.
+#[derive(Clone, Copy, Debug)]
+enum WakeEndsDormant {
+    /// A retryable failure other than a refused build preparation.
+    Retryable,
+    /// A build preparation the host asked to retry, with no host preparation
+    /// owed yet.
+    RetryableBuildPreparation,
+    /// A shell path that ends the wake without a resolution.
+    Abandoned,
+}
+
+/// What the machine holds for the local member once its wake has ended.
+#[derive(Debug, PartialEq, Eq)]
+struct LocalMemberAfterItsWake {
+    edge_wired: bool,
+    phase: Option<MemberMaterializationPhase>,
+    owed: Option<MemberBootObligationCause>,
+}
+
+fn end_wake_dormant(authority: &mut MobMachineAuthority, local: &str, end: WakeEndsDormant) {
+    let attempt = *authority
+        .state()
+        .member_wake_attempts
+        .get(&identity(local))
+        .expect("the member's wake is open");
+    let signal = match end {
+        WakeEndsDormant::Retryable => MobMachineSignal::ResolveMemberRevivalRetryable {
+            agent_identity: identity(local),
+            attempt,
+            kind: MemberWakeRetryableKind::ResumeGateUnavailable,
+        },
+        WakeEndsDormant::RetryableBuildPreparation => {
+            MobMachineSignal::ResolveMemberRevivalRetryable {
+                agent_identity: identity(local),
+                attempt,
+                kind: MemberWakeRetryableKind::BuildPreparationRefused,
+            }
+        }
+        WakeEndsDormant::Abandoned => MobMachineSignal::AbandonMemberWake {
+            agent_identity: identity(local),
+            attempt,
+            kind: MemberWakeAbandonKind::NotCurrent,
+            reason: "the wake is no longer current".to_string(),
+        },
+    };
+    let ended = authority
+        .apply_signal(signal)
+        .expect("the wake's end is answered");
+    assert!(
+        ended.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::MemberWakeFeedbackResolved {
+                verdict: MemberWakeFeedbackVerdict::Applied,
+                ..
+            }
+        )),
+        "the end closes the member's open wake ({end:?})"
+    );
+    // The owner arms its owed-wake retry on this effect. One path has no
+    // scheduling call of its own and depends on it: an abandoned wake the
+    // owner closes after a refused feedback.
+    assert!(
+        ended
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, MobMachineEffect::OwedMemberWakesRecorded)),
+        "the end tells the owner that a wake may be owed ({end:?})"
+    );
+}
+
+fn local_member_after_its_wake(
+    authority: &MobMachineAuthority,
+    local: &str,
+    edge: &WiringEdge,
+) -> LocalMemberAfterItsWake {
+    LocalMemberAfterItsWake {
+        edge_wired: authority.state().wiring_edges.contains(edge),
+        phase: authority
+            .state()
+            .member_materialization
+            .get(&identity(local))
+            .copied(),
+        owed: authority
+            .state()
+            .member_boot_obligation_owed
+            .get(&identity(local))
+            .copied(),
+    }
+}
+
+/// The edge to the placed member is recorded while the local member is
+/// Dormant: the wiring wakes it, owed until Live. The wake then ends `end`.
+fn wired_while_dormant_then_its_wake_ends(
+    placed: &str,
+    local: &str,
+    trust: bool,
+    end: WakeEndsDormant,
+) -> LocalMemberAfterItsWake {
+    let seeded = placed_and_local_members(placed, local);
+    let mut authority = as_replayed_dormant(seeded.state(), local);
+    let edge = WiringEdge::new(identity(placed), identity(local));
+    MobMachineMutator::apply(&mut authority, wire_input(&edge, trust)).expect("wire accepted");
+    end_wake_dormant(&mut authority, local, end);
+    local_member_after_its_wake(&authority, local, &edge)
+}
+
+/// The local member is Waking for a cause that owes nothing (an operator's
+/// wake) when the edge to the placed member is recorded. The wake then ends
+/// `end`.
+fn wired_while_waking_then_its_wake_ends(
+    placed: &str,
+    local: &str,
+    trust: bool,
+    end: WakeEndsDormant,
+) -> LocalMemberAfterItsWake {
+    let seeded = placed_and_local_members(placed, local);
+    let mut authority = as_replayed_dormant(seeded.state(), local);
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::WakeMember {
+            agent_identity: identity(local),
+            cause: MemberWakeCause::Operator,
+            observed_missing: false,
+            input_class: PeerInputClass::Content,
+            sender_waking: false,
+        },
+    )
+    .expect("the operator's wake is admitted");
+    assert_eq!(
+        authority
+            .state()
+            .member_materialization
+            .get(&identity(local)),
+        Some(&MemberMaterializationPhase::Waking)
+    );
+    assert_eq!(
+        authority
+            .state()
+            .member_boot_obligation_owed
+            .get(&identity(local)),
+        None,
+        "an operator's wake carries no obligation of its own"
+    );
+    let edge = WiringEdge::new(identity(placed), identity(local));
+    let wired =
+        MobMachineMutator::apply(&mut authority, wire_input(&edge, trust)).expect("wire accepted");
+    assert!(
+        !wired
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, MobMachineEffect::MaterializeMember { .. })),
+        "a Waking member's wiring opens no second wake"
+    );
+    end_wake_dormant(&mut authority, local, end);
+    local_member_after_its_wake(&authority, local, &edge)
+}
+
+/// A local member wired to a placed member must not rest Dormant with
+/// nothing owed: the placed peer, in another process, cannot wake it through
+/// an inproc route. Recorded while the member is Dormant, the edge wakes it
+/// owed until Live, so a wake that ends back in Dormant leaves the member
+/// owed and the owner wakes it again. Recorded while the member is Waking
+/// for a cause that owes nothing, the edge must leave the same: when that
+/// wake ends back in Dormant, the member is owed a wake as its Dormant
+/// neighbour case records. Both wiring inputs, both edge orders.
+fn assert_dormant_again_beside_a_placed_peer_is_owed(end: WakeEndsDormant) {
+    let owed_dormant = LocalMemberAfterItsWake {
+        edge_wired: true,
+        phase: Some(MemberMaterializationPhase::Dormant),
+        owed: Some(MemberBootObligationCause::PlacedPeerWired),
+    };
+    let mut reads = Vec::new();
+    for trust in [false, true] {
+        for (placed, local) in [("alpha", "beta"), ("zulu", "beta")] {
+            let shape = format!("{placed} - {local}, trust {trust}");
+            let dormant = wired_while_dormant_then_its_wake_ends(placed, local, trust, end);
+            let waking = wired_while_waking_then_its_wake_ends(placed, local, trust, end);
+            eprintln!(
+                "{end:?} ({shape}): wired while Dormant: {dormant:?}; wired while Waking: {waking:?}"
+            );
+            reads.push((shape, dormant, waking));
+        }
+    }
+    for (shape, dormant, waking) in reads {
+        assert_eq!(
+            dormant, owed_dormant,
+            "wired while Dormant, the member is owed a wake after {end:?} ({shape})"
+        );
+        assert_eq!(
+            waking, owed_dormant,
+            "wired while Waking, the member is owed a wake after {end:?} ({shape})"
+        );
+    }
+}
+
+#[test]
+fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_a_retryable_wake() {
+    assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::Retryable);
+}
+
+#[test]
+fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_a_refused_build_preparation() {
+    assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::RetryableBuildPreparation);
+}
+
+#[test]
+fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_an_abandoned_wake() {
+    assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::Abandoned);
 }
 
 /// Phase 4 — the `host_bound` guard on `RecordRouteInstall{Install}`

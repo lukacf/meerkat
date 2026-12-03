@@ -1121,3 +1121,73 @@ async fn a_stored_roster_reads_each_members_seat_as_the_running_mob_does() {
     }
     handle.shutdown().await.expect("shutdown");
 }
+
+/// The copy a member makes of itself inside its own turn (`fork_off`) reads
+/// the same seat from the store as from the running mob: the member itself,
+/// on its own turn, with the spawner the journal names for such a copy.
+#[tokio::test]
+async fn a_stored_roster_reads_an_own_turn_copys_seat_as_the_running_mob_does() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    service.set_return_exact_run_result(true);
+    let storage = MobStorage::in_memory();
+    let handle = MobBuilder::new(sample_definition_with_mob_tools(), storage.clone())
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the mob");
+    let source = id("copying-member");
+    spawn_bounded_fork_source(&handle, &source).await;
+    let (fork, run) = handle
+        .fork_member_then_run_detached(
+            &source,
+            bounded_fork_child_spec(&id("own-copy")),
+            None,
+            "result",
+            256,
+            meerkat_core::DurableForkSourceAdmission::CallerTurn,
+            None,
+            None,
+        )
+        .await
+        .expect("the member copies itself inside its own turn");
+    assert_eq!(fork.agent_identity, id("own-copy"));
+
+    let loaded = seat_of(&handle, "own-copy").await;
+    let cold = storage
+        .stored_roster_with_seats(handle.mob_id())
+        .await
+        .expect("the stored roster reads")
+        .into_iter()
+        .find(|seated| seated.member.agent_identity == id("own-copy"))
+        .expect("the store holds the copy");
+    println!(
+        "ROW own-copy: the running mob reads {:?} (own turn {}), the store reads {:?}",
+        loaded.kind(),
+        loaded.own_turn(),
+        cold.seat.as_ref().map(MemberSeat::kind)
+    );
+    assert_eq!(
+        (loaded.kind(), loaded.own_turn()),
+        (MemberSeatKind::Member, true)
+    );
+    assert_eq!(
+        loaded
+            .recorded()
+            .map(|recorded| (&recorded.parent_mob_id, &recorded.creator_identity)),
+        Some((handle.mob_id(), &source)),
+        "the copy's seat names the copying member and its mob"
+    );
+    assert_eq!(
+        cold.seat,
+        Some(loaded),
+        "the store reads the seat the running mob reads"
+    );
+    assert_eq!(
+        cold.member.spawned_by,
+        Some(source),
+        "the journal names the copying member as the copy's spawner"
+    );
+    run.outcome().await.expect("the copy's turn answers");
+    handle.shutdown().await.expect("shutdown");
+}

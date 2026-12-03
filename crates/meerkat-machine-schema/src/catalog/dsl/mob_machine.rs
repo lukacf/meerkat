@@ -39595,9 +39595,13 @@ macro_rules! mob_catalog_machine_dsl {
         // a placed spawn of an identity whose kept edges join this member)
         // stands when the report arrives. Such a member is left Dormant
         // owed a wake (PlacedPeerWired) that the owner's retry timer
-        // realizes, as every arm that leaves a Dormant local member joined
-        // to a placed one records it; with no durable endpoint it owes
-        // EndpointPending. No attempt is open for a member this report
+        // realizes, as the wiring arms and the three arms that end one
+        // member's wake back in Dormant record it; with no durable endpoint
+        // it owes EndpointPending. The arms that end every open wake at
+        // once (a stop, a shutdown, a completion, a destroy) record
+        // nothing: when the mob runs again its boot plan is applied to each
+        // Dormant member, and the plan wakes a member that an edge joins to
+        // a placed member. No attempt is open for a member this report
         // leaves owed, so the report tells the owner
         // (OwedMemberWakesRecorded), which arms that timer.
         transition ResolveMemberReleaseClosed {

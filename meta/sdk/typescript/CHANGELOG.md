@@ -95,7 +95,7 @@
   every identity of its roster with it, since the roster was not weighed
   against a mob the candidate does not lift; the authoritative launch lifts
   the mob and applies the roster. A value the SDK does not know was always
-  kept as sent, so a reader of this field is unchanged. See Breaking and
+  kept as sent, so a reader of this field is unchanged. See Added and
   Fixed in Meta's changelog.
 
 ## 0.9.18

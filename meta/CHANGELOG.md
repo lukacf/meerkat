@@ -7,19 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Breaking
-
-- Rust API of `meerkat-meta`: the released non-exhaustive enum
-  `meerkat_meta::identity_first::DeferredIdentityReason` gains the variant
-  `meerkat_meta::identity_first::DeferredIdentityReason::MobStopped`, wire
-  name `mob_stopped`: the reason a candidate launch defers every identity of
-  its roster with when the stored mob reads stopped (see Fixed, "A candidate
-  launch no longer resumes a stopped launch mob"). The enum is
-  non-exhaustive, so a reader outside the crate already matches it with a
-  wildcard arm; `as_str` answers `mob_stopped`. On the wire it is a new
-  value of `deferred[].reason` in `meta/status_identity_bootstrap`; both
-  SDKs keep a value they do not know as sent.
-
 ### Added
 
 - **A member of a Meta gateway can wait for a work item with `workgraph_wait`.** A member whose profile holds the WorkGraph tools names an item and a deadline, and takes one turn when the item closes or when the deadline passes while it is still open; the waiter is the member that calls the tool. The tool is offered only while the gateway's schedule host serves the WorkGraph store's waits (a candidate launch offers none), to members of the launch's mob and of every other mob the gateway serves. The wait's record, the wakes it owes and how an owed wake ends are Meerkat's; the configuration reference (WorkGraph) and the scheduling page (Work item waits) say what a Meta host adds.
@@ -155,6 +142,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
 - Urgent notices. A keyed `meta/send` and a Console send (`meta/console/send`, `POST /console/send`) take an optional `"notice": "urgent"`: the member's next turn takes the send before every other queued input and shows that it is an urgent notice from the operator. The new read `meta/input_facts` (params `identity`, `session_id`, `input_id`, as `meta/send_status`, with its checks and refusals) answers `{"facts": null}` when the session holds no such input, and otherwise whether the input is a notice (`none`, `waiting`, `told` with its time, `not_known`) and whether the member acknowledged it (`not_acknowledged`, `acknowledged` with its time, `not_known`); it is advertised in `meta/capabilities` on the stdio gateway and on the Console, where it needs the `agent.view` grant on the identity. A notice is refused, with nothing sent or recorded, for a value other than `"urgent"`, with steer handling, on a `meta/send` without `idempotency_key`, on a governed send, and for a member that is externally bound or placed on another host. A keyed `meta/send` answers that last case with `-32602` (invalid params) as it answers its other notice refusals, and not with `-32603`, the class the identity runtime's refusal of host input for such a member has everywhere else. `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/cross_mob/send`, `meta/live/send_input`, `meta/schedule/create` and `meta/schedule/update` refuse a `notice` parameter with `-32602`, and `meta/mob_announcements/announce` refuses it as it refuses every parameter it does not know; the methods that create a member with a first message, `meta/console/voice/answer_received`, `meta/delivery/send` and `meta/recover_delivery` read past it and make nothing urgent. Rust: `PublicIdentityRuntime::send_keyed_operator_notice` and `PublicIdentityRuntime::input_facts`, the result types `InputFactsResult`, `InputFacts`, `InputNoticeFact` and `InputAcknowledgedFact`, and the provided trait method `SessionBridge::deliver_host_human_operator_notice`, which refuses unless a bridge overrides it. Python: `send(..., idempotency_key=..., notice="urgent")` and `input_facts(identity, session_id, input_id)` on the runtime, the mob handle and the agent handle. TypeScript: `send(identity, content, { idempotencyKey, notice: "urgent" })` and `inputFacts(identity, sessionId, inputId)` on the runtime and the mob handle. Both SDKs refuse a notice with `CapabilityUnavailableError` on a gateway that does not advertise `meta/input_facts`, which would send it as ordinary work. Limits: a notice reads `told` once the turn that shows it has completed, or earlier when the member acknowledges it inside that turn, and `waiting` until then, a turn that is showing it included; the acknowledgement is the member's own and no gateway method makes it; a copy of an input whose facts the runtime withheld reads `not_known`, before and after an acknowledgement alike, which a row shows at the runtime's release functions and none through a gateway; an earlier release started on a store that holds an urgent Console send it must dispatch again delivers it as ordinary work.
+
+- A reason for a deferred identity: `mob_stopped`. The released
+  non-exhaustive enum `meerkat_meta::identity_first::DeferredIdentityReason`
+  gains the variant
+  `meerkat_meta::identity_first::DeferredIdentityReason::MobStopped`, wire
+  name `mob_stopped`: the reason a candidate launch defers every identity of
+  its roster with when the stored mob reads stopped (see Fixed, "A candidate
+  launch no longer resumes a stopped launch mob"). The enum is
+  non-exhaustive, so a reader outside the crate already matches it with a
+  wildcard arm; `as_str` answers `mob_stopped`. On the wire it is a new
+  value of `deferred[].reason` in `meta/status_identity_bootstrap`; both
+  SDKs keep a value they do not know as sent.
 
 ### Changed
 
@@ -809,10 +808,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   which declares, seats and ends nothing while it is stopped: the identity
   bootstrap asks the mob for no declaration and defers every listed
   identity to the authoritative launch with the reason `mob_stopped` (see
-  Breaking), whether the roster lists the stored members unchanged, one
+  Added), whether the roster lists the stored members unchanged, one
   more or one fewer, so none reads broken and the bootstrap is ready; and
   neither the identity bootstrap nor the activation without an identity
-  context asks the mob to seat the agents owed their seat. The
+  context asks the mob to seat the agents owed their seat. The candidate's
+  answer names no removal: a stored member its roster no longer lists
+  appears nowhere in it, since nothing was weighed. The
   authoritative launch lifts the mob as before and applies the roster. A
   candidate beside a running authoritative launch is unchanged (the mob
   reads Running there and no lift is staged). 0.9.19 has the lift. Shown
@@ -826,7 +827,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   removed one.
 - An identity context a Rust host builds itself is a candidate's on a
   candidate launch. The identity runtime learned that it serves a candidate
-  only from the runtime builder and `rpc_gateway`; a host that set the
+  only from the three places that build one for a launch: the runtime
+  builder, `rpc_gateway`, and the composer of the mobs a gateway hosts
+  beside its launch mob; a host that set the
   candidate authority on its own runtime spec and installed an identity
   context it had built by hand got a roster pass without the candidate's
   census, a real reconcile of the managed peer edges and a prepared

@@ -99,7 +99,7 @@ All notable changes to the Python SDK are documented here.
   with it, since the roster was not weighed against a mob the candidate does
   not lift; the authoritative launch lifts the mob and applies the roster.
   The field is a string and a value the SDK does not know was always kept as
-  sent, so no code changes; the docstring names the value. See Breaking and
+  sent, so no code changes; the docstring names the value. See Added and
   Fixed in Meta's changelog.
 
 ## 0.9.19

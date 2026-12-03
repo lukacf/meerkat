@@ -1862,7 +1862,8 @@ snapshot leaves such an identity out of `identities` and lists it in
 `counts.deferred`. Over a stored mob that reads stopped the reason of every
 listed identity is `mob_stopped`: a candidate lifts no stopped mob, so the
 roster was not weighed against it, and no other reason is reported beside
-it; the authoritative launch lifts the mob and applies the roster.
+it; a stored member the roster no longer lists is named nowhere in the
+snapshot; the authoritative launch lifts the mob and applies the roster.
 Otherwise the reason is the first that applies of `first_boot_fresh`,
 `create_member`, `move_role`, `fresh_session`, `resume_member`. A deferred
 identity counts neither as broken nor against `ready`, the pass completes,

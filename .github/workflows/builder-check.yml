@@ -1,0 +1,162 @@
+name: Builder check
+
+# The required check on a pull request: the code is formatted. It takes
+# about a minute and a half. A pull request compiles nothing here, because a
+# whole-product compile does not fit a required check: on the hosted runners
+# it took 32 minutes for Core, 34 for Meta and over 45 for Connect (run
+# 47383491594, nothing cached), nearly all of it single large crates
+# compiling one after the other (meerkat-meta 17 to 18 minutes,
+# toolkit-mobkit 9.5, meerkat-mob 7 to 8). The builder compiles and tests its
+# change before it pushes.
+#
+# A push to main compiles every product, so a change that breaks the build
+# shows as a failed run on main after its merge. Release candidates still
+# get the whole plan from ci.yml, and release.yml refuses a tag without that
+# run.
+#
+# Jobs:
+#   format   - every event: cargo fmt --check over the workspace
+#   compile  - push to main only: cargo check of the library and binary
+#              targets, one job per product (Core, Meta, Connect), each in
+#              its own Cargo invocation because Cargo unifies features per
+#              invocation
+#   gate     - "Builder check", the one context a ruleset requires: format
+#              succeeded, and on a push the compile did too
+#
+# A push is the only event on which sccache writes the shared bucket
+# (.github/actions/setup-sccache-ci), so each main run starts from the
+# objects of the one before it.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+# One run per pull request, and a newer push cancels the older run. On main
+# a run is never cancelled: a compile takes longer than the time between two
+# merges, so cancelling would leave no run that finishes. GitHub keeps one
+# waiting run per group, so the next run to start is the newest main commit.
+concurrency:
+  group: builder-check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # Workload identity for the GCS object cache. A fork's pull request does
+  # not get it and compiles with a local disk cache.
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # The values ci.yml compiles with, so both workflows share cached objects
+  # where their compiler invocations are the same.
+  CARGO_HOME: /home/runner/.cargo
+  RUSTUP_TOOLCHAIN: 1.97.0
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  SCCACHE_ERROR_LOG: /home/runner/work/_temp/sccache.log
+  SCCACHE_LOG: info
+  SCCACHE_IDLE_TIMEOUT: "0"
+  RUST_LANE_ID: ci
+  SCCACHE_GCS_BUCKET_NAME: ${{ vars.MEERKAT_SCCACHE_GCS_BUCKET }}
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          components: rustfmt
+
+      - name: Format check
+        run: make fmt-check
+
+  compile:
+    name: Compile (${{ matrix.product }})
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    # Connect did not finish in 45 minutes with nothing cached.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [core, meta, connect]
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          components: rustfmt
+
+      - name: Setup sccache
+        uses: ./.github/actions/setup-sccache-ci
+        with:
+          bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
+          workload_identity_provider: ${{ vars.MEERKAT_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.MEERKAT_GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.MEERKAT_GCP_PROJECT_ID }}
+          key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          # Registry index and crate sources only, under the key ci.yml uses.
+          # Compiled objects come from sccache.
+          shared-key: ci-registry
+          cache-targets: "false"
+          cache-on-failure: true
+
+      - name: Compile the product
+        shell: bash
+        env:
+          PRODUCT: ${{ matrix.product }}
+        run: |
+          set -euo pipefail
+          selection=()
+          if [[ "${PRODUCT}" != "core" ]]; then
+            selection=(--product "${PRODUCT}")
+          fi
+          mapfile -t packages < <(node scripts/core-workspace-args.mjs "${selection[@]}")
+          [[ "${#packages[@]}" -gt 0 ]] || { echo "::error::no package selected for ${PRODUCT}"; exit 1; }
+          ./scripts/repo-cargo check "${packages[@]}"
+
+      - name: Report the cache use
+        if: ${{ always() }}
+        continue-on-error: true
+        run: sccache --show-stats
+
+  gate:
+    name: Builder check
+    needs: [format, compile]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the jobs of this event to have succeeded
+        env:
+          FORMAT: ${{ needs.format.result }}
+          COMPILE: ${{ needs.compile.result }}
+          # A pull request skips the compile. A push must have run it.
+          COMPILE_EXPECTED: ${{ github.event_name == 'push' && 'success' || 'skipped' }}
+        run: |
+          set -euo pipefail
+          echo "format: ${FORMAT}"
+          echo "compile: ${COMPILE} (expected ${COMPILE_EXPECTED})"
+          [[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]

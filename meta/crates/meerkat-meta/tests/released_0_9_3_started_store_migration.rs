@@ -697,11 +697,16 @@ fn released_0_9_3_started_store_migrates_and_boots_its_mobkit_manifest_authorita
 /// the same migrated store report the same identity facts, and both read the
 /// capture back. The member Meta 0.9.3 spawned lacks the durable-identity
 /// marker, and Core's legacy adoption takes it as it is (its identity label
-/// is one legacy mark): the candidate defers nothing, since the
-/// authoritative verdict keeps the member, with a complete bootstrap and no
-/// broken identity, while its member detail lists it as Core holds it,
-/// seated and not materialized: active, under the endpoint key the capture
-/// records. The authoritative launch adopts it as it is, with no respawn.
+/// is one legacy mark).
+///
+/// The migrated mob is stopped. A candidate does not start it to evaluate
+/// the roster: bootstrap completes without a broken identity and defers the
+/// member with `mob_stopped`. A rehearsal therefore does not predict whether
+/// the authoritative launch will keep or reject the member. The candidate
+/// can still read the stored session binding, memories, events and ledger,
+/// and lists the member once under its recorded endpoint key. The subsequent
+/// authoritative launch reports the member active on the same session, with
+/// nothing broken or deferred.
 #[test]
 fn released_0_9_3_started_store_reports_one_identity_to_candidate_and_authoritative_launches() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -728,8 +733,13 @@ fn released_0_9_3_started_store_reports_one_identity_to_candidate_and_authoritat
             bootstrap["counts"]["broken"].clone(),
             bootstrap.get("deferred").cloned(),
         ),
-        (json!(true), json!(0), None),
-        "the candidate defers nothing: the authoritative verdict keeps the member: {bootstrap}"
+        (
+            json!(true),
+            json!(0),
+            Some(json!([{ "identity": IDENTITY, "reason": "mob_stopped" }])),
+        ),
+        "the candidate lifts no stopped mob and weighs nothing: it leaves the identity to the \
+         authoritative launch: {bootstrap}"
     );
     assert_migrated_identity_reads_back(&mut gateway, Launch::Candidate);
     let candidate = identity_facts(&mut gateway);

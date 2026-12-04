@@ -53,6 +53,7 @@ pub(crate) const DEFAULT_MOB_METHODS: &[&str] = &[
     "build_reference_app_router",
     "build_reference_app_router_with_console_visibility_policy",
     "build_reference_app_router_with_live",
+    "candidate_over_stopped_mob",
     "clear_cross_mob_wake_routes",
     "close_cross_mob_links",
     "close_event_router",

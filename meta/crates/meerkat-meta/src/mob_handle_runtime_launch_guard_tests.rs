@@ -72,7 +72,13 @@ fn without_test_modules(code: &str) -> String {
 /// The paths of the production sources whose code holds one of `needles`,
 /// sorted, each with the needles it holds.
 fn sources_holding(needles: &[&str]) -> Vec<(String, Vec<String>)> {
-    let mut holding: Vec<(String, Vec<String>)> = production_code()
+    holding(production_code(), needles)
+}
+
+/// The paths of the sources of `code` (each by its path and its code) that
+/// hold one of `needles`, sorted, each with the needles it holds.
+fn holding(code: Vec<(String, String)>, needles: &[&str]) -> Vec<(String, Vec<String>)> {
+    let mut found: Vec<(String, Vec<String>)> = code
         .into_iter()
         .filter_map(|(path, code)| {
             let held: Vec<String> = needles
@@ -83,8 +89,107 @@ fn sources_holding(needles: &[&str]) -> Vec<(String, Vec<String>)> {
             (!held.is_empty()).then_some((path, held))
         })
         .collect();
-    holding.sort();
-    holding
+    found.sort();
+    found
+}
+
+/// The one thing in the crate that is spelled as a Stop's event and is none:
+/// the reason a candidate launch gives for an identity it left to the
+/// authoritative launch because its mob reads stopped. The launch reads
+/// that phase from the mob's handle, which answers its machine's state, not
+/// off an event; the reason is a variant of Meta's own enum, by its path.
+const DEFERRAL_REASON_VARIANT: &str = "DeferredIdentityReason::MobStopped";
+
+/// The file that defines the deferral reason's enum.
+const DEFERRAL_REASON_FILE: &str = "identity_first/types.rs";
+
+/// The items of that file which spell the enum's variants without its name:
+/// its definition and its inherent `impl`.
+const DEFERRAL_REASON_ITEMS: &[&str] = &[
+    "pub enum DeferredIdentityReason",
+    "impl DeferredIdentityReason",
+];
+
+/// What an item the guard sets aside whole may not name: the event kind's
+/// type and the two other events of a Stop. An item that names one is not
+/// set aside, so every spelling in it stays a hit, and the guard says which
+/// name it found.
+const NOT_IN_A_DEFERRAL_REASON_ITEM: &[&str] = &[
+    "MobEventKind",
+    "PlacedCompletionLifecycleQuiesceStarted",
+    "PlacedCompletionLifecycleQuiesceEnded",
+];
+
+/// The bodies of [`DEFERRAL_REASON_ITEMS`] in `code` (comments and literals
+/// blanked), each from its opening brace to the brace that closes it, with
+/// the names of [`NOT_IN_A_DEFERRAL_REASON_ITEM`] it holds.
+fn deferral_reason_items(code: &str) -> Vec<(std::ops::Range<usize>, Vec<&'static str>)> {
+    let bytes = code.as_bytes();
+    DEFERRAL_REASON_ITEMS
+        .iter()
+        .filter_map(|item| {
+            let open = code
+                .find(*item)
+                .and_then(|start| find_from(bytes, b"{", start))?;
+            let close = matching_close(bytes, open, b'{', b'}')?;
+            let events = NOT_IN_A_DEFERRAL_REASON_ITEM
+                .iter()
+                .copied()
+                .filter(|name| code[open..close].contains(*name))
+                .collect();
+            Some((open..close, events))
+        })
+        .collect()
+}
+
+/// Blanks `code` to spaces, newlines kept.
+fn blank(code: &mut [u8]) {
+    for byte in code {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+/// `code` (the production code of the source at `path`) with the deferral
+/// reason set aside, offsets kept, and how many spellings of it were set
+/// aside: the variant's path ([`DEFERRAL_REASON_VARIANT`]) wherever it
+/// stands, and in the file that defines the enum the bodies of
+/// [`DEFERRAL_REASON_ITEMS`], unless such an item names an event
+/// ([`NOT_IN_A_DEFERRAL_REASON_ITEM`]): then it stays as it is. Every other
+/// spelling of the name stays and is a hit of the guard: the event kind's
+/// variant, a bare name an import brought in, a variant of another type,
+/// the same items in another file. No file is let through by its path.
+fn without_the_deferral_reason(path: &str, code: &str) -> (String, usize) {
+    let bytes = code.as_bytes();
+    let of_a_name =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let mut aside = bytes.to_vec();
+    let mut spellings = 0;
+    let variant = DEFERRAL_REASON_VARIANT.as_bytes();
+    let mut from = 0;
+    while let Some(at) = find_from(bytes, variant, from) {
+        from = at + variant.len();
+        let part_of_a_longer_name =
+            of_a_name(at.checked_sub(1).and_then(|before| bytes.get(before)))
+                || of_a_name(bytes.get(from));
+        if !part_of_a_longer_name {
+            blank(&mut aside[at..from]);
+            spellings += 1;
+        }
+    }
+    if path == DEFERRAL_REASON_FILE {
+        for (body, events) in deferral_reason_items(code) {
+            if !events.is_empty() {
+                continue;
+            }
+            spellings += String::from_utf8_lossy(&aside[body.clone()])
+                .matches("MobStopped")
+                .count();
+            blank(&mut aside[body]);
+        }
+    }
+    (String::from_utf8_lossy(&aside).into_owned(), spellings)
 }
 
 /// A mob's phase and the lifecycle intent it still owes are its machine's
@@ -92,13 +197,46 @@ fn sources_holding(needles: &[&str]) -> Vec<(String, Vec<String>)> {
 /// event history: the events that record a Stop (`MobStopped`, the start and
 /// the end of a lifecycle quiesce) are named only where the event stream
 /// gives every event kind its public name and class.
+///
+/// One name of the crate is spelled as one of those events and is none: the
+/// deferral reason ([`DEFERRAL_REASON_VARIANT`]). The guard sets exactly its
+/// spelling aside ([`without_the_deferral_reason`]) and lets no file
+/// through by its path: the event kind's variant in the files that spell the
+/// reason is a hit like anywhere else. The items of the enum that are set
+/// aside whole name no event; when one does, or when no production code
+/// spells the reason any more, the guard says so.
 #[test]
 fn no_production_code_reads_a_mobs_phase_off_its_stop_events() {
-    let naming_the_events = sources_holding(&[
-        "MobStopped",
-        "PlacedCompletionLifecycleQuiesceStarted",
-        "PlacedCompletionLifecycleQuiesceEnded",
-    ]);
+    let mut reason_spellings = 0;
+    let mut reason_items_naming_an_event = Vec::new();
+    let code: Vec<(String, String)> = production_code()
+        .into_iter()
+        .map(|(path, code)| {
+            if path == DEFERRAL_REASON_FILE {
+                reason_items_naming_an_event.extend(
+                    deferral_reason_items(&code)
+                        .into_iter()
+                        .flat_map(|(_, events)| events),
+                );
+            }
+            let (code, spellings) = without_the_deferral_reason(&path, &code);
+            reason_spellings += spellings;
+            (path, code)
+        })
+        .collect();
+    assert!(
+        reason_items_naming_an_event.is_empty(),
+        "an item of the deferral reason's enum, which the guard sets aside whole, names an \
+         event: {reason_items_naming_an_event:?}"
+    );
+    let naming_the_events = holding(
+        code,
+        &[
+            "MobStopped",
+            "PlacedCompletionLifecycleQuiesceStarted",
+            "PlacedCompletionLifecycleQuiesceEnded",
+        ],
+    );
     let paths: Vec<&str> = naming_the_events
         .iter()
         .map(|(path, _)| path.as_str())
@@ -108,6 +246,99 @@ fn no_production_code_reads_a_mobs_phase_off_its_stop_events() {
         ["unified_runtime/mob_events.rs"],
         "only the event stream's table of names and classes names a Stop's events: \
          {naming_the_events:?}"
+    );
+    assert!(
+        reason_spellings > 0,
+        "no production code spells `{DEFERRAL_REASON_VARIANT}` any more: the guard sets \
+         nothing aside, so `without_the_deferral_reason` goes"
+    );
+}
+
+/// The guard sets aside the deferral reason and nothing beside it: the
+/// reason's variant by its path in any file, and the enum's definition and
+/// inherent `impl` in the file that defines it. The event kind of the same
+/// name, a bare name, a variant of another type and the same items in
+/// another file all stay hits, in the files that spell the reason too; and
+/// an item of the enum that names an event is not set aside.
+#[test]
+fn the_deferral_reason_of_the_same_name_is_no_stop_event() {
+    let definition = "pub enum DeferredIdentityReason {\n\
+                      \x20   CreateMember,\n\
+                      \x20   MobStopped,\n\
+                      }\n\
+                      \n\
+                      impl DeferredIdentityReason {\n\
+                      \x20   pub fn as_str(self) -> &'static str {\n\
+                      \x20       match self {\n\
+                      \x20           Self::CreateMember => \"create_member\",\n\
+                      \x20           Self::MobStopped => \"mob_stopped\",\n\
+                      \x20       }\n\
+                      \x20   }\n\
+                      }\n\
+                      \n\
+                      fn after_the_enum() {}\n";
+    let code = String::from_utf8_lossy(&code_only(definition)).into_owned();
+    let (aside, spellings) = without_the_deferral_reason(DEFERRAL_REASON_FILE, &code);
+    assert_eq!(aside.len(), code.len(), "offsets stand");
+    assert!(!aside.contains("MobStopped"), "{aside}");
+    assert!(aside.contains("fn after_the_enum()"), "{aside}");
+    assert_eq!(spellings, 2, "the variant and its wire name's arm");
+    let (elsewhere, spellings) = without_the_deferral_reason("identity_first/runtime.rs", &code);
+    assert_eq!(
+        (elsewhere.as_str(), spellings),
+        (code.as_str(), 0),
+        "the same items in another file are not the enum's definition"
+    );
+
+    let naming = "fn reason() -> DeferredIdentityReason { DeferredIdentityReason::MobStopped }\n";
+    for path in [DEFERRAL_REASON_FILE, "identity_first/runtime.rs"] {
+        let (aside, spellings) = without_the_deferral_reason(path, naming);
+        assert_eq!(aside.len(), naming.len(), "offsets stand");
+        assert!(!aside.contains("MobStopped"), "{path}: {aside}");
+        assert_eq!(spellings, 1, "{path}");
+    }
+
+    for hit in [
+        "fn stopped(kind: &MobEventKind) -> bool { matches!(kind, MobEventKind::MobStopped) }\n",
+        "use meerkat_mob::MobEventKind::MobStopped;\n",
+        "fn other() -> OtherDeferredIdentityReason { OtherDeferredIdentityReason::MobStopped }\n",
+        "fn longer() -> u8 { DeferredIdentityReason::MobStoppedTwice as u8 }\n",
+        "impl Other { fn stopped() -> Self { Self::MobStopped } }\n",
+    ] {
+        for path in [DEFERRAL_REASON_FILE, "identity_first/runtime.rs"] {
+            assert_eq!(
+                without_the_deferral_reason(path, hit),
+                (hit.to_string(), 0),
+                "{path} keeps what is not the deferral reason"
+            );
+        }
+    }
+
+    // An item of the enum that names an event is not set aside: the guard
+    // names what it found there, and every spelling in the item stays a hit.
+    let reading_an_event = "impl DeferredIdentityReason {\n\
+                            \x20   fn of(kind: &MobEventKind) -> Option<Self> {\n\
+                            \x20       let stopped = matches!(kind, MobEventKind::MobStopped);\n\
+                            \x20       stopped.then_some(Self::MobStopped)\n\
+                            \x20   }\n\
+                            }\n";
+    assert_eq!(
+        deferral_reason_items(reading_an_event)
+            .into_iter()
+            .flat_map(|(_, events)| events)
+            .collect::<Vec<_>>(),
+        ["MobEventKind"]
+    );
+    assert_eq!(
+        without_the_deferral_reason(DEFERRAL_REASON_FILE, reading_an_event),
+        (reading_an_event.to_string(), 0),
+        "an item of the enum that names the event kind is not set aside"
+    );
+    assert!(
+        deferral_reason_items(&code)
+            .into_iter()
+            .all(|(_, events)| events.is_empty()),
+        "the enum's own items name no event"
     );
 }
 

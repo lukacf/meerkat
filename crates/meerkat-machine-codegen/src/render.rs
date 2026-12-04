@@ -1138,6 +1138,9 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     // The recovery of a stored operations snapshot discards an ended
     // operation its job's record tells: after every variant listed above.
     "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
+    "ResolveLiveContextAppendAmbiguousRevokedIdle",
+    "ResolveLiveContextAppendAmbiguousRevokedAttached",
+    "ResolveLiveContextAppendAmbiguousRevokedRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

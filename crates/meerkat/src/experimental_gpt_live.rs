@@ -20095,6 +20095,9 @@ mod tests {
     struct DelayedSourceMirror {
         inner: Arc<crate::surface::ExperimentalGptLiveContextMirrorHost>,
         first_read: Mutex<Option<Arc<RecoveryRegistrationBarrier>>>,
+        // When set, hold the scripted append receipt until close has revoked
+        // the channel. Count unexpected recovery without opening any channel.
+        ambiguous_receipt: Option<(Arc<RecoveryRegistrationBarrier>, u64)>,
         recoveries: AtomicUsize,
     }
 
@@ -20135,7 +20138,21 @@ mod tests {
             ),
             String,
         > {
-            self.inner.append_context(authority, context).await
+            let receipt = self.inner.append_context(authority, context).await?;
+            if let Some((gate, seed)) = &self.ambiguous_receipt {
+                assert_eq!(
+                    receipt.0.next_cursor(),
+                    *seed,
+                    "no later row in the transcript"
+                );
+                assert_eq!(
+                    receipt.1,
+                    meerkat_core::LiveAppendDeliveryOutcome::Ambiguous
+                );
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            Ok(receipt)
         }
 
         async fn recover_ambiguous_append(
@@ -20143,6 +20160,9 @@ mod tests {
             authority: meerkat_runtime::live_execution::LiveContextAmbiguityRecoveryAuthority,
         ) -> Result<(), String> {
             self.recoveries.fetch_add(1, Ordering::SeqCst);
+            if self.ambiguous_receipt.is_some() {
+                return Err("unexpected recovery on a closing test channel".into());
+            }
             self.inner.recover_ambiguous_append(authority).await
         }
 
@@ -20180,6 +20200,34 @@ mod tests {
         session_id: &meerkat_core::SessionId,
         channel_id: &meerkat_live::LiveChannelId,
     ) {
+        assert_quiet_close_inventory(
+            service,
+            runtime,
+            member_host,
+            authority,
+            mirror_host,
+            (session_id, channel_id),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(all(
+        feature = "session-store",
+        feature = "memory-store",
+        feature = "test-realtime-fixtures",
+        not(target_arch = "wasm32")
+    ))]
+    async fn assert_quiet_close_inventory(
+        service: &Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        runtime: &Arc<meerkat_runtime::MeerkatMachine>,
+        member_host: &Arc<crate::surface::ServiceMemberLiveHost>,
+        authority: &Arc<ScriptedStrictOpenAuthority>,
+        mirror_host: &Arc<crate::surface::ExperimentalGptLiveContextMirrorHost>,
+        channel: (&meerkat_core::SessionId, &meerkat_live::LiveChannelId),
+        hold_append_receipt: bool,
+    ) {
+        let (session_id, channel_id) = channel;
         let prepares_before_close = authority.prepare_sequence.load(Ordering::SeqCst);
         assert!(
             mirror_host
@@ -20203,7 +20251,13 @@ mod tests {
         let physical_gate = Arc::new(RecoveryRegistrationBarrier::default());
         let delayed = Arc::new(DelayedSourceMirror {
             inner: Arc::clone(mirror_host),
-            first_read: Mutex::new(Some(Arc::clone(&source_gate))),
+            first_read: Mutex::new((!hold_append_receipt).then(|| Arc::clone(&source_gate))),
+            ambiguous_receipt: hold_append_receipt.then(|| {
+                (
+                    Arc::clone(&source_gate),
+                    u64::try_from(committed_before_close.messages().len()).expect("fixture cursor"),
+                )
+            }),
             recoveries: AtomicUsize::new(0),
         });
         runtime.set_live_context_mirror_host(delayed.clone());
@@ -20213,7 +20267,7 @@ mod tests {
             source_gate.entered.notified(),
         )
         .await
-        .expect("canonical source read is held");
+        .expect("the selected context operation is held");
         *authority.physical_close_barrier.lock().await = Some(Arc::clone(&physical_gate));
         let closing_host = Arc::clone(member_host);
         let closing_authority = Arc::clone(authority);
@@ -20239,13 +20293,11 @@ mod tests {
             "barrier is after actual provider retirement, not a fabricated close observation"
         );
         source_gate.release.notify_one();
-        tokio::time::timeout(
+        let drained = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             runtime.drain_live_context_outbox(session_id),
         )
-        .await
-        .expect("late committed read settles without replacement")
-        .expect("revoked context remains canonical without sending");
+        .await;
         physical_gate.release.notify_one();
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(3), closing)
@@ -20260,6 +20312,9 @@ mod tests {
             0,
             "explicit close must never mint a new context or result recovery"
         );
+        drained
+            .expect("context drain settled")
+            .expect("context did not fail");
         assert_eq!(
             authority.prepare_sequence.load(Ordering::SeqCst),
             prepares_before_close,
@@ -24459,6 +24514,23 @@ mod tests {
         CancelledRawDuringRegistration,
         /// The client reports the channel's first unmeasured output silent.
         MediaFaultOnFirstOutput,
+        QuietWithAmbiguousReceipt,
+    }
+
+    #[cfg(all(
+        feature = "session-store",
+        feature = "memory-store",
+        feature = "test-realtime-fixtures"
+    ))]
+    #[tokio::test]
+    async fn quiet_close_with_ambiguous_receipt_leaves_no_registration_or_active_binding() {
+        run_context_and_result_recovery_close_case(
+            None,
+            false,
+            false,
+            Some(RecoveryCloseCase::QuietWithAmbiguousReceipt),
+        )
+        .await;
     }
 
     #[cfg(all(
@@ -24995,6 +25067,22 @@ mod tests {
             .activation_receipt()
             .expect("initial real answer has active custody")
             .to_string();
+        if matches!(
+            close_case,
+            Some(RecoveryCloseCase::QuietWithAmbiguousReceipt)
+        ) {
+            assert_quiet_close_inventory(
+                &service,
+                &runtime,
+                &member_host,
+                &authority,
+                &mirror_host,
+                (&session_id, &old_channel),
+                true,
+            )
+            .await;
+            return;
+        }
         if concurrent {
             use crate::surface::{
                 LiveContextPreparationFailure, LiveContextPreparationStage,

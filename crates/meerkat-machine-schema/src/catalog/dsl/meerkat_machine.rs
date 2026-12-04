@@ -31697,6 +31697,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                // The typed source goes with the record. Every fact of an
+                // evicted operation leaves here: one that stayed would be
+                // read as an operation the registry still holds.
+                self.op_sources.remove(operation_id);
                 self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
@@ -31783,6 +31787,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
+                // The typed source goes with the record, as at an eviction.
+                self.op_sources.remove(operation_id);
                 self.op_end_told_from_record.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
@@ -38124,6 +38130,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "append_present" { append_id != "" }
             guard "ambiguity_observed" { observation == LiveContextAppendObservation::Ambiguous }
+            guard "channel_close_custody_is_not_revoked" {
+                !self.live_revoked_execution_channels.contains(channel_id)
+            }
             guard "replacement_channel_present" { replacement_channel_id != "" }
             guard "replacement_channel_is_fresh" {
                 !self.live_channel_session_by_channel.contains_key(replacement_channel_id)
@@ -38208,6 +38217,52 @@ macro_rules! meerkat_catalog_machine_dsl {
                 runtime_id: runtime_id,
                 fence_token: fence_token,
                 generation: generation
+            }
+        }
+
+        // The channel's close already owns its end. The provider may have
+        // consumed part of this append: spend it without advancing the cursor,
+        // retrying it, or using the proposed replacement identity and seed.
+        transition ResolveLiveContextAppendAmbiguousRevoked {
+            per_phase [Idle, Attached, Running]
+            on input ResolveLiveContextAppend {
+                channel_id, runtime_id, fence_token, generation, append_id,
+                previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation
+            }
+            guard "append_present" { append_id != "" }
+            guard "ambiguity_observed" { observation == LiveContextAppendObservation::Ambiguous }
+            guard "channel_close_custody_is_revoked" {
+                self.live_revoked_execution_channels.contains(channel_id)
+            }
+            guard "exact_binding" {
+                self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
+                && self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
+                && self.live_execution_generation_by_channel.get_copied(channel_id) == Some(generation)
+            }
+            guard "pending_append_matches" {
+                self.live_context_pending_append_by_channel.get_cloned(channel_id) == Some(append_id)
+                && self.live_context_pending_channel_by_append.get_cloned(append_id) == Some(channel_id)
+                && self.live_context_pending_previous_cursor_by_append.get_copied(append_id) == Some(previous_cursor)
+                && self.live_context_pending_next_cursor_by_append.get_copied(append_id) == Some(next_cursor)
+            }
+            guard "cursor_matches_without_advance" {
+                self.live_context_cursor_by_channel.get_copied(channel_id) == Some(previous_cursor)
+                && next_cursor > previous_cursor
+            }
+            guard "ambiguity_not_recorded" { !self.live_context_ambiguous_no_retry.contains(append_id) }
+            guard "append_not_already_delivered" { !self.live_context_delivered_append_ids.contains(append_id) }
+            update {
+                self.live_context_ambiguous_no_retry.insert(append_id);
+                self.live_context_pending_append_by_channel.remove(channel_id);
+                self.live_context_pending_channel_by_append.remove(append_id);
+                self.live_context_pending_previous_cursor_by_append.remove(append_id);
+                self.live_context_pending_next_cursor_by_append.remove(append_id);
+            }
+            to Idle
+            emit LiveContextAppendResolved {
+                channel_id: channel_id, append_id: append_id,
+                cursor: previous_cursor, observation: LiveContextAppendObservation::Ambiguous,
+                retry_allowed: false
             }
         }
 

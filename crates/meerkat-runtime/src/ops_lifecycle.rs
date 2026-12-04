@@ -5355,6 +5355,218 @@ mod tests {
         );
     }
 
+    /// The operations whose typed source the generated machine holds.
+    fn operations_with_a_source(registry: &RuntimeOpsLifecycleRegistry) -> HashSet<OperationId> {
+        let state = registry.read_state().unwrap();
+        let mut ids = BTreeSet::new();
+        ShellState::collect_operation_id_keys(
+            &mut ids,
+            "op_sources",
+            state.dsl.0.state().op_sources.keys(),
+        )
+        .unwrap();
+        ids.into_iter().collect()
+    }
+
+    /// A registry that keeps one ended operation, with its persistence
+    /// wired to a recorder of the snapshots it stores.
+    fn keeping_one_ended_operation() -> (
+        RuntimeOpsLifecycleRegistry,
+        Arc<std::sync::Mutex<Vec<PersistedOpsSnapshot>>>,
+    ) {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let (tx, mut rx) = crate::tokio::sync::mpsc::unbounded_channel();
+        registry.set_persistence_channel(
+            tx,
+            meerkat_core::RuntimeEpochId::new(),
+            Arc::new(meerkat_core::EpochCursorState::new()),
+        );
+        let persisted = Arc::new(std::sync::Mutex::new(Vec::<PersistedOpsSnapshot>::new()));
+        let recorded = Arc::clone(&persisted);
+        // Answers every persistence request; it ends when the registry's
+        // sender is dropped.
+        std::thread::spawn(move || {
+            while let Some(request) = rx.blocking_recv() {
+                recorded
+                    .lock()
+                    .expect("recorded snapshots")
+                    .push(request.snapshot().clone());
+                request.complete(Ok(()));
+            }
+        });
+        (registry, persisted)
+    }
+
+    /// The bounded retention drops an ended operation whole: the generated
+    /// machine keeps no fact of it, its typed source included. The registry
+    /// then answers the dropped operation as one it does not hold and lists
+    /// the operations it does hold, and a later registration under the same
+    /// id has the source its own spec states. Two shell jobs end in a
+    /// registry that keeps one ended operation, so the first is dropped.
+    #[test]
+    fn an_operation_the_retention_drops_leaves_no_fact_behind() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        });
+        let dropped = running_with_a_record(&registry, "job-first");
+        registry
+            .complete_operation(&dropped, done(&dropped))
+            .unwrap();
+        let kept = running_with_a_record(&registry, "job-second");
+        registry.complete_operation(&kept, done(&kept)).unwrap();
+
+        let mut faults = Vec::new();
+        let sourced = operations_with_a_source(&registry);
+        if sourced != HashSet::from([kept.clone()]) {
+            faults.push(format!(
+                "the machine holds a typed source for {} operations, the dropped one among them: {}",
+                sourced.len(),
+                sourced.contains(&dropped)
+            ));
+        }
+        match registry.snapshot(&dropped) {
+            Ok(None) => {}
+            other => faults.push(format!(
+                "the dropped operation is not answered as one the registry does not hold: {:?}",
+                other.map(|operation| operation.map(|operation| operation.status))
+            )),
+        }
+        match registry.list_operations() {
+            Ok(listed) if listed.len() == 1 && listed[0].id == kept => {}
+            other => faults.push(format!(
+                "the registry does not list the one operation it holds: {:?}",
+                other.map(|listed| listed.len())
+            )),
+        }
+
+        // A later registration under the dropped id that states no source.
+        registry
+            .register_operation(OperationSpec {
+                id: dropped.clone(),
+                ..background_spec("job-first-again")
+            })
+            .unwrap();
+        match registry.snapshot(&dropped) {
+            Ok(Some(registered)) if registered.operation_source.is_none() => {}
+            other => faults.push(format!(
+                "a registration that states no source has one: {:?}",
+                other.map(|operation| operation.map(|operation| operation.operation_source))
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// A registry that dropped an ended operation goes on as before: with
+    /// its persistence wired, the next operation ends and is stored, and the
+    /// registry retires, ending what still runs.
+    #[test]
+    fn a_registry_that_dropped_an_operation_still_ends_operations_and_retires() {
+        let (registry, persisted) = keeping_one_ended_operation();
+        let dropped = running_with_a_record(&registry, "job-first");
+        registry
+            .complete_operation(&dropped, done(&dropped))
+            .unwrap();
+        let second = running_with_a_record(&registry, "job-second");
+        registry.complete_operation(&second, done(&second)).unwrap();
+        assert!(
+            !registry
+                .read_state()
+                .unwrap()
+                .records
+                .contains_key(&dropped),
+            "staging: the retention dropped the first operation"
+        );
+        let third = running_with_a_record(&registry, "job-third");
+        let still_running = running(&registry, "still-running");
+
+        let mut faults = Vec::new();
+        match registry.complete_operation(&third, done(&third)) {
+            Ok(()) => {
+                let stored = persisted
+                    .lock()
+                    .expect("recorded snapshots")
+                    .last()
+                    .cloned()
+                    .expect("a snapshot was written");
+                if !stored.authority_state.operations.contains_key(&third)
+                    || stored.authority_state.operations.contains_key(&dropped)
+                {
+                    faults.push(
+                        "the stored snapshot does not hold the ended operation without the dropped one"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(error) => faults.push(format!(
+                "an operation could not end after the retention dropped another: {error}"
+            )),
+        }
+        match registry.retire_owner_for_unregister("the registration ends".into()) {
+            Ok(()) => {
+                let ended = registry
+                    .snapshot(&still_running)
+                    .map(|operation| operation.map(|operation| operation.status));
+                if !matches!(ended, Ok(Some(OperationStatus::Terminated))) {
+                    faults.push(format!(
+                        "the retirement did not end the running operation: {ended:?}"
+                    ));
+                }
+            }
+            Err(error) => faults.push(format!(
+                "the registry could not retire after the retention dropped an operation: {error}"
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// A drain of the ended operations takes an operation's typed source
+    /// with its record, as the retention does: the registry answers a
+    /// drained operation as one it does not hold and lists what it holds.
+    #[test]
+    fn an_operation_a_drain_collects_leaves_no_source_behind() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let drained = running_with_a_record(&registry, "job-drained");
+        registry
+            .complete_operation(&drained, done(&drained))
+            .unwrap();
+        let running_on = running_with_a_record(&registry, "job-running-on");
+        let collected = registry.collect_completed().unwrap();
+        assert_eq!(
+            collected.len(),
+            1,
+            "staging: the drain collects the ended one"
+        );
+
+        let mut faults = Vec::new();
+        let sourced = operations_with_a_source(&registry);
+        if sourced != HashSet::from([running_on.clone()]) {
+            faults.push(format!(
+                "the machine holds a typed source for {} operations, the drained one among them: {}",
+                sourced.len(),
+                sourced.contains(&drained)
+            ));
+        }
+        match registry.snapshot(&drained) {
+            Ok(None) => {}
+            other => faults.push(format!(
+                "the drained operation is not answered as one the registry does not hold: {:?}",
+                other.map(|operation| operation.map(|operation| operation.status))
+            )),
+        }
+        match registry.list_operations() {
+            Ok(listed) if listed.len() == 1 && listed[0].id == running_on => {}
+            other => faults.push(format!(
+                "the registry does not list the one operation it holds: {:?}",
+                other.map(|listed| listed.len())
+            )),
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
     #[test]
     fn an_end_its_live_attempt_observed_continues_the_starter_of_a_declared_operation() {
         let registry = RuntimeOpsLifecycleRegistry::new();

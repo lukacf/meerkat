@@ -6135,6 +6135,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveLiveContextAppendAmbiguousRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveLiveContextAppendAmbiguousRevokedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `CancelLiveContextRecoveryObligationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

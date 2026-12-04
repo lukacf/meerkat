@@ -386,6 +386,14 @@ need the unbounded verification set.
 
 ## CI Shape
 
+Every pull request and every push to `main` also runs
+`.github/workflows/builder-check.yml`. It checks formatting and compiles the
+library and binary targets of each product (Core, Meta, Connect) with
+`cargo check`, one job per product. Its `Builder check` job succeeds when all
+of them did. It runs no test and no CI self-test. The push to `main` writes
+the compiled objects to the shared sccache bucket, and a pull request reads
+them.
+
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners

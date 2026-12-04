@@ -114,11 +114,9 @@ impl CrossMobContent {
 
     /// Add sender data as a block of the sender's own message, not as host
     /// context. The event is only a notice: dropping it does not drop the report.
-    pub(crate) async fn into_delivery(
+    pub(crate) fn into_delivery(
         self,
-        handle: &meerkat_mob::MobHandle,
-        member: &str,
-    ) -> Result<(ContentInput, Option<ReportNotice>), serde_json::Error> {
+    ) -> Result<(ContentInput, Option<SenderReport>), serde_json::Error> {
         match self {
             Self::Plain(content) => Ok((content, None)),
             Self::Report(TaggedReport::Report {
@@ -133,22 +131,7 @@ impl CrossMobContent {
                 blocks.push(ContentBlock::structured(&SenderBlock {
                     sender_report: &sender_report,
                 })?);
-                // A receipt that outlives this incarnation must not disclose
-                // its sender data on a replacement member's event stream.
-                let member = crate::member_comms_id::roster_member_id_for_supplied_id(member);
-                let runtime_id = handle
-                    .get_member(&member)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|m| m.agent_runtime_id);
-                Ok((
-                    ContentInput::Blocks(blocks),
-                    Some(ReportNotice {
-                        runtime_id,
-                        sender_report,
-                    }),
-                ))
+                Ok((ContentInput::Blocks(blocks), Some(sender_report)))
             }
         }
     }
@@ -259,44 +242,89 @@ impl CrossMobSource {
     }
 }
 
-pub(crate) struct ReportNotice {
-    runtime_id: Option<meerkat_mob::AgentRuntimeId>,
-    sender_report: SenderReport,
+/// Receipt data known before admission: which host publishes it and what
+/// the sender stated. Only the accepting operation can supply the recipient.
+pub(crate) struct ReceivingReport {
+    events: Option<crate::unified_runtime::HostMemberEvents>,
+    mob_id: meerkat_mob::MobId,
+    mob_incarnation: meerkat_core::service::MobIncarnationId,
+    pub(crate) source: CrossMobSource,
+    report: Option<SenderReport>,
 }
 
-/// Tell every reader of the receiving member's events that a report from
-/// another mob reached `member` of `handle`'s mob, with its source. Called
-/// once the delivery is accepted. A host with no place for its own member
-/// events (`events` is `None`) tells nobody, and so does a member the
-/// roster does not list any more.
-pub(crate) async fn report_received(
-    events: Option<&crate::unified_runtime::HostMemberEvents>,
-    handle: &meerkat_mob::MobHandle,
-    member: &str,
-    source: CrossMobSource,
-    notice: Option<ReportNotice>,
-) {
-    let Some(events) = events else {
-        return;
-    };
-    let member = crate::member_comms_id::roster_member_id_for_supplied_id(member);
-    let Ok(Some(entry)) = handle.get_member(&member).await else {
-        return;
-    };
-    let mut payload = source.event_payload();
-    if let Some(notice) = notice {
-        if notice.runtime_id.as_ref() != Some(&entry.agent_runtime_id) {
-            return;
+impl ReceivingReport {
+    pub(crate) fn new(
+        events: Option<&crate::unified_runtime::HostMemberEvents>,
+        handle: &meerkat_mob::MobHandle,
+        source: CrossMobSource,
+        report: Option<SenderReport>,
+    ) -> Self {
+        Self {
+            events: events.cloned(),
+            mob_id: handle.mob_id().clone(),
+            mob_incarnation: handle.incarnation(),
+            source,
+            report,
         }
-        payload["sender_report"] = serde_json::json!(notice.sender_report);
     }
-    events.publish(crate::unified_runtime::HostMemberEvent {
-        mob_id: handle.mob_id().clone(),
-        mob_incarnation: handle.incarnation(),
-        runtime_id: entry.agent_runtime_id,
-        event_type: REPORT_RECEIVED_EVENT,
-        payload,
-    });
+
+    pub(crate) fn tagged(&self) -> bool {
+        self.report.is_some()
+    }
+
+    /// Keep a plain send on its established bridge door if that bridge cannot
+    /// return a native receipt. An unsupported tagged send delivers nothing.
+    pub(crate) async fn deliver(
+        &self,
+        bridge: &dyn crate::identity_first::bridge::SessionBridge,
+        target: &crate::identity_first::AgentRuntimeId,
+        delivery: crate::identity_first::bridge::BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, crate::identity_first::bridge::BridgeError> {
+        use crate::identity_first::bridge::{BridgeError, RECIPIENT_RECEIPT_DELIVERY};
+        match bridge
+            .deliver_admitted_with_recipient(target, &delivery)
+            .await
+        {
+            Ok((admitted, receipt)) => {
+                self.publish(admitted.runtime_id().clone());
+                receipt.wait().await.map_err(BridgeError::from)
+            }
+            Err(BridgeError::Unsupported {
+                operation: RECIPIENT_RECEIPT_DELIVERY,
+            }) if !self.tagged() => {
+                bridge
+                    .deliver_with_mode_context_and_system_prompt(
+                        target,
+                        &delivery.content,
+                        delivery.system_prompt.as_deref(),
+                        &delivery.injected_context,
+                        delivery.handling_mode,
+                        delivery.interaction_id.as_deref(),
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publish for the native incarnation that accepted the work. This object
+    /// holds no roster or alias resolver that could redirect the event.
+    pub(crate) fn publish(&self, admitted: meerkat_mob::AgentRuntimeId) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let mut payload = self.source.event_payload();
+        if let Some(report) = &self.report {
+            payload["sender_report"] = serde_json::json!(report);
+        }
+        events.publish(crate::unified_runtime::HostMemberEvent {
+            mob_id: self.mob_id.clone(),
+            mob_incarnation: self.mob_incarnation,
+            runtime_id: admitted,
+            event_type: REPORT_RECEIVED_EVENT,
+            payload,
+        });
+    }
 }
 
 #[cfg(test)]

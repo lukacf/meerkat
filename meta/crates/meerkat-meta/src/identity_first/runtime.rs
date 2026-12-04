@@ -411,7 +411,7 @@ struct SendRequest<'a> {
     /// Where the host established a delivery from another mob to come from
     /// (`None` for every other send): the member's model reads the host row
     /// for it right before the content.
-    source: Option<crate::cross_mob_source::CrossMobSource>,
+    source: Option<crate::cross_mob_source::ReceivingReport>,
 }
 
 /// Budget for ONE managed-topology wiring call to the session bridge (a wire,
@@ -12873,7 +12873,7 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         member_alias: &str,
         content: &meerkat_core::ContentInput,
-        source: Option<crate::cross_mob_source::CrossMobSource>,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
     ) -> Result<String, IdentityRuntimeError> {
         self.send_through_the_door(identity, member_alias, content, None, source)
             .await
@@ -12889,7 +12889,7 @@ impl IdentityRuntime {
         member_alias: &str,
         content: &meerkat_core::ContentInput,
         sender: MemberAliasLifecycleTarget,
-        source: Option<crate::cross_mob_source::CrossMobSource>,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
     ) -> Result<String, IdentityRuntimeError> {
         self.send_through_the_door(identity, member_alias, content, Some(sender), source)
             .await
@@ -12902,7 +12902,7 @@ impl IdentityRuntime {
         member_alias: &str,
         content: &meerkat_core::ContentInput,
         sender: Option<MemberAliasLifecycleTarget>,
-        source: Option<crate::cross_mob_source::CrossMobSource>,
+        source: Option<crate::cross_mob_source::ReceivingReport>,
     ) -> Result<String, IdentityRuntimeError> {
         let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
             .then(|| member_alias.to_string());
@@ -13411,7 +13411,7 @@ impl IdentityRuntime {
         // whole turn, so such a delivery carries the content without the
         // row.
         if let Some(row) = crate::cross_mob_source::CrossMobSource::host_row(
-            source,
+            source.as_ref().map(|report| report.source),
             handling_mode == HandlingMode::Steer,
             matches!(
                 memory_runtime_mode,
@@ -13428,6 +13428,16 @@ impl IdentityRuntime {
         // completion lane must NOT - silently taking the ingress path would
         // return success for a turn that was never awaited, which is the exact
         // false-success this API exists to remove.
+        if source.as_ref().is_some_and(|report| report.tagged())
+            && (self.bridge.is_none() || runtime_id.is_none())
+        {
+            return Err(self.ingress_error(
+                identity,
+                super::bridge::BridgeError::Unsupported {
+                    operation: super::bridge::RECIPIENT_RECEIPT_DELIVERY,
+                },
+            ));
+        }
         if (commit_mode == SendCommitMode::AwaitCommit || local_human)
             && (self.bridge.is_none() || runtime_id.is_none())
         {
@@ -13600,6 +13610,16 @@ impl IdentityRuntime {
                                         .await
                                 }
                             }
+                        } else if let Some(report) = &source {
+                            let mut delivery = super::bridge::BridgeDelivery::new(
+                                content_to_deliver.clone(),
+                                handling_mode,
+                            );
+                            delivery.system_prompt = system_prompt.map(ToString::to_string);
+                            delivery.injected_context = injected_context.clone();
+                            delivery.interaction_id =
+                                bridge_interaction_id.map(ToString::to_string);
+                            report.deliver(bridge.as_ref(), rid, delivery).await
                         } else {
                             // External delivery keeps its established wire semantics.
                             // It is not a claim of local canonical human authorship.

@@ -573,10 +573,9 @@ async fn send_member_unchecked(
     let member = crate::member_comms_id::mob_member_id(&member_id);
     let _member = handle.member(&member).await.map_err(CrossMobError::Mob)?;
     let (content, report) = content
-        .into_delivery(handle, &member_id)
-        .await
+        .into_delivery()
         .map_err(|err| CrossMobError::PeerSpec(err.to_string()))?;
-    crate::mob_handle_runtime::send_with_host_context_on_mob(
+    let admitted = crate::mob_handle_runtime::send_with_host_context_on_mob(
         handle,
         &member,
         content,
@@ -584,14 +583,13 @@ async fn send_member_unchecked(
     )
     .await
     .map_err(CrossMobError::Mob)?;
-    crate::cross_mob_source::report_received(
+    crate::cross_mob_source::ReceivingReport::new(
         peer.host_events.as_ref(),
         handle,
-        &member_id,
         source,
         report,
     )
-    .await;
+    .publish(admitted);
     handle
         .resolve_bridge_session_id(&member)
         .await
@@ -2082,9 +2080,14 @@ pub(super) async fn send_cross_mob_in(
         // that, and nothing the request says, is the delivery's source.
         let source = crate::cross_mob_source::CrossMobSource::Mob;
         let (content, report) = content
-            .into_delivery(&authority.handle, &remote_member_id)
-            .await
+            .into_delivery()
             .map_err(|error| CrossMobError::PeerSpec(error.to_string()))?;
+        let receipt = crate::cross_mob_source::ReceivingReport::new(
+            authority.host_events.as_ref(),
+            &authority.handle,
+            source,
+            report,
+        );
         let sent = match sender {
             Some(sender) => {
                 identity_runtime
@@ -2093,7 +2096,7 @@ pub(super) async fn send_cross_mob_in(
                         &remote_member_id,
                         &content,
                         sender,
-                        Some(source),
+                        Some(receipt),
                     )
                     .await
             }
@@ -2103,21 +2106,11 @@ pub(super) async fn send_cross_mob_in(
                         &identity,
                         &remote_member_id,
                         &content,
-                        Some(source),
+                        Some(receipt),
                     )
                     .await
             }
         };
-        if sent.is_ok() {
-            crate::cross_mob_source::report_received(
-                authority.host_events.as_ref(),
-                &authority.handle,
-                &remote_member_id,
-                source,
-                report,
-            )
-            .await;
-        }
         return sent.map_err(|error| CrossMobError::IdentityAuthority {
             member_id: remote_member_id.clone(),
             mob_id: remote_mob_id.clone(),

@@ -2659,6 +2659,8 @@ struct InternalBridgeWork<'a> {
 /// in its default refusal, which a caller answers by the released delivery.
 pub(crate) const WAKE_CONTEXT_DELIVERY: &str = "deliver_admitted_with_wake_context";
 
+pub(crate) const RECIPIENT_RECEIPT_DELIVERY: &str = "deliver_admitted_with_recipient";
+
 /// The host's one line for a scheduled wake that reached an autonomous
 /// member as the released delivery.
 fn log_wake_context_not_carried(member_id: &MobAgentIdentity) {
@@ -2759,10 +2761,31 @@ async fn project_turn_output(
     }
 }
 
+/// The native result of the one submit that was accepted. In either mode the
+/// receiving generation comes from its receipt, not from resolving the name.
+enum SubmittedBridgeWork {
+    Admitted(meerkat_mob::WorkDeliveryReceipt),
+    Started(meerkat_mob::WorkTurnHandle),
+}
+
+impl SubmittedBridgeWork {
+    fn into_parts(
+        self,
+    ) -> (
+        meerkat_mob::WorkDeliveryReceipt,
+        Option<meerkat_mob::WorkTurnHandle>,
+    ) {
+        match self {
+            Self::Admitted(receipt) => (receipt, None),
+            Self::Started(turn) => (turn.receipt().clone(), Some(turn)),
+        }
+    }
+}
+
 /// Admit one internal bridge delivery.
 ///
-/// [`BridgeSubmitMode::AdmissionOnly`] is the ingress-only path and is
-/// unchanged: it returns as soon as the work is admitted, yielding `None`.
+/// [`BridgeSubmitMode::AdmissionOnly`] returns the native work receipt as
+/// soon as the work is admitted.
 ///
 /// [`BridgeSubmitMode::CompletionBearing`] admits through meerkat's
 /// `start_work_with_mode*` and returns the resulting [`WorkTurnHandle`]
@@ -2785,7 +2808,7 @@ async fn submit_internal_bridge_work(
     handling_mode: HandlingMode,
     deadline: &ActorAdmissionDeadline,
     mode: BridgeSubmitMode,
-) -> Result<Option<meerkat_mob::WorkTurnHandle>, BridgeError> {
+) -> Result<SubmittedBridgeWork, BridgeError> {
     let entry = deadline
         .bound(
             "deliver.get_member",
@@ -2880,7 +2903,7 @@ async fn submit_internal_bridge_work(
                     ),
                 )
                 .await?
-                .map(|_| None),
+                .map(SubmittedBridgeWork::Admitted),
             BridgeSubmitMode::CompletionBearing => deadline
                 .bound(
                     "deliver.start_host_human_input",
@@ -2896,7 +2919,7 @@ async fn submit_internal_bridge_work(
                     ),
                 )
                 .await?
-                .map(Some),
+                .map(SubmittedBridgeWork::Started),
         };
         return result.map_err(|error| match error {
             error @ (meerkat_mob::MobError::MemberReloadRequired { .. }
@@ -2977,7 +3000,7 @@ async fn submit_internal_bridge_work(
         // admission-retry decision is settled, so a turn that ran and then
         // failed can never be mistaken for a delivery that never landed and
         // resubmitted - which would run the member's turn twice.
-        return Ok(Some(turn));
+        return Ok(SubmittedBridgeWork::Started(turn));
     }
     // The upstream deadline can skip still-queued work, but cannot retract
     // admission already in progress. Neither deadline proves nonexecution.
@@ -3033,7 +3056,7 @@ async fn submit_internal_bridge_work(
                     }
                 };
                 submitted
-                    .map(|_| None)
+                    .map(SubmittedBridgeWork::Admitted)
                     .map_err(|err| classify_submit_mob_error(member_id, err, deadline))
             }
             Err(meerkat_mob::MobError::DeliveryScopeUnavailable { .. }) => {
@@ -3075,7 +3098,7 @@ async fn submit_internal_bridge_work(
                     }
                 };
                 submitted
-                    .map(|_| None)
+                    .map(SubmittedBridgeWork::Admitted)
                     .map_err(|err| classify_submit_mob_error(member_id, err, deadline))
             }
             Err(err) => Err(classify_submit_mob_error(member_id, err, deadline)),
@@ -3094,7 +3117,7 @@ async fn submit_internal_bridge_work(
                 ),
             )
             .await?
-            .map(|_| None)
+            .map(SubmittedBridgeWork::Admitted)
             .map_err(|err| classify_submit_mob_error(member_id, err, deadline)),
     }
 }
@@ -6460,6 +6483,20 @@ pub trait SessionBridge: Send + Sync {
         runtime_id: &AgentRuntimeId,
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::types::SessionId, BridgeError>;
+
+    /// Admit once as in [`Self::deliver_admitted`], returning the native
+    /// recipient of that admission and its admission-only session result.
+    /// A bridge that cannot supply the native receipt refuses before delivery.
+    /// Neither the requested runtime alias nor a later lookup is a receipt.
+    async fn deliver_admitted_with_recipient(
+        &self,
+        _runtime_id: &AgentRuntimeId,
+        _delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        Err(BridgeError::Unsupported {
+            operation: RECIPIENT_RECEIPT_DELIVERY,
+        })
+    }
 
     /// [`Self::deliver_admitted`] for a scheduled wake: the same admitted
     /// delivery, with the request-only context the schedule host composed
@@ -11493,7 +11530,7 @@ impl SessionBridge for MobSessionBridge {
         // Admission-only: no turn is in flight, so the receipt's completion is
         // an immediate Ok and propagating the resolution result here drops
         // nothing. Identical to the pre-receipt behaviour.
-        let receipt = self
+        let (_, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
@@ -11508,6 +11545,24 @@ impl SessionBridge for MobSessionBridge {
         receipt.wait().await.map_err(BridgeError::from)
     }
 
+    async fn deliver_admitted_with_recipient(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        self.deliver_admitted_inner(
+            runtime_id,
+            delivery.clone(),
+            BridgeSubmitMode::AdmissionOnly,
+            None,
+            ReceiptOutput::Terminal,
+            None,
+            None,
+        )
+        .await
+        .map_err(BridgeError::from)
+    }
+
     async fn deliver_admitted_with_wake_context(
         &self,
         runtime_id: &AgentRuntimeId,
@@ -11516,7 +11571,7 @@ impl SessionBridge for MobSessionBridge {
     ) -> Result<meerkat_core::types::SessionId, BridgeError> {
         // The admission-only delivery of `deliver_admitted`, with the wake's
         // context on the work the member's turn is started from.
-        let receipt = self
+        let (_, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
@@ -11653,7 +11708,7 @@ impl SessionBridge for MobSessionBridge {
         expected_session: &meerkat_core::SessionId,
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::SessionId, BridgeError> {
-        let receipt = self
+        let (_, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
@@ -11675,7 +11730,7 @@ impl SessionBridge for MobSessionBridge {
         delivery: BridgeDelivery,
         mark: meerkat_runtime::OperatorNoticeMark,
     ) -> Result<meerkat_core::SessionId, BridgeError> {
-        let receipt = self
+        let (_, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
@@ -11718,6 +11773,7 @@ impl SessionBridge for MobSessionBridge {
             None,
         )
         .await
+        .map(|(_, receipt)| receipt)
     }
 
     fn tracks_turn_output(&self) -> bool {
@@ -11856,6 +11912,7 @@ impl SessionBridge for MobSessionBridge {
             None,
         )
         .await
+        .map(|(_, receipt)| receipt)
     }
 
     async fn checkpoint_session(
@@ -12206,7 +12263,7 @@ impl MobSessionBridge {
         output: ReceiptOutput,
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
-    ) -> Result<BridgeTurnReceipt, BridgeAdmissionError> {
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeAdmissionError> {
         // The operator's urgent notice rides the local host-human lane
         // alone, and never steers.
         if operator_notice.is_some() && host_human_session.is_none() {
@@ -12310,7 +12367,7 @@ impl MobSessionBridge {
         // Bound BY the match, not pre-initialised: every arm either yields the
         // handle or returns, so there is no state in which a turn was admitted
         // and `pending_turn` does not hold its handle.
-        let pending_turn: Option<meerkat_mob::WorkTurnHandle> = match submit_internal_bridge_work(
+        let (admitted, pending_turn) = match submit_internal_bridge_work(
             &self.handle,
             &mid,
             InternalBridgeWork {
@@ -12333,7 +12390,7 @@ impl MobSessionBridge {
         )
         .await
         {
-            Ok(turn) => turn,
+            Ok(submitted) => submitted.into_parts(),
             // A blocked actor is not stale runtime state: keep the typed
             // timeout instead of routing it into member repair (which cannot
             // unblock an actor) or laundering it into `Mob(String)` below.
@@ -12403,14 +12460,13 @@ impl MobSessionBridge {
             )
             .await;
 
-        match (pending_turn, output_spec) {
+        let receipt = match (pending_turn, output_spec) {
             // The LLM turn and its own output. Awaited by the CALLER, after it
             // has released whatever lock it holds.
-            (Some(turn), Some(spec)) => Ok(BridgeTurnReceipt::with_output(
-                session_result,
-                project_turn_output(turn, spec),
-            )),
-            (pending_turn, _) => Ok(BridgeTurnReceipt::new(session_result, async move {
+            (Some(turn), Some(spec)) => {
+                BridgeTurnReceipt::with_output(session_result, project_turn_output(turn, spec))
+            }
+            (pending_turn, _) => BridgeTurnReceipt::new(session_result, async move {
                 match pending_turn {
                     // The LLM turn. Awaited by the CALLER, after it has
                     // released whatever lock it holds - never here, never
@@ -12419,8 +12475,9 @@ impl MobSessionBridge {
                     // Admission-only: nothing to wait for.
                     None => Ok::<(), String>(()),
                 }
-            })),
-        }
+            }),
+        };
+        Ok((admitted, receipt))
     }
 }
 
@@ -12799,6 +12856,16 @@ impl SessionBridge for super::PublicSessionBridge {
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::types::SessionId, BridgeError> {
         self.bridge.deliver_admitted(runtime_id, delivery).await
+    }
+
+    async fn deliver_admitted_with_recipient(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        delivery: &BridgeDelivery,
+    ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeError> {
+        self.bridge
+            .deliver_admitted_with_recipient(runtime_id, delivery)
+            .await
     }
 
     async fn deliver_admitted_with_wake_context(

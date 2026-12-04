@@ -441,7 +441,10 @@ delivered all the same. The sender's answer does not change and does not say
 which it was. A member that runs autonomously takes no host row (its
 delivery has no place for one): its model reads the message alone, and the
 event, which its readers still get, is the host's only word on the source.
-The event is a notice: a host that drains no events can drop it.
+The host addresses the event to the member generation that accepted the work,
+including when this delivery first seats the member. Reusing the member name
+does not redirect the event. The event is a notice: a full or closed event
+queue can drop it without undoing the delivery.
 
 To send a structured report, pass an object as the `content` of
 `meta/cross_mob/send` instead of a string or a list of blocks:
@@ -472,6 +475,9 @@ The host establishes the source, not the truth of the status or evidence.
 The sender gets the usual send answer. Ordinary `message` and `content`
 sends are unchanged. A gateway that understands only strings and block lists
 refuses the tagged object before delivery; it does not retry it as plain text.
+A custom identity bridge that cannot return Core's native recipient receipt
+also refuses a tagged send before delivery. It can still deliver ordinary
+content, but the host does not guess a generation for an event.
 
 A member that is no durable identity takes an image through these two doors
 only when its model does, as for `meta/send_message`: `meta/cross_mob/send`

@@ -3332,8 +3332,7 @@ async fn handle_inject(
         },
         None => None,
     };
-    let (content_input, notice) = match cross_mob_content.into_delivery(handle, &member_alias).await
-    {
+    let (content_input, notice) = match cross_mob_content.into_delivery() {
         Ok(delivery) => delivery,
         Err(err) => {
             return ControlResponse::Err {
@@ -3342,27 +3341,23 @@ async fn handle_inject(
             };
         }
     };
+    let receipt = crate::cross_mob_source::ReceivingReport::new(
+        inject.host_events.as_ref(),
+        handle,
+        source,
+        notice,
+    );
     if let Some(runtime) = identity_runtime
         && let Some(identity) = identity
     {
         return match runtime
-            .send_through_identity_door(&identity, &member_alias, &content_input, Some(source))
+            .send_through_identity_door(&identity, &member_alias, &content_input, Some(receipt))
             .await
         {
-            Ok(session_id) => {
-                crate::cross_mob_source::report_received(
-                    inject.host_events.as_ref(),
-                    handle,
-                    &member_alias,
-                    source,
-                    notice,
-                )
-                .await;
-                ControlResponse::Injected {
-                    session_id,
-                    sig_b64: None,
-                }
-            }
+            Ok(session_id) => ControlResponse::Injected {
+                session_id,
+                sig_b64: None,
+            },
             Err(error) => {
                 let (code, message) = control_identity_error(error);
                 ControlResponse::Err { code, message }
@@ -3393,7 +3388,7 @@ async fn handle_inject(
         .map_err(|refusal| ("mob_error".to_string(), refusal.to_string()))?;
         // The member's model reads the host row for the source right before
         // the content.
-        crate::mob_handle_runtime::send_with_host_context_on_mob(
+        let admitted = crate::mob_handle_runtime::send_with_host_context_on_mob(
             &operation_handle,
             &mid,
             content_input,
@@ -3401,6 +3396,7 @@ async fn handle_inject(
         )
         .await
         .map_err(|error| ("mob_error".to_string(), error.to_string()))?;
+        receipt.publish(admitted);
         operation_handle
             .resolve_bridge_session_id(&mid)
             .await
@@ -3414,20 +3410,10 @@ async fn handle_inject(
     })
     .await
     {
-        Ok(session_id) => {
-            crate::cross_mob_source::report_received(
-                inject.host_events.as_ref(),
-                handle,
-                &member_alias,
-                source,
-                notice,
-            )
-            .await;
-            ControlResponse::Injected {
-                session_id,
-                sig_b64: None,
-            }
-        }
+        Ok(session_id) => ControlResponse::Injected {
+            session_id,
+            sig_b64: None,
+        },
         Err((code, message)) => ControlResponse::Err { code, message },
     }
 }

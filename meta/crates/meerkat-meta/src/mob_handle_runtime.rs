@@ -16895,17 +16895,17 @@ async fn send_message_on_mob_inner(
 /// work was not admitted, so one retry against the re-read binding is not a
 /// second delivery. A second stale fence (the member keeps churning) is
 /// returned to the caller.
-async fn submit_on_current_binding_with_stale_fence_retry<Read, ReadFut, Submit, SubmitFut>(
+async fn submit_on_current_binding_with_stale_fence_retry<R, Read, ReadFut, Submit, SubmitFut>(
     mut read_binding: Read,
     mut submit: Submit,
-) -> Result<(), MobError>
+) -> Result<R, MobError>
 where
     Read: FnMut() -> ReadFut,
     ReadFut: std::future::Future<
             Output = Result<(meerkat_mob::AgentRuntimeId, meerkat_mob::FenceToken), MobError>,
         >,
     Submit: FnMut(meerkat_mob::AgentRuntimeId, meerkat_mob::FenceToken) -> SubmitFut,
-    SubmitFut: std::future::Future<Output = Result<(), MobError>>,
+    SubmitFut: std::future::Future<Output = Result<R, MobError>>,
 {
     let (runtime_id, fence_token) = read_binding().await?;
     match submit(runtime_id, fence_token).await {
@@ -16932,7 +16932,7 @@ pub(crate) async fn send_with_host_context_on_mob(
     member: &meerkat_mob::ids::AgentIdentity,
     content: meerkat_core::ContentInput,
     context: Vec<meerkat_core::ContentInput>,
-) -> Result<(), MobError> {
+) -> Result<meerkat_mob::AgentRuntimeId, MobError> {
     let handling_mode = meerkat_core::types::HandlingMode::Queue;
     let spec = meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::External)
         .with_injected_context(context);
@@ -16957,7 +16957,7 @@ pub(crate) async fn send_with_host_context_on_mob(
                 handle
                     .submit_work_with_mode(runtime_id, fence_token, work_ref, spec, handling_mode)
                     .await
-                    .map(|_receipt| ())
+                    .map(|receipt| receipt.runtime_id().clone())
             }
         },
     )
@@ -16970,7 +16970,7 @@ pub(crate) async fn send_with_host_context_on_mob(
             .await?
             .send(content, handling_mode)
             .await
-            .map(|_receipt| ()),
+            .map(|receipt| receipt.runtime_id().clone()),
         other => other,
     }
 }

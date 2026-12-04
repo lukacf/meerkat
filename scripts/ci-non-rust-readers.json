@@ -1708,6 +1708,16 @@
         ]
       }
     ],
+    "crates/meerkat/src/surface/schedule_host.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
+        ]
+      }
+    ],
     "docs/": [
       {
         "package": "meerkat-machine-schema",

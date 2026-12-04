@@ -276,6 +276,9 @@ mod live_context_mirror_tests {
         recoveries: std::sync::Mutex<Vec<(String, String, u64)>>,
         fail_recovery: std::sync::atomic::AtomicBool,
         interrupt_on_close: bool,
+        /// Holds every append in flight until the row releases it, so a row
+        /// can act between an append's authorization and its resolution.
+        append_barrier: Option<Arc<MirrorAppendBarrier>>,
     }
 
     #[async_trait::async_trait]
@@ -445,6 +448,15 @@ mod live_context_mirror_tests {
                 .lock()
                 .map_err(|_| "append record lock poisoned".to_string())?
                 .push(authority.clone());
+            if let Some(barrier) = &self.append_barrier {
+                barrier.entered.notify_one();
+                barrier
+                    .release
+                    .acquire()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .forget();
+            }
             Ok((
                 authority,
                 if self.interrupt_on_close {
@@ -6938,6 +6950,258 @@ mod live_context_mirror_tests {
                 .live_context_recovery_replacement_by_channel
                 .is_empty()
         );
+    }
+
+    /// What a row holds once an append that was in flight has been answered
+    /// ambiguous and the close's quiesce step has joined the delivery.
+    struct AmbiguousAppendInFlight {
+        machine: crate::MeerkatMachine,
+        host: Arc<AmbiguousMirrorHost>,
+        session_id: SessionId,
+        channel_id: meerkat_live::LiveChannelId,
+        binding: crate::live_execution::LiveDelegationRuntimeBinding,
+        completion: crate::live_context_mirror::LiveContextDrainCompletion,
+    }
+
+    /// One row's append is held in flight and then answered ambiguous.
+    /// `summary_failed` takes the order of a history summary that failed
+    /// during the call: the reserved prefix is forgone and the row committed
+    /// during the call is appended at once. Otherwise the row is an ordinary
+    /// append on a channel that never had a summary. With `close_begins` the
+    /// channel's close custody is revoked while the append is in flight, as
+    /// the first step of an explicit close does. `recovery_fails` is the
+    /// host's answer to a replacement it is asked to realize.
+    async fn ambiguous_append_in_flight(
+        summary_failed: bool,
+        close_begins: bool,
+        recovery_fails: bool,
+    ) -> AmbiguousAppendInFlight {
+        let barrier = Arc::new(MirrorAppendBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let host = Arc::new(AmbiguousMirrorHost {
+            append_barrier: Some(Arc::clone(&barrier)),
+            ..Default::default()
+        });
+        host.fail_recovery
+            .store(recovery_fails, std::sync::atomic::Ordering::SeqCst);
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        if summary_failed {
+            let lease = machine
+                .begin_live_context_preparation(&session_id, &channel_id, 1)
+                .await
+                .expect("reserve");
+            machine
+                .mark_live_context_preparation_generating(&lease)
+                .await
+                .expect("generate");
+            machine.set_live_context_mirror_host(host.clone());
+            bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+            user_turn_completes_on(&machine, &session_id, &channel_id).await;
+            commit_one_typed_row_after_the_reserved_prefix(
+                &machine,
+                &session_id,
+                "typed during the call",
+            )
+            .await;
+            assert!(
+                host.appends.lock().expect("append records").is_empty(),
+                "nothing is appended while the summary is being generated"
+            );
+            machine
+                .fail_live_context_preparation(
+                    &lease,
+                    crate::live_execution::LiveContextPreparationFailure::Generation,
+                )
+                .await
+                .expect("the generation failure is recorded");
+        } else {
+            machine.set_live_context_mirror_host(host.clone());
+            bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+            machine
+                .enqueue_committed_parent_session_boundary(
+                    &session_id,
+                    &user_rows_commit(&session_id, &["typed during the call"]),
+                    "store-tail",
+                )
+                .await
+                .expect("queue the row");
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the row's append is in flight");
+        let binding = machine
+            .live_delegation_runtime_binding(&session_id, &channel_id)
+            .await
+            .expect("the channel's binding");
+        if close_begins {
+            machine
+                .revoke_bound_live_channel_close_custody(&session_id, &channel_id)
+                .await
+                .expect("the close revokes the channel's custody")
+                .expect("an experimental channel holds close custody");
+        }
+        barrier.release.add_permits(1);
+        let completion = machine
+            .quiesce_live_context_outbox_for_channel(&session_id, &channel_id)
+            .await;
+        AmbiguousAppendInFlight {
+            machine,
+            host,
+            session_id,
+            channel_id,
+            binding,
+            completion,
+        }
+    }
+
+    /// The append a close found in flight is spent and nothing more: no
+    /// replacement is asked of the host, the delivery did not fail, and the
+    /// close that follows leaves no recovery owed and no row behind.
+    async fn assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+        case: AmbiguousAppendInFlight,
+        context: &str,
+    ) {
+        let AmbiguousAppendInFlight {
+            machine,
+            host,
+            session_id,
+            channel_id,
+            binding,
+            completion,
+        } = case;
+        let append_id = {
+            let appends = host.appends.lock().expect("append records");
+            assert_eq!(appends.len(), 1, "{context}: the row is appended once");
+            appends[0].append_id().to_string()
+        };
+        assert!(
+            host.recoveries.lock().expect("recovery records").is_empty(),
+            "{context}: the drain requests no replacement for a channel that is closing"
+        );
+        assert!(
+            matches!(
+                completion,
+                crate::live_context_mirror::LiveContextDrainCompletion::Succeeded
+            ),
+            "{context}: the close joins a delivery that did not fail: {completion:?}"
+        );
+        machine
+            .drain_live_context_outbox_for_channel(&session_id, &channel_id)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: no failure is retained: {error}"));
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert!(
+            state
+                .live_context_recovery_replacement_by_channel
+                .is_empty()
+                && state.live_context_recovery_source_by_replacement.is_empty(),
+            "{context}: no recovery is authorized"
+        );
+        assert!(
+            state.live_context_ambiguous_no_retry.contains(&append_id),
+            "{context}: the ambiguous append is spent"
+        );
+        assert!(
+            !state
+                .live_context_pending_append_by_channel
+                .contains_key(channel_id.as_str()),
+            "{context}: no append stays pending"
+        );
+        assert_eq!(
+            host.appends.lock().expect("append records").len(),
+            1,
+            "{context}: the spent append is never sent again"
+        );
+
+        machine
+            .__test_close_live_context_channel(&binding)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: the close commits: {error}"));
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert_live_context_outbox_is_empty(&machine, &state, &session_id, context);
+        assert!(
+            state
+                .live_context_recovery_replacement_by_channel
+                .is_empty(),
+            "{context}: the closed channel owes no replacement"
+        );
+        assert!(
+            host.recoveries.lock().expect("recovery records").is_empty(),
+            "{context}: no replacement was requested after the close"
+        );
+    }
+
+    /// A history summary fails during the call, the row committed during the
+    /// call is appended at once, and the caller hangs up while that append is
+    /// in flight. No later row changes the seed cursor. The recording host
+    /// would accept a recovery request, but the drain makes none.
+    #[tokio::test]
+    async fn an_ambiguous_append_in_flight_at_a_close_requests_no_replacement() {
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(true, true, false).await,
+            "after a failed summary",
+        )
+        .await;
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(false, true, false).await,
+            "on a channel without a summary",
+        )
+        .await;
+    }
+
+    /// Even when the recording host would refuse a recovery request, the
+    /// close makes no such request and retains no delivery failure.
+    #[tokio::test]
+    async fn an_ambiguous_append_in_flight_at_a_close_retains_no_delivery_failure() {
+        assert_a_close_spends_an_ambiguous_append_without_a_replacement(
+            ambiguous_append_in_flight(true, true, true).await,
+            "after a failed summary",
+        )
+        .await;
+    }
+
+    /// Control: without a close the same ambiguous append still authorizes
+    /// exactly one replacement, seeded at the row the append carried.
+    #[tokio::test]
+    async fn an_ambiguous_append_on_a_channel_that_is_not_closing_still_requests_its_replacement() {
+        for summary_failed in [true, false] {
+            let case = ambiguous_append_in_flight(summary_failed, false, false).await;
+            assert!(
+                matches!(
+                    case.completion,
+                    crate::live_context_mirror::LiveContextDrainCompletion::Succeeded
+                ),
+                "summary failed {summary_failed}: {:?}",
+                case.completion
+            );
+            let recoveries = case
+                .host
+                .recoveries
+                .lock()
+                .expect("recovery records")
+                .clone();
+            assert_eq!(recoveries.len(), 1, "summary failed {summary_failed}");
+            assert_eq!(recoveries[0].0, case.channel_id.to_string());
+            assert_ne!(recoveries[0].1, case.channel_id.to_string());
+            let state = case
+                .machine
+                .session_dsl_state(&case.session_id)
+                .await
+                .expect("state");
+            assert_eq!(
+                state
+                    .live_context_recovery_replacement_by_channel
+                    .get(case.channel_id.as_str()),
+                Some(&recoveries[0].1),
+                "summary failed {summary_failed}: the replacement is the one authorized"
+            );
+        }
     }
 
     #[tokio::test]

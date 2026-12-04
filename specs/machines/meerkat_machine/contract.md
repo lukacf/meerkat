@@ -22022,6 +22022,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -22042,6 +22043,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -22062,6 +22064,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `append_present`
   - `ambiguity_observed`
+  - `channel_close_custody_is_not_revoked`
   - `replacement_channel_present`
   - `replacement_channel_is_fresh`
   - `runtime_binding_matches`
@@ -22074,6 +22077,51 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `append_not_already_delivered`
   - `seed_is_exact_known_canonical_high_watermark`
 - Emits: `LiveContextAmbiguityRecoveryAuthorized`
+- To: `Running`
+
+### `ResolveLiveContextAppendAmbiguousRevokedIdle`
+- From: `Idle`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
+- To: `Idle`
+
+### `ResolveLiveContextAppendAmbiguousRevokedAttached`
+- From: `Attached`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
+- To: `Attached`
+
+### `ResolveLiveContextAppendAmbiguousRevokedRunning`
+- From: `Running`
+- On: `ResolveLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, replacement_channel_id, canonical_seed_cursor, observation)
+- Guards:
+  - `append_present`
+  - `ambiguity_observed`
+  - `channel_close_custody_is_revoked`
+  - `exact_binding`
+  - `pending_append_matches`
+  - `cursor_matches_without_advance`
+  - `ambiguity_not_recorded`
+  - `append_not_already_delivered`
+- Emits: `LiveContextAppendResolved`
 - To: `Running`
 
 ### `CancelLiveContextRecoveryObligationIdle`

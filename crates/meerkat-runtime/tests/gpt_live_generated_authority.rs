@@ -5565,6 +5565,200 @@ fn close_interrupted_context_spends_attempt_without_retry_or_replacement() {
     );
 }
 
+/// The ambiguous resolution of `append_id`'s pending edge as the runtime
+/// submits it: with a fresh replacement identity, and the edge's own next
+/// cursor as the seed (nothing else is queued).
+fn ambiguous_resolution(
+    append_id: &str,
+    previous_cursor: u64,
+    next_cursor: u64,
+) -> mm::MeerkatMachineInput {
+    mm::MeerkatMachineInput::ResolveLiveContextAppend {
+        channel_id: CHANNEL.to_string(),
+        runtime_id: runtime_id(),
+        fence_token: fence(),
+        generation: generation(),
+        append_id: append_id.to_string(),
+        previous_cursor,
+        next_cursor,
+        replacement_channel_id: "fresh-recovery".to_string(),
+        canonical_seed_cursor: next_cursor,
+        observation: mm::LiveContextAppendObservation::Ambiguous,
+    }
+}
+
+/// A channel whose history summary failed during the call: its reserved
+/// prefix of three rows is forgone, and the row committed during the call
+/// (`typed-tail`, cursor 4) is authorized, its append in flight.
+fn failed_summary_with_append_in_flight() -> mm::MeerkatMachineAuthority {
+    let mut authority = opened_authority();
+    stage_bootstrap(&mut authority, 3);
+    activate_bootstrap(&mut authority);
+    user_speaks(&mut authority);
+    enqueue_mirror_row(&mut authority, "typed-tail", 4);
+    apply(
+        &mut authority,
+        mm::MeerkatMachineInput::FailLiveContextPreparation {
+            session_id: SESSION.into(),
+            channel_id: CHANNEL.into(),
+            lease_id: "bootstrap-job".into(),
+            reason: mm::LiveContextPreparationFailure::Generation,
+        },
+    )
+    .expect("the generation failure is recorded");
+    let forgo = bootstrap_forgo_input(&authority, CHANNEL, "bootstrap-job", 3);
+    apply(&mut authority, forgo).expect("the failed bootstrap forgoes its reserved prefix");
+    authorize_typed_tail(&mut authority, 3, 4);
+    authority
+}
+
+fn authorize_typed_tail(
+    authority: &mut mm::MeerkatMachineAuthority,
+    previous_cursor: u64,
+    next_cursor: u64,
+) {
+    apply(
+        authority,
+        mm::MeerkatMachineInput::AuthorizeLiveContextAppend {
+            channel_id: CHANNEL.into(),
+            runtime_id: runtime_id(),
+            fence_token: fence(),
+            generation: generation(),
+            append_id: "typed-tail".into(),
+            previous_cursor,
+            next_cursor,
+        },
+    )
+    .expect("the row committed during the call is authorized");
+}
+
+/// The first step of an explicit close: the channel's close custody is
+/// revoked under its pending receipt.
+fn revoke_close_custody(authority: &mut mm::MeerkatMachineAuthority) {
+    apply(
+        authority,
+        mm::MeerkatMachineInput::RevokeLiveChannelCloseCustody {
+            session_id: SESSION.to_string(),
+            channel_id: CHANNEL.to_string(),
+            pending_receipt: Some("pending-receipt".to_string()),
+            activation_receipt: None,
+        },
+    )
+    .expect("the close revokes the channel's custody");
+}
+
+/// An append that is in flight when an explicit close revokes its channel's
+/// custody, and is then answered ambiguous, is spent without retry like a
+/// close interruption. It authorizes no replacement: the channel is ending,
+/// and the replacement identity and seed the resolution names are not used.
+#[test]
+fn an_ambiguous_append_on_a_revoked_channel_authorizes_no_replacement() {
+    for summary_failed in [true, false] {
+        let (mut authority, previous_cursor, next_cursor) = if summary_failed {
+            (failed_summary_with_append_in_flight(), 3, 4)
+        } else {
+            let mut authority = opened_authority();
+            bind_experimental(&mut authority, 0);
+            enqueue_mirror_row(&mut authority, "typed-tail", 1);
+            authorize_typed_tail(&mut authority, 0, 1);
+            (authority, 0, 1)
+        };
+        revoke_close_custody(&mut authority);
+
+        let resolved = apply(
+            &mut authority,
+            ambiguous_resolution("typed-tail", previous_cursor, next_cursor),
+        )
+        .expect("the ambiguous append is resolved on the closing channel");
+        assert!(
+            resolved.effects().iter().any(|effect| matches!(
+                effect,
+                mm::MeerkatMachineEffect::LiveContextAppendResolved {
+                    cursor,
+                    observation: mm::LiveContextAppendObservation::Ambiguous,
+                    retry_allowed: false,
+                    ..
+                } if *cursor == previous_cursor
+            )),
+            "summary failed {summary_failed}: the append is spent where it stood"
+        );
+        assert!(
+            !resolved.effects().iter().any(|effect| matches!(
+                effect,
+                mm::MeerkatMachineEffect::LiveContextAmbiguityRecoveryAuthorized { .. }
+            )),
+            "summary failed {summary_failed}: a closing channel is given no replacement"
+        );
+        let state = authority.state();
+        assert!(
+            state
+                .live_context_recovery_replacement_by_channel
+                .is_empty()
+                && state.live_context_recovery_source_by_replacement.is_empty(),
+            "summary failed {summary_failed}: no recovery is recorded"
+        );
+        assert!(
+            !state
+                .live_channel_session_by_channel
+                .contains_key("fresh-recovery"),
+            "summary failed {summary_failed}: the named replacement is not admitted"
+        );
+        assert!(state.live_context_ambiguous_no_retry.contains("typed-tail"));
+        assert!(
+            !state
+                .live_context_pending_append_by_channel
+                .contains_key(CHANNEL),
+            "summary failed {summary_failed}: no append stays pending"
+        );
+        assert_eq!(
+            state.live_context_cursor_by_channel.get(CHANNEL),
+            Some(&previous_cursor),
+            "summary failed {summary_failed}: an ambiguous append is not an acknowledgement"
+        );
+        assert!(
+            apply(
+                &mut authority,
+                ambiguous_resolution("typed-tail", previous_cursor, next_cursor),
+            )
+            .is_err(),
+            "summary failed {summary_failed}: the spent append is resolved once"
+        );
+    }
+}
+
+/// Control: the same ambiguous append on a channel whose custody is not
+/// revoked still authorizes its replacement, and a close that begins
+/// afterwards cancels that replacement.
+#[test]
+fn an_ambiguous_append_on_a_channel_that_is_not_revoked_still_authorizes_its_replacement() {
+    let mut authority = failed_summary_with_append_in_flight();
+    let resolved = apply(&mut authority, ambiguous_resolution("typed-tail", 3, 4))
+        .expect("the ambiguous append authorizes its recovery");
+    assert!(resolved.effects().iter().any(|effect| matches!(
+        effect,
+        mm::MeerkatMachineEffect::LiveContextAmbiguityRecoveryAuthorized {
+            canonical_seed_cursor: 4,
+            ..
+        }
+    )));
+    assert_eq!(
+        authority
+            .state()
+            .live_context_recovery_replacement_by_channel
+            .get(CHANNEL)
+            .map(String::as_str),
+        Some("fresh-recovery")
+    );
+    revoke_close_custody(&mut authority);
+    assert!(
+        authority
+            .state()
+            .live_cancelled_recovery_channels
+            .contains("fresh-recovery"),
+        "a close that begins after the recovery cancels its replacement"
+    );
+}
+
 #[test]
 fn rejected_context_append_clears_pending_edge_without_advancing_cursor() {
     let mut authority = opened_authority();

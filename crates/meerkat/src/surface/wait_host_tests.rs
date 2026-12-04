@@ -49,6 +49,8 @@ mod never_delivered_rows;
 mod observed_again_rows;
 #[path = "wait_host_tests/reserved_runnable_rows.rs"]
 mod reserved_runnable_rows;
+#[path = "wait_host_tests/timer_removal_rows.rs"]
+mod timer_removal_rows;
 #[path = "wait_host_tests/undecodable_row_rows.rs"]
 mod undecodable_row_rows;
 
@@ -98,10 +100,22 @@ struct RecordingSessionHost {
     standing_unread: Mutex<Vec<SessionId>>,
     /// Sessions this host cannot probe right now.
     probe_fails: Mutex<Vec<SessionId>>,
+    /// The session of every standing this host was asked for.
+    standing_asked: Mutex<Vec<SessionId>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl RecordingSessionHost {
+    /// How often this host was asked for the standing of `session`.
+    fn standing_asked_of(&self, session: &SessionId) -> usize {
+        self.standing_asked
+            .lock()
+            .expect("standings asked for")
+            .iter()
+            .filter(|asked| *asked == session)
+            .count()
+    }
+
     fn delivered(&self) -> Vec<DeliveredWake> {
         self.delivered.lock().expect("delivered wakes").clone()
     }
@@ -150,6 +164,10 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
         &self,
         session_id: &SessionId,
     ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+        self.standing_asked
+            .lock()
+            .expect("standings asked for")
+            .push(session_id.clone());
         if self
             .standing_unread
             .lock()
@@ -873,6 +891,30 @@ impl Fixture {
             self.schedules.list_occurrences(&schedule_id).await
         );
     }
+
+    /// The phase of the schedule `schedule_id`, read by its id through the
+    /// service, as the host reads it.
+    async fn phase_of(&self, schedule_id: &str) -> meerkat_schedule::SchedulePhase {
+        self.schedules
+            .get(&meerkat_schedule::ScheduleId::parse(schedule_id).expect("schedule id"))
+            .await
+            .expect("the schedule is stored")
+            .phase
+    }
+
+    /// Wait until the timer schedule `schedule_id` is deleted.
+    async fn until_the_timer_is_deleted(&self, schedule_id: &str) {
+        for _ in 0..750 {
+            if self.phase_of(schedule_id).await == meerkat_schedule::SchedulePhase::Deleted {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!(
+            "the timer {schedule_id} of a wait that owes nothing was never deleted: it is {:?}",
+            self.phase_of(schedule_id).await
+        );
+    }
 }
 
 async fn until(what: &str, check: impl Fn() -> bool) {
@@ -956,7 +998,7 @@ fn member_wake_facts(delivery: &MemberDelivery) -> Value {
     serde_json::from_str(facts).expect("the facts are one JSON object")
 }
 
-/// A wait opened through the tool arms a schedule the agent can see. When
+/// A wait opened through the tool arms a schedule of the host's own. When
 /// the schedule host fires it, the wait times out and the waiter's session
 /// and the session of the item's owner each get one turn whose request-only
 /// context holds the wake's typed facts. A further pass delivers nothing.
@@ -980,14 +1022,14 @@ async fn a_wait_whose_deadline_passes_wakes_its_waiter_and_the_items_owner_once_
         "{receipt}"
     );
 
-    // The deadline is an ordinary schedule of the same service, named so
-    // that an agent recognises it in its schedule list.
+    // The deadline is a one-off schedule of the same service, the host's
+    // own, named after its wait: the service's own list holds it.
     let timer_id = timer_of(&receipt);
     let listed = fx.schedules.list().await.expect("schedule list");
     let timer = listed
         .iter()
         .find(|schedule| schedule.schedule_id.to_string() == timer_id)
-        .expect("the timer is a listed schedule");
+        .expect("the service's own list holds the timer");
     assert_eq!(
         timer.config.name.as_deref(),
         Some(format!("workgraph wait {wait_id}").as_str())
@@ -1073,10 +1115,11 @@ async fn a_wait_whose_deadline_passes_wakes_its_waiter_and_the_items_owner_once_
 
 /// Closing the item before the deadline wakes the waiter once, through the
 /// notice of the close and before any timer run, with the reason that the
-/// condition was met. The owner gets nothing, and the timer later fires and
-/// completes quietly.
+/// condition was met. The owner gets nothing. The wait owes nothing then,
+/// and the host deletes its timer in the pass that woke the waiter: no run
+/// of the timer ever starts.
 #[tokio::test]
-async fn closing_the_item_before_the_deadline_wakes_the_waiter_once_and_the_timer_completes_quietly()
+async fn closing_the_item_before_the_deadline_wakes_the_waiter_once_and_the_timer_is_deleted_unfired()
  {
     let fx = fixture();
     let adapter = fx.adapter();
@@ -1107,9 +1150,25 @@ async fn closing_the_item_before_the_deadline_wakes_the_waiter_once_and_the_time
     assert_eq!(facts["reason"], json!("condition_met"), "{facts}");
     assert_eq!(facts["recipient"], json!("waiter"), "{facts}");
 
-    // The timer still fires at the deadline: it finds the wait ended and
-    // completes as a successful occurrence that wakes nobody.
-    fx.until_the_timer_completed(&timer_of(&receipt)).await;
+    // The wait owes nothing: the host deletes its timer, and the one-off
+    // that was to fire at the deadline never runs.
+    let timer = timer_of(&receipt);
+    fx.until_the_timer_is_deleted(&timer).await;
+    let occurrences = fx
+        .schedules
+        .list_occurrences(&meerkat_schedule::ScheduleId::parse(&timer).expect("schedule id"))
+        .await
+        .expect("occurrences of the timer");
+    assert!(
+        occurrences
+            .iter()
+            .all(|occurrence| occurrence.phase == OccurrencePhase::Superseded),
+        "no run of the deleted timer started: {occurrences:?}"
+    );
+    assert!(
+        fx.schedules.list().await.expect("schedules").is_empty(),
+        "the service's list holds no schedule of the wait"
+    );
     let delivered = fx.sessions.delivered();
     assert_eq!(delivered.len(), 1, "{delivered:?}");
     assert!(

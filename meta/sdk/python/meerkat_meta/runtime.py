@@ -205,6 +205,7 @@ from .types import (
     GatingQuestionSetResult,
     GatingWithdrawResult,
     MemberHealth,
+    MemberReleaseResult,
     MemberReloadResult,
     MemberSnapshot,
     MemoryIndexResult,
@@ -908,7 +909,9 @@ class MobsHandle:
         the stdio gateway as its host, which reads Meerkat's verdict. A
         Console answers a caller who is no administrator of its access
         configuration ``members_not_visible`` for a loaded mob, without
-        asking the mob.
+        asking the mob, and beside it the standing of the members that
+        caller's rules show it by the roster's own record
+        (:attr:`MobStanding.members_standing`).
 
         The gateway must advertise the ``mob_standing`` feature capability
         beside ``hosted_mobs``; without it the call raises
@@ -1151,7 +1154,8 @@ class IdentitiesHandle:
         """Stop a long-term agent and keep it: its name, record,
         conversation and memory stay, messages to it are refused, and
         :meth:`unarchive` brings it back. An agent that still owns mobs it
-        created is not archived: the call is refused ``owns_mobs``
+        created (a mob a member release recorded as kept does not count)
+        is not archived: the call is refused ``owns_mobs``
         (``details["count"]``, and ``details["mobs"]`` for the host, or
         ``details["may_be_incomplete"]`` for a caller that is not given the
         mobs), and
@@ -5140,11 +5144,19 @@ class MobHandle:
         content: list[dict[str, Any]] | None = None,
         attachments: list[Any] | None = None,
         handling_mode: str | None = None,
+        member_mob_id: str | None = None,
     ) -> SendMessageResult:
         """Send a message to a mob member and return the accepting session.
 
         Args:
             member_id: Target member ID.
+            member_mob_id: The mob the member sits in, when that is a mob a
+                member of this mob made with its own tools (``mob_create``):
+                the members such tools seat sit there. A mob no member of
+                this mob made is refused (``foreign_mob_target``). It does
+                not combine with ``attachments``: the upload door takes
+                no member's mob, so the two together raise ``ValueError``
+                before anything is sent.
             message: Plain text message (simple path).
             content: Multimodal content blocks, e.g.
                 ``[{"type": "text", "text": "describe this"},
@@ -5155,7 +5167,14 @@ class MobHandle:
         ``content`` takes precedence so multimodal callers are not shadowed by
         stale text.
         """
+        if member_mob_id is not None and attachments:
+            raise ValueError(
+                "attachments and member_mob_id cannot be sent together: "
+                "the upload door takes no member's mob"
+            )
         params: dict[str, Any] = {"member_id": member_id}
+        if member_mob_id is not None:
+            params["member_mob_id"] = member_mob_id
         if handling_mode is not None:
             params["handling_mode"] = handling_mode
         uploads = [_normalize_upload_item(item, idx) for idx, item in enumerate(attachments or [])]
@@ -5453,6 +5472,52 @@ class MobHandle:
     async def retire_member(self, member_id: str) -> None:
         """Retire a member (transition to retiring state)."""
         await self._runtime._rpc("meta/retire_member", {"member_id": member_id})
+
+    async def release_member(
+        self,
+        member_id: str,
+        *,
+        member_mob_id: str | None = None,
+        expected_session_id: str | None = None,
+    ) -> MemberReleaseResult:
+        """Release a plain mob member (``meta/release_member``).
+
+        The host closes the member's live session while it is idle. The
+        member stays seated on the same session at the same generation, and
+        its next delivery wakes it there with its history. This is how a host
+        recovers a member whose sends are refused because the member that
+        seated it was retired or released (``RpcError.data["kind"] ==
+        "member_operation_owner_ended"``): release it, then send its work
+        again.
+
+        A refusal is an :class:`RpcError` that keeps the host's typed
+        ``data``: ``mob_lifecycle_operation_pending`` with ``retryable`` and
+        ``authority_retained`` true while the member has work in flight (call
+        again when it is idle), and ``release_member_long_term_agent`` for a
+        long-term agent, which is released by ``retire``.
+
+        ``member_mob_id`` names the mob the member sits in when that is a mob
+        a member of this mob made with its own tools (``mob_create``): the
+        members such tools seat sit there, and no request reaches them by
+        ``mob_id``. A mob no member of this mob made is refused
+        (``foreign_mob_target``).
+
+        ``expected_session_id`` makes the release conditional: the member is
+        released only while it is on exactly that session. When it is not
+        (another member holds the name now, or nobody does), the call
+        releases nobody and does nothing else, and answers ``release ==
+        "stale"``. A match is a release in its own right, not evidence of an
+        earlier one. A refusal of such a release is never a reason to ask
+        again without ``expected_session_id``: that would release whoever
+        holds the name.
+        """
+        params: dict[str, Any] = {"member_id": member_id}
+        if member_mob_id is not None:
+            params["member_mob_id"] = member_mob_id
+        if expected_session_id is not None:
+            params["expected_session_id"] = expected_session_id
+        raw = await self._runtime._rpc("meta/release_member", params)
+        return MemberReleaseResult.from_dict(raw if isinstance(raw, dict) else {})
 
     async def respawn_member(self, member_id: str) -> None:
         """Respawn a member (replace with fresh instance).

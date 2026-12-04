@@ -1,0 +1,133 @@
+{
+  "contract": "meta/release_member",
+  "version": 1,
+  "method": "meta/release_member",
+  "request": {
+    "member_id": "worker-1"
+  },
+  "request_in_a_member_made_mob": {
+    "member_id": "worker-1",
+    "member_mob_id": "mob-2"
+  },
+  "request_with_an_expected_session": {
+    "member_id": "worker-1",
+    "expected_session_id": "018f6f3a-0000-7000-8000-000000000001"
+  },
+  "send_in_a_member_made_mob": {
+    "method": "meta/send_message",
+    "member": {
+      "member_id": "worker-2",
+      "member_mob_id": "mob-2"
+    },
+    "result_keys": [
+      "accepted",
+      "member_id",
+      "member_mob_id",
+      "session_id"
+    ]
+  },
+  "result": {
+    "mob_id": "mob-1",
+    "agent_identity": "worker-1",
+    "release": "released",
+    "session_id": "018f6f3a-0000-7000-8000-000000000001",
+    "reporting_members": [
+      {
+        "mob_id": "mob-2",
+        "agent_identity": "worker-2"
+      }
+    ],
+    "mob_kept": true
+  },
+  "result_with_a_keep_not_recorded": {
+    "mob_id": "mob-2",
+    "agent_identity": "worker-2",
+    "release": "released",
+    "session_id": "018f6f3a-0000-7000-8000-000000000002",
+    "reporting_members": [],
+    "mob_kept": false,
+    "keep_not_recorded": {
+      "reason": "record_outcome_unknown"
+    }
+  },
+  "result_of_a_stale_request": {
+    "mob_id": "mob-1",
+    "agent_identity": "worker-1",
+    "release": "stale",
+    "reporting_members": [],
+    "mob_kept": false
+  },
+  "result_keys": [
+    "mob_id",
+    "agent_identity",
+    "release",
+    "reporting_members",
+    "mob_kept"
+  ],
+  "result_optional_keys": [
+    "session_id",
+    "keep_not_recorded"
+  ],
+  "release_words": [
+    "released",
+    "nothing_to_release",
+    "stale"
+  ],
+  "keep_not_recorded_reasons": [
+    "record_failed",
+    "record_outcome_unknown",
+    "lifecycle_quiesce_open",
+    "mob_not_running"
+  ],
+  "vocabulary_note": "`release` and `keep_not_recorded.reason` are Meerkat's words, passed on as sent: a word that is not listed here is passed on too, and a client keeps it as it is.",
+  "refusal_data_note": "Each refusal's data lists the keys every such answer carries with their fixed values. An answer may carry more: intent (work_in_flight), identity (long_term_agent), resource (access_denied).",
+  "refusals": {
+    "work_in_flight": {
+      "code": -32002,
+      "data": {
+        "kind": "mob_lifecycle_operation_pending",
+        "retryable": true,
+        "authority_retained": true
+      }
+    },
+    "long_term_agent": {
+      "code": -32602,
+      "data": {
+        "kind": "release_member_long_term_agent",
+        "method": "meta/retire",
+        "retryable": false
+      }
+    },
+    "candidate_launch": {
+      "code": -32047,
+      "data": {
+        "kind": "candidate_launch"
+      }
+    },
+    "access_denied": {
+      "code": -32030,
+      "data": {
+        "kind": "access_denied",
+        "action": "agent.retire"
+      }
+    },
+    "mob_not_served": {
+      "code": -32602,
+      "data": {
+        "kind": "foreign_mob_target"
+      }
+    }
+  },
+  "refused_send_before_release": {
+    "method": "meta/send_message",
+    "code": -32000,
+    "data": {
+      "kind": "member_operation_owner_ended",
+      "retryable": false
+    }
+  },
+  "reporting_member_keys": [
+    "mob_id",
+    "agent_identity"
+  ]
+}

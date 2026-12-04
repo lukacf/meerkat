@@ -83,7 +83,9 @@ impl BuiltinTool for NoActionTool {
                           someone or something else first), superseded (something newer replaced \
                           it). The call ends the turn at once: you are not asked again, so say \
                           anything you want on record in the same reply. The reason is recorded as \
-                          what you declared, whatever else you did in this turn."
+                          what you declared, whatever else you did in this turn. Not for a turn \
+                          that answers a prompt a person or a caller sent you: they wait for an \
+                          answer, so the call is refused there and you answer in prose."
                     .into(),
             input_schema: crate::schema::schema_for::<NoActionArgs>(),
             provenance: Some(ToolProvenance {
@@ -118,8 +120,9 @@ impl BuiltinTool for NoActionTool {
         };
         // The answer stands only if the turn owner records the declaration:
         // where it cannot (the turn is suspended, the run owes an answer in
-        // a required form, the call is in no round of a turn), the owner
-        // replaces this answer with a typed refusal.
+        // a required form, the turn answers a caller's prompt, the call is
+        // in no round of a turn), the owner replaces this answer with a
+        // typed refusal.
         Ok(ToolOutput::Json(declared_answer(reason)))
     }
 

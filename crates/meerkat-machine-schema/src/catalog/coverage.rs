@@ -392,6 +392,34 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
             &dsl_meerkat_machine(),
             &[
                 machine_anchor(
+                    "meerkat_machine_peer_send_record",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/handles/peer_interaction.rs",
+                    "the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record",
+                    CoverageClaims::none().transitions(&[
+                        "PeerSendRecordedRecordingAIdle",
+                        "PeerSendRecordedRecordingAAttached",
+                        "PeerSendRecordedRecordingARunning",
+                        "PeerSendRecordedRecordingARetired",
+                        "PeerSendRecordedRecordingAStopped",
+                        "PeerSendRecordedRecordingBIdle",
+                        "PeerSendRecordedRecordingBAttached",
+                        "PeerSendRecordedRecordingBRunning",
+                        "PeerSendRecordedRecordingBRetired",
+                        "PeerSendRecordedRecordingBStopped",
+                        "PeerSendStateObservedInAIdle",
+                        "PeerSendStateObservedInAAttached",
+                        "PeerSendStateObservedInARunning",
+                        "PeerSendStateObservedInARetired",
+                        "PeerSendStateObservedInAStopped",
+                        "PeerSendStateObservedInBIdle",
+                        "PeerSendStateObservedInBAttached",
+                        "PeerSendStateObservedInBRunning",
+                        "PeerSendStateObservedInBRetired",
+                        "PeerSendStateObservedInBStopped",
+                    ]),
+                ),
+                machine_anchor(
                     "meerkat_machine",
                     "MeerkatMachine",
                     "crates/meerkat-runtime/src/meerkat_machine/mod.rs",
@@ -570,6 +598,26 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveRuntimeOpsLifecycleDurabilityForUntoldEndStopped",
                         ])
                         .effects(&["CompletionNoticeOwedClassified"]),
+                ),
+                machine_anchor(
+                    "recovery_discarded_cursor_record",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/driver/ephemeral.rs",
+                    "the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)",
+                    CoverageClaims::none().transitions(&[
+                        "RecordRecoveryDiscardedCursorInputInitializing",
+                        "RecordRecoveryDiscardedCursorInputIdle",
+                        "RecordRecoveryDiscardedCursorInputAttached",
+                    ]),
+                ),
+                machine_anchor(
+                    "meerkat_recovered_operation_a_job_record_tells",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/ops_lifecycle.rs",
+                    "the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again",
+                    CoverageClaims::none().transitions(&[
+                        "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
+                    ]),
                 ),
             ],
             &[

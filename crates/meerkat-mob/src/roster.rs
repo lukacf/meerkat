@@ -409,10 +409,13 @@ impl Roster {
     ///   the one a start replays last for it. A seat row of a later
     ///   incarnation starts the entry with none, and a reset row (an older
     ///   store's) leaves it none, as a start's replay of each does.
-    pub(crate) fn stored_members(
+    /// - `seat` is the seat record this projection reads for the entry's
+    ///   incarnation ([`Self::seat`]), which is what a running mob's handle
+    ///   answers for the member.
+    pub(crate) fn stored_members_with_seats(
         events: &[MobEvent],
         label_rows: &[(AgentIdentity, crate::identity::SeatLabelRow<'_>)],
-    ) -> Vec<crate::StoredRosterMember> {
+    ) -> Vec<crate::StoredSeatedMember> {
         let mut roster = Self::project(events);
         let epoch = &events[last_epoch_start(events)..];
         let phase = crate::runtime::recovered_public_phase_from_events(epoch);
@@ -446,20 +449,37 @@ impl Roster {
         };
         roster
             .list_all()
-            .map(|entry| crate::StoredRosterMember {
-                agent_identity: entry.agent_identity.clone(),
-                generation: entry.generation,
-                role: entry.role.clone(),
-                labels: entry.labels.clone(),
-                spawned_by: entry.spawned_by.clone(),
-                fork_source: entry.fork_source.clone(),
-                bridge_session_id: entry.member_ref.bridge_session_id().cloned(),
-                retirement_started: retiring.contains(&(&entry.agent_identity, entry.generation)),
-                kickoff_owed: entry
-                    .kickoff
-                    .as_ref()
-                    .is_some_and(|kickoff| kickoff_row_is_owed(kickoff.phase)),
+            .map(|entry| crate::StoredSeatedMember {
+                member: crate::StoredRosterMember {
+                    agent_identity: entry.agent_identity.clone(),
+                    generation: entry.generation,
+                    role: entry.role.clone(),
+                    labels: entry.labels.clone(),
+                    spawned_by: entry.spawned_by.clone(),
+                    fork_source: entry.fork_source.clone(),
+                    bridge_session_id: entry.member_ref.bridge_session_id().cloned(),
+                    retirement_started: retiring
+                        .contains(&(&entry.agent_identity, entry.generation)),
+                    kickoff_owed: entry
+                        .kickoff
+                        .as_ref()
+                        .is_some_and(|kickoff| kickoff_row_is_owed(kickoff.phase)),
+                },
+                seat: roster.seat(&entry.agent_identity).cloned(),
             })
+            .collect()
+    }
+
+    /// The cold rows of [`Self::stored_members_with_seats`] without their
+    /// seats: what the rows of this module read.
+    #[cfg(test)]
+    pub(crate) fn stored_members(
+        events: &[MobEvent],
+        label_rows: &[(AgentIdentity, crate::identity::SeatLabelRow<'_>)],
+    ) -> Vec<crate::StoredRosterMember> {
+        Self::stored_members_with_seats(events, label_rows)
+            .into_iter()
+            .map(|seated| seated.member)
             .collect()
     }
 

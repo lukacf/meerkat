@@ -442,20 +442,22 @@ schedule on either:
 
 | Name | What runs on it | At a caller's schedule tools |
 |------|-----------------|------------------------------|
-| `meerkat.workgraph.wait.v1` | The timer of one wait: a one-off named `workgraph wait <wait id>`, due at the wait's deadline | An ordinary schedule: listed, readable, and it may be paused or deleted (the wait survives) |
+| `meerkat.workgraph.wait.v1` | The host's own timer of one wait: a one-off named `workgraph wait <wait id>`, due at the wait's deadline | Does not exist: not listed, its id reads as an id that names nothing, and it cannot be updated, paused, resumed or deleted |
 | `meerkat.workgraph.wait.carrier.v1` | The host's own carrier of a wait's wakes to a mob member, named `workgraph wait wake <wait id>` | Does not exist: not listed, its id reads as an id that names nothing, and it cannot be updated, paused, resumed or deleted |
 
 Creating a schedule on either name, or updating a schedule so that it
 targets one, is refused with `host runnable '<name>' is reserved by the
 host: a caller cannot create a schedule on it or retarget one to it` (an
-invalid-arguments error from the schedule tools). A host keeps the two names
-when it is composed to serve waits, and no name is reserved by its spelling:
-a host that serves no waits treats both as runnables like any other. In Rust
+invalid-arguments error from the schedule tools). Every schedule service
+keeps the two names as the host's own from its construction, whether or not
+its host serves waits. In Rust
 the names are `meerkat::surface::WORKGRAPH_WAIT_RUNNABLE` and
-`meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE`, and the two classes are
+`meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE`, and a host keeps a name
+of its own in one of two classes:
 `ScheduleService::reserve_host_runnable` (reserved: a caller cannot write a
 schedule on it) and `ScheduleService::reserve_host_owned_runnable` (the
-host's own: its schedules are hidden from a caller as well).
+host's own: its schedules are hidden from a caller as well). Both names of
+the wait host are in the second class.
 
 ## What a scheduled turn is told
 
@@ -772,17 +774,49 @@ named schedule. A successor that is deleted, that the store does not hold,
 or that is the schedule itself is refused. On update, leaving `successor`
 out keeps it and `null` removes it.
 
-A schedule that expires naming no successor owes its host one telling, where
-the host takes one. A Rust host attaches a `ScheduleExpiryHost`
-(`ScheduleService::attach_expiry_host`), or names one of its own sessions
-with `SharedScheduleTargetAdapter::with_expiry_fallback`: that session is
-then woken once, with a short prompt and one line of the expired schedule's
+A schedule that expires naming no successor owes one telling. With no
+configuration of the host, the schedule's own target is told: where the
+schedule targets a session (an exact or a resumable session), that session
+is woken once, with a short prompt and one line of the expired schedule's
 typed facts (its id, revision and name, its expiry and when the end was
-recorded). The session is the host's own configuration; no schedule, tool
-argument or agent names it. The telling is recorded with the schedule, so it
-is made once, also across a restart; a host that does not take it is asked
-again thirty seconds later. No stock host attaches an expiry host on main:
-there the expiry is recorded and nobody is told.
+recorded). The wake says that a schedule targeting this session expired. It
+says nothing about who made the schedule: the schedule's record holds no
+maker, so the target is told whether it made the schedule or another party
+did. A target that has ended is not told: the session host states that as a
+typed fact, asked before any wake, and the expiry then stays recorded with
+nobody told. A schedule whose target names no session to wake (a session each
+occurrence makes for itself, a mob or an identity target, a host runnable)
+also has nobody to tell.
+
+A host's own choice wins over that default. A Rust host attaches a
+`ScheduleExpiryHost` (`ScheduleService::attach_expiry_host`), or names one of
+its own sessions with `SharedScheduleTargetAdapter::with_expiry_fallback`:
+that session is then woken in the target's place. It is the host's own
+configuration; no schedule, tool argument or agent names it. Either way the
+telling is recorded with the schedule, so it is made once, also across a
+restart; a host whose delivery fails now is asked again thirty seconds
+later. A delivery that answers, when it is asked for the wake, that this
+host does not deliver the wake to the target session is asked again the same
+way. So a telling whose session is held from resume, is served by another
+runtime owner, or, on `rkat-mcp`, is the session of a member of a mob the
+server does not host, stays owed on this host and is asked again every thirty
+seconds, with no end while the hold stands, the other owner serves the
+session or the mob is not hosted there. A host that refuses the wake as one
+it does not deliver is not asked again.
+Six answers end a telling without making it: the host would not fire the
+schedule (the default telling is never a way around the host's schedule
+mandate gate, which is asked before anything of the target); the session
+host's typed standing says the target has ended; the target names no session
+to wake; the session host states, as the session's standing, that it never
+delivers a wake to the target session; the
+session host delivers no wake outside a fired occurrence (an embedder's own
+host that leaves that method as it is); the session host does not find the
+target session, or finds it archived, when it is asked for the wake. The
+expiry then stays recorded with nobody told, and the telling is asked for
+again only when a write of the schedule plans it again and so gives it a new
+visit. Every stock host (`rkat`,
+`rkat-rpc`, `rkat-rest`, the MCP server) composes the default and attaches
+no expiry host of its own.
 
 The RPC methods `schedule/create` and `schedule/update` and the REST create
 and update take `read_at_wake`, `condition` and `successor` as optional
@@ -1064,17 +1098,19 @@ These are distinct from the host APIs (`schedule/*` over RPC and `/schedules/*` 
 
 A tool that writes a schedule (`meerkat_schedule_create`, `meerkat_schedule_update`, `meerkat_schedule_pause`, `meerkat_schedule_resume` and `meerkat_schedule_delete`) answers one of two things, and its `answer` argument names which: `receipt`, a short receipt of the write, or `full`, the whole schedule in the shape `meerkat_schedule_get` returns. The receipt is flat: `schedule_id`, `phase`, `revision` and `next_occurrence_ordinal`, under the names and with the values the whole schedule gives them after the write, and `changed`, whose `kind` is `created`, `updated`, `paused`, `resumed` or `deleted` (an update's `changed.fields` names the fields it set). It carries no trigger, policy or configuration, and nothing of the target's action. A create, and an update that sets the target, also answer `target`: the kind and ids of the target as the schedule holds it after the write, which is the `target` of the schedule's row in `meerkat_schedule_list`. A host can store a target in another form than the call wrote (a session that a mob member holds is stored as that member's target), so the receipt says where the schedule is aimed. Where a host keeps a schedule off an agent's own `meerkat_schedule_get`, the receipt of that agent's write is answered without `target`. A call that names no `answer` gets the answer of its surface: an agent's own tool call gets the receipt, and a host's direct call (`schedule/call` over RPC, `POST /schedule/call` over REST, the MCP server's schedule tools) gets the whole schedule, as before. An `answer` other than `receipt` or `full` is refused and nothing is written.
 
-`meerkat_schedule_list` returns one page of summaries, in creation order: `schedule_id`, `name`, `phase`, `revision`, `trigger` (only its `type` and `timezone`, with `trigger_chars`, when its serialized form is over 1,024 bytes), the target's kind and ids (each cut to its first 200 characters), the first 160 characters of the action text (`action_head`, with its full length in `action_chars`), and the created and updated times. Deleted schedules are not listed. The page holds 50 schedules unless `limit` asks for another size, at most 200 (a larger `limit` returns 200, and `page.has_more` says more follow); pass the reply's opaque `page.next_cursor` as `cursor` to continue. To list fewer, pass `phase` (`active` or `paused`) and/or `target_id`, an id the schedule's target names (its session, bound session, identity, mob, member, source member, flow or host runnable id), matched exactly after surrounding whitespace is trimmed; the filters apply before the page cut, and a cursor continues the same filtered listing, so pass the same filters with it. A schedule a mob member made for its own session (`current_session`) targets the member's identity, `mob_member:` followed by a JSON key, for example `mob_member:{"schema":"meerkat.schedule.mob_member_identity.v2","mob_id":"team","member":"agent-a"}`: pass that whole identity, as the schedule's `target.identity` shows it; the member id alone does not match it. A `limit` of 0, a negative or non-integer `limit`, a cursor this listing did not write, `phase: "deleted"`, or a `target_id` that is empty or only whitespace is refused. Read a schedule's whole action, policies and options with `meerkat_schedule_get`. The host listings (`schedule/list` over RPC and `GET /schedules` over REST) return each schedule whole. They leave out the schedules the host keeps as its own, the carriers of WorkGraph [waits](/reference/workgraph-reference#waits): such a schedule is absent from a list, and a read, a change or an occurrence read that names it by id is answered exactly as an id that names nothing. Bulk readers use them and the typed occurrence listing (`schedule/occurrences`, `GET /schedules/{id}/occurrences`) rather than the agent tools.
+`meerkat_schedule_list` returns one page of summaries, in creation order: `schedule_id`, `name`, `phase`, `revision`, `trigger` (only its `type` and `timezone`, with `trigger_chars`, when its serialized form is over 1,024 bytes), the target's kind and ids (each cut to its first 200 characters), the first 160 characters of the action text (`action_head`, with its full length in `action_chars`), and the created and updated times. Deleted schedules are not listed. The page holds 50 schedules unless `limit` asks for another size, at most 200 (a larger `limit` returns 200, and `page.has_more` says more follow); pass the reply's opaque `page.next_cursor` as `cursor` to continue. To list fewer, pass `phase` (`active` or `paused`) and/or `target_id`, an id the schedule's target names (its session, bound session, identity, mob, member, source member, flow or host runnable id), matched exactly after surrounding whitespace is trimmed; the filters apply before the page cut, and a cursor continues the same filtered listing, so pass the same filters with it. A schedule a mob member made for its own session (`current_session`) targets the member's identity, `mob_member:` followed by a JSON key, for example `mob_member:{"schema":"meerkat.schedule.mob_member_identity.v2","mob_id":"team","member":"agent-a"}`: pass that whole identity, as the schedule's `target.identity` shows it; the member id alone does not match it. A `limit` of 0, a negative or non-integer `limit`, a cursor this listing did not write, `phase: "deleted"`, or a `target_id` that is empty or only whitespace is refused. Read a schedule's whole action, policies and options with `meerkat_schedule_get`. The host listings (`schedule/list` over RPC and `GET /schedules` over REST) return each schedule whole. They leave out the schedules the host keeps as its own, the timers and carriers of WorkGraph [waits](/reference/workgraph-reference#waits): such a schedule is absent from a list, and a read, a change or an occurrence read that names it by id is answered exactly as an id that names nothing. Bulk readers use them and the typed occurrence listing (`schedule/occurrences`, `GET /schedules/{id}/occurrences`) rather than the agent tools.
 
 A schedule with many occurrences has a long history, and `meerkat_schedule_occurrences` returns it one page of summaries at a time, in due order: 50 occurrences unless `limit` asks for another size, at most 200 (a larger `limit` returns 200), with the opaque `cursor` from `page.next_cursor` to continue. A summary (`view: "summary"`, the default for a page) carries the occurrence's identity, timing and delivery state, the target's kind and ids, the last receipt summarized, and the first 160 characters of a runtime outcome or failure detail (`runtime_outcome.detail_head`, `failure_detail_head`): no trigger, target action or prompt. `view: "full"` returns each occurrence whole, with its trigger and target once. To read less, pass `occurrence_id` (that one occurrence whole, with all of its delivery receipts; add `view: "summary"` to shorten it), `due_after_utc` / `due_before_utc` (inclusive, RFC 3339 with any offset) or `phase`. To cover one local day, pass its first instant and its last instant, for example `2026-03-29T00:00:00+01:00` and `2026-03-29T23:59:59.999+02:00`. A receipt with stage `completed` means delivery finished, not that the target's work succeeded.
 
-A schedule named `workgraph wait <wait id>` in a list is the timer of a
-[WorkGraph wait](/guides/workgraph#wait-with-a-deadline) the agent, or
-another caller of the same store, opened with `workgraph_wait`: a one-off on
-the host runnable `meerkat.workgraph.wait.v1`, due at the wait's deadline,
-with the wait's id in its label `meerkat.workgraph.wait_id`. The host armed
-it. Pausing or deleting it does not cancel the wait; the host times the wait
-out when it next observes the store, later than the deadline.
+The timer of a [WorkGraph wait](/guides/workgraph#wait-with-a-deadline) is
+not in a list. A wait the agent, or another caller of the same store, opened
+with `workgraph_wait` has its deadline armed by the host as a schedule of
+the host's own: a one-off named `workgraph wait <wait id>` on the host
+runnable `meerkat.workgraph.wait.v1`, due at the wait's deadline, with the
+wait's id in its label `meerkat.workgraph.wait_id`. The schedule tools do
+not list it, and a read or write of it by id answers as for an id that
+names nothing. The host deletes it when the wait's last wake has ended. How
+a wait stands is read with `workgraph_wait_status`.
 
 An agent writes a `spawn_helper` or `fork_helper` schedule only when it holds
 the mob tools as well as the schedule tools (a mob profile with both

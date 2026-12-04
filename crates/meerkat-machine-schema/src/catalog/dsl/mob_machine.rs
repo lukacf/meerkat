@@ -30440,7 +30440,13 @@ macro_rules! mob_catalog_machine_dsl {
         // member again. A build preparation the host asked to retry ends here
         // too when a host preparation is owed already (which a wake attempt
         // never opens beside: every cause refuses the member's wakes);
-        // otherwise its own arm records it.
+        // otherwise its own arm records it. An edge to a placed member
+        // recorded while the member was Waking stands when its wake ends: the
+        // placed member cannot wake it through an inproc route, so the
+        // Dormant member is left owed a wake (PlacedPeerWired, or
+        // EndpointPending with no durable endpoint) as a member wired while
+        // Dormant is, and the owner is told (OwedMemberWakesRecorded); an
+        // owed member keeps its cause.
         transition ResolveMemberRevivalRetryableRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30460,9 +30466,22 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
+            emit OwedMemberWakesRecorded
         }
 
         // The host's build preparer asked to retry the member's build
@@ -30472,6 +30491,9 @@ macro_rules! mob_catalog_machine_dsl {
         // cause it refuses the member's wakes, whatever their cause, so no wake
         // asks the preparer again until the retry ends it
         // (ResolveMemberBuildPreparation). This step arms Core's retry timer.
+        // A member an edge joins to a placed member is left owed its wake as
+        // in ResolveMemberRevivalRetryableRunning; the preparation's retry
+        // wakes it for that owed work once it ends the cause.
         transition ResolveMemberRevivalRetryableBuildPreparationRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30490,16 +30512,30 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_host_preparation_causes.insert(agent_identity, HostPreparationCause::BuildPreparationRetry);
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
             emit MemberBuildPreparationRetryArmed { agent_identity: agent_identity }
+            emit OwedMemberWakesRecorded
         }
 
         // A shell path that ends a wake without a resolution: NotCurrent,
         // ReloadRefused and Unsettled return the member to Dormant; a
-        // readiness or topology failure after the provision
-        // records Broken.
+        // readiness or topology failure after the provision records Broken.
+        // A member returned to Dormant that an edge joins to a placed member
+        // is left owed its wake as in ResolveMemberRevivalRetryableRunning.
         transition AbandonMemberWakeDormantRunning {
             on signal AbandonMemberWake { agent_identity, attempt, kind, reason }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30519,9 +30555,22 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_startup_binding_requested.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_runtime_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
                 self.member_startup_ready.remove(self.identity_to_runtime.get_cloned(agent_identity).get("value"));
+                for placed_id in self.member_placement.keys() {
+                    if self.member_placement.contains_key(agent_identity) == false
+                        && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
+                    {
+                        if self.member_peer_endpoints.contains_key(agent_identity) == true {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::PlacedPeerWired);
+                        } else {
+                            self.member_boot_obligation_owed.insert(agent_identity, MemberBootObligationCause::EndpointPending);
+                        }
+                    }
+                }
             }
             to Running
             emit MemberWakeFeedbackResolved { agent_identity: agent_identity, attempt: attempt, verdict: MemberWakeFeedbackVerdict::Applied }
+            emit OwedMemberWakesRecorded
         }
 
         transition AbandonMemberWakeBrokenRunning {
@@ -39546,9 +39595,15 @@ macro_rules! mob_catalog_machine_dsl {
         // a placed spawn of an identity whose kept edges join this member)
         // stands when the report arrives. Such a member is left Dormant
         // owed a wake (PlacedPeerWired) that the owner's retry timer
-        // realizes, as every arm that leaves a Dormant local member joined
-        // to a placed one records it; with no durable endpoint it owes
-        // EndpointPending.
+        // realizes, as the wiring arms and the three arms that end one
+        // member's wake back in Dormant record it; with no durable endpoint
+        // it owes EndpointPending. The arms that end every open wake at
+        // once (a stop, a shutdown, a completion, a destroy) record
+        // nothing: when the mob runs again its boot plan is applied to each
+        // Dormant member, and the plan wakes a member that an edge joins to
+        // a placed member. No attempt is open for a member this report
+        // leaves owed, so the report tells the owner
+        // (OwedMemberWakesRecorded), which arms that timer.
         transition ResolveMemberReleaseClosed {
             per_phase [Running, Stopped, Completed]
             on input ResolveMemberReleaseClosed { agent_identity, agent_runtime_id }
@@ -39575,6 +39630,7 @@ macro_rules! mob_catalog_machine_dsl {
             }
             to Running
             emit MemberMaterializationReleased { agent_runtime_id: Some(agent_runtime_id), cause: MemberMaterializationLossCause::RegistrationReleased, outcome: MemberMaterializationReleaseOutcome::Released }
+            emit OwedMemberWakesRecorded
         }
 
         // The same report for an incarnation that holds no mark (its Live

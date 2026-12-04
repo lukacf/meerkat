@@ -3554,9 +3554,9 @@ fn validate_fenced_root_dispatch<T: AgentToolDispatcher + ?Sized + 'static>(
 }
 
 /// Under governed work, a comms or memory tool's plan must carry targets of
-/// its owner's kind only: a peer delivery, the peer directory or an arrival
-/// acknowledgement for comms, a memory operation for memory. Those owners
-/// attach one to every plan
+/// its owner's kind only: a peer delivery, the peer directory, an arrival
+/// acknowledgement or a read of the session's own send for comms, a memory
+/// operation for memory. Those owners attach one to every plan
 /// they resolve and require it again at their leaf, which they can do only
 /// when every wrapper forwards the dispatch context to them. A plan without
 /// one was resolved by a wrapper that did not forward the owner's plan
@@ -3585,6 +3585,7 @@ fn require_owner_target_for_targeted_sources<T: AgentToolDispatcher + ?Sized>(
                 crate::ToolOperationTarget::PeerSend { .. }
                     | crate::ToolOperationTarget::PeerDirectoryRead
                     | crate::ToolOperationTarget::PeerArrivalAcknowledge
+                    | crate::ToolOperationTarget::PeerSendRead
             )
         },
         crate::types::ToolSourceKind::Memory => {
@@ -4743,10 +4744,28 @@ impl<T: AgentToolDispatcher + ?Sized + 'static> AgentToolDispatcher for Filtered
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
         if !self.inner.tool_catalog_capabilities().exact_catalog {
+            // The inner reports no exact catalog: the listing is the
+            // filtered tool list, as inline session entries. A tool's
+            // execution contract is the one the inner's own catalog states
+            // for that name, and the default where it states none.
+            let stated = self.inner.tool_catalog();
+            let mut contracts: std::collections::HashMap<&str, &crate::ToolExecutionContract> =
+                std::collections::HashMap::new();
+            for entry in stated.iter() {
+                contracts
+                    .entry(entry.tool.name.as_str())
+                    .or_insert(&entry.execution);
+            }
             return self
                 .tools()
                 .iter()
-                .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+                .map(|tool| {
+                    let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                    match contracts.get(tool.name.as_str()) {
+                        Some(contract) => entry.with_execution_contract((*contract).clone()),
+                        None => entry,
+                    }
+                })
                 .collect::<Vec<_>>()
                 .into();
         }
@@ -5499,6 +5518,43 @@ pub trait CommsRuntime: Send + Sync {
         ))
     }
 
+    /// Read what became of a send this runtime's session made, by the id the
+    /// send returned (the envelope id; a request's interaction id is the
+    /// same id).
+    ///
+    /// The session's machine says whether it made such a send, to whom and
+    /// when ([`crate::handles::PeerInteractionHandle::peer_send_record`]).
+    /// For a recorded send the runtime asks the addressee one signed
+    /// question over the wire the send went over, and the addressee's
+    /// runtime answers from the row it keeps for the input, to the verified
+    /// signer only. The question is a read: it delivers nothing to the
+    /// receiving agent and queues nothing for it. When the addressee cannot
+    /// be asked, the answer carries the last state this session recorded
+    /// and says why. A send this session has no record of is
+    /// [`crate::PeerSendRead::NotRecorded`], and nothing is asked of anyone.
+    ///
+    /// The default knows no sends.
+    async fn peer_send_read(
+        &self,
+        _envelope_id: uuid::Uuid,
+    ) -> Result<crate::PeerSendRead, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_send_read".to_string(),
+        ))
+    }
+
+    /// Install the source this runtime answers peers' reads from: the
+    /// session runtime's own input rows
+    /// ([`crate::ReceivedPeerInputStatusSource`]). Until one is installed a
+    /// peer's question is answered "cannot answer".
+    ///
+    /// The default installs nothing.
+    fn install_received_peer_input_status_source(
+        &self,
+        _source: Arc<dyn crate::ReceivedPeerInputStatusSource>,
+    ) {
+    }
+
     /// Snapshot the current peer runtime surface for read-only diagnostics.
     ///
     /// This extends the queued ingress projection with the currently observed
@@ -6200,6 +6256,11 @@ where
     /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
     /// with the turn's overlay: set with it, cleared with it.
     pub(crate) turn_output_form_required: bool,
+    /// Whether the runtime that started the current turn said it answers a
+    /// prompt a person or a caller sent
+    /// ([`crate::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_answers_operator_prompt: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to
@@ -7142,6 +7203,105 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(&outcome.result.text_content()).unwrap();
         assert_eq!(payload["owner"], "filtered-hybrid-owner");
+    }
+
+    /// A name filter over a composite that reports no exact catalog: the
+    /// owner under the composite resolves its Detached plan through the
+    /// filter, and the filter's own catalog entry, which the agent validates
+    /// that plan against, holds the contract the composite's catalog states.
+    /// A tool the composite lists with the default contract keeps it.
+    #[test]
+    fn a_name_filter_over_a_composite_without_an_exact_catalog_holds_its_owners_contract() {
+        use crate::{
+            DetachedToolExecutionPolicy, IdempotencyScope, RestartClass, RunnerIdentity,
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner, ToolExecutionContract,
+            ToolExecutionMode, ToolExecutionResolutionContext,
+        };
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        let detached = DetachedToolExecutionPolicy::new(
+            RunnerIdentity::new("filtered-nested-owner", "v1").unwrap(),
+            RestartClass::NonResumable,
+            IdempotencyScope::InteractionAndArguments,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let contract = ToolExecutionContract::new(
+            BTreeSet::from([ToolExecutionMode::Fast, ToolExecutionMode::Detached]),
+            ToolExecutionMode::Fast,
+            None,
+            Some(detached),
+        )
+        .unwrap();
+        let owner: Arc<dyn AgentToolDispatcher> = Arc::new(HybridExecutionDispatcher {
+            catalog: Arc::from([crate::ToolCatalogEntry::session_inline(
+                Arc::new(ToolDef::new(
+                    "hybrid_scan",
+                    "filtered-nested-owner catalog",
+                    json!({"type": "object"}),
+                )),
+                true,
+            )
+            .with_execution_contract(contract.clone())]),
+        });
+        let inexact: Arc<dyn AgentToolDispatcher> = Arc::new(ContextAwareToolDispatcher);
+        let composite: Arc<dyn AgentToolDispatcher> =
+            Arc::new(crate::DynamicToolComposite::new(vec![owner, inexact]));
+        assert!(
+            !composite.tool_catalog_capabilities().exact_catalog,
+            "a composite with one child that reports no exact catalog reports none"
+        );
+        let dispatcher = FilteredToolDispatcher::new(composite, ["hybrid_scan", "inspect_context"]);
+
+        let args = serde_json::value::RawValue::from_string(r#"{"run_detached":true}"#.to_string())
+            .unwrap();
+        let call = ToolCallView {
+            id: "call-nested-hybrid",
+            name: "hybrid_scan",
+            args: &args,
+        };
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![ToolDeadlineContributor::finite(
+                ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_mins(10),
+            )])
+            .unwrap(),
+        );
+
+        let plan = dispatcher
+            .resolve_execution_plan(call, &ToolDispatchContext::default(), &resolution)
+            .expect("the owner resolves its plan through the composite and the filter");
+        assert_eq!(
+            plan.mode(),
+            ToolExecutionMode::Detached,
+            "the owner selects its Detached mode"
+        );
+        let catalog = dispatcher.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "hybrid_scan")
+            .expect("the filter lists the owner's tool");
+        let validated = dispatcher.validate_resolved_execution_plan(call, &resolution, &plan);
+        assert_eq!(
+            entry.execution, contract,
+            "the filter's entry holds the contract its owner states; its validation of the \
+             Detached plan: {validated:?}"
+        );
+        assert!(
+            validated.is_ok(),
+            "the filter accepts the plan its owner resolved: {validated:?}"
+        );
+        let plain = catalog
+            .iter()
+            .find(|entry| entry.tool.name == "inspect_context")
+            .expect("the filter lists the other child's tool");
+        assert_eq!(
+            plain.execution,
+            ToolExecutionContract::default(),
+            "a tool listed with the default contract keeps it"
+        );
+        assert!(plain.currently_callable());
     }
 
     #[test]

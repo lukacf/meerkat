@@ -1989,26 +1989,20 @@ fn names_mob(
     }
 }
 
-/// Whether `schedule` is the timer of a work item wait: a schedule on the
-/// host's wait runnable. Only the host writes a schedule on that runnable
-/// (an agent's schedule tools refuse a create and an update that name it).
-fn is_work_wait_timer(schedule: &Schedule) -> bool {
+/// Whether `schedule` is one the host keeps for a work item wait: the
+/// wait's timer or the carrier of its wakes, a schedule on one of the wait
+/// host's two runnables. Only the host writes a schedule on either (an
+/// agent's schedule tools refuse a create and an update that name one).
+fn is_work_wait_host_schedule(schedule: &Schedule) -> bool {
     matches!(
         &schedule.target,
         TargetBinding::HostRunnable(binding)
-            if binding.runnable.as_str() == meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+            if matches!(
+                binding.runnable.as_str(),
+                meerkat::surface::WORKGRAPH_WAIT_RUNNABLE
+                    | meerkat::surface::WORKGRAPH_WAIT_CARRIER_RUNNABLE
+            )
     )
-}
-
-/// The WorkGraph realm of the wait whose deadline the timer `schedule`
-/// fires: a timer carries its wait's realm in its params, which are the
-/// host's own word. `None` when the params do not read or carry no realm.
-fn work_wait_timer_realm(schedule: &Schedule) -> Option<String> {
-    let (_, params) = host_runnable_target(&schedule.target)?;
-    params
-        .get("realm_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 /// The mob `schedule` names by its id, when its target is not a Console
@@ -2164,10 +2158,16 @@ impl crate::identity_creation::AgentSchedules for MobAgentSchedules {
 ///
 /// A schedule targets the member when it names it in any form a schedule
 /// names a member ([`Self::targets`]), whoever made it: the member itself,
-/// its person on the Console (a deferred send), or a host. A schedule
-/// created after the member's end is not the ended member's, whatever it
-/// names, and is left as it is; so is a schedule of a member private to no
-/// one.
+/// its person on the Console (a deferred send), or a host. A schedule made
+/// for a later member of the name is not the ended member's and is left as
+/// it is ([`Self::is_the_ended_members`]); so is a schedule of a member
+/// private to no one.
+///
+/// A schedule that cannot be deleted leaves the end owed
+/// ([`crate::private_owners::EndFollowed::Owed`]): the record hands the end
+/// over again until every such schedule is deleted. Until then a fire of
+/// the schedule is not delivered to a later member of the name
+/// ([`EndedHolderFires`]).
 ///
 /// A member is one mob's: a schedule for the member of the same name in
 /// another mob is not the ended member's. A Console caller's deferred send
@@ -2178,6 +2178,10 @@ impl crate::identity_creation::AgentSchedules for MobAgentSchedules {
 pub(crate) struct EndedPrivateMemberSchedules {
     schedules: Arc<dyn EndedMemberSchedules>,
     default_mob: crate::member_key::DefaultMob,
+    /// The launch's record of who held each member's name and when
+    /// ([`Self::reading`]), held weakly: the record holds this follower.
+    /// `None` for a follower that reads no record.
+    owners: Option<crate::private_owners::WeakPrivateOwners>,
 }
 
 /// The two calls [`EndedPrivateMemberSchedules`] makes on a launch's
@@ -2237,7 +2241,58 @@ impl EndedPrivateMemberSchedules {
         Self {
             schedules,
             default_mob,
+            owners: None,
         }
+    }
+
+    /// This follower, reading from `owners`, the launch's record, who held
+    /// a member's name when a schedule was made
+    /// ([`Self::is_the_ended_members`]).
+    pub(crate) fn reading(mut self, owners: &crate::private_owners::PrivateOwners) -> Self {
+        self.owners = Some(owners.downgrade());
+        self
+    }
+
+    /// Whether `schedule`, which names the ended member `ended` in the form
+    /// `names_it_as` ([`Self::targets`]), is that member's and not a later
+    /// member's of the name.
+    ///
+    /// A schedule that names the session the member held is the member's:
+    /// no other member holds that session. A schedule created before the
+    /// member's retirement began is the member's. A schedule created after
+    /// that is the member's too when the record says that the member still
+    /// held the name when the schedule was created
+    /// ([`crate::private_owners::PrivateOwners::ends_with_a_private_member`]):
+    /// a member holds its name until its retirement ends, and the turn it
+    /// was running can still make a schedule meanwhile. A schedule created
+    /// once another member was seated under the name is that member's.
+    /// Where no record says who held the name then, a schedule created
+    /// after the retirement began is left as it is.
+    fn is_the_ended_members(
+        &self,
+        schedule: &Schedule,
+        names_it_as: &str,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> bool {
+        if names_it_as == "session" || schedule.config.created_at_utc <= ended.ended_at {
+            return true;
+        }
+        let Some(owners) = self
+            .owners
+            .as_ref()
+            .and_then(crate::private_owners::WeakPrivateOwners::upgrade)
+        else {
+            return false;
+        };
+        let (Ok(created_ms), Ok(ended_ms)) = (
+            u64::try_from(schedule.config.created_at_utc.timestamp_millis()),
+            u64::try_from(ended.ended_at.timestamp_millis()),
+        ) else {
+            return false;
+        };
+        owners
+            .ends_with_a_private_member(&ended.mob_id, &ended.member, created_ms, ended_ms)
+            .unwrap_or(false)
     }
 
     /// The form in which `target` names the ended member, when it does: a
@@ -2293,8 +2348,9 @@ impl EndedPrivateMemberSchedules {
         }
     }
 
-    /// Delete every schedule that targets `ended`, is not deleted and was
-    /// created before its end. Each delete is logged with the schedule's id
+    /// Delete every schedule that targets `ended`, is not deleted and is
+    /// the ended member's ([`Self::is_the_ended_members`]). Each delete is
+    /// logged with the schedule's id
     /// and the form of its target, never with what the schedule sends. A
     /// delete that fails does not end the pass: the schedules after it are
     /// visited all the same, and the pass answers its first failure.
@@ -2315,12 +2371,12 @@ impl EndedPrivateMemberSchedules {
         }
         let mut first_failure = None;
         for schedule in schedules {
-            if schedule.config.created_at_utc > ended.ended_at {
-                continue;
-            }
             let Some(names_it_as) = self.targets(&schedule.target, ended) else {
                 continue;
             };
+            if !self.is_the_ended_members(&schedule, names_it_as, ended) {
+                continue;
+            }
             match self.schedules.delete(&schedule.schedule_id).await {
                 Ok(()) => tracing::info!(
                     mob_id = %ended.mob_id,
@@ -2351,11 +2407,19 @@ impl EndedPrivateMemberSchedules {
 
 #[async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSchedules {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    /// The deletes of one ended member are tried [`Self::ATTEMPTS`] times.
+    /// When a schedule is still left then, the end is answered as owed: the
+    /// record hands it over again, and the deletes are tried again, until
+    /// none is left.
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
+        use crate::private_owners::EndFollowed;
         let mut wait = Duration::from_millis(250);
         for attempt in 1..=Self::ATTEMPTS {
             let Err(error) = self.delete_targeting(ended).await else {
-                return;
+                return EndFollowed::Done;
             };
             if attempt == Self::ATTEMPTS {
                 tracing::warn!(
@@ -2363,13 +2427,735 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
                     mob_id = %ended.mob_id,
                     target_member = %ended.member,
                     "the schedules that target an ended member private to a person could not \
-                     all be deleted: the ones left stay as they are"
+                     all be deleted: the end stays owed, and the ones left are tried again"
                 );
-                return;
+                return EndFollowed::Owed;
             }
             tokio::time::sleep(wait).await;
             wait *= 4;
         }
+        EndFollowed::Done
+    }
+}
+
+/// The fires addressed to a member by its name, on a launch that keeps a
+/// record of who held each name and when: a fire of a schedule that was
+/// made while a member private to a person held the name is not delivered
+/// once that member has ended, whoever holds the name now.
+///
+/// A fire addressed to a name is delivered to the member the roster holds
+/// under it. The ended member's schedules are deleted when it ends
+/// ([`EndedPrivateMemberSchedules`]); one that is still stored (its delete
+/// is owed, or it was written while no follower could see it) would
+/// otherwise be delivered to a later member of the name. The guard reads
+/// the record for the member that held the addressed name when the
+/// schedule was created and when it was last changed (an update, a pause,
+/// a resume), each followed through that member's later seatings
+/// ([`crate::private_owners::PrivateOwners::holder_then`]), and answers one
+/// of three ways:
+///
+/// - The record shows a member private to a person that has ended since:
+///   the fire ends as a delivery whose target is missing, and the schedule
+///   is deleted by its own lifecycle. A delete that fails is tried again at
+///   the schedule's next fire.
+/// - The record cannot say who held the name then or what became of that
+///   member (it has not read the mob's journal yet, it is gone, the
+///   schedule's stored row cannot be read, or the name passed from a
+///   private member to another person's member with no end of the first
+///   in the journal): the fire is not delivered and nothing
+///   is deleted. The schedule stays as it is. The occurrence stays short
+///   of a terminal phase until its claim lapses, a minute later, and under
+///   the default misfire policy (a 30 s window) it then ends misfired:
+///   this fire is delivered to no one, a recurring schedule's next fire
+///   is read anew, and a one-time schedule does not fire again. An
+///   operator sees it as a warning that names the schedule, the occurrence,
+///   the mob and the member with the reason (never what the schedule
+///   sends), as the driver's own warning that the delivery is deferred, and
+///   as that occurrence of a schedule that is still active.
+/// - The record shows any other holder (a member private to no one, a
+///   private member that has not ended, or no member): the fire is
+///   delivered as before. Where the record has read the journal and knows
+///   no ended private member at all, no schedule is read.
+///
+/// A Console caller's scheduled send is addressed to a name as well, and
+/// is read the same way before it is sent
+/// ([`EndedHolderGuardedRunnables`]).
+///
+/// The guard reads the fires addressed to members of the launch's own mob,
+/// the host's default mob, and of the mobs the host serves beside it
+/// ([`Self::over_host_mobs`]): a loaded mob of the host shows its journal
+/// to the same record, and the record reads a mob's journal when the mob
+/// is loaded. A fire is what loads a mob of the host that is not loaded,
+/// so for such a mob the guard first resolves it, as the fire's lane does
+/// ([`HostMobsInternalDelivery`]), then waits for the record's read of it,
+/// [`crate::private_owners::FIRST_READ_WAIT`] at most, and then reads as
+/// above. A read that has not landed by then leaves the fire kept, as
+/// where the record cannot say, and so does a mob the host has and could
+/// not serve for the fire.
+///
+/// A fire addressed to a member of a mob the host does not serve (a mob a
+/// member created, an id no mob holds) is delivered as before: this guard
+/// does not read it. The record is not shown such a mob's journal as it is
+/// written, so it cannot say who holds a name there now.
+///
+/// Nothing here changes a schedule's target: a schedule is delivered to
+/// the name it addresses, kept, or deleted.
+///
+/// What the guard cannot read: a schedule holds its creation time and the
+/// time of its last change, no earlier change. A schedule changed under a
+/// private member and changed again later by another holder of the name is
+/// read by its creation and by that later change. The guard reads the
+/// record as far as the journal has been shown to it. A composition that
+/// spawns its schedule host without the guard
+/// ([`spawn_schedule_host_with_identity_runtime`]) has none; the gateways
+/// compose it.
+#[derive(Clone)]
+pub(crate) struct EndedHolderFires {
+    owners: crate::private_owners::WeakPrivateOwners,
+    default_mob: crate::member_key::DefaultMob,
+    /// The resolver of the mobs the host serves beside its launch mob
+    /// ([`Self::over_host_mobs`]); `None` reads the launch's own mob only.
+    host_mobs: Option<crate::unified_runtime::MobResolver>,
+}
+
+impl EndedHolderFires {
+    /// The guard over `owners`, the launch's record, on a host whose
+    /// default mob is `default_mob`.
+    pub(crate) fn new(
+        owners: &crate::private_owners::PrivateOwners,
+        default_mob: crate::member_key::DefaultMob,
+    ) -> Self {
+        Self {
+            owners: owners.downgrade(),
+            default_mob,
+            host_mobs: None,
+        }
+    }
+
+    /// This guard, reading also the fires addressed to members of the mobs
+    /// `host_mobs` resolves beside the launch mob: the resolver of the
+    /// launch's runtime, the one the fires' lanes use.
+    pub(crate) fn over_host_mobs(mut self, host_mobs: crate::unified_runtime::MobResolver) -> Self {
+        self.host_mobs = Some(host_mobs);
+        self
+    }
+
+    /// Whether the guard reads a fire addressed to a member of the mob
+    /// `mob_id` ([`FiresOfMob`]): the launch's own mob, or a mob the host
+    /// serves beside it. Such a mob is resolved here as the fire's lane
+    /// resolves it, which loads it when it is not loaded, and the record's
+    /// read of it is waited for, [`crate::private_owners::FIRST_READ_WAIT`]
+    /// at most. A mob the host does not have is not read: its fire goes on
+    /// as before, to the lane's own answer. A mob the host has and could
+    /// not serve for this request is not read as one it does not have: the
+    /// lane resolves the mob again, and what the record would say of the
+    /// name cannot be read now, so its fire is kept.
+    async fn fires_of(&self, mob_id: &str) -> FiresOfMob {
+        use crate::unified_runtime::MobResolveError;
+        let named = meerkat_mob::MobId::from(mob_id);
+        if self.default_mob.is(&named) {
+            return FiresOfMob::Read;
+        }
+        let Some(host_mobs) = self.host_mobs.as_ref() else {
+            return FiresOfMob::NotTheHosts;
+        };
+        match host_mobs.resolve(Some(&named)).await {
+            Ok(resolved) if !resolved.is_default() => {}
+            Ok(_) | Err(MobResolveError::NotHosted { .. }) => return FiresOfMob::NotTheHosts,
+            Err(MobResolveError::Unavailable { .. }) => return FiresOfMob::NotServedNow,
+        }
+        if let Some(owners) = self.owners.upgrade() {
+            owners
+                .read_of_the_mob_awaited(mob_id, crate::private_owners::FIRST_READ_WAIT)
+                .await;
+        }
+        FiresOfMob::Read
+    }
+
+    /// The members a fire aimed at the mob target `binding` reaches by
+    /// name: (mob id, member).
+    fn named_by_mob_target(binding: &MobTargetBinding) -> Option<(String, String)> {
+        match binding {
+            MobTargetBinding::Member {
+                mob_id, member_id, ..
+            } => Some((mob_id.clone(), member_id.clone())),
+            MobTargetBinding::ForkHelper {
+                mob_id,
+                source_member_id,
+                ..
+            } => Some((mob_id.clone(), source_member_id.clone())),
+            MobTargetBinding::SpawnHelper { .. } | MobTargetBinding::Flow { .. } => None,
+        }
+    }
+
+    /// The member a fire aimed at the identity target `binding` reaches by
+    /// name: (mob id, member). An identity that names no mob is the default
+    /// mob's agent.
+    fn named_by_identity(&self, binding: &meerkat::IdentityTargetBinding) -> (String, String) {
+        match parse_mob_member_schedule_identity(binding.identity()) {
+            Some(named) => (named.mob_id, named.member),
+            None => (
+                self.default_mob.mob_id().to_string(),
+                binding.identity().to_string(),
+            ),
+        }
+    }
+
+    /// [`Self::read`] of a fire, by its kind, for rows.
+    #[cfg(test)]
+    pub(crate) async fn read_in_tests(
+        &self,
+        schedules: &ScheduleService,
+        schedule_id: &meerkat::ScheduleId,
+        occurrence_id: &meerkat::OccurrenceId,
+        mob_id: &str,
+        member: &str,
+    ) -> &'static str {
+        match self
+            .read(
+                FireAttempt::Fire,
+                schedules,
+                schedule_id,
+                occurrence_id,
+                mob_id,
+                member,
+            )
+            .await
+        {
+            FireRead::Deliver => "deliver",
+            FireRead::Kept(_) => "kept",
+            FireRead::Ended(_) => "ended",
+        }
+    }
+
+    /// What becomes of a fire of the schedule `schedule_id`, occurrence
+    /// `occurrence_id`, addressed by name to the member `member` of the mob
+    /// `mob_id` ([`FireRead`]), at the attempt `attempt`: the sentence a
+    /// kept or an ended answer carries says what that attempt did not do
+    /// ([`FireAttempt`]). A fire that is kept is logged here as a warning
+    /// with the schedule, the occurrence, the mob, the member and the
+    /// reason; a schedule made for an ended private member is deleted here.
+    /// Nothing of what a schedule sends is read or logged.
+    async fn read(
+        &self,
+        attempt: FireAttempt,
+        schedules: &ScheduleService,
+        schedule_id: &meerkat::ScheduleId,
+        occurrence_id: &meerkat::OccurrenceId,
+        mob_id: &str,
+        member: &str,
+    ) -> FireRead {
+        use crate::private_owners::HolderThen;
+        let fires = self.fires_of(mob_id).await;
+        // A fire addressed to a member of a mob the host does not have is
+        // not read here and goes on as before.
+        if fires == FiresOfMob::NotTheHosts {
+            return FireRead::Deliver;
+        }
+        let kept = |why: &str| {
+            tracing::warn!(
+                mob_id = %mob_id,
+                schedule_id = %schedule_id,
+                occurrence_id = %occurrence_id,
+                target_member = %member,
+                attempt = attempt.as_str(),
+                why,
+                "nothing is delivered to a member a schedule addresses by name and the \
+                 schedule is kept: who held the name when the schedule was made cannot be \
+                 said now"
+            );
+            FireRead::Kept(format!(
+                "{} and its schedule is kept (member {member}): {why}",
+                attempt.kept()
+            ))
+        };
+        if fires == FiresOfMob::NotServedNow {
+            return kept("the host has the mob and could not serve it for this attempt");
+        }
+        let Some(owners) = self.owners.upgrade() else {
+            return kept("the record of who held the name is gone with its runtime");
+        };
+        if !owners.reads_who_held_names_in(mob_id) {
+            return kept("the record of who held the name has not read the mob's journal yet");
+        }
+        // The journal is read and holds no ended private member: no
+        // schedule is one's, and no schedule is read.
+        if !owners.knows_an_ended_private_member() {
+            return FireRead::Deliver;
+        }
+        let schedule = match schedules.get(schedule_id).await {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                tracing::debug!(%error, "a fired schedule's stored row could not be read");
+                return kept("the schedule's stored row could not be read");
+            }
+        };
+        // A schedule is its member's by when it was made and by when it was
+        // last changed (an update, a pause, a resume): a schedule made for
+        // an earlier holder and redefined under a private member is that
+        // member's too.
+        let (Ok(made_ms), Ok(changed_ms)) = (
+            u64::try_from(schedule.config.created_at_utc.timestamp_millis()),
+            u64::try_from(schedule.config.updated_at_utc.timestamp_millis()),
+        ) else {
+            return kept("the schedule's times cannot be read against the journal");
+        };
+        let made = owners.holder_then(mob_id, member, made_ms);
+        let changed = owners.holder_then(mob_id, member, changed_ms);
+        if made != HolderThen::EndedPrivateMember && changed != HolderThen::EndedPrivateMember {
+            if made == HolderThen::NotKnown || changed == HolderThen::NotKnown {
+                return kept(
+                    "the record cannot say what became of the member that held the name when \
+                     the schedule was made or last changed",
+                );
+            }
+            return FireRead::Deliver;
+        }
+        match schedules.delete(schedule_id).await {
+            Ok(_) => tracing::info!(
+                mob_id = %mob_id,
+                schedule_id = %schedule_id,
+                target_member = %member,
+                attempt = attempt.as_str(),
+                "a schedule was deleted: the member it was made for, private to a person, \
+                 ended"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                mob_id = %mob_id,
+                schedule_id = %schedule_id,
+                target_member = %member,
+                attempt = attempt.as_str(),
+                "a schedule whose member, private to a person, ended could not be deleted: \
+                 nothing is delivered, and the delete is tried at the next attempt"
+            ),
+        }
+        FireRead::Ended(format!(
+            "the member this schedule was made for has ended; {} (member {member})",
+            attempt.ended()
+        ))
+    }
+}
+
+/// Which attempt at an occurrence [`EndedHolderFires::read`] judges. The
+/// sentence an occurrence's record carries says what that attempt did not
+/// do, and no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FireAttempt {
+    /// The occurrence's fire: nothing of it was delivered before.
+    Fire,
+    /// The redelivery of a fire an earlier attempt's target admitted: the
+    /// fire was delivered then, to the member that held the name then.
+    AdmittedRedelivery,
+    /// A redelivery of a kind this build does not know: what an earlier
+    /// attempt did is not said.
+    OtherRedelivery,
+}
+
+impl FireAttempt {
+    /// The attempt a redelivery of the kind `existing` is read as, or
+    /// `None` for the one kind that is handed on unread: a late redelivery
+    /// nothing proves was admitted
+    /// ([`EndedHolderGuardedMobHost::deliver_existing_mob_target`]). Every
+    /// other kind is read, a kind added later included.
+    fn of_redelivery(existing: meerkat::ExistingDelivery) -> Option<Self> {
+        match existing {
+            meerkat::ExistingDelivery::UnprovenLate => None,
+            meerkat::ExistingDelivery::Admitted => Some(Self::AdmittedRedelivery),
+            _ => Some(Self::OtherRedelivery),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fire => "fire",
+            Self::AdmittedRedelivery => "admitted_redelivery",
+            Self::OtherRedelivery => "other_redelivery",
+        }
+    }
+
+    /// What the attempt did not do, where the schedule is kept.
+    fn kept(self) -> &'static str {
+        match self {
+            Self::Fire => "a fire addressed to a member by name is not delivered",
+            Self::AdmittedRedelivery => {
+                "a fire addressed to a member by name was delivered by an earlier attempt and \
+                 is not delivered again"
+            }
+            Self::OtherRedelivery => {
+                "nothing is delivered to a member addressed by name by this attempt"
+            }
+        }
+    }
+
+    /// What the attempt did not do, where the member the schedule was made
+    /// for has ended.
+    fn ended(self) -> &'static str {
+        match self {
+            Self::Fire => "a fire addressed to its name is not delivered",
+            Self::AdmittedRedelivery => {
+                "its fire was delivered by an earlier attempt and is not delivered again to \
+                 its name"
+            }
+            Self::OtherRedelivery => "nothing is delivered to its name by this attempt",
+        }
+    }
+}
+
+/// Whether [`EndedHolderFires`] reads the fires addressed to the members
+/// of a mob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FiresOfMob {
+    /// The launch's own mob, or a mob the host serves beside it: read.
+    Read,
+    /// A mob the host does not have: not read, delivered as before.
+    NotTheHosts,
+    /// A mob the host has and could not serve for this request: what the
+    /// record would say of its names cannot be read now, and the fire is
+    /// kept.
+    NotServedNow,
+}
+
+/// What becomes of a fire addressed to a member by its name
+/// ([`EndedHolderFires::read`]).
+enum FireRead {
+    /// The record shows no ended private member held the name when the
+    /// schedule was made: the fire is delivered as before.
+    Deliver,
+    /// The record cannot say who held the name then: the fire is not
+    /// delivered and the schedule is kept as it is. With the sentence the
+    /// occurrence's record carries.
+    Kept(String),
+    /// The record shows that a member private to a person held the name
+    /// then and has ended since: the fire is not delivered, and the
+    /// schedule was asked to be deleted. With the sentence the occurrence's
+    /// record carries.
+    Ended(String),
+}
+
+/// A schedule mob host behind [`EndedHolderFires`].
+struct EndedHolderGuardedMobHost {
+    inner: Arc<dyn SurfaceScheduleMobHost>,
+    fires: EndedHolderFires,
+    schedules: ScheduleService,
+}
+
+impl EndedHolderGuardedMobHost {
+    /// What an attempt (`attempt`: the fire, or a redelivery) at
+    /// `occurrence`, addressed to the member `member` of the mob `mob_id`
+    /// by name, is answered with instead of its delivery, when nothing is
+    /// delivered ([`EndedHolderFires`]); `None` lets it through. An attempt
+    /// that is kept is answered as a deferred delivery. A kept fire's
+    /// occurrence ends when its claim lapses, misfired under the default
+    /// misfire policy. A kept redelivery of an admitted fire is claimed
+    /// again for as long as the occurrence's own lifecycle admits a
+    /// reclaim (inside the misfire window, and a bounded number of attempts
+    /// past it), and each such claim is read here anew.
+    /// An attempt at an ended private member's schedule ends as a delivery
+    /// whose target is missing.
+    async fn not_delivered(
+        &self,
+        attempt: FireAttempt,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        mob_id: &str,
+        member: &str,
+    ) -> Option<Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        match self
+            .fires
+            .read(
+                attempt,
+                &self.schedules,
+                &occurrence.schedule_id,
+                &occurrence.occurrence_id,
+                mob_id,
+                member,
+            )
+            .await
+        {
+            FireRead::Deliver => None,
+            FireRead::Kept(detail) => {
+                Some(Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                    detail,
+                }))
+            }
+            FireRead::Ended(detail) => Some(Ok(immediate_delivery_failure(
+                occurrence,
+                detail,
+                meerkat::DeliveryFailureReason::TargetMissing,
+                Some(delivery_identity.correlation_id.clone()),
+                None,
+            ))),
+        }
+    }
+}
+
+/// The Console callers' scheduled sends behind [`EndedHolderFires`]: a
+/// Console send is addressed to an agent by its name too
+/// ([`crate::console_schedules::ConsoleScheduledSend`]), and its fire is a
+/// send by its sender to whichever member holds the name now.
+///
+/// A fire of a send that was defined for a member private to a person that
+/// has ended since is not sent, and its schedule is deleted. A fire the
+/// record cannot decide is not sent and its schedule is kept; a host
+/// runnable's fire has no deferred answer, so that occurrence ends as
+/// failed with the reason, and the schedule's next occurrence is read
+/// anew. A record whose first reads are on their first attempt is waited
+/// for first, [`crate::private_owners::FIRST_READ_WAIT`] at most, as a
+/// Console request waits for it. Every other runnable, and a send that
+/// cannot be read, goes on as before.
+struct EndedHolderGuardedRunnables {
+    inner: Arc<dyn ScheduleRunnableHost>,
+    fires: EndedHolderFires,
+    schedules: ScheduleService,
+}
+
+#[async_trait]
+impl ScheduleRunnableHost for EndedHolderGuardedRunnables {
+    fn probe_runnable(&self, runnable: &HostRunnableName) -> meerkat::RunnableProbe {
+        self.inner.probe_runnable(runnable)
+    }
+
+    async fn run_occurrence(
+        &self,
+        invocation: HostRunnableInvocation,
+    ) -> Result<HostRunnableOutcome, HostRunnableError> {
+        let send = (invocation.runnable.as_str()
+            == crate::console_schedules::CONSOLE_SCHEDULE_RUNNABLE)
+            .then_some(invocation.params.as_deref())
+            .flatten()
+            .and_then(|params| {
+                crate::console_schedules::ConsoleScheduledSend::from_params(params.get())
+            });
+        if let Some(send) = send {
+            if let Some(owners) = self.fires.owners.upgrade() {
+                owners
+                    .first_attempts_settled(crate::private_owners::FIRST_READ_WAIT)
+                    .await;
+            }
+            let mob_id = send.mob(&self.fires.default_mob);
+            match self
+                .fires
+                .read(
+                    FireAttempt::Fire,
+                    &self.schedules,
+                    &invocation.schedule_id,
+                    &invocation.occurrence_id,
+                    mob_id.as_str(),
+                    &send.identity,
+                )
+                .await
+            {
+                FireRead::Deliver => {}
+                FireRead::Kept(detail) | FireRead::Ended(detail) => {
+                    return Err(HostRunnableError::Failed { detail });
+                }
+            }
+        }
+        self.inner.run_occurrence(invocation).await
+    }
+}
+
+/// `runnable_host` behind [`EndedHolderFires`]
+/// ([`EndedHolderGuardedRunnables`]).
+pub(crate) fn guard_console_schedule_fires(
+    runnable_host: Arc<dyn ScheduleRunnableHost>,
+    fires: EndedHolderFires,
+    schedules: ScheduleService,
+) -> Arc<dyn ScheduleRunnableHost> {
+    Arc::new(EndedHolderGuardedRunnables {
+        inner: runnable_host,
+        fires,
+        schedules,
+    })
+}
+
+/// `mob_host` behind [`EndedHolderFires`]
+/// ([`EndedHolderGuardedMobHost`]).
+pub(crate) fn guard_mob_schedule_fires(
+    mob_host: Arc<dyn SurfaceScheduleMobHost>,
+    fires: EndedHolderFires,
+    schedules: ScheduleService,
+) -> Arc<dyn SurfaceScheduleMobHost> {
+    Arc::new(EndedHolderGuardedMobHost {
+        inner: mob_host,
+        fires,
+        schedules,
+    })
+}
+
+#[async_trait]
+impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
+    async fn probe_mob_target(
+        &self,
+        binding: &MobTargetBinding,
+    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+        self.inner.probe_mob_target(binding).await
+    }
+
+    async fn deliver_mob_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &MobTargetBinding,
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        if let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
+            && let Some(answer) = self
+                .not_delivered(FireAttempt::Fire, occurrence, identity, &mob_id, &member)
+                .await
+        {
+            return answer;
+        }
+        self.inner
+            .deliver_mob_target(occurrence, identity, binding)
+            .await
+    }
+
+    async fn probe_identity_target(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::TargetProbeOutcome>, meerkat::ScheduleDomainError> {
+        self.inner.probe_identity_target(binding).await
+    }
+
+    async fn resolve_identity_target(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat_core::types::SessionId>, meerkat::ScheduleDomainError> {
+        self.inner.resolve_identity_target(binding).await
+    }
+
+    async fn deliver_identity_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        let (mob_id, member) = self.fires.named_by_identity(binding);
+        if let Some(answer) = self
+            .not_delivered(
+                FireAttempt::Fire,
+                occurrence,
+                delivery_identity,
+                &mob_id,
+                &member,
+            )
+            .await
+        {
+            return answer.map(Some);
+        }
+        self.inner
+            .deliver_identity_target(occurrence, delivery_identity, binding)
+            .await
+    }
+
+    /// The same read as [`Self::deliver_mob_target`] and
+    /// [`Self::deliver_identity_target`], by the target the occurrence
+    /// names, and then the wrapped host's delivery with the fire's wake: a
+    /// fire this guard lets through reaches the wrapped host with its wake,
+    /// and one it keeps or ends reaches it by no delivery.
+    async fn deliver_owned_occurrence_with_wake(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        wake: &meerkat::surface::ScheduledWake<'_>,
+    ) -> Result<Option<meerkat::DeliveryDispatch>, meerkat::ScheduleDomainError> {
+        let named = match &occurrence.target_snapshot {
+            TargetBinding::Mob(binding) => EndedHolderFires::named_by_mob_target(binding),
+            TargetBinding::Identity(binding) => Some(self.fires.named_by_identity(binding)),
+            TargetBinding::Session(_) | TargetBinding::HostRunnable(_) => None,
+        };
+        if let Some((mob_id, member)) = named
+            && let Some(answer) = self
+                .not_delivered(
+                    FireAttempt::Fire,
+                    occurrence,
+                    delivery_identity,
+                    &mob_id,
+                    &member,
+                )
+                .await
+        {
+            return answer.map(Some);
+        }
+        self.inner
+            .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
+            .await
+    }
+
+    /// The wrapped host's own answer: this guard holds no mob, and who
+    /// holds a mob is not what it reads.
+    async fn identity_holding(
+        &self,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> meerkat::surface::MobIdentityHolding {
+        self.inner.identity_holding(binding).await
+    }
+
+    /// The redelivery of a mob target whose earlier attempt recorded its
+    /// dispatch, as the wrapped host answers it.
+    ///
+    /// Every kind of redelivery is read first as a fire is
+    /// ([`Self::not_delivered`]), a kind this build does not know included
+    /// ([`FireAttempt::of_redelivery`]): an admitted one is delivered again
+    /// to the name as it is held now, and the admission it replays is
+    /// deduplicated only within the session that took it, so a later
+    /// holder's session would admit it fresh.
+    ///
+    /// One kind is handed on unread: a late redelivery nothing proves was
+    /// admitted. That rests on what the hosts under this guard do with it,
+    /// not on the kind alone. The lanes ([`InternalDeliveryScheduleMobHost`],
+    /// [`HostMobsInternalDelivery`]) keep every member message and every
+    /// plain prompt of the launch mob and of a mob the host serves, and
+    /// answer a late one themselves as never admitted, loading and
+    /// delivering nothing; what they hand on for those mobs is refused by
+    /// the host they wrap before any delivery, or is a form no redelivery
+    /// drives. So no later holder of a name this guard reads is reached,
+    /// and the guard, whose read can load the mob, reads nothing. A form
+    /// of member send that a lane came to hand on would reach the wrapped
+    /// host late and unread: such a form needs the read here.
+    async fn deliver_existing_mob_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &MobTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError> {
+        if let Some(attempt) = FireAttempt::of_redelivery(existing)
+            && let Some((mob_id, member)) = EndedHolderFires::named_by_mob_target(binding)
+            && let Some(answer) = self
+                .not_delivered(attempt, occurrence, identity, &mob_id, &member)
+                .await
+        {
+            return answer.map(meerkat::ExistingDeliveryAnswer::Dispatch);
+        }
+        self.inner
+            .deliver_existing_mob_target(occurrence, identity, binding, existing)
+            .await
+    }
+
+    /// The same for an identity target
+    /// ([`Self::deliver_existing_mob_target`]).
+    async fn deliver_existing_identity_target(
+        &self,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+        existing: meerkat::ExistingDelivery,
+    ) -> Result<Option<meerkat::ExistingDeliveryAnswer>, meerkat::ScheduleDomainError> {
+        if let Some(attempt) = FireAttempt::of_redelivery(existing) {
+            let (mob_id, member) = self.fires.named_by_identity(binding);
+            if let Some(answer) = self
+                .not_delivered(attempt, occurrence, delivery_identity, &mob_id, &member)
+                .await
+            {
+                return answer
+                    .map(|dispatch| Some(meerkat::ExistingDeliveryAnswer::Dispatch(dispatch)));
+            }
+        }
+        self.inner
+            .deliver_existing_identity_target(occurrence, delivery_identity, binding, existing)
+            .await
     }
 }
 
@@ -2462,15 +3248,12 @@ impl crate::console_schedules::AgentScheduleAudience for ScheduleMobTargetRegist
             AudienceSession::NotPlaced { handle_withheld } => return handle_withheld,
             AudienceSession::Unreadable => return true,
         };
-        // The timer of a work item wait is its realm's mob's. A member's
-        // wait is in its own mob's WorkGraph realm, so the timer is on the
-        // schedule tools of that mob's members and of no other mob's; a
-        // timer whose realm is no mob's, or does not read, is on no
-        // member's.
-        if is_work_wait_timer(schedule) {
-            return !work_wait_timer_realm(schedule).is_some_and(|realm| {
-                meerkat_core::mob_realm_id(&callers_mob).is_ok_and(|own| own.as_str() == realm)
-            });
+        // The timer of a work item wait and the carrier of its wakes are
+        // the host's own schedules: both are hidden from every member, a
+        // member of the wait's own mob included, so no member's schedule
+        // tools list them and no gate lets a member read or change one.
+        if is_work_wait_host_schedule(schedule) {
+            return true;
         }
         let named = match target_mob(schedule) {
             Some(named) => Some(named),
@@ -2497,6 +3280,25 @@ impl crate::console_schedules::AgentScheduleAudience for ScheduleMobTargetRegist
             None => self
                 .default_mob()
                 .is_none_or(|default_mob| default_mob.mob_id().as_str() != callers_mob),
+        }
+    }
+
+    /// The target of `schedule` names the calling agent where it names
+    /// exactly the member that holds the call's session
+    /// ([`Self::target_names_member`]): a member target of it, an identity
+    /// target naming it, or a session target naming its session. A call no
+    /// member's session makes is named by no target here.
+    async fn targets_the_caller(
+        &self,
+        schedule: &meerkat::Schedule,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        match self.calling_member(context).await {
+            Some((mob_id, member)) => {
+                self.target_names_member(&schedule.target, &mob_id, &member)
+                    .await
+            }
+            None => false,
         }
     }
 }
@@ -2708,7 +3510,7 @@ struct MobIdentityScheduleToolDispatcher {
 
 /// The session a session target names: the one an exact or resumable
 /// target names, or the one a materialize-on-demand target is bound to.
-fn session_target_session(session: &SessionTargetBinding) -> Option<String> {
+pub(crate) fn session_target_session(session: &SessionTargetBinding) -> Option<String> {
     match session {
         SessionTargetBinding::ExactSession { session_id, .. }
         | SessionTargetBinding::ResumableSession { session_id, .. } => Some(session_id.to_string()),
@@ -4567,6 +5369,7 @@ pub fn spawn_schedule_host_with_identity_runtime<B: SessionAgentBuilder + 'stati
         mob_handle,
         identity_runtime,
         None,
+        None,
         runnable_host,
         workgraph_service,
         owner_id,
@@ -4606,7 +5409,9 @@ pub(crate) fn launch_mob_host_over(
 /// runtime, a fire addressed to a member of another mob the host serves is
 /// delivered through that mob's own internal lane
 /// ([`HostMobsInternalDelivery`]). Without it only the launch's mob has an
-/// internal lane.
+/// internal lane. With `ended_holders`, a fire addressed to a name is first
+/// read against the launch's record of who held the name
+/// ([`EndedHolderFires`]).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'static>(
@@ -4617,6 +5422,7 @@ pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'stati
     mob_handle: MobHandle,
     identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
     host_mobs: Option<crate::unified_runtime::MobResolver>,
+    ended_holders: Option<EndedHolderFires>,
     runnable_host: Option<Arc<dyn meerkat::ScheduleRunnableHost>>,
     workgraph_service: Option<meerkat::WorkGraphService>,
     owner_id: impl Into<String>,
@@ -4628,6 +5434,12 @@ pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'stati
         )),
     };
     let mob_host = launch_mob_host_over(inner_mob_host, mob_handle, identity_runtime, host_mobs);
+    // A fire addressed to a name is read against the record of who held
+    // the name before any lane takes it.
+    let mob_host: Arc<dyn SurfaceScheduleMobHost> = match ended_holders {
+        Some(fires) => guard_mob_schedule_fires(mob_host, fires, schedule_service.clone()),
+        None => mob_host,
+    };
     // meerkat 0.7.13 (upstream ask 10): thread a host-runnable registry so
     // host-registered runnables (e.g. the memory steward's dream) can be
     // driven as schedule occurrences. `None` keeps mob/session targets only.
@@ -11634,6 +12446,135 @@ schedule = true
                 .expect("invocations lock")
                 .push(invocation);
             Ok(HostRunnableOutcome::completed())
+        }
+    }
+
+    /// The whole schedule a `meerkat_schedule_get` of `schedule_id` through
+    /// `gate` answers the turn of the session `caller`.
+    async fn read_through_the_gate(
+        gate: &crate::console_schedules::ConsoleScheduleToolGate,
+        schedule_id: &str,
+        caller: &SessionId,
+    ) -> Value {
+        let args = RawValue::from_string(json!({ "schedule_id": schedule_id }).to_string())
+            .expect("the read's arguments");
+        let outcome = gate
+            .dispatch_with_context(
+                ToolCallView {
+                    id: "read-through-the-gate",
+                    name: "meerkat_schedule_get",
+                    args: &args,
+                },
+                &turn_of(caller),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the read is taken: {error}"));
+        assert!(
+            !outcome.result.is_error,
+            "the read answers the schedule: {}",
+            outcome.result.text_content()
+        );
+        serde_json::from_str(&outcome.result.text_content()).expect("the read answers JSON")
+    }
+
+    /// WHAT A SCHEDULE'S WAKES READ IS SHOWN TO THE MEMBER ITS TARGET NAMES AND
+    /// TO NO OTHER MEMBER. The schedule tool gate asks its audience whether a
+    /// schedule's target names the calling agent, and this registry answers
+    /// for a member target, for an identity target and for a session target.
+    /// Through the gate over the schedule tools, with this registry as its
+    /// audience and a mob of two members: the member a schedule's target
+    /// names reads the list of what its wakes read; the other member, which
+    /// is shown the same schedule, reads it with no `read_at_wake` member at
+    /// all and otherwise as the named member reads it.
+    #[tokio::test]
+    async fn the_wake_reads_of_a_schedule_are_shown_to_the_member_its_target_names_and_to_no_other()
+    {
+        let fixture = HostedScheduleFixture::new(false).await;
+        let other = meerkat_mob::ids::AgentIdentity::from("other-worker");
+        fixture
+            .runtime
+            .spawn_many(vec![meerkat_mob::SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("worker"),
+                other.clone(),
+            )])
+            .await
+            .expect("spawn the other member");
+        let other_session = fixture
+            .runtime
+            .mob_handle()
+            .resolve_bridge_session_id(&other)
+            .await
+            .expect("the other member has a session");
+        let mob_state = fixture.runtime.mob_runtime().agent_mob_mcp_state();
+        assert!(
+            mob_state.is_some(),
+            "the fixture's runtime holds the mob state the registry adopts"
+        );
+        let registry = ScheduleMobTargetRegistry::default();
+        registry.set_mob_state(mob_state.clone());
+        let gate = crate::console_schedules::ConsoleScheduleToolGate::new(
+            Arc::new(InnerScheduleToolDispatcher::new(fixture.schedules.clone())),
+            fixture.schedules.clone(),
+        )
+        .with_audience(Arc::new(registry));
+        let wake_reads = json!([
+            { "kind": "work_item", "id": "made-up-item" },
+            { "kind": "file", "path": "made-up/notes.md" }
+        ]);
+
+        for (arm, kind) in [
+            ("a member target", ScheduledTargetKind::MobMember),
+            ("an identity target", ScheduledTargetKind::MemberIdentity),
+            ("a session target", ScheduledTargetKind::MemberSession),
+        ] {
+            let schedule = fixture
+                .schedules
+                .create_with_options(
+                    CreateScheduleRequest {
+                        name: None,
+                        description: None,
+                        trigger: TriggerSpec::Once {
+                            due_at_utc: chrono::Utc::now() + chrono::Duration::days(1),
+                        },
+                        target: fixture.target(kind).await,
+                        misfire_policy: meerkat::MisfirePolicy::default(),
+                        overlap_policy: meerkat::OverlapPolicy::default(),
+                        missing_target_policy: meerkat::MissingTargetPolicy::default(),
+                        labels: BTreeMap::new(),
+                        planning_horizon_days: Some(1),
+                        planning_horizon_occurrences: Some(1),
+                    },
+                    &meerkat::ScheduleDefinitionOptions::default().with_read_at_wake(vec![
+                        meerkat::ScheduleWakeReference::work_item("made-up-item"),
+                        meerkat::ScheduleWakeReference::file("made-up/notes.md"),
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{arm}: the schedule is created: {error}"));
+            let schedule_id = schedule.schedule_id.to_string();
+
+            let by_the_named =
+                read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+            assert_eq!(
+                by_the_named["read_at_wake"], wake_reads,
+                "{arm}: the member the target names reads the list: {by_the_named}"
+            );
+
+            let by_the_other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
+            assert!(
+                by_the_other.get("read_at_wake").is_none(),
+                "{arm}: another member that is shown the schedule reads no read_at_wake member: \
+                 {by_the_other}"
+            );
+            let mut without_the_list = by_the_named.clone();
+            without_the_list
+                .as_object_mut()
+                .expect("the read answers an object")
+                .remove("read_at_wake");
+            assert_eq!(
+                by_the_other, without_the_list,
+                "{arm}: the other member reads the schedule otherwise as the named member does"
+            );
         }
     }
 

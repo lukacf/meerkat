@@ -8,9 +8,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `MeerkatMachine`
 
 ### Code Anchors
+- `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
 - `meerkat_machine` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/mod.rs` — authoritative MeerkatMachine command dispatch and state ownership for initialize, recover initializing, register, unregister, deferred session stage, deferred session keep-alive update, deferred session promotion, deferred session archive, deferred session drop, mob operator access resolution/restoration/profile mutation/create scope/manage scope/spawn-profile scope, reconfigure, stage filters and tools, prepare bindings, drain, interrupt, cancel boundary, cancellation, abort, wait, ingest, publish event, accept input, recover input lifecycle, classify input terminality, classify envelope, append/context starts, run preparation, primitive applied conversation/immediate, enter extraction, extraction validation passed/failed retry/exhausted, recoverable/fatal failure, retry requested, budget exhausted, steer accepted, increment attempt count, rollback staged, consume on accept, commit, fail, pending/call/finalize tool surface, retire/retired, runtime Reset, stop/stopped executor, destroy/destroyed, ensure executor, runtime notice, silent intents, recycle, MCP server lifecycle, peer ready operation, peer request, peer response, peer ingress, peer endpoint projection, session context advancement, interaction stream, product turn, ingress, supervisor trust-edge publication/revocation, trust reconcile, ops barrier, local endpoint, admission, completion, completion consumer cursors, compaction, submit op event, progress reported op, terminate op, resolve op lifecycle transition rejected feedback, notify op watcher, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, collect/enqueue, terminal records, model routing status, set model routing baseline, finite switch turn, until changed switch turn, assistant turn admission, image operation begin activate complete restore, routing approval, routing denial, scoped override, sync visibility revisions, and persistent reconfigure
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
+- `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
+- `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -4649,6 +4652,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ClassifyRecoveredOperationRecordDiscardIdle`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle`
+  - anchors: `meerkat_recovered_operation_a_job_record_tells`
   - scenarios: (unclaimed)
 - `RecoverCompletionFeedEntryIdle`
   - anchors: (unclaimed)
@@ -9752,6 +9758,75 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `AcknowledgeInputClosedDestroyed`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingARetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingAStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBRetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendRecordedRecordingBStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInARetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInAStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBIdle`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBAttached`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRunning`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBRetired`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `PeerSendStateObservedInBStopped`
+  - anchors: `meerkat_machine_peer_send_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputInitializing`
+  - anchors: `recovery_discarded_cursor_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputIdle`
+  - anchors: `recovery_discarded_cursor_record`
+  - scenarios: (unclaimed)
+- `RecordRecoveryDiscardedCursorInputAttached`
+  - anchors: `recovery_discarded_cursor_record`
   - scenarios: (unclaimed)
 
 ### Effects

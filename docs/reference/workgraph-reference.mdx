@@ -549,8 +549,8 @@ A wait leaves `waiting` once, for one of three states:
 - `timed_out`: a host observed the deadline first. `owner` is the owner who
   held the item then, or `null` when nobody held it.
 
-There is no cancel: pausing or deleting the timer schedule does not end a
-wait.
+There is no cancel: a wait ends when its condition is met, when its item
+closes or when a host observes its deadline.
 
 ### What a wait waits for
 
@@ -742,6 +742,8 @@ for the refusal, the wait is told nothing and the wake does not age.
 Which hosts state it, and for what: `rkat-rpc`, `rkat-rest` and `rkat-mcp`
 state it for a help session that is stored and not live in the process,
 because a help session's tools exist only in the live process that made it.
+`rkat-mcp` states it also for a stored record with no session metadata, which
+no resume of the server builds from.
 The host of an `rkat` run states it for the typed facts it reads before it
 builds a session: a help session, a store without hosting claims, a record
 with no metadata, a mob member's session (a member is delivered to through
@@ -758,16 +760,30 @@ it, and nothing is admitted. Such a wake is treated exactly as one the
 session host states it will never deliver: it stays owed with that reason,
 the wait is told at every pass, and the wake ends as undeliverable at that
 host's first pass at or after the wait's deadline plus seven days. One thing
-differs: the delivery is asked again at each later pass of that host, so a
-host that can deliver after all (the session's other owner let go of it, or
-a hold on it was lifted) delivers the wake at its next pass, before it ends.
-The answer itself asks for no pass: the next one is a pass the host makes
-for another reason or, at the latest, the pass of the wait's carrier at the
-wait's deadline plus seven days. `rkat-rest` answers so for a
-stored session another runtime owner serves on the realm, and for one whose
-durable run is withheld from resume. A delivery that cannot ready the
-session right now is another case: the wake stays owed, does not age, and
-is asked for again.
+differs: the host asks the delivery again by itself, after a pause that
+doubles from one second up to fifteen minutes, until the delivery admits the
+wake or the wake ends, so a host that can deliver after all (the session's
+other owner let go of it) delivers the wake before it ends.
+
+Every host answers a wake's delivery by one rule. A cause that no later pass
+of that host mends is answered as above: the wait is told and the wake ends
+at its age. On every host that is a stored session another runtime owner
+serves on the realm, whose own host delivers the wake: `rkat-rest`,
+`rkat-mcp`, `rkat-rpc`, the host of an `rkat` run and an embedder's runtime
+host answer it so from the hosting claim's typed refusal. `rkat-mcp` answers
+so also for a mob member's session that no mob of the server owns, and the
+host of an `rkat` run for a store without hosting claims and for a record it
+does not resume; a mob member's session that is resolved as a session is
+among those records there. A cause that can be mended is answered as not
+deliverable now: the wake stays owed, does not age, and is asked for again
+after the same pause. That is a session that cannot be readied right now,
+and a stored session whose durable run is withheld from resume. The hold is
+a fact of the stored session that an operator lifts, so its wake does not
+end seven days after the deadline: it is delivered at the pass after the
+hold is lifted. A session a host cannot find is outside both classes and is
+answered by each host as it was: `rkat-rest` and `rkat-mcp` refuse it for
+good, `rkat-rpc` asks again, and the host of an `rkat` run answers it as
+not deliverable now.
 
 A wake is delivered only where a scheduled prompt would be. For a session's
 wake the host first reads what its session host states about the session,
@@ -842,13 +858,23 @@ promised to stay the same in a later release.
 
 | Schedule | Name | Host runnable | A caller's schedule tools |
 |----------|------|---------------|---------------------------|
-| The timer: one per wait, a one-off due at the deadline | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Listed and readable; may be paused or deleted |
+| The timer: one per wait, a one-off due at the deadline | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 | The carrier: at most one per wait, armed only when needed | `workgraph wait wake <wait id>` | `meerkat.workgraph.wait.carrier.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 
-The timer is an ordinary schedule. Pausing or deleting it does not end the
-wait and loses no wake: the host observes every due wait of the store once
-when it starts and at every run of any wait schedule, so a wait whose timer
-was lost is timed out then, later than its deadline.
+Both are schedules of the host's own. The id of the timer is in the wait's
+receipt (`timer_schedule_id`); it names a host object, and the schedule
+tools and the typed schedule doors answer it as an id that names nothing.
+The host deletes a wait's timer when the wait has ended and its last wake
+has ended: in the pass that ends that wake, or, for a timer that fired, in
+the pass after its run. The timer of a wait that was met before its deadline
+is deleted without a run. A wait that still waits, and a wait that still
+owes a wake, keep their timer. A pass that deletes a wait's timer and its
+carrier deletes the timer first, for a timer the pass knows: one its own
+process armed or saw fire, or one a look among the schedules for a carrier
+showed it. A
+wait whose timer is lost is not lost with it: the host observes every due
+wait of the store once when it starts and at every run of any wait schedule,
+so such a wait is timed out then, later than its deadline.
 
 A wait's timer has one run. If a run of a wait schedule could not read the
 list of due waits, or its observation of a due wait failed, the host's own
@@ -870,11 +896,12 @@ it is due when that wake may end, and its occurrence asks for the owner once
 more and ends the wake then. It arms the carrier the same way for a
 session's wake whose host states it will never deliver it. No carrier is
 armed for a wake the host's schedule mandate gate refuses. A carrier is the
-host's object, not the caller's: a caller's schedule tools do not show it.
+host's object, not the caller's, as the timer is: a caller's schedule tools
+show neither.
 
 Both runnable names are kept by every schedule service, from its
-construction: the timer's name is reserved and the carrier's is the host's
-own, in every process that opens the store, whether or not it serves waits.
+construction, as the host's own, in every process that opens the store,
+whether or not it serves waits.
 Creating a schedule on either name, or retargeting a schedule to one, is
 refused at a caller's door with
 `host runnable '<name>' is reserved by the host: a caller cannot create a
@@ -923,6 +950,14 @@ schedule on it or retarget one to it`.
   names nothing. The schedule service's own list holds the row, so a host
   of another kind that lists the service's schedules itself shows it unless
   it leaves out the host's own schedules as those two do.
+- **A timer whose run completed can keep its row.** Where a host stops
+  after a timer's run and before the pass that deletes the timer, the
+  timer's schedule row stays active with its wait owing nothing. Where a
+  timer runs while a wake of its wait stays owed, the host stops, and a
+  later process ends that wake, the row stays the same way, because that
+  process does not know the timer. Both rows fire nothing, no caller's door
+  lists or reads them, and the next pass that looks among the schedules for
+  a carrier deletes them.
 - **A member of a mob no host holds.** A member's wake whose mob no host of
   the surface holds stays owed and ends, as owner not found, at the first
   pass that asks for the mob at or after the wait's deadline plus seven
@@ -941,16 +976,27 @@ schedule on it or retarget one to it`.
   `rkat-rest`, `rkat-mcp` and an embedder's runtime host that the host
   neither states, nor answers when the delivery is asked, as a session it
   will never deliver a wake to, asked again after a pause that doubles from
-  one second up to fifteen minutes. The two cases of `rkat-rest` named under
-  How a wake ends are not in that set: its delivery answers them as a
-  session that host does not deliver the wake to. A session
-  record the host of an `rkat` run cannot build from is refused for good by
-  that host: the wake stays owed there and that host does not ask for it
-  again by itself.
+  one second up to fifteen minutes. The causes named under How a wake ends
+  that a host answers as a session it does not deliver the wake to are not
+  in that set. A stored session whose durable run is withheld from resume is
+  in it on every host: `rkat-rest` and `rkat-mcp` read the hold's typed
+  error, the host of an `rkat` run answers so for every failure of a stored
+  session's build after its record loaded, and `rkat-rpc` and an embedder's
+  runtime host answer every refusal of the readying they do not type as an
+  error of the delivery. The limit is that a refusal which never clears is
+  asked again after every pause, with no end, because those hosts do not
+  tell it from one that will. While such a wake is owed on a host, and while
+  a wake that host answered as not delivered here is owed, the host's pause
+  stays at its length: another session's wake that fails for a moment is
+  asked again after that pause, up to fifteen minutes.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
-- **A deleted timer on a host that binds an agent.** A host whose session
+- **A timer that is gone, on a host that binds an agent.** A caller's door
+  deletes no timer, and the host's own pass deletes one only when its wait
+  owes no wake any more; a host's own call on its schedule service can
+  delete one earlier. A host
+  whose session
   host binds an agent onto its scheduled sessions judges a session's wake by
   the wait's timer schedule; a wait whose timer was deleted has no schedule
   left to be judged by, so its session wake stays owed and that host does

@@ -1877,14 +1877,23 @@ impl MobActor {
     }
 
     /// Schedule a retry for every member whose boot work is still owed and
-    /// that is Dormant (a boot wake the builder resolved retryable). Called
-    /// once at actor start.
+    /// that is Dormant (a boot wake the builder resolved retryable, a wake
+    /// MobMachine recorded owed with no attempt open). Called once at actor
+    /// start and whenever MobMachine says owed wakes were recorded. A member
+    /// that is owed and not Dormant is left as it is: its wake is in flight,
+    /// and its own resolution schedules its next retry at the backoff step
+    /// it has reached.
     pub(in crate::runtime) fn schedule_owed_member_wake_retries(&mut self) {
-        let owed: Vec<AgentIdentity> = self
-            .dsl_authority
-            .state()
+        let state = self.dsl_authority.state();
+        let owed: Vec<AgentIdentity> = state
             .member_boot_obligation_owed
             .keys()
+            .filter(|identity| {
+                matches!(
+                    state.member_materialization.get(*identity),
+                    Some(mob_dsl::MemberMaterializationPhase::Dormant)
+                )
+            })
             .map(|identity| AgentIdentity::from(identity.0.as_str()))
             .collect();
         for identity in owed {
@@ -2012,17 +2021,19 @@ impl MobActor {
         )
     }
 
-    /// Whether `identity`'s owed-boot wake retry timer is armed now (rows
-    /// read it through `MobCommand::OwedMemberWakeRetryArmedForTest`).
+    /// `identity`'s owed-boot wake retry state now: whether its retry timer
+    /// is armed and the backoff step it has reached, or `None` when no
+    /// retry state is held for the member (rows read it through
+    /// `MobCommand::OwedMemberWakeRetryArmedForTest`).
     #[cfg(test)]
-    pub(in crate::runtime) fn owed_member_wake_retry_armed(
+    pub(in crate::runtime) fn owed_member_wake_retry(
         &self,
         identity: &AgentIdentity,
-    ) -> bool {
+    ) -> Option<(bool, u32)> {
         self.member_wakes
             .owed_retries
             .get(identity)
-            .is_some_and(|retry| retry.armed)
+            .map(|retry| (retry.armed, retry.retries))
     }
 
     /// An owed-boot retry is due: wake the member for its boot work again,

@@ -3453,6 +3453,271 @@ async fn a_kickoff_journaled_starting_but_never_admitted_runs_once_after_a_resta
     assert_eq!(turns_with(&crashed, &new, prompt).await, 0);
 }
 
+/// A process that ends between a spawn's membership append and its
+/// activation (here the activation is held at its first stage, off the
+/// actor): the member's row is in the journal, so the next start holds the
+/// member. The kickoff the spawn owes is journaled in that row's own append,
+/// so the start's boot verdict wakes the member for it, and it runs exactly
+/// once, with the prompt the spawn named; the ended process ran none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_cut_before_its_activation_owes_its_kickoff_at_the_next_start() {
+    let mut mob = DormantMemberMob::new("spawn-cut-before-activation").await;
+    let identity = worker(1);
+    let prompt = "a kickoff the cut spawn owes";
+    let hold =
+        crate::runtime::actor::spawn_activation::hold_spawn_activation_start_for_test(&identity);
+    let mut entered = hold.entered.clone();
+    let spawning = {
+        let handle = mob.handle.clone();
+        let spec = autonomous(&identity, Some(prompt));
+        tokio::spawn(async move { handle.spawn_spec(spec).await })
+    };
+    tokio::time::timeout(LAZY_STEP, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the spawn's activation reaches its first stage")
+        .expect("the hold reports its entry");
+    let appends = crate::runtime::actor::spawn_activation::spawn_admission_appends_for_test(
+        mob.handle.mob_id(),
+    );
+    let crashed = mob.service.clone();
+
+    mob.restart().await;
+    spawning.abort();
+    let _ = hold.release.send(true);
+    let session = mob
+        .handle
+        .resolve_bridge_session_id(&identity)
+        .await
+        .expect("the restarted mob holds the spawned member");
+    println!(
+        "ROW the admission's appends {appends:?}; the member's kickoff after the restart {:?}",
+        kickoff_phase_of(&mob.handle, &identity).await
+    );
+    wait_for(
+        "the spawn's owed kickoff to run after the restart",
+        || async { turns_with(&mob.service, &session, prompt).await > 0 },
+    )
+    .await;
+    let resolved = mob
+        .handle
+        .wait_for_members_kickoff_complete(std::slice::from_ref(&identity), Some(LAZY_STEP))
+        .await
+        .expect("the kickoff resolves");
+    assert_eq!(
+        resolved[0].1.kickoff.as_ref().map(|kickoff| kickoff.phase),
+        Some(crate::roster::MobMemberKickoffPhase::Started)
+    );
+    assert_eq!(
+        turns_with(&mob.service, &session, prompt).await,
+        1,
+        "the kickoff runs once after the restart"
+    );
+    assert_eq!(
+        turns_with(&crashed, &session, prompt).await,
+        0,
+        "the ended process ran none of it"
+    );
+    assert_eq!(
+        appends.last().map(Vec::as_slice),
+        Some(&["MemberSpawned", "MemberKickoffUpdated"][..]),
+        "the spawn's owed kickoff is journaled in its member row's own append: {appends:?}"
+    );
+}
+
+/// A spawn whose membership step fails after its member row is durable: the
+/// admission closes that journal incarnation with a retired row, and the
+/// kickoff the member row's append recorded as owed is cancelled in that
+/// same closing append. The next start therefore holds no member for the
+/// identity and owes it no kickoff: none of its prompt runs, and the mob
+/// reads idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_whose_membership_step_fails_owes_no_kickoff_at_the_next_start() {
+    let mut mob = DormantMemberMob::new("spawn-membership-step-fails").await;
+    let identity = worker(1);
+    let prompt = "a kickoff of a spawn that left no member";
+    crate::runtime::actor::spawn_activation::fail_spawn_membership_step_for_test(
+        mob.handle.mob_id(),
+        &identity,
+    );
+    let refused = mob
+        .handle
+        .spawn_spec(autonomous(&identity, Some(prompt)))
+        .await;
+    assert!(
+        refused.is_err(),
+        "the spawn whose membership step failed is refused"
+    );
+    let rows: Vec<String> = journal_kinds(&mob.events)
+        .await
+        .into_iter()
+        .filter(|row| row.contains(identity.as_str()))
+        .collect();
+    let failed = mob.service.clone();
+
+    mob.restart().await;
+    let first_read = mob
+        .handle
+        .observe_idle()
+        .await
+        .expect("the restarted mob answers an idle observation");
+    println!(
+        "ROW the identity's rows {rows:?}; after the restart: its phase {:?}, its session {:?}, the mob's busy counts {:?}",
+        phase_of(&mob.handle, &identity),
+        mob.handle.resolve_bridge_session_id(&identity).await,
+        first_read.busy
+    );
+    assert_eq!(
+        phase_of(&mob.handle, &identity),
+        None,
+        "the restarted mob holds no member for the identity"
+    );
+    assert_eq!(mob.handle.resolve_bridge_session_id(&identity).await, None);
+    wait_for("the restarted mob to read idle", || async {
+        mob.handle
+            .observe_idle()
+            .await
+            .is_ok_and(|observation| observation.busy.is_idle())
+    })
+    .await;
+    for (which, service) in [("failed", &failed), ("restarted", &mob.service)] {
+        let ran = service
+            .recorded_start_turn_prompts()
+            .await
+            .into_iter()
+            .filter(|(_, ran)| ran == prompt)
+            .count();
+        assert_eq!(ran, 0, "the {which} process ran none of the prompt");
+    }
+    assert_eq!(
+        rows,
+        [
+            format!("MemberSpawned({identity})"),
+            format!("MemberKickoffUpdated({identity}, Pending)"),
+            format!("MemberKickoffUpdated({identity}, Cancelled)"),
+            format!("MemberRetired({identity})"),
+        ],
+        "the closing append cancels the kickoff the member row's append recorded"
+    );
+}
+
+/// A spawn whose activation fails before its membership facts step (here
+/// its first stage, the publication of its trusted peer, fails): the spawn
+/// is answered the failure, so the kickoff its admission recorded as owed
+/// is cancelled, in the journal too. The mob reads idle, and a later start
+/// owes the identity no kickoff: none of the prompt runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_whose_activation_fails_at_its_first_stage_owes_no_kickoff() {
+    refused_spawn_owes_no_kickoff(
+        "spawn-activation-first-stage-fails",
+        "a kickoff of a spawn answered as failed",
+        crate::runtime::actor::spawn_activation::fail_spawn_activation_start_for_test,
+    )
+    .await;
+}
+
+/// A spawn whose activation fails in its membership facts step after the
+/// member's roster entry is made (here a test fault refuses the step
+/// there): the spawn is answered the failure and its recorded kickoff is
+/// cancelled. The roster holds the member's entry, so without the
+/// cancellation the start of owed kickoffs would take the kickoff up in
+/// the same process; none of the prompt runs there or after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_refused_in_its_facts_step_owes_no_kickoff() {
+    refused_spawn_owes_no_kickoff(
+        "spawn-facts-step-refused",
+        "a kickoff of a spawn refused in its facts step",
+        crate::runtime::actor::spawn_activation::fail_spawn_facts_step_for_test,
+    )
+    .await;
+}
+
+/// A spawn of an autonomous member with `prompt` that `arm` makes fail in
+/// its activation before its membership facts step published its kickoff:
+/// the spawn is refused, the mob reads idle, neither that process nor the
+/// one after a restart runs the prompt, and the identity's rows end with
+/// the cancelled kickoff.
+async fn refused_spawn_owes_no_kickoff(
+    label: &str,
+    prompt: &str,
+    arm: fn(&crate::ids::MobId, &AgentIdentity),
+) {
+    let mut mob = DormantMemberMob::new(label).await;
+    let identity = worker(1);
+    arm(mob.handle.mob_id(), &identity);
+    let refused = mob
+        .handle
+        .spawn_spec(autonomous(&identity, Some(prompt)))
+        .await;
+    assert!(
+        refused.is_err(),
+        "the spawn whose activation failed is refused"
+    );
+    // The busy counts once the refusal's own work has settled: read until
+    // idle, at most a second.
+    let mut refused_busy = None;
+    for _ in 0..20 {
+        let observation = mob
+            .handle
+            .observe_idle()
+            .await
+            .expect("the mob answers an idle observation");
+        refused_busy = Some(observation.busy);
+        if observation.busy.is_idle() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rows: Vec<String> = journal_kinds(&mob.events)
+        .await
+        .into_iter()
+        .filter(|row| row.contains(identity.as_str()))
+        .collect();
+    let failed = mob.service.clone();
+
+    mob.restart().await;
+    wait_for("the restarted mob to read idle", || async {
+        mob.handle
+            .observe_idle()
+            .await
+            .is_ok_and(|observation| observation.busy.is_idle())
+    })
+    .await;
+    let mut ran = Vec::new();
+    for service in [&failed, &mob.service] {
+        ran.push(
+            service
+                .recorded_start_turn_prompts()
+                .await
+                .into_iter()
+                .filter(|(_, turn_prompt)| turn_prompt == prompt)
+                .count(),
+        );
+    }
+    let kickoff_after_restart = mob
+        .handle
+        .member_status(&identity)
+        .await
+        .ok()
+        .and_then(|status| status.kickoff.map(|kickoff| kickoff.phase));
+    println!(
+        "ROW the identity's rows {rows:?}; the mob's busy counts after the refused spawn {refused_busy:?}; runs of the prompt on the failed and the restarted process {ran:?}; the identity's kickoff after the restart {kickoff_after_restart:?}"
+    );
+    assert!(
+        refused_busy.is_some_and(|busy| busy.is_idle()),
+        "the mob reads idle once the spawn is refused: {refused_busy:?}"
+    );
+    assert_eq!(ran, [0, 0], "neither process ran the prompt");
+    assert_eq!(
+        rows,
+        [
+            format!("MemberSpawned({identity})"),
+            format!("MemberKickoffUpdated({identity}, Pending)"),
+            format!("MemberKickoffUpdated({identity}, Cancelled)"),
+        ],
+        "the refused spawn's recorded kickoff is cancelled in the journal"
+    );
+}
+
 /// The rotation of an identity that is not seated: an identity whose
 /// last retirement completed is seated by `rotate_member` as one fresh seat;
 /// a spec that owes a kickoff is spawned live on its name-based session, and

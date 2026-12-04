@@ -3260,6 +3260,40 @@ pub const TURN_DEFERRED_TOOL_AUTHORITIES_CONTEXT_KEY: &str =
 /// cross the wire: a member placed on another host does not receive it.
 pub const TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY: &str = "meerkat.turn_output_form_required";
 
+/// Per-turn dispatch-context entry (`true`) by which the runtime that starts
+/// a turn says the turn answers a prompt a person or a caller sent: one of
+/// the inputs the turn starts with is an operator prompt. Whoever sent that
+/// prompt waits for an answer, so the turn cannot end by declaring no
+/// action; the declaring call is answered with
+/// [`crate::no_action::NoActionRefusal::AnswersOperatorPrompt`] and the turn
+/// goes on. The tools the turn is offered are not changed by it. A turn
+/// started by a schedule, a job's end, a peer's message, a flow step, an
+/// event or a continuation carries no such entry, and neither does a turn
+/// whose operator prompts all say they are host work
+/// ([`OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`]). The entry is the
+/// runtime's, never the agent's, and like all dispatch context it does not
+/// cross the wire.
+pub const TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY: &str = "meerkat.turn_answers_operator_prompt";
+
+/// Dispatch-context entry (`true`) on an operator prompt's OWN turn
+/// metadata by which the trusted host that built the prompt says it is work
+/// the host gives the agent and nobody waits on it for an answer in prose:
+/// a schedule's fire, a message of another agent, delegated work, admitted
+/// as a prompt of the operator origin. The runtime reads it where it decides
+/// whether a turn answers an operator prompt
+/// ([`TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]): a prompt that carries it
+/// does not make the turn a caller's turn, so the turn may end by declaring
+/// no action. It says nothing else about the prompt: its origin, its
+/// requester and its authority are what they were.
+///
+/// The entry is the host's, set in process, never the agent's and never a
+/// caller's: like all dispatch context it does not cross the wire. The
+/// runtime takes it off the prompt's metadata before it reads that metadata
+/// for anything else, so it is no tool overlay of the turn, it never reaches
+/// a dispatcher, and a prompt with it has the replay identity of the same
+/// prompt without it.
+pub const OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY: &str = "meerkat.operator_prompt_is_host_work";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnToolOverlay {

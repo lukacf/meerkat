@@ -148,16 +148,38 @@ impl ToolGateway {
         builder.build()
     }
 
+    /// The catalog a composing dispatcher lists for one child.
+    ///
+    /// A child that reports an exact catalog is listed as it states itself.
+    /// Any other child is listed from its `tools()` as inline session
+    /// entries: its catalog proves no precedence, plane or callability. A
+    /// tool's execution contract is not such a fact. It is taken from the
+    /// child's own catalog entry of that name (the default where the child
+    /// states none), so a composition above the child still holds the modes
+    /// the tool's owner resolves.
     fn live_catalog_for_dispatcher(
         dispatcher: &dyn AgentToolDispatcher,
     ) -> Arc<[ToolCatalogEntry]> {
         if dispatcher.tool_catalog_capabilities().exact_catalog {
             return dispatcher.tool_catalog();
         }
+        let stated = dispatcher.tool_catalog();
+        let mut contracts: HashMap<&str, &crate::ToolExecutionContract> = HashMap::new();
+        for entry in stated.iter() {
+            contracts
+                .entry(entry.tool.name.as_str())
+                .or_insert(&entry.execution);
+        }
         dispatcher
             .tools()
             .iter()
-            .map(|tool| ToolCatalogEntry::session_inline(Arc::clone(tool), true))
+            .map(|tool| {
+                let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                match contracts.get(tool.name.as_str()) {
+                    Some(contract) => entry.with_execution_contract((*contract).clone()),
+                    None => entry,
+                }
+            })
             .collect::<Vec<_>>()
             .into()
     }
@@ -1800,6 +1822,54 @@ mod tests {
         epoch: AtomicU64,
     }
 
+    /// A dispatcher that reports no exact catalog. Its own catalog states a
+    /// contract for `stated` and holds no entry for `unstated`.
+    struct InexactStatingDispatcher {
+        stated: Arc<ToolDef>,
+        unstated: Arc<ToolDef>,
+        contract: crate::ToolExecutionContract,
+    }
+
+    impl InexactStatingDispatcher {
+        fn new(stated: &str, unstated: &str, contract: crate::ToolExecutionContract) -> Self {
+            Self {
+                stated: Arc::new(ToolDef::new(
+                    stated,
+                    "a tool whose owner states a contract",
+                    empty_object_schema(),
+                )),
+                unstated: Arc::new(ToolDef::new(
+                    unstated,
+                    "a tool its owner's catalog does not list",
+                    empty_object_schema(),
+                )),
+                contract,
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentToolDispatcher for InexactStatingDispatcher {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::from([Arc::clone(&self.stated), Arc::clone(&self.unstated)])
+        }
+
+        fn tool_catalog(&self) -> Arc<[crate::ToolCatalogEntry]> {
+            Arc::from([
+                crate::ToolCatalogEntry::session_inline(Arc::clone(&self.stated), true)
+                    .with_execution_contract(self.contract.clone()),
+            ])
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            Ok(ToolResult::new(call.id.to_string(), "ok".to_string(), false).into())
+        }
+    }
+
     impl ContextAwareDispatcher {
         fn new(tool_name: &str, exact_catalog: bool) -> Self {
             Self {
@@ -3119,6 +3189,157 @@ mod tests {
             .expect("dispatch should use the same unique live owner");
         let payload: Value = serde_json::from_str(&outcome.result.text_content()).unwrap();
         assert_eq!(payload["source"], "dynamic-hybrid-owner");
+    }
+
+    /// The two compositions a build makes over a child: a gateway and a
+    /// dynamic composite, each over `child` and one exact dispatcher.
+    fn composed_over(
+        child: impl Fn() -> Arc<dyn AgentToolDispatcher>,
+    ) -> [(&'static str, Arc<dyn AgentToolDispatcher>); 2] {
+        let other = || -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(ExactMockDispatcher::with_callability(
+                "other",
+                &[("other", true)],
+            ))
+        };
+        let gateway = ToolGatewayBuilder::new()
+            .add_dispatcher(child())
+            .add_dispatcher(other())
+            .build()
+            .expect("unique build-time catalogs should compose");
+        [
+            ("a gateway", Arc::new(gateway)),
+            (
+                "a dynamic composite",
+                Arc::new(DynamicToolComposite::new(vec![child(), other()])),
+            ),
+        ]
+    }
+
+    /// The shape a build with a second tool family composes: an owner that
+    /// states a Detached contract, composed with a dispatcher that reports
+    /// no exact catalog, and that composite composed once more. The owner
+    /// resolves its Detached plan through both levels, and the root's own
+    /// catalog entry, which the agent validates that plan against, holds
+    /// the owner's contract.
+    #[test]
+    fn a_composition_over_a_composite_without_an_exact_catalog_holds_its_owners_contract() {
+        use crate::{ToolDeadlineChain, ToolDeadlineContributor, ToolExecutionMode};
+        use std::time::Duration;
+
+        let inner = || -> Arc<dyn AgentToolDispatcher> {
+            let owner: Arc<dyn AgentToolDispatcher> = Arc::new(HybridExecutionDispatcher::new(
+                "nested-hybrid-owner",
+                "hybrid_scan",
+            ));
+            let inexact: Arc<dyn AgentToolDispatcher> =
+                Arc::new(MockDispatcher::new("inexact", &["plain"]));
+            Arc::new(DynamicToolComposite::new(vec![owner, inexact]))
+        };
+        assert!(
+            !inner().tool_catalog_capabilities().exact_catalog,
+            "a composite with one child that reports no exact catalog reports none"
+        );
+
+        let args = serde_json::value::RawValue::from_string(r#"{"run_detached":true}"#.to_string())
+            .unwrap();
+        let call = ToolCallView {
+            id: "nested-hybrid",
+            name: "hybrid_scan",
+            args: &args,
+        };
+        let resolution = crate::ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![ToolDeadlineContributor::finite(
+                crate::ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_mins(10),
+            )])
+            .unwrap(),
+        );
+        for (label, root) in composed_over(inner) {
+            let plan = root
+                .resolve_execution_plan(call, &crate::ToolDispatchContext::default(), &resolution)
+                .expect("the owner resolves its plan through both levels");
+            assert_eq!(
+                plan.mode(),
+                ToolExecutionMode::Detached,
+                "{label}: the owner selects its Detached mode"
+            );
+            let catalog = root.tool_catalog();
+            let entry = catalog
+                .iter()
+                .find(|entry| entry.tool.name == "hybrid_scan")
+                .expect("the root lists the owner's tool");
+            let validated = root.validate_resolved_execution_plan(call, &resolution, &plan);
+            assert!(
+                entry
+                    .execution
+                    .supported_modes()
+                    .contains(&ToolExecutionMode::Detached),
+                "{label}: the root's entry holds the modes its owner states, not {:?}; its \
+                 validation of the Detached plan: {validated:?}",
+                entry.execution.supported_modes()
+            );
+            assert!(
+                validated.is_ok(),
+                "{label}: the root accepts the plan its owner resolved: {validated:?}"
+            );
+        }
+    }
+
+    /// A child that reports no exact catalog is listed from its tools, each
+    /// with the contract the child's own catalog states for that name: a
+    /// deadline the tool owns stays stated above the child.
+    #[test]
+    fn a_child_without_an_exact_catalog_is_listed_with_the_contract_it_states() {
+        let stated = crate::ToolExecutionContract::default().with_tool_owned_deadline();
+        let child = || -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(InexactStatingDispatcher::new(
+                "owns_its_deadline",
+                "listed_only",
+                crate::ToolExecutionContract::default().with_tool_owned_deadline(),
+            ))
+        };
+        for (label, root) in composed_over(child) {
+            let catalog = root.tool_catalog();
+            let entry = catalog
+                .iter()
+                .find(|entry| entry.tool.name == "owns_its_deadline")
+                .expect("the root lists the child's tool");
+            assert_eq!(
+                entry.execution, stated,
+                "{label}: the entry holds the contract the child states"
+            );
+            assert!(
+                entry.currently_callable(),
+                "{label}: the entry is listed as callable, as the child's tools are"
+            );
+        }
+    }
+
+    /// A tool that such a child lists and its catalog does not hold keeps
+    /// the default contract.
+    #[test]
+    fn a_tool_its_childs_catalog_does_not_hold_keeps_the_default_contract() {
+        let child = || -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(InexactStatingDispatcher::new(
+                "owns_its_deadline",
+                "listed_only",
+                crate::ToolExecutionContract::default().with_tool_owned_deadline(),
+            ))
+        };
+        for (label, root) in composed_over(child) {
+            let catalog = root.tool_catalog();
+            let entry = catalog
+                .iter()
+                .find(|entry| entry.tool.name == "listed_only")
+                .expect("the root lists the child's tool");
+            assert_eq!(
+                entry.execution,
+                crate::ToolExecutionContract::default(),
+                "{label}: a tool with no stated contract keeps the default"
+            );
+            assert!(entry.currently_callable(), "{label}");
+        }
     }
 
     #[tokio::test]

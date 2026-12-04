@@ -12137,6 +12137,8 @@ ControlFlow::Break(()) => return Ok(()),
         })
         .await
         .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?;
+        #[cfg(feature = "test-support")]
+        self.run_unregister_drain_window_test_hold().await;
         tracing::info!(%session_id, "MeerkatMachine::unregister_session_inner_locked_authorized awaiting runtime-loop and comms-drain quiescence");
         // Track whether each producer concluded cleanly or had to be
         // force-aborted after its drain grace window. The feedback inputs
@@ -13657,6 +13659,102 @@ Ok::<(), RuntimeDriverError>(())
             .is_some()
     }
 
+    /// Report whether `session_id`'s registration is leaving: its drain
+    /// window is open (the unregister's opening is committed and ingress is
+    /// refused as not ready), an unregister of it is running (its teardown
+    /// coordinator is installed), or its unregister is owed
+    /// ([`Self::unregister_owed`]). `false` when the session is not
+    /// registered here. One read of the registration decides it.
+    ///
+    /// The drain window can be open while no unregister runs. The host
+    /// retires an idle session-owned registration from its own runtime loop:
+    /// the loop commits the unregister's opening and exits, and only then is
+    /// the teardown taken up. An unregister that failed after its opening
+    /// leaves the same.
+    ///
+    /// These are the registrations an executor claim does not serve as they
+    /// stand: it joins or starts their teardown first. A door reads it to
+    /// tell such a registration from one that serves: input a leaving
+    /// registration refuses met a teardown, which a caller may retry, and is
+    /// not a request the session cannot take.
+    pub async fn registration_leaving(&self, session_id: &SessionId) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| Self::registration_entry_is_leaving(entry, session_id))
+    }
+
+    /// Settle a leaving registration of `session_id`
+    /// ([`Self::registration_leaving`]): join the unregister that runs for
+    /// it, or start the one it is owed, and wait for that teardown's end at
+    /// most `bound`. `Ok(true)` when a leaving registration was met and its
+    /// teardown ended, `Ok(false)` when the session has no leaving
+    /// registration here (nothing was joined or started). A teardown that
+    /// still runs at the bound answers `UnregisterInProgress`; its
+    /// coordinator keeps owning it. A teardown that failed answers its own
+    /// error.
+    ///
+    /// It is the call an executor claim makes for such a registration,
+    /// offered to a caller that holds nothing the teardown takes. A caller
+    /// that holds its surface's turn-finalization boundary must not call
+    /// it: the teardown's cleanup after the runtime's stop takes that
+    /// boundary, so the two would wait for each other.
+    pub async fn settle_leaving_registration(
+        &self,
+        session_id: &SessionId,
+        bound: std::time::Duration,
+    ) -> Result<bool, RuntimeDriverError> {
+        let epoch_id = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return Ok(false);
+            };
+            if !Self::registration_entry_is_leaving(entry, session_id) {
+                return Ok(false);
+            }
+            // A predecessor settlement's internal registration leaves only
+            // through the settlement's exact removal: no teardown starts on
+            // it.
+            if entry.is_predecessor_settlement() {
+                return Err(RuntimeDriverError::UnregisterInProgress {
+                    runtime_id: entry.runtime_id.clone(),
+                });
+            }
+            entry.epoch_id.clone()
+        };
+        self.join_or_start_unregister_teardown_with_admission(
+            session_id,
+            Some(&epoch_id),
+            UnregisterTeardownCaller::Explicit,
+            UnregisterTeardownAdmission::AnyCurrentRegistration,
+            None,
+            UnregisterTeardownWait::CallerGrace(meerkat_core::time_compat::Instant::now() + bound),
+        )
+        .await?
+        .require_completed()?;
+        Ok(true)
+    }
+
+    /// Whether a registration entry is leaving: the facts by which an
+    /// executor claim decides that the registration needs its unregister
+    /// settled before anything else (draining, a teardown coordinator, a
+    /// pending finalization, the closed handle teardown gate), and the
+    /// predecessor settlement's internal registration, which never serves.
+    fn registration_entry_is_leaving(entry: &RuntimeSessionEntry, session_id: &SessionId) -> bool {
+        entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+            .registration_phase
+            == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+            || entry.unregister_coordinator.is_some()
+            || entry
+                .dsl_mutation_blocked_by_unregister(session_id)
+                .is_some()
+    }
+
     /// The refusal a registration whose unregister is owed
     /// ([`Self::unregister_owed`]) answers every other lifecycle mutation
     /// with, typed: `UnregisterFinalizationOutcomeUnknown` while the
@@ -13849,6 +13947,105 @@ Ok::<(), RuntimeDriverError>(())
             "unregister saga test hold already armed"
         );
         (entered_rx, release_tx)
+    }
+
+    /// Hold the next unregister this machine runs inside its drain window:
+    /// the registration's phase is draining, its mutation gate is let go,
+    /// and the runtime loop's quiescence is not yet awaited. The first
+    /// receiver resolves when the unregister reaches the hold; sending on
+    /// (or dropping) the returned sender lets it go on. While the hold
+    /// stands, ingress for the session is refused as not ready and
+    /// [`Self::registration_leaving`] answers `true`.
+    #[cfg(feature = "test-support")]
+    pub fn test_hold_next_unregister_drain_window(
+        &self,
+    ) -> (
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = crate::tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = crate::tokio::sync::oneshot::channel();
+        let replaced = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((entered_tx, release_rx));
+        assert!(
+            replaced.is_none(),
+            "unregister drain window test hold already armed"
+        );
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_unregister_drain_window_test_hold(&self) {
+        let hold = self
+            .test_unregister_drain_window_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((entered_tx, release_rx)) = hold {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
+    /// Leave `session_id`'s registration draining with no unregister
+    /// running: the unregister's opening transition is committed and no
+    /// teardown coordinator is installed. It is the registration an
+    /// unregister that failed after its opening leaves behind, and the state
+    /// of a registration its own runtime loop retired before the teardown is
+    /// taken up, except that here the loop is still attached: ingress is
+    /// refused as not ready, [`Self::registration_leaving`] answers `true`,
+    /// nothing runs for it, and
+    /// [`Self::settle_leaving_registration`] or the next unregister takes it
+    /// up.
+    #[cfg(feature = "test-support")]
+    pub async fn test_leave_registration_draining_without_unregister(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), String> {
+        use crate::meerkat_machine::dsl;
+        let state = self
+            .session_dsl_state(session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::BeginUnregisterSession {
+                session_id: dsl::SessionId::from_domain(session_id),
+                agent_runtime_id: state.active_runtime_id,
+                fence_token: state.active_fence_token,
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id,
+                queued_inputs: dsl::UnregisterQueuedInputsDisposition::Stop,
+                requeue_max_age_ms: 0,
+            },
+            "BeginUnregisterSession(test: a drain no unregister runs for)",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Park the watcher of `session_id`'s attached runtime loop right after
+    /// its wake, before it takes the loop's teardown up. After an empty
+    /// resume the loop retires its own registration (it commits the
+    /// unregister's opening) and exits; with the watcher parked the
+    /// registration stays in that span: draining, its loop gone, no
+    /// unregister running. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. `None`
+    /// when the session has no attached loop here.
+    #[cfg(feature = "test-support")]
+    pub async fn test_hold_runtime_loop_watcher_wake(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        crate::tokio::sync::oneshot::Receiver<()>,
+        crate::tokio::sync::oneshot::Sender<()>,
+    )> {
+        let sessions = self.sessions.read().await;
+        let slot = sessions.get(session_id)?.runtime_loop_teardown.as_ref()?;
+        Some(slot.support_hold_watcher_wake())
     }
 
     /// Shorten this machine's unregister caller grace (the plain unregister's

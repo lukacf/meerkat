@@ -1180,7 +1180,7 @@ impl MobMcpState {
     /// refusal here ends its read below as a refused observation does, and
     /// the tool answers the mob's own admission, never `idle`
     /// ([`Self::mob_standing_for_agent`]), and never an error.
-    async fn mobs_below(
+    pub(crate) async fn mobs_below(
         &self,
         mob_id: &MobId,
         incarnation: &MobIncarnationId,

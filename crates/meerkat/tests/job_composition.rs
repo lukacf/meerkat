@@ -4025,8 +4025,8 @@ mod producer_store_capacity {
 ///   The carry does not reach the new registration. R22 (the request
 ///   failed): the first prompt holds the failed turn's own notice, kept in
 ///   the transcript by its failure commit. R23 (the turn was cancelled): the
-///   agent is told nothing until the rebuilt session's shell is first used;
-///   then its recovery pass reports the job by the ordinary notice, once.
+///   rebuilt session's first model-call boundary reads the job's record, and
+///   its recovery pass reports the job by the ordinary notice, once.
 ///   In both, the rebuilt registration emits the end's host event once more
 ///   when that pass has registered the job: one before the unload, one after
 ///   the rebuild.
@@ -5362,9 +5362,9 @@ mod job_end_wakes_starter_rows {
             "OBS {row} model requests on the rebuilt session before its recovery pass ran: {unasked_before_recovery}"
         );
 
-        // The rebuilt session's recovery pass runs when its shell is first
-        // used: one host turn in which the stand-in reads the job's status.
-        // The pass registers the ended job with the new registration.
+        // The rebuilt session's recovery pass runs at its first model-call
+        // boundary: one host turn in which the stand-in reads the job's
+        // status. The pass registers the ended job with the new registration.
         host.stand_in.push(
             "r3_status",
             "shell_job_status",
@@ -5615,8 +5615,9 @@ mod job_end_wakes_starter_rows {
     /// and prompted while the long job runs, and again after it ended: no
     /// request tells the running job as ended, none tells a job as
     /// terminated, and none tells a job twice. What these prompts tell of
-    /// the two ends is printed and not judged here: without a shell call
-    /// the record tells an end at the shell's first use.
+    /// the two ends is printed and not judged here: the rows on a job that
+    /// runs across a stopped registration's end judge when a record's end
+    /// is told.
     #[tokio::test]
     async fn a_job_still_running_at_the_unload_is_never_told_as_terminated() {
         let host = Host::open("U3").await;
@@ -5918,6 +5919,156 @@ mod job_end_wakes_starter_rows {
                 "the job that completed was told with another end: {block:?}"
             );
         }
+    }
+
+    /// A shell job that still runs when its session's registration is
+    /// stopped and then taken down. The unregister of a stopped registration
+    /// keeps the operations snapshot by its own verdict, in the form the
+    /// teardown last stored, which holds the running job's operation as
+    /// ended by the teardown. The session is built again and prompted while
+    /// the job runs, and prompted again after the job has ended.
+    ///
+    /// Answers the job blocks that were news in the requests of the first
+    /// prompt, and those of the quiet window after the job's end with the
+    /// second prompt; then the model requests made in that quiet window, and
+    /// whether the session built again still had its registration at the
+    /// window's end. Only one job exists, so every block is about it; a
+    /// block's id is the id of what told the end, so the rows judge counts
+    /// and statuses.
+    async fn told_around_the_end_of_a_job_running_across_a_stopped_registrations_end(
+        row: &'static str,
+    ) -> (Vec<JobBlock>, Vec<JobBlock>, usize, bool) {
+        let host = Host::open(row).await;
+        let agent = host.agent().await;
+        assert_eq!(agent.host_prompt("say ok").await, "completed");
+        let told_as_news = |range: std::ops::Range<usize>| -> Vec<(usize, Vec<JobBlock>)> {
+            range
+                .filter_map(|index| {
+                    Some((index, job_blocks(new_part(&host.stand_in.request(index)?))))
+                })
+                .filter(|(_, blocks)| !blocks.is_empty())
+                .collect()
+        };
+
+        let manager = host.host_route_manager(&agent.session_id).await;
+        let running = manager
+            .spawn_job_for_call("sleep 20; printf u5-long", None, 120, "u5-long-call")
+            .await
+            .expect("the host starts the long job for the session")
+            .to_string();
+
+        // The registration is stopped, then taken down, while the job runs.
+        let stopped = host
+            .adapter
+            .stop_runtime_executor(&agent.session_id, "u5: the session is stopped")
+            .await;
+        println!("OBS {row} the stop of the session's runtime: {stopped:?}");
+        host.take_down(&agent.session_id).await;
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!("OBS {row} after the take-down the long job {running}: {long_phase}");
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job is no longer running at the take-down"
+        );
+
+        // The session is built again while the long job still runs.
+        let requests_at_rebuild = host.stand_in.calls();
+        let next = host.rebuild(&agent.session_id).await;
+        assert_eq!(next.host_prompt("say ok").await, "completed");
+        let first_prompt = told_as_news(requests_at_rebuild..host.stand_in.calls());
+        let (long_phase, long_snapshot) = host.durable(&running).await;
+        println!(
+            "OBS {row} the next prompt, the long job {long_phase}: requests whose new part told a job {first_prompt:?}"
+        );
+        assert!(
+            long_snapshot.is_some_and(|snapshot| snapshot.terminal_result.is_none()),
+            "staging: the long job ended before the next prompt was judged"
+        );
+
+        // The long job ends; the prompt after it.
+        let long_terminal = host
+            .durable_terminal_within(&running, JOB_END_BOUND * 4)
+            .await;
+        let requests_after_first = host.stand_in.calls();
+        let quiet = host.requests_in_quiet_window(requests_after_first).await;
+        let loaded_after_the_end = host.adapter.contains_session(&next.session_id).await;
+        let again = if loaded_after_the_end {
+            next
+        } else {
+            host.rebuild(&next.session_id).await
+        };
+        assert_eq!(again.host_prompt("say ok").await, "completed");
+        let second_prompt = told_as_news(requests_after_first..host.stand_in.calls());
+        println!(
+            "OBS {row} the long job's terminal {long_terminal:?}; model requests in the quiet window {quiet}; the session still has its registration: {loaded_after_the_end}; the prompt after it: requests whose new part told a job {second_prompt:?}"
+        );
+        drop(manager);
+
+        assert!(
+            matches!(
+                long_terminal,
+                Some(meerkat::JobTerminalResult::Succeeded { .. })
+            ),
+            "staging: the long job did not end"
+        );
+        (
+            first_prompt
+                .into_iter()
+                .flat_map(|(_, blocks)| blocks)
+                .collect(),
+            second_prompt
+                .into_iter()
+                .flat_map(|(_, blocks)| blocks)
+                .collect(),
+            quiet,
+            loaded_after_the_end,
+        )
+    }
+
+    /// A shell job's end is told from the job's own record, so a session
+    /// built again after its stopped registration's end is not told that
+    /// the job ended while the job still runs: the prompt it gets then
+    /// tells no job.
+    #[tokio::test]
+    async fn a_job_running_across_a_stopped_registrations_end_is_not_told_as_ended_while_it_runs() {
+        let (while_it_runs, ..) =
+            told_around_the_end_of_a_job_running_across_a_stopped_registrations_end("U5").await;
+        assert!(
+            while_it_runs.is_empty(),
+            "the prompt after the stopped registration's end told the job that still ran: {while_it_runs:?}"
+        );
+    }
+
+    /// And once the job has ended, its record's end is told to the session
+    /// built again: once, as completed, at the prompt after the end. The
+    /// job's worker belongs to the registration that was taken down, which
+    /// refuses the end; it asks the session's present manager to read at its
+    /// next model-call boundary and does nothing else. So the end starts no
+    /// run and asks the model nothing while the session is idle, and the
+    /// idle session keeps its registration.
+    #[tokio::test]
+    async fn a_job_running_across_a_stopped_registrations_end_is_told_once_when_it_has_ended() {
+        let (_, after_its_end, asked_while_idle, loaded_after_the_end) =
+            told_around_the_end_of_a_job_running_across_a_stopped_registrations_end("U6").await;
+        assert_eq!(
+            asked_while_idle, 0,
+            "the end of a job whose starting registration is gone asked the model"
+        );
+        assert!(
+            loaded_after_the_end,
+            "the end of the job unloaded the idle session built again"
+        );
+        assert_eq!(
+            after_its_end.len(),
+            1,
+            "the job's end was not told once at the prompt after it: {after_its_end:?}"
+        );
+        assert_eq!(
+            after_its_end[0].status,
+            JobEndStatus::Completed,
+            "the job that completed was told with another end: {:?}",
+            after_its_end[0]
+        );
     }
 
     #[tokio::test]
@@ -8189,7 +8340,7 @@ mod job_end_wakes_starter_rows {
     /// session had before the carry existed: the failed turn's own notice,
     /// where its failure committed it to the transcript (`cancel` false),
     /// and the shell's recovery pass, which finds the job in the durable job
-    /// store when the rebuilt session's shell is first used and reports its
+    /// store at the rebuilt session's first model-call boundary and reports its
     /// end by the ordinary notice (as R3). The rebuilt registration emits
     /// no second host event: the event was emitted before the unload, and
     /// the job's durable record holds that.
@@ -8357,23 +8508,25 @@ mod job_end_wakes_starter_rows {
         assert_eq!(last_turn, "completed");
         if cancel {
             // Nothing kept the cancelled turn's notice, and the carry went
-            // with the registration: the agent is told nothing until the
-            // rebuilt session's shell is used.
-            assert!(
-                told_first.is_empty() && told_second.is_empty(),
-                "a turn before the shell's first use was told the end: {told_first:?} {told_second:?}"
-            );
+            // with the registration. The job's record holds an end no
+            // completed run took, so the rebuilt session's first model-call
+            // boundary reads it: the first prompt's first request tells the
+            // end once, by the ordinary notice, and no later turn tells it.
             assert_eq!(
-                told_shell.len(),
+                told_first.len(),
                 1,
-                "the turn that uses the shell was not told the end in one request: {told_shell:?}"
+                "the first prompt was not told the end in one request: {told_first:?}"
             );
-            assert_eq!(told_shell[0].1.len(), 1);
+            assert_eq!(told_first[0].1.len(), 1);
             assert!(
-                !told_shell[0].1[0].persisted,
+                !told_first[0].1[0].persisted,
                 "the recovery pass reports by the ordinary notice"
             );
-            assert_eq!(told_shell[0].1[0].status, JobEndStatus::Completed);
+            assert_eq!(told_first[0].1[0].status, JobEndStatus::Completed);
+            assert!(
+                told_second.is_empty() && told_shell.is_empty(),
+                "a later turn was told the end again: {told_second:?} {told_shell:?}"
+            );
         } else {
             // The failed turn's commit kept the notice its request held: the
             // first prompt's first request holds exactly that notice, once.
@@ -8398,8 +8551,8 @@ mod job_end_wakes_starter_rows {
         assert_eq!(unasked, 0);
         // The end's host event was emitted before the unload and the job's
         // durable record says so: the rebuilt session tells the agent the
-        // end, which no completed run took, and emits no second event,
-        // neither before nor at its shell's first use.
+        // end, which no completed run took, and emits no second event, at
+        // its first prompt or after it.
         assert_eq!(
             (events_before_shell, events_after_shell, events_after),
             (0, 0, 0),
@@ -8414,7 +8567,7 @@ mod job_end_wakes_starter_rows {
     }
 
     #[tokio::test]
-    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_shells_first_use_after_the_session_is_unloaded_and_rebuilt()
+    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_first_prompt_after_the_session_is_unloaded_and_rebuilt()
      {
         end_told_in_an_unfinished_turn_then_unloaded("R23", true, Unload::HostTakesDown).await;
     }
@@ -8427,7 +8580,7 @@ mod job_end_wakes_starter_rows {
     }
 
     #[tokio::test]
-    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_shells_first_use_after_a_run_that_requires_teardown()
+    async fn an_end_told_in_a_cancelled_turn_is_told_at_the_first_prompt_after_a_run_that_requires_teardown()
      {
         end_told_in_an_unfinished_turn_then_unloaded("R25", true, Unload::RunRequiresTeardown)
             .await;
@@ -8734,11 +8887,12 @@ mod job_end_wakes_starter_rows {
     /// R28. Two ends overlap and are carried across an unload. A cancelled
     /// turn told the first; the second job ends while the session is idle;
     /// then the host unloads the session and builds it again. The carry does
-    /// not reach the new registration (R23), so neither end is told until
-    /// the rebuilt session's shell is used. Then its recovery pass reports
-    /// both, each under its own job, once; the turn after is told neither.
+    /// not reach the new registration (R23), and each job's record holds an
+    /// end no completed run took: the rebuilt session's first model-call
+    /// boundary reads them, so its first prompt reports both, each under its
+    /// own job, once; the turns after it are told neither.
     #[tokio::test]
-    async fn two_ends_carried_across_an_unload_are_each_told_once_at_the_shells_first_use() {
+    async fn two_ends_carried_across_an_unload_are_each_told_once_at_the_first_prompt() {
         let host = Host::open("R28").await;
         let row = host.row;
         let agent = host.agent().await;
@@ -8791,19 +8945,19 @@ mod job_end_wakes_starter_rows {
         );
         assert_eq!(unasked_idle, 0, "an end started a run of its own");
         assert_eq!(first_turn, "completed");
-        assert!(
-            told_first.is_empty(),
-            "a turn before the shell's first use was told an end: {told_first:?}"
-        );
         assert_eq!(shell_turn, "completed");
-        let told: Vec<&JobBlock> = told_shell
+        let told: Vec<&JobBlock> = told_first
             .iter()
             .flat_map(|(_, blocks)| blocks.iter())
             .collect();
         assert_eq!(
             told.len(),
             2,
-            "the turn that uses the shell was not told each end once: {told_shell:?}"
+            "the first prompt was not told each end once: {told_first:?}"
+        );
+        assert!(
+            told_shell.is_empty(),
+            "the turn that uses the shell was told an end the first prompt told: {told_shell:?}"
         );
         assert_ne!(
             told[0].job_id, told[1].job_id,
@@ -8826,7 +8980,7 @@ mod job_end_wakes_starter_rows {
         assert_eq!(last_turn, "completed");
         assert!(
             told_last.is_empty(),
-            "an end the turn that used the shell took was told again: {told_last:?}"
+            "an end the first prompt took was told again: {told_last:?}"
         );
         assert_eq!(unasked, 0);
         // The first end's host event was emitted before the unload, in the
@@ -8963,9 +9117,10 @@ mod job_end_wakes_starter_rows {
     /// while the session is idle, so no turn's boundary places it in a
     /// request and no event is emitted for it. The host unloads the session
     /// and builds it again. The job's durable record holds that the event
-    /// is still owed: the rebuilt session emits it once, in the turn that
-    /// first uses its shell, tells the agent the end once there, and a
-    /// later turn is told nothing and emits nothing.
+    /// is still owed and that no completed run took the end: the rebuilt
+    /// session's first model-call boundary reads it, so the first prompt
+    /// tells the agent the end once and the event is emitted once there,
+    /// and a later turn is told nothing and emits nothing.
     #[tokio::test]
     async fn an_end_whose_event_was_never_emitted_gets_its_one_event_after_the_session_is_rebuilt()
     {
@@ -9017,26 +9172,22 @@ mod job_end_wakes_starter_rows {
         assert_eq!(first_turn, "completed");
         assert_eq!(shell_turn, "completed");
         assert_eq!(last_turn, "completed");
-        assert!(
-            told_first.is_empty(),
-            "a turn before the shell's first use was told the end: {told_first:?}"
-        );
         assert_eq!(
-            told_shell.len(),
+            told_first.len(),
             1,
-            "the turn that uses the shell was not told the end in one request: {told_shell:?}"
+            "the first prompt was not told the end in one request: {told_first:?}"
         );
-        assert_eq!(told_shell[0].1.len(), 1);
-        assert_eq!(told_shell[0].1[0].status, JobEndStatus::Completed);
+        assert_eq!(told_first[0].1.len(), 1);
+        assert_eq!(told_first[0].1[0].status, JobEndStatus::Completed);
         assert!(
-            told_last.is_empty(),
-            "the turn after the shell's use was told the end again: {told_last:?}"
+            told_shell.is_empty() && told_last.is_empty(),
+            "a turn after the first prompt was told the end again: {told_shell:?} {told_last:?}"
         );
         assert_eq!(unasked, 0);
         assert_eq!(
             (events_before_shell, events_after_shell, events_after),
-            (0, 1, 1),
-            "the end whose event was never emitted did not get exactly one event at the shell's first use"
+            (1, 1, 1),
+            "the end whose event was never emitted did not get exactly one event at the first prompt"
         );
     }
 

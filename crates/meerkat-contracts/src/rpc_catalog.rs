@@ -1392,9 +1392,9 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
     if options.mob_enabled {
         methods.push(RpcMethodDescriptor::typed(
             "mob/member_job",
-            "Read one durable job of a mob member by member (the result of jobs/get)",
+            "Read one durable job of a mob member by member (the job as jobs/get answers it, and why its cancel was requested)",
             "MobMemberJobParams",
-            "JobsGetResult",
+            "MobMemberJobResult",
         ));
     }
 
@@ -2597,7 +2597,7 @@ mod tests {
             (
                 "mob/member_job",
                 Some("MobMemberJobParams"),
-                Some("JobsGetResult"),
+                Some("MobMemberJobResult"),
             ),
         ] {
             let descriptor = methods

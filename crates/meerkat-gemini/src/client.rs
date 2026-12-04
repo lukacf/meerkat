@@ -1564,6 +1564,7 @@ fn lower_gemini_function_parameters_schema(value: &mut Value) {
             normalize_nullable_composition(obj, "oneOf");
             normalize_nullable_composition(obj, "anyOf");
             rewrite_one_of_as_any_of(obj);
+            complete_required_only_union_branches(obj);
             fold_all_of_into_parent(obj);
             retain_gemini_schema_fields(obj);
         }
@@ -1757,6 +1758,62 @@ fn rewrite_one_of_as_any_of(obj: &mut Map<String, Value>) {
         _ => {
             obj.insert("anyOf".to_string(), Value::Array(variants));
         }
+    }
+}
+
+/// "Exactly one of these properties" is commonly written as a union of
+/// branches that carry only `required` (`oneOf: [{required: ["a"]},
+/// {required: ["b"]}]` beside the parent's `properties`). The Schema proto
+/// allows `required` only on an OBJECT schema that declares the named
+/// properties itself, so Gemini refuses the whole request for such a branch
+/// (`any_of[0].required: only allowed for OBJECT type`, `property is not
+/// defined`). Each such branch is completed from the parent: it becomes an
+/// object whose `properties` are copies of the parent's (already lowered)
+/// schemas for the names it requires. A branch that requires a name the
+/// parent does not declare cannot be completed and is dropped; the dispatcher
+/// validates the real constraint at call time. An emptied union is removed.
+fn complete_required_only_union_branches(obj: &mut Map<String, Value>) {
+    let parent_properties = match obj.get("properties") {
+        Some(Value::Object(properties)) => properties.clone(),
+        _ => Map::new(),
+    };
+    let Some(Value::Array(variants)) = obj.get_mut("anyOf") else {
+        return;
+    };
+    variants.retain_mut(|variant| {
+        let Value::Object(variant) = variant else {
+            return true;
+        };
+        if variant.contains_key("properties") {
+            return true;
+        }
+        let Some(Value::Array(required)) = variant.get("required") else {
+            return true;
+        };
+        match variant.get("type") {
+            None => {}
+            Some(Value::String(kind)) if kind.eq_ignore_ascii_case("object") => {}
+            Some(_) => return true,
+        }
+        let mut properties = Map::new();
+        for name in required {
+            let Some(name) = name.as_str() else {
+                return false;
+            };
+            let Some(schema) = parent_properties.get(name) else {
+                return false;
+            };
+            properties.insert(name.to_string(), schema.clone());
+        }
+        if properties.is_empty() {
+            return false;
+        }
+        variant.insert("type".to_string(), Value::String("object".to_string()));
+        variant.insert("properties".to_string(), Value::Object(properties));
+        true
+    });
+    if variants.is_empty() {
+        obj.remove("anyOf");
     }
 }
 
@@ -7589,6 +7646,67 @@ mod tests {
             "string"
         );
         assert_gemini_schema_fields_only(&parameters);
+        Ok(())
+    }
+
+    /// A union of `required`-only branches (the "exactly one of these
+    /// properties" idiom) is completed from the parent's properties so that
+    /// each branch is an OBJECT declaring what it requires; Gemini refuses
+    /// `required` on a branch without them. A branch naming an undeclared
+    /// property is dropped, and a union emptied that way disappears.
+    #[test]
+    fn test_tool_schema_parameters_complete_required_only_union_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "description": "entity"},
+                "source_id": {"type": "string"},
+                "definition": {"const": "profile"}
+            },
+            "oneOf": [
+                {"required": ["entity_id"]},
+                {"required": ["source_id"]},
+                {"required": ["definition"]},
+                {"required": ["not_declared"]}
+            ]
+        });
+
+        let parameters = lower_tool_parameters_via_request_builder(schema)?;
+
+        assert!(parameters.get("oneOf").is_none(), "{parameters}");
+        let variants = parameters["anyOf"].as_array().ok_or("anyOf array")?;
+        assert_eq!(
+            variants.len(),
+            3,
+            "undeclared branch is dropped: {parameters}"
+        );
+        for (variant, name) in variants
+            .iter()
+            .zip(["entity_id", "source_id", "definition"])
+        {
+            assert_eq!(variant["type"], "object");
+            assert_eq!(variant["required"], serde_json::json!([name]));
+            assert_eq!(
+                variant["properties"][name], parameters["properties"][name],
+                "branch property is the parent's lowered schema"
+            );
+            assert_eq!(variant["properties"].as_object().map(Map::len), Some(1));
+        }
+        assert_eq!(
+            variants[2]["properties"]["definition"]["enum"],
+            serde_json::json!(["profile"])
+        );
+        assert_gemini_schema_fields_only(&parameters);
+
+        let only_undeclared = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "anyOf": [{"required": ["missing"]}]
+        });
+        let parameters = lower_tool_parameters_via_request_builder(only_undeclared)?;
+        assert!(parameters.get("anyOf").is_none(), "{parameters}");
+        assert_eq!(parameters["properties"]["a"]["type"], "string");
         Ok(())
     }
 

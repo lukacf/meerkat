@@ -383,6 +383,26 @@ pub struct StoredRosterMember {
     pub kickoff_owed: bool,
 }
 
+/// One member of a mob's stored roster with its seat record, read with no
+/// running mob ([`MobStorage::stored_roster_with_seats`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StoredSeatedMember {
+    /// The member's cold row.
+    pub member: StoredRosterMember,
+    /// Who seated the member's life, as its seat rows say: the record
+    /// [`crate::MobHandle::member_seat`] answers for the same member of the
+    /// running mob, read from the same projection of the journal. `None`
+    /// where the journal's seat rows hold no reading of the incarnation
+    /// the roster holds seated.
+    ///
+    /// It is a fact of the journal and allows nothing. As for a running
+    /// mob, the seat of an identity entry's member is the host's whoever
+    /// asked for the identity: a reader that follows who asked reads the
+    /// identity's own record, which a cold row does not carry.
+    pub seat: Option<crate::MemberSeat>,
+}
+
 /// Storage bundle for a mob.
 ///
 /// Contains both the mob event store (structural state) and session
@@ -1032,6 +1052,26 @@ impl MobStorage {
         &self,
         mob_id: &crate::MobId,
     ) -> Result<Vec<StoredRosterMember>, MobError> {
+        Ok(self
+            .stored_roster_with_seats(mob_id)
+            .await?
+            .into_iter()
+            .map(|seated| seated.member)
+            .collect())
+    }
+
+    /// [`Self::stored_roster`] with each member's seat record
+    /// ([`StoredSeatedMember`]): the same two reads, the same rows in the
+    /// same order, the same errors and the same limit. The seat is read
+    /// from the projection of the journal those rows come from, which is
+    /// the one a running mob's handle answers its members' seats from
+    /// ([`crate::MobHandle::member_seat`]): a member reads the same seat
+    /// while its mob runs and from its store. Nothing is built, restored or
+    /// written.
+    pub async fn stored_roster_with_seats(
+        &self,
+        mob_id: &crate::MobId,
+    ) -> Result<Vec<StoredSeatedMember>, MobError> {
         // A start reads its own mob's rows of the journal, and so does this
         // read: another mob's rows in the same journal take no part.
         let events: Vec<_> = self
@@ -1089,7 +1129,10 @@ impl MobStorage {
                 Some((identity.clone(), observation.seat_label_row()?))
             })
             .collect();
-        Ok(crate::roster::Roster::stored_members(&events, &label_rows))
+        Ok(crate::roster::Roster::stored_members_with_seats(
+            &events,
+            &label_rows,
+        ))
     }
 
     /// Read the member binding history of the persistent mob store at

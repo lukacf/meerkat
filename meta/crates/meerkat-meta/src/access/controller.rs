@@ -108,6 +108,39 @@ pub struct AgentResourceAttributes {
     pub labels: BTreeMap<String, String>,
 }
 
+/// One member of a mob as the mob's roster records it, for a decision made
+/// on that record alone ([`AccessView::views_by_the_roster_record`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RosterRecordMember {
+    /// The member's identity, its name on the roster (`agent_id`), its role
+    /// and the labels its roster row carries, with every lineage label a
+    /// row can carry removed. Where the record names the member's lineage
+    /// parent ([`RecordedSeating::ByAParent`]), the labels name it as the
+    /// Console's labels do ([`crate::console_spawn::lineage_parent`]).
+    pub(crate) attributes: AgentResourceAttributes,
+    /// What the record says of who seated the member.
+    pub(crate) seating: RecordedSeating,
+}
+
+/// What a mob's roster record says of who seated one member, for the rules
+/// that follow a member's lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordedSeating {
+    /// The record does not say who seated the member: an agent may have
+    /// spawned it. A rule its own role and labels do not match is decided
+    /// closed, since its spawner may be what the rule selects.
+    NotTold,
+    /// The record says no agent seated the member (the host, the mob's
+    /// definition or a schedule did): it has no lineage above itself, and
+    /// its row's labels are all it carries.
+    ByNobody,
+    /// The record names the member's lineage parent, and the member's
+    /// labels carry it. A label only a spawn call carried is not in the
+    /// record: a rule keyed on a label key the row does not hold is decided
+    /// closed.
+    ByAParent,
+}
+
 /// One agent as the attribute cache holds it: its attributes, and which of
 /// them are known. The two are one value, written and read together, so no
 /// reader meets attributes without what is known of them.
@@ -146,6 +179,41 @@ impl CachedAgent {
                 role: super::engine::Knowledge::Known,
                 ..AttributeKnowledge::IDENTITY_AND_HELD_LABELS
             },
+        }
+    }
+
+    /// A member as its mob's roster records it
+    /// ([`AccessView::views_by_the_roster_record`]), known as far as the
+    /// record goes ([`RecordedSeating`]): its role always; its labels whole
+    /// where no agent seated it, and otherwise the ones the row holds; who
+    /// spawned it where the record says so (nobody, or the parent the
+    /// labels name).
+    fn of_the_roster_record(attributes: AgentResourceAttributes, seating: RecordedSeating) -> Self {
+        use super::engine::Knowledge;
+        let (labels, spawner) = match seating {
+            RecordedSeating::NotTold => (Knowledge::NotKnown, Knowledge::NotKnown),
+            RecordedSeating::ByNobody => (Knowledge::Known, Knowledge::Known),
+            RecordedSeating::ByAParent => (Knowledge::NotKnown, Knowledge::Known),
+        };
+        Self {
+            attributes,
+            knowledge: AttributeKnowledge {
+                role: Knowledge::Known,
+                labels,
+                spawner,
+            },
+        }
+    }
+
+    /// An agent of which a name is held and nothing else: not its role, no
+    /// label, not who spawned it.
+    fn by_name_alone(identity: String) -> Self {
+        Self {
+            attributes: AgentResourceAttributes {
+                identity,
+                ..AgentResourceAttributes::default()
+            },
+            knowledge: AttributeKnowledge::IDENTITY_AND_HELD_LABELS,
         }
     }
 
@@ -2989,6 +3057,79 @@ impl AccessView {
             return AccessDecision::Allow;
         }
         self.decide_agent_lineage(action, attributes.identity.as_str(), lineage)
+    }
+
+    /// `agent.view` on each of `members`, the members of this view's mob as
+    /// the mob's roster records them, in their order: decided on that
+    /// record alone, by the rules and the private-owner rule as every agent
+    /// decision is, on a lineage built from `members` themselves. The
+    /// attribute cache is not read, and nothing is recorded: the answer is
+    /// a function of this caller, the configuration and `members`, so it is
+    /// the same whatever the Console read or recorded before, and the same
+    /// for a mob that is loaded and one that is not.
+    ///
+    /// A member's lineage parent is the one its record names, looked up
+    /// among `members` by its identity and then by its name on the roster.
+    /// A parent the record names that is no member now is a name and
+    /// nothing else, and so is an identity two members hold: a rule keyed
+    /// on a role or a label is decided closed for such a link. Each member
+    /// is known as far as its record goes
+    /// ([`CachedAgent::of_the_roster_record`], [`RecordedSeating`]): its
+    /// role, the labels the record holds, and who seated it where the
+    /// record says so. So a rule keyed on what the record cannot decide is
+    /// decided closed, such a deny applies and such an allow does not reach
+    /// the member: for a member an agent seated, a label key its row does
+    /// not hold; and for a member of which the record does not say who
+    /// seated it, also another role, another label value or another agent,
+    /// any of which a spawner may be.
+    pub(crate) fn views_by_the_roster_record(&self, members: &[RosterRecordMember]) -> Vec<bool> {
+        let own: Vec<Arc<CachedAgent>> = members
+            .iter()
+            .map(|member| {
+                Arc::new(CachedAgent::of_the_roster_record(
+                    member.attributes.clone(),
+                    member.seating,
+                ))
+            })
+            .collect();
+        let mut maps = PerMob::<AttributeCache>::default();
+        {
+            let of_the_mob = maps.of_mut(&self.mob);
+            for agent in &own {
+                match of_the_mob.entry(agent.identity.clone()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(Arc::clone(agent));
+                    }
+                    // Two members under one identity: neither is read as
+                    // the ancestor the identity names.
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        entry.insert(Arc::new(CachedAgent::by_name_alone(agent.identity.clone())));
+                    }
+                }
+            }
+            let parents: BTreeSet<String> = own
+                .iter()
+                .filter_map(|agent| crate::console_spawn::lineage_parent(&agent.labels))
+                .map(|parent| parent.identity.to_string())
+                .collect();
+            for parent in parents {
+                if Self::agent_in(of_the_mob, &parent).is_none() {
+                    of_the_mob.insert(parent.clone(), Arc::new(CachedAgent::by_name_alone(parent)));
+                }
+            }
+        }
+        own.into_iter()
+            .map(|agent| {
+                let lineage = Self::lineage_from_attributes(
+                    &maps,
+                    &self.mob,
+                    Arc::clone(&agent),
+                    self.nested_mob.clone(),
+                );
+                self.decide_attributes_on(ACTION_AGENT_VIEW, &agent.attributes, &lineage)
+                    .is_allow()
+            })
+            .collect()
     }
 
     /// This view's decisions over the attribute cache taken once, for a

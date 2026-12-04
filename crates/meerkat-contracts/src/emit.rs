@@ -229,6 +229,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireMobStanding": schema_for!(crate::wire::WireMobStanding),
         "WireMobStandingReason": schema_for!(crate::wire::WireMobStandingReason),
         "WireMobUnknownCause": schema_for!(crate::wire::WireMobUnknownCause),
+        "MobMemberJobResult": schema_for!(crate::wire::MobMemberJobResult),
+        "WireJobCancelCause": schema_for!(crate::wire::WireJobCancelCause),
         "WireMobStandingCounts": schema_for!(crate::wire::WireMobStandingCounts),
         "WireMobStandingComposed": schema_for!(crate::wire::WireMobStandingComposed),
         "WireMobDestroyReport": schema_for!(crate::wire::WireMobDestroyReport),

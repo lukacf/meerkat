@@ -809,6 +809,58 @@ async fn the_schedule_tools_of_a_run_do_not_show_or_write_the_hosts_carrier() {
     );
 }
 
+/// A wait opened on rkat's schedule host, over the realm's own stores. The
+/// schedule tools of a run, which stand on a schedule service the run makes
+/// for itself over the realm's schedule store, list no schedule of the wait:
+/// the timer the host armed for its deadline is the host's own. The wait is
+/// still read by its id, waiting, with the deadline it was opened with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schedule_tools_of_a_run_do_not_list_a_waits_timer_and_the_wait_reads_its_deadline() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-timer-hidden");
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    // The service a run's schedule tools stand on, as the run makes it.
+    let run_service = persistence.schedule_service();
+    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let _surface = the_persistent_surface_over(&scope, manifest, persistence).await;
+
+    let waiter = SessionId::new();
+    let wait = a_wait_in(
+        &workgraph,
+        serde_json::json!({ "kind": "session", "session_id": waiter.to_string() }),
+        std::time::Duration::from_hours(1),
+    )
+    .await;
+    assert_eq!(
+        run_service
+            .list()
+            .await
+            .expect("the schedules of the realm's store")
+            .len(),
+        1,
+        "the host armed one schedule for the wait: its timer"
+    );
+
+    let listed = a_schedule_tool_call(&run_service, "meerkat_schedule_list", serde_json::json!({}))
+        .await
+        .expect("the list");
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("the list as JSON");
+    assert_eq!(
+        listed["schedules"],
+        serde_json::json!([]),
+        "the schedule tools list no schedule of the wait: {listed}"
+    );
+
+    let row = the_row_of(&workgraph, &wait).await;
+    assert_eq!(row.state, meerkat::WorkWaitState::Waiting, "{row:?}");
+    assert_eq!(
+        row.deadline_at, wait.deadline_at,
+        "the wait reads the deadline it was opened with: {row:?}"
+    );
+}
+
 /// A realm whose store answers no session hosting claims (the locks beside
 /// it cannot be trusted on its filesystem): rkat cannot tell whether another
 /// process serves a stored session there, so it makes none live, for a
@@ -1370,5 +1422,161 @@ fn the_text_of_a_wait_says_what_it_is_for_when_that_is_not_the_items_close() {
             "ended_at": "2026-12-02T11:30:00Z",
         })),
         ""
+    );
+}
+
+/// What rkat answers a wake whose session cannot be readied, by the cause.
+///
+/// A cause no later pass of this host mends is answered as a session this
+/// host does not deliver the wake to, so the wait is told and the wake ends
+/// at its age: another runtime owner serves the session (that owner's host
+/// delivers the wake itself), the realm's store has no hosting claims, or
+/// the session's record is one rkat does not resume (no session metadata, a
+/// mob member's session, a record the store says it cannot read). A cause
+/// that can pass is the deferral, and the wake is asked again: a session
+/// the store does not hold yet, a store that does not answer the load, a
+/// session that cannot be readied now, and a session whose build failed
+/// after its record loaded (a durable run withheld from resume fails
+/// there). Any other failure is answered as it is.
+#[test]
+fn rkat_answers_a_wake_for_a_session_it_cannot_ready_by_the_cause() {
+    let session_id = SessionId::new();
+    let said = |unready: CliScheduledSessionUnready| match unready.into_wake_answer(&session_id) {
+        Ok(meerkat::surface::WakePromptDelivery::NeverDeliveredHere { .. }) => {
+            "never delivered here"
+        }
+        Ok(_) => "another answer",
+        Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. }) => "deferred",
+        Err(meerkat::ScheduleDomainError::InvalidSchedule(_)) => "invalid schedule",
+        Err(meerkat::ScheduleDomainError::Internal(_)) => "internal",
+        Err(_) => "another error",
+    };
+    let of_the_load = |refusal: CliResumeLoadRefusal| {
+        CliScheduledSessionUnready::from_load_refusal(refusal, &session_id)
+    };
+    assert_eq!(
+        [
+            said(CliScheduledSessionUnready::ServedElsewhere),
+            said(CliScheduledSessionUnready::NoHostingClaims),
+            said(of_the_load(CliResumeLoadRefusal::MissingMetadata)),
+            said(of_the_load(CliResumeLoadRefusal::MobMember {
+                member: "worker".to_string(),
+                mob_id: "team".to_string(),
+            })),
+            said(of_the_load(CliResumeLoadRefusal::Load(
+                meerkat::SessionStoreError::Corrupted(session_id.clone()),
+            ))),
+            said(of_the_load(CliResumeLoadRefusal::NotFound)),
+            said(of_the_load(CliResumeLoadRefusal::Load(
+                meerkat::SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "database is locked",
+                )),
+            ))),
+            said(CliScheduledSessionUnready::NotNow {
+                detail: "its hosting claim is unavailable".to_string(),
+            }),
+            said(CliScheduledSessionUnready::NotBuilt {
+                detail: "its durable run is withheld from resume".to_string(),
+            }),
+            said(CliScheduledSessionUnready::Failed(
+                meerkat::ScheduleDomainError::Internal("another failure".to_string()),
+            )),
+        ],
+        [
+            "never delivered here",
+            "never delivered here",
+            "never delivered here",
+            "never delivered here",
+            "never delivered here",
+            "deferred",
+            "deferred",
+            "deferred",
+            "deferred",
+            "internal",
+        ],
+        "another runtime owner, a store without hosting claims, a record with no session \
+         metadata, a mob member's session, a record the store cannot read, a session the \
+         store does not hold, a store that does not answer the load, a session not ready \
+         now, a build that failed after the record loaded, another failure"
+    );
+}
+
+/// A stored session another runtime owner serves: another runtime on the
+/// realm holds the session's hosting claim. rkat makes no second live copy
+/// of it, and that owner's host delivers the wake itself. The standing holds
+/// no typed fact against the session (its record loads), so the delivery is
+/// asked, and it answers that this host does not deliver the wake: the wait
+/// is told, the wake stays owed, the session gets no turn here, and the
+/// wait's carrier is armed for seven days after the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_a_stored_session_another_runtime_owner_serves_stays_owed_and_waits_for_its_age()
+{
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-served-elsewhere");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+
+    // Another runtime owner of the realm holds the session's hosting claim.
+    let (_manifest, realm) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    let _other_owners_claim = meerkat_runtime::SessionHostingAuthority::new(
+        realm
+            .runtime_adapter()
+            .hosting_authority()
+            .capability()
+            .clone(),
+        meerkat_runtime::HostingOwner::mint(),
+    )
+    .grant(&session_id)
+    .expect("another runtime owner takes the session's hosting claim");
+    drop(realm);
+
+    let host = the_wait_host(&scope).await;
+    assert_eq!(
+        host.surface.wake_standing(&session_id).await,
+        meerkat::surface::WakeSessionStanding::Present,
+        "the standing holds no typed fact against a session whose record loads"
+    );
+
+    let wait = host
+        .a_wait_of(&session_id, std::time::Duration::from_millis(300))
+        .await;
+    let row = host
+        .row_once_the_waiter_wake_is(&wait, meerkat::WorkWaitWakeState::Owed)
+        .await;
+    assert_eq!(
+        row.waiter_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the timed-out wait owes its waiter a wake: {row:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut owed = host.owed_carriers().await;
+    while owed.iter().all(|(_, carrier)| carrier.is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        owed = host.owed_carriers().await;
+    }
+    let [(_, Some(carrier))] = &owed[..] else {
+        panic!("one wake is owed and its wait names an armed carrier: {owed:?}");
+    };
+    let due = host
+        .surface
+        .next_due(carrier)
+        .await
+        .expect("the carrier has an occurrence yet to fire");
+    let age = due - wait.deadline_at;
+    assert!(
+        age >= chrono::Duration::days(7)
+            && age < chrono::Duration::days(7) + chrono::Duration::minutes(1),
+        "the carrier is armed for seven days after the deadline, not for now: due {due}, deadline {}",
+        wait.deadline_at
+    );
+    let texts = host.surface.stored_user_texts(&session_id).await;
+    assert_eq!(texts.len(), 1, "the stored session got no turn: {texts:?}");
+    assert!(
+        !host.surface.holds_live(&session_id).await,
+        "nothing was made live for the wake"
     );
 }

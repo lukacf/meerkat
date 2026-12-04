@@ -938,7 +938,14 @@ impl EndedPrivateMemberQuestionSets {
 
 #[async_trait]
 impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberQuestionSets {
-    async fn member_ended(&self, ended: &crate::private_owners::EndedPrivateMember) {
+    /// A set this pass leaves open is withdrawn when the runtime next
+    /// serves its members' questions
+    /// ([`EndedPrivateMemberQuestionSets::withdraw_sets_of_ended_members`]),
+    /// so the end is never answered as owed.
+    async fn member_ended(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> crate::private_owners::EndFollowed {
         let asker = crate::member_comms_id::logical_memory_identity(&ended.member);
         let ended_at_ms = u64::try_from(ended.ended_at.timestamp_millis()).unwrap_or(0);
         self.withdrawing(|surface| {
@@ -964,6 +971,7 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberQuest
             })
         })
         .await;
+        crate::private_owners::EndFollowed::Done
     }
 }
 

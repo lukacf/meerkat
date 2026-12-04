@@ -6634,7 +6634,10 @@ impl IdentityRuntime {
     /// at their scope, so it is asked only for a revision this scope holds:
     /// the scope-bound whole-record read answers for a record with an active
     /// revision, and the store's own read of the one revision for the rest
-    /// (a forgotten or held record).
+    /// (a forgotten or held record). The bundled store makes that read by
+    /// the scope too: it tests the scope on the stored row before it reads
+    /// the row, so an id of another scope stands for itself whatever its row
+    /// holds.
     async fn record_id_in_scope(
         provider: &Arc<dyn AgentMemoryProvider>,
         scope: &MemoryScope,
@@ -6642,6 +6645,12 @@ impl IdentityRuntime {
     ) -> Result<MemoryId, AgentMemoryError> {
         if let Some(whole) = provider.read_whole(scope, id).await? {
             return Ok(whole.record_id);
+        }
+        if let Some(store) = provider.as_bundled_store() {
+            return Ok(store
+                .record_id_of_scope_revision(scope, id)
+                .await?
+                .unwrap_or_else(|| id.to_string()));
         }
         let Some(revisions) = provider.as_memory_panel_store() else {
             return Ok(id.to_string());

@@ -2,8 +2,8 @@
 //!
 //! WorkGraph owns each wait and decides how it ends; it owns no timer and
 //! delivers nothing. The schedule host is the one timer and the one
-//! deliverer: it arms each wait's deadline as an ordinary labelled one-off
-//! schedule on the reserved host runnable [`WORKGRAPH_WAIT_RUNNABLE`],
+//! deliverer: it arms each wait's deadline as a labelled one-off schedule of
+//! its own on the host runnable [`WORKGRAPH_WAIT_RUNNABLE`],
 //! observes the due waits of the whole store at a time it supplies, and
 //! delivers each owed wake once, under the wake's own key.
 //!
@@ -27,8 +27,9 @@
 //! its owner was found and another host may still have delivered it until
 //! then. A wake whose delivery, when asked, answers the same of this host
 //! ([`WakePromptDelivery::NeverDeliveredHere`]) takes the same path from
-//! there, and its delivery is asked again at every pass until the wake
-//! ends. An owner a host
+//! there, and while it stays owed the pass asks for a redrive: the host's
+//! own task asks its delivery again after its pause, until the delivery
+//! admits the wake or the wake ends. An owner a host
 //! holds and cannot wake now is never told so and stays owed, and so does a
 //! member whose mob no host answered for (a mob host that cannot say which
 //! mobs it holds, and whose delivery takes nothing for the member): such a
@@ -59,9 +60,30 @@
 //! row: no host lists the schedules when it starts, and the row is judged,
 //! and deleted, by the first pass of a later host that looks among the
 //! schedules for the carrier of a wait whose record names none. No wake
-//! depends on such a row. The schedule tools do not show it; a surface's
-//! typed schedule reads do, since only the tools' door hides the host's own
-//! schedules. No session is ever resolved in a member's place.
+//! depends on such a row. A caller's door does not show it: the schedule
+//! tools and a surface's typed schedule reads leave out the host's own
+//! schedules, a wait's timer and its carrier alike. No session is ever
+//! resolved in a member's place.
+//!
+//! The host deletes a wait's timer too, when the wait has ended and owes no
+//! wake any more: in the pass that ends the wait's last wake, or, for the
+//! timer whose own run that pass is, in the pass after the run, because a
+//! schedule deleted while its occurrence runs ends that occurrence as
+//! superseded. So the timer of a wait that was met before its deadline is
+//! deleted without a run. A wait that still waits keeps its timer, which
+//! fires its deadline, and so does a wait that owes a wake: a host that
+//! binds an agent judges that wake by the timer. A pass that deletes both
+//! deletes the timer before the carrier, and a carrier whose wait's timer
+//! stays through a pass (the pass is the timer's own run, or it could not
+//! delete the timer) stays for the next pass, which judges the timer
+//! again. The wait's record holds no id of its timer: a pass knows the timer
+//! of a wait this process armed, a timer it saw fire, and the timers a look
+//! among the schedules for a carrier showed it. So a timer's row stays,
+//! with its wait owing nothing, where a host stopped between the timer's run
+//! and the pass that deletes it, and where the timer ran under an earlier
+//! process and a later one ended the wait's last wake. The first pass that
+//! looks among the schedules for a carrier deletes such a row. It fires
+//! nothing, no wake depends on it, and no caller's door shows it.
 //!
 //! A wait is never a way around the schedule mandate gate of the adapter
 //! this host serves. The host asks that gate, and holds no copy of its
@@ -126,8 +148,12 @@ use super::{
 /// adapter handles it itself, before the host's own runnable registry, so no
 /// registry can shadow it. A schedule on this name grants nothing: a run
 /// observes the waits of the store at the host's own time and delivers what
-/// the store says is owed. The name is the schedule crate's: every schedule
-/// service reserves it from its construction.
+/// the store says is owed. A wait's timer is the host's own object. The name
+/// is the schedule crate's: every schedule service keeps it as the host's
+/// own from its construction
+/// ([`ScheduleService::reserve_host_owned_runnable`]), so a caller's door
+/// neither lists a timer nor reads or writes one, over any service and in
+/// any process that opens the store.
 pub const WORKGRAPH_WAIT_RUNNABLE: &str = meerkat_schedule::WORKGRAPH_WAIT_RUNNABLE;
 
 /// The host runnable every carrier is armed on: the schedule a host arms to
@@ -140,8 +166,7 @@ pub const WORKGRAPH_WAIT_RUNNABLE: &str = meerkat_schedule::WORKGRAPH_WAIT_RUNNA
 /// host's own from its construction
 /// ([`ScheduleService::reserve_host_owned_runnable`]), so a caller's door
 /// neither lists a carrier nor reads or writes one, over any service and in
-/// any process that opens the store; a wait's timer stays an ordinary
-/// schedule a caller may pause or delete.
+/// any process that opens the store, as it does for a wait's timer.
 pub const WORKGRAPH_WAIT_CARRIER_RUNNABLE: &str = meerkat_schedule::WORKGRAPH_WAIT_CARRIER_RUNNABLE;
 
 /// How many waits one page of a store-wide list holds.
@@ -241,6 +266,19 @@ fn is_on_the_carrier_runnable(schedule: &Schedule) -> bool {
     )
 }
 
+/// The wait whose timer `occurrence` is a run of: `None` for an occurrence
+/// of any other schedule, and for a timer whose payload names no wait.
+fn wait_of_a_timers_run(occurrence: &Occurrence) -> Option<CarriedWait> {
+    match &occurrence.target_snapshot {
+        TargetBinding::HostRunnable(binding)
+            if binding.runnable.as_str() == WORKGRAPH_WAIT_RUNNABLE =>
+        {
+            CarriedWait::named_by(binding)
+        }
+        _ => None,
+    }
+}
+
 /// When a pass wants the carrier of a wait to fire.
 #[derive(Clone, Copy)]
 enum CarrierDue {
@@ -291,6 +329,22 @@ enum CarrierLeft {
     /// The carrier is to be deleted and an occurrence of it is running: a
     /// later pass deletes it.
     Running,
+    /// The carrier is to be deleted and a timer of its wait stays through
+    /// this pass: a later pass deletes it, after the timer.
+    AfterItsTimer,
+}
+
+/// What a pass found of a timer an earlier pass left to it.
+enum TimerLeft {
+    /// Nothing more is to be done by a later pass: the timer stays with the
+    /// wait that still needs it, or it was deleted, or it is not there.
+    Judged,
+    /// The timer is to be deleted and an occurrence of it is running: a
+    /// later pass deletes it.
+    Running,
+    /// The timer is to be deleted and could not be: a later pass tries
+    /// again.
+    NotEnded,
 }
 
 /// What one delivery pass over the owed wakes of a store did.
@@ -324,6 +378,14 @@ pub(crate) struct WorkWaitDeliveryPass {
     /// of theirs was running: one it would have deleted, or armed for the
     /// time a wake ages out. A later pass does it.
     pub(crate) carriers_running: usize,
+    /// The timers this pass deleted: their wait has ended and owes no wake
+    /// any more, or the store holds no wait under their name and their
+    /// one-off has run.
+    pub(crate) timers_ended: Vec<String>,
+    /// How many timers this pass left as they were because an occurrence of
+    /// theirs was running: the timer whose own run the pass is, or one whose
+    /// run had not completed yet. A later pass deletes them.
+    pub(crate) timers_running: usize,
     /// How many of the carriers this pass armed are due after a pause: the
     /// last occurrence could not deliver their wait's wake.
     carriers_redriven: usize,
@@ -340,30 +402,52 @@ pub(crate) struct WorkWaitDeliveryPass {
     /// The carriers the records of the waits held a wake of which this pass
     /// ended.
     settled_carriers: BTreeSet<ScheduleId>,
+    /// The waits a wake of which this pass ended: the timer of each is
+    /// judged when the pass has delivered, before its carrier is.
+    settled_waits: BTreeSet<CarriedWait>,
+    /// The waits whose timer stays through this pass: the wait of the timer
+    /// whose own run this pass is, and each wait a timer of which this pass
+    /// could not delete although the wait owes nothing (its occurrence was
+    /// running, or its delete failed). The carrier of such a wait is left
+    /// to a later pass: a wait's timer goes before its carrier does.
+    timers_kept: BTreeSet<CarriedWait>,
     /// The observation of a due wait failed in this pass: its row was read,
     /// and the observation's own commit, or a read inside it, failed. A
     /// later pass may observe that wait; a row the store cannot read is not
     /// counted here.
     observation_failed: bool,
+    /// A delivery this pass asked answered that this host does not deliver
+    /// the wake to its session, and the wake is still owed after the wait
+    /// was told. The delivery is asked again by a later pass: a host that
+    /// delivers after all delivers the wake before it ends. A wake the
+    /// session host states so about before a delivery is asked is not
+    /// counted here: no delivery is asked for it, and no pass mends it.
+    delivery_answered_not_here: bool,
 }
 
 impl WorkWaitDeliveryPass {
     /// Whether this pass left something that a later pass, with nothing
     /// else changed, may still do: a wake whose recipient cannot be woken
-    /// right now, a list that could not be read, a due wait whose
-    /// observation failed, a carrier that could not be armed, or a carrier
-    /// left as it was while an occurrence of it ran. A single wait row the
-    /// store cannot read is not such a thing, and neither is a carrier that
-    /// could not be deleted: each is reported and left.
+    /// right now, a wake whose delivery answered that this host does not
+    /// deliver it and that is still owed, a list that could not be read, a
+    /// due wait whose observation failed, a carrier that could not be
+    /// armed, or a carrier or a timer left as it was while an occurrence of
+    /// it ran. A single wait row the store cannot read is not such a thing,
+    /// and neither is a carrier or a timer that could not be deleted, nor a
+    /// wake the session host states it never delivers: each is reported and
+    /// left.
     pub(crate) fn owes_a_redrive(&self) -> bool {
         self.carriers_running > 0
+            || self.timers_running > 0
             || self.observation_failed
+            || self.delivery_answered_not_here
             || self.failures.iter().any(|failure| {
                 !matches!(
                     failure,
                     WorkWaitPassFailure::WaitUnreadable { .. }
                         | WorkWaitPassFailure::WaitNotObserved { .. }
                         | WorkWaitPassFailure::CarrierNotEnded { .. }
+                        | WorkWaitPassFailure::TimerNotEnded { .. }
                 )
             })
             || self
@@ -385,9 +469,11 @@ impl WorkWaitDeliveryPass {
         self.observation_failed || self.due_waits_unread()
     }
 
-    /// A wake of the wait `owed` belongs to ended in this pass: the carrier
-    /// the wait's record holds is judged when the pass has delivered.
+    /// A wake of the wait `owed` belongs to ended in this pass: the wait's
+    /// timer, and the carrier the wait's record holds, are judged when the
+    /// pass has delivered.
     fn note_settled(&mut self, owed: &WorkWaitOwedWake) {
+        self.settled_waits.insert(CarriedWait::of(owed));
         if let Some(carrier) = owed
             .carrier_schedule_id
             .as_deref()
@@ -461,8 +547,9 @@ pub(crate) enum WorkWaitWakeOwedReason {
     /// ([`WakeSessionStanding::NeverDeliveredHere`]), and then no delivery
     /// is asked; or the delivery answers so when it is asked
     /// ([`WakePromptDelivery::NeverDeliveredHere`]), and then it is asked
-    /// again at every pass, so a host that delivers after all delivers the
-    /// wake before it ends. Either way the wait is told at every pass, and
+    /// again after the host's pause while the wake is owed, so a host that
+    /// delivers after all delivers the wake before it ends. Either way the
+    /// wait is told at every pass, and
     /// ends the wake as undeliverable once its deadline plus the fixed age
     /// has passed. A host whose schedule mandate gate refuses the wake
     /// leaves it owed for that refusal instead, and tells the wait nothing.
@@ -556,11 +643,18 @@ pub(crate) enum WorkWaitPassFailure {
     CarrierNotArmed { wait_id: String, detail: String },
     /// Every wake of a wait has ended and its carrier could not be deleted.
     CarrierNotEnded { wait_id: String, detail: String },
+    /// A wait owes no wake any more and its timer could not be deleted. A
+    /// later pass tries again.
+    TimerNotEnded { wait_id: String, detail: String },
 }
 
 impl std::fmt::Display for WorkWaitPassFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TimerNotEnded { wait_id, detail } => write!(
+                f,
+                "the timer of workgraph wait {wait_id}, which owes no wake any more, could not be deleted: {detail}"
+            ),
             Self::CarrierNotArmed { wait_id, detail } => write!(
                 f,
                 "no carrier could be armed for the wakes workgraph wait {wait_id} owes: {detail}"
@@ -663,11 +757,18 @@ impl WakeOutcome {
     }
 }
 
+/// The timers this process knows by their wait: the ones it armed and the
+/// ones it saw fire. The timer a host lends and the host itself share it.
+type TimersKnown = Arc<std::sync::Mutex<BTreeMap<CarriedWait, ScheduleId>>>;
+
 /// The timer a schedule host lends to the waits of one store: a deadline is
-/// one labelled one-off schedule on the reserved runnable.
+/// one labelled one-off schedule of the host's own on the wait runnable.
 struct ScheduleWorkWaitTimer {
     schedule_service: ScheduleService,
     notice: Arc<Notify>,
+    /// The timers armed, by their wait: the host deletes a wait's timer
+    /// when the wait owes no wake any more.
+    armed: TimersKnown,
 }
 
 #[async_trait]
@@ -691,9 +792,10 @@ impl WorkWaitTimer for ScheduleWorkWaitTimer {
             .create(CreateScheduleRequest {
                 name: Some(format!("workgraph wait {}", request.wait_id)),
                 description: Some(format!(
-                    "Fires the deadline of the wait {} on work item {}. The host armed it; \
-                     deleting or pausing it does not end the wait.",
-                    request.wait_id, request.item_id
+                    "Fires the deadline of the workgraph wait {}. The host armed it as a \
+                     schedule of its own; deleting or pausing it ends no wait: the host \
+                     times the wait out when it next observes the store.",
+                    request.wait_id
                 )),
                 trigger: TriggerSpec::Once {
                     due_at_utc: request.deadline_at,
@@ -716,6 +818,16 @@ impl WorkWaitTimer for ScheduleWorkWaitTimer {
             })
             .await
             .map_err(|error| failed(&error))?;
+        if let Ok(mut armed) = self.armed.lock() {
+            armed.insert(
+                CarriedWait {
+                    realm_id: request.realm_id.clone(),
+                    namespace: request.namespace.clone(),
+                    wait_id: request.wait_id.clone(),
+                },
+                schedule.schedule_id.clone(),
+            );
+        }
         let waiter_kind = WorkWaitWakeTargetKind::of_target(&request.waiter);
         let waiter_wake = if delivered_recipient_kinds().contains(&waiter_kind) {
             WorkWaitWakeDelivery::Delivered
@@ -778,6 +890,22 @@ pub(crate) struct WorkGraphWaitHost {
     /// and the lookup of a wait whose record names no live carrier leaves
     /// the other live carriers it lists to that pass.
     carriers_left: std::sync::Mutex<BTreeSet<ScheduleId>>,
+    /// The timers a pass left for a later one to judge: the timer whose own
+    /// run the pass was, which is never deleted inside that run, the timer
+    /// of a wait a wake of which a pass ended, a timer to be deleted while
+    /// an occurrence of it ran or whose delete failed, and the timers
+    /// already due that a list of the schedules showed. The next pass that
+    /// is not that timer's own run deletes each whose wait has ended and
+    /// owes no wake any more. It is not stored: a host that starts holds
+    /// none.
+    timers_left: std::sync::Mutex<BTreeSet<ScheduleId>>,
+    /// The timer of each wait this process armed, or saw fire, by its wait:
+    /// how a pass that ends the last wake of a wait finds the wait's timer
+    /// without listing the schedules. It is not stored, and the wait's
+    /// record holds no id of its timer: the timer of a wait an earlier
+    /// process armed is known here from the moment it fires in this
+    /// process.
+    timers_known: TimersKnown,
     /// The members' wakes a fired occurrence left owed for a reason no
     /// later pass of this host changes by itself, by wake key. A pass
     /// outside an occurrence reports them as they were left and arms no
@@ -821,9 +949,11 @@ impl WorkGraphWaitHost {
             return None;
         };
         let notice = Arc::new(Notify::new());
+        let timers_known = TimersKnown::default();
         let timer: Arc<dyn WorkWaitTimer> = Arc::new(ScheduleWorkWaitTimer {
             schedule_service: schedule_service.clone(),
             notice: Arc::clone(&notice),
+            armed: timers_known.clone(),
         });
         Some(Arc::new(Self {
             waits: WorkWaitHost::new(store),
@@ -837,6 +967,8 @@ impl WorkGraphWaitHost {
             pass: tokio::sync::Mutex::new(()),
             not_delivered_now: std::sync::Mutex::new(BTreeSet::new()),
             carriers_left: std::sync::Mutex::new(BTreeSet::new()),
+            timers_left: std::sync::Mutex::new(BTreeSet::new()),
+            timers_known,
             set_aside: std::sync::Mutex::new(BTreeMap::new()),
             reported: std::sync::Mutex::new(BTreeMap::new()),
             observe_due_again: std::sync::atomic::AtomicBool::new(false),
@@ -889,13 +1021,14 @@ impl WorkGraphWaitHost {
     /// needs nothing more: a timer whose wait does not exist or has ended,
     /// and a carrier that finds nothing owed, complete as a successful
     /// occurrence. A carrier is never deleted, nor armed again, inside its
-    /// own run: the run completes, and a pass after it, which this run
-    /// gives the host with a stored notice, deletes the carrier whose wait
-    /// owes no wake any more. A host that stops between the two keeps that
-    /// carrier's row. No host lists the schedules when it starts: the row is
-    /// judged, and deleted, by the first pass of a later host that looks
-    /// among the schedules for the carrier of a wait whose record names
-    /// none.
+    /// own run, and a timer is never deleted inside its own run: the run
+    /// completes, and a pass after it, which this run gives the host with a
+    /// stored notice, deletes the timer, and then the carrier, of a wait
+    /// that has ended and owes no wake any more. A host that stops between
+    /// the run and that pass keeps the row. No host lists the schedules when
+    /// it starts: the row is judged, and deleted, by the first pass of a
+    /// later host that looks among the schedules for the carrier of a wait
+    /// whose record names none.
     /// A run fails only when the list of due waits cannot be read; the
     /// occurrence then ends as a failed host runnable does. A timer has one
     /// run, so a run that could not read the list, or whose observation of
@@ -926,6 +1059,11 @@ impl WorkGraphWaitHost {
         }
         let host = Arc::clone(self);
         let fired = occurrence.clone();
+        if !is_carrier && let Some(wait) = named {
+            // The fired timer names its wait: a pass that ends the wait's
+            // last wake finds the timer without listing the schedules.
+            self.know_timer(wait, fired.schedule_id.clone());
+        }
         async_completion_dispatch(
             occurrence,
             Some(identity.correlation_id.clone()),
@@ -938,6 +1076,10 @@ impl WorkGraphWaitHost {
                     // Whether this carrier stays or goes is for a pass
                     // after this run.
                     host.leave_carrier(fired.schedule_id.clone());
+                } else {
+                    // So is whether this timer goes: a wait that has ended
+                    // and owes nothing needs it no more.
+                    host.leave_timer(fired.schedule_id.clone());
                 }
                 if pass.due_waits_to_observe_again() {
                     // This run was the one look its schedule gives the due
@@ -948,14 +1090,15 @@ impl WorkGraphWaitHost {
                 }
                 if pass.owes_a_redrive()
                     || !pass.awaiting_the_age.is_empty()
-                    || host.carriers_are_left()
+                    || host.schedules_are_left()
                 {
                     // The host's own task makes the pass this run cannot:
                     // it observes again the due waits this run could not,
                     // delivers again after a pause (a member's wake
                     // needs its carrier for that, armed again due after the
                     // pause), arms a carrier for the time a wake ages out,
-                    // and deletes the carrier whose wait owes nothing.
+                    // and deletes the timer and the carrier of a wait that
+                    // owes nothing.
                     host.notice.notify_one();
                 }
                 Ok(
@@ -1073,8 +1216,8 @@ impl WorkGraphWaitHost {
     /// of owed wakes page by page to its end and deliver each; then, outside
     /// a fired occurrence, arm the carrier of each wait whose member's wake
     /// waits for one and of each wait a wake of which ages out; then delete
-    /// the carriers left to this pass whose wait owes no wake any more,
-    /// never the one whose own run this pass is.
+    /// the timers, and after them the carriers, left to this pass whose wait
+    /// owes no wake any more, never the one whose own run this pass is.
     async fn deliver_owed_with(
         &self,
         carrier: PassCarrier<'_>,
@@ -1125,6 +1268,13 @@ impl WorkGraphWaitHost {
                 {
                     waits.extend(not_delivered_now);
                 }
+                // The timer whose own run this pass is stays, and the
+                // carrier of its wait stays with it, whether or not an
+                // earlier pass left that timer: a wait's timer goes before
+                // its carrier.
+                if let Some(wait) = wait_of_a_timers_run(occurrence) {
+                    pass.timers_kept.insert(wait);
+                }
                 Some(&occurrence.schedule_id)
             }
             PassCarrier::Arm { redrive_pause } => {
@@ -1137,6 +1287,9 @@ impl WorkGraphWaitHost {
                 None
             }
         };
+        // The timer of a wait goes before its carrier does.
+        self.leave_timers_of_settled_waits(&pass);
+        self.end_timers_left(firing, &mut pass).await;
         self.end_carriers_left(firing, &mut pass).await;
         for failure in &pass.failures {
             tracing::warn!(%failure, "a workgraph wait pass could not read what it needed");
@@ -1151,6 +1304,8 @@ impl WorkGraphWaitHost {
             carriers_armed = ?pass.carriers_armed,
             carriers_ended = ?pass.carriers_ended,
             carriers_running = pass.carriers_running,
+            timers_ended = ?pass.timers_ended,
+            timers_running = pass.timers_running,
             failures = pass.failures.len(),
             "a workgraph wait delivery pass ended"
         );
@@ -1368,16 +1523,19 @@ impl WorkGraphWaitHost {
             .await
             .map_err(|error| format!("the schedules could not be listed: {error}"))?;
         let mut found = None;
-        for schedule in schedules {
+        for schedule in &schedules {
             if schedule.phase == SchedulePhase::Deleted {
                 continue;
             }
-            if found.is_none() && wait.is_carried_by(&schedule) {
-                found = Some(schedule);
-            } else if is_on_the_carrier_runnable(&schedule) {
-                self.leave_carrier(schedule.schedule_id);
+            if found.is_none() && wait.is_carried_by(schedule) {
+                found = Some(schedule.clone());
+            } else if is_on_the_carrier_runnable(schedule) {
+                self.leave_carrier(schedule.schedule_id.clone());
             }
         }
+        // The one list also shows the timers that are already due: one whose
+        // wait owes nothing any more is deleted by this pass.
+        self.leave_timers_listed(&schedules);
         Ok(found)
     }
 
@@ -1584,6 +1742,252 @@ impl WorkGraphWaitHost {
             .unwrap_or(false)
     }
 
+    /// Whether a carrier or a timer is left for a later pass to judge.
+    fn schedules_are_left(&self) -> bool {
+        self.carriers_are_left()
+            || self
+                .timers_left
+                .lock()
+                .map(|left| !left.is_empty())
+                .unwrap_or(false)
+    }
+
+    /// Leave the timer `schedule_id` to a later pass: whether it stays or
+    /// goes is decided there.
+    fn leave_timer(&self, schedule_id: ScheduleId) {
+        if let Ok(mut left) = self.timers_left.lock() {
+            left.insert(schedule_id);
+        }
+    }
+
+    /// Keep in mind that `schedule_id` is the timer of `wait`.
+    fn know_timer(&self, wait: CarriedWait, schedule_id: ScheduleId) {
+        if let Ok(mut known) = self.timers_known.lock() {
+            known.insert(wait, schedule_id);
+        }
+    }
+
+    /// Forget the timer `schedule_id`: it is deleted, or not there.
+    fn forget_timer(&self, schedule_id: &ScheduleId) {
+        if let Ok(mut known) = self.timers_known.lock() {
+            known.retain(|_, timer| *timer != *schedule_id);
+        }
+    }
+
+    /// Leave to this pass the timer of each wait a wake of which it ended.
+    /// Only a timer this process armed, or saw fire, is known by its wait:
+    /// the wait's record holds no id of its timer, and no pass lists the
+    /// schedules to find one. The timer of a wait an earlier process armed
+    /// is left by its own run, when it fires in this process.
+    fn leave_timers_of_settled_waits(&self, pass: &WorkWaitDeliveryPass) {
+        let timers: Vec<ScheduleId> = self
+            .timers_known
+            .lock()
+            .map(|known| {
+                pass.settled_waits
+                    .iter()
+                    .filter_map(|wait| known.get(wait).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for timer in timers {
+            self.leave_timer(timer);
+        }
+    }
+
+    /// What a list of the schedules, made to look for a carrier, shows of
+    /// the timers. Every timer that names its wait is kept in mind, so that
+    /// the pass that ends the wait's last wake finds it. A timer that is
+    /// already due is left to this pass: one whose wait has ended and owes
+    /// nothing, left behind by a host that stopped, is deleted here. A
+    /// timer that is not due yet is not judged: its own run leaves it, so
+    /// the list costs no read for a wait that still waits. What is due is
+    /// read on the host's clock.
+    fn leave_timers_listed(&self, schedules: &[Schedule]) {
+        let now = self.now();
+        for schedule in schedules {
+            let TargetBinding::HostRunnable(binding) = &schedule.target else {
+                continue;
+            };
+            if binding.runnable.as_str() != WORKGRAPH_WAIT_RUNNABLE {
+                continue;
+            }
+            if let Some(wait) = CarriedWait::named_by(binding) {
+                self.know_timer(wait, schedule.schedule_id.clone());
+            }
+            if matches!(&schedule.trigger, TriggerSpec::Once { due_at_utc } if *due_at_utc <= now) {
+                self.leave_timer(schedule.schedule_id.clone());
+            }
+        }
+    }
+
+    /// Judge the timers left to this pass, before the carriers are judged:
+    /// a wait's timer goes before its carrier does. The timer whose own run
+    /// this pass is (`firing`) is left again: a timer is never deleted
+    /// inside its own run, which would end superseded and not completed.
+    async fn end_timers_left(&self, firing: Option<&ScheduleId>, pass: &mut WorkWaitDeliveryPass) {
+        let timers = self
+            .timers_left
+            .lock()
+            .map(|mut left| std::mem::take(&mut *left))
+            .unwrap_or_default();
+        for schedule_id in timers {
+            if firing == Some(&schedule_id) {
+                self.leave_timer(schedule_id);
+                continue;
+            }
+            match self.end_timer_left(&schedule_id, pass).await {
+                TimerLeft::Judged => {}
+                TimerLeft::Running => {
+                    pass.timers_running += 1;
+                    self.leave_timer(schedule_id);
+                }
+                TimerLeft::NotEnded => self.leave_timer(schedule_id),
+            }
+        }
+    }
+
+    /// Judge one timer a pass was left. A timer whose wait still waits is
+    /// what fires the wait's deadline, and one whose wait owes a wake is
+    /// what a host that binds an agent judges that wake by: both stay. A
+    /// timer whose wait has ended and owes no wake any more is deleted,
+    /// unless an occurrence of it is running. A timer whose wait the store
+    /// does not hold is deleted only once its one-off has run: a wait's
+    /// timer is armed before the wait's row is written.
+    async fn end_timer_left(
+        &self,
+        schedule_id: &ScheduleId,
+        pass: &mut WorkWaitDeliveryPass,
+    ) -> TimerLeft {
+        let timer = schedule_id.to_string();
+        let schedule = match self.schedule_service.get(schedule_id).await {
+            Ok(schedule) if schedule.phase != SchedulePhase::Deleted => schedule,
+            // Deleted, or not there: nothing is left of it to delete.
+            Ok(_)
+            | Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
+                self.forget_timer(schedule_id);
+                return TimerLeft::Judged;
+            }
+            // The timer stays: its own run, or a later list, leaves it.
+            Err(error) => {
+                tracing::warn!(
+                    schedule_id = %timer,
+                    %error,
+                    "a workgraph wait timer could not be read; it stays"
+                );
+                return TimerLeft::Judged;
+            }
+        };
+        let named = match &schedule.target {
+            TargetBinding::HostRunnable(binding)
+                if binding.runnable.as_str() == WORKGRAPH_WAIT_RUNNABLE =>
+            {
+                CarriedWait::named_by(binding)
+            }
+            // Not a timer: not this host's to judge.
+            _ => return TimerLeft::Judged,
+        };
+        let stored = match &named {
+            None => None,
+            Some(wait) => match self
+                .waits
+                .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+                .await
+            {
+                Ok(stored) => stored,
+                // The timer stays: its own run, or a later list, leaves it.
+                Err(error) => {
+                    tracing::warn!(
+                        schedule_id = %timer,
+                        wait_id = %wait.wait_id,
+                        %error,
+                        "the wait a workgraph wait timer names could not be read; the timer stays"
+                    );
+                    return TimerLeft::Judged;
+                }
+            },
+        };
+        match stored {
+            // The wait still waits, or owes a wake: it needs its timer.
+            Some(stored)
+                if stored.ended_at().is_none() || !stored.undelivered_wakes().is_empty() =>
+            {
+                return TimerLeft::Judged;
+            }
+            Some(_) => {}
+            // No wait under its name: it goes once its one-off has run.
+            None => match self.occurrences_not_ended(schedule_id).await {
+                Ok(left) if left.is_empty() => {}
+                // Its one-off runs: the pass after the run judges it.
+                Ok(left)
+                    if left.iter().any(|occurrence| {
+                        !matches!(
+                            occurrence.phase,
+                            OccurrencePhase::Pending | OccurrencePhase::Claimed
+                        )
+                    }) =>
+                {
+                    return TimerLeft::Running;
+                }
+                // Its one-off has not run yet: the wait's row may still be
+                // written.
+                Ok(_) => return TimerLeft::Judged,
+                Err(detail) => {
+                    tracing::warn!(
+                        schedule_id = %timer,
+                        %detail,
+                        "a workgraph wait timer that names no stored wait stays"
+                    );
+                    return TimerLeft::Judged;
+                }
+            },
+        }
+        // To be deleted. Never while an occurrence of it runs: that
+        // occurrence would end superseded and not completed.
+        let not_ended = |detail: String, pass: &mut WorkWaitDeliveryPass| match &named {
+            Some(wait) => {
+                pass.timers_kept.insert(wait.clone());
+                pass.failures.push(WorkWaitPassFailure::TimerNotEnded {
+                    wait_id: wait.wait_id.to_string(),
+                    detail,
+                });
+            }
+            None => tracing::warn!(
+                schedule_id = %timer,
+                %detail,
+                "a timer that names no workgraph wait could not be deleted"
+            ),
+        };
+        match self.has_an_occurrence_running(schedule_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(wait) = &named {
+                    pass.timers_kept.insert(wait.clone());
+                }
+                return TimerLeft::Running;
+            }
+            Err(detail) => {
+                not_ended(detail, pass);
+                return TimerLeft::NotEnded;
+            }
+        }
+        match self.delete_schedule(schedule_id).await {
+            Ok(()) => {
+                tracing::debug!(
+                    schedule_id = %timer,
+                    "deleted the timer of a workgraph wait that owes no wake any more"
+                );
+                self.forget_timer(schedule_id);
+                pass.timers_ended.push(timer.clone());
+                TimerLeft::Judged
+            }
+            Err(detail) => {
+                not_ended(detail, pass);
+                TimerLeft::NotEnded
+            }
+        }
+    }
+
     /// Judge the carriers left to this pass: the ones an earlier pass left,
     /// and the ones the records of the waits held a wake of which this
     /// pass ended. The pass has delivered by now. The carrier whose own run
@@ -1611,6 +2015,7 @@ impl WorkGraphWaitHost {
                     pass.carriers_running += 1;
                     self.leave_carrier(schedule_id);
                 }
+                CarrierLeft::AfterItsTimer => self.leave_carrier(schedule_id),
             }
         }
     }
@@ -1692,7 +2097,16 @@ impl WorkGraphWaitHost {
                 }
             },
         };
-        // To be deleted. Never while an occurrence of it runs: that
+        // To be deleted. Never before a timer of its wait that stays through
+        // this pass: a wait's timer goes before its carrier, so a stop
+        // between the two leaves the carrier.
+        if named
+            .as_ref()
+            .is_some_and(|wait| pass.timers_kept.contains(wait))
+        {
+            return CarrierLeft::AfterItsTimer;
+        }
+        // Never while an occurrence of it runs: that
         // occurrence would end superseded and not completed.
         match self.has_an_occurrence_running(schedule_id).await {
             Ok(false) => {}
@@ -1943,6 +2357,10 @@ impl WorkGraphWaitHost {
         // wake that a pass outside an occurrence leaves as an earlier
         // occurrence found it was not asked for now.
         let mut answered_now = true;
+        // Whether this pass asked the session host's delivery for the wake.
+        // A wake the standing states this host never delivers is resolved
+        // as owed and asks no delivery.
+        let mut delivery_asked = false;
         let identity = ScheduleDeliveryIdentity {
             idempotency_key: wake.wake_key.clone(),
             correlation_id: wake_correlation_id(&wake.wake_key),
@@ -1967,6 +2385,7 @@ impl WorkGraphWaitHost {
         }
         let outcome = match resolution {
             RecipientResolution::Session(session_id) => {
+                delivery_asked = true;
                 self.deliver_to_session(&session_id, owed, &identity).await
             }
             RecipientResolution::Member {
@@ -2091,15 +2510,22 @@ impl WorkGraphWaitHost {
                     ),
                 }
             }
-            // The session host states that this host never delivers the
-            // wake: the wait is told, with the time of this pass, and
-            // decides whether the wake has been owed long enough to end.
+            // This host never delivers the wake: the session host states so,
+            // or the delivery this pass asked answered so. The wait is told,
+            // with the time of this pass, and decides whether the wake has
+            // been owed long enough to end. Where the delivery answered it
+            // and the wake is still owed, the pass asks for a redrive: the
+            // delivery is asked again after the host's pause.
             WakeOutcome::Owed {
                 reason: WorkWaitWakeOwedReason::NeverDeliveredHere,
                 detail,
             } => {
-                self.report_never_delivered_here(owed, detail, observed_at, pass)
+                let still_owed = self
+                    .report_never_delivered_here(owed, detail, observed_at, pass)
                     .await;
+                if delivery_asked && still_owed {
+                    pass.delivery_answered_not_here = true;
+                }
             }
             // No host this pass asked can find the owner at all: the wait
             // is told, with the time of this pass, and decides whether the
@@ -2234,15 +2660,16 @@ impl WorkGraphWaitHost {
     /// owed, and the wait's carrier is armed for that time; from then on it
     /// ends as undeliverable, which is its cause: its owner was found. The
     /// two ways differ in one thing, and not here: a wake whose delivery
-    /// answered so is asked for again at the next pass, while one the
-    /// standing states is asked of nobody.
+    /// answered so is asked for again after the host's pause, while one the
+    /// standing states is asked of nobody. Answers whether the wake is still
+    /// owed after the report.
     async fn report_never_delivered_here(
         &self,
         owed: &WorkWaitOwedWake,
         detail: String,
         observed_at: DateTime<Utc>,
         pass: &mut WorkWaitDeliveryPass,
-    ) {
+    ) -> bool {
         let wake = &owed.wake;
         let reason = WorkWaitWakeOwedReason::NeverDeliveredHere;
         match self
@@ -2265,17 +2692,20 @@ impl WorkGraphWaitHost {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
                 pass.ended_undeliverable.push(wake.wake_key.clone());
+                false
             }
             Ok(WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly) => {
                 // The wake ends at the first pass that asks at or after the
                 // time it may end at: the wait's carrier is armed for it.
                 pass.note_awaiting_the_age(owed);
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
             // Another report ended the wake meanwhile: it is not owed.
             Ok(_) => {
                 self.forget_owed(&wake.wake_key);
                 pass.note_settled(owed);
+                false
             }
             Err(error) => {
                 tracing::warn!(
@@ -2284,6 +2714,7 @@ impl WorkGraphWaitHost {
                     "the wait could not be told that this host never delivers its wake"
                 );
                 self.leave_owed(owed, reason, detail, pass);
+                true
             }
         }
     }
@@ -2313,8 +2744,8 @@ impl WorkGraphWaitHost {
                 to: format!("session {session_id}"),
             },
             // Asked, the delivery answers that this host does not deliver
-            // the wake to the session. Nothing was admitted; the next pass
-            // asks again.
+            // the wake to the session. Nothing was admitted; the delivery is
+            // asked again after the host's pause while the wake is owed.
             Ok(WakePromptDelivery::NeverDeliveredHere { detail }) => {
                 WakeOutcome::owed(WorkWaitWakeOwedReason::NeverDeliveredHere, detail)
             }
@@ -2799,6 +3230,12 @@ impl RedrivePause {
 /// notice, and again after a pause while the last pass left something a
 /// later pass may do. It sleeps while nothing is owed that it can deliver;
 /// it never polls an idle store.
+///
+/// A wake whose delivery answered that this host does not deliver it is
+/// such a thing while it is owed: the delivery is asked again after the
+/// pause, which grows to its cap and stays there, until the delivery admits
+/// the wake or the wake ends at its age. A wake the session host states it
+/// never delivers, before any delivery is asked, causes no further pass.
 ///
 /// The start-up pass observes the due waits, and so does every pass after
 /// one that could not: a pass of this task or a run of a reserved runnable

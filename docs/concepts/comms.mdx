@@ -75,8 +75,8 @@ and the runtime rejects it rather than treating hand-edited rows as authority.
 
 - **Agent-side comms tools** are what the model can use during a turn:
   `send_message`, `reply_to_peer`, `send_request`, `send_response`,
-  `peers`, and `acknowledge_arrival` (which sends nothing: it records, in the
-  session itself, that the agent has seen an arrival).
+  `peers`, `acknowledge_arrival` (which sends nothing: it records, in the
+  session itself, that the agent has seen an arrival), and `send_status`.
 - **Host-side comms/session ingress APIs** are what applications use to feed
   work into the runtime: `comms/send`, `comms/peers`, and
   `session/external_event`.

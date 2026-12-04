@@ -72,7 +72,20 @@ pub(crate) fn input_own_turn_metadata(
 ) -> meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
     use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
     match input {
-        Input::Prompt(prompt) => prompt.turn_metadata.clone().unwrap_or_default(),
+        Input::Prompt(prompt) => {
+            let mut metadata = prompt.turn_metadata.clone().unwrap_or_default();
+            // Two entries can sit on a prompt's own metadata that are no
+            // part of what the prompt asks of its turn: the host-work mark,
+            // which says something about the prompt and is read from the
+            // prompt ([`is_callers_prompt`]), and the runtime's own entry
+            // that a turn answers an operator prompt, which a door's stamped
+            // metadata carries into the prompt it admits and which the batch
+            // writes again for itself. Taken off here, the prompt is
+            // classified, merged and joined exactly as the same prompt
+            // without them.
+            take_turn_statements(&mut metadata);
+            metadata
+        }
         Input::FlowStep(flow_step) => flow_step.turn_metadata.clone().unwrap_or_default(),
         Input::ExternalEvent(event) => RuntimeTurnMetadata {
             handling_mode: Some(event.handling_mode),
@@ -304,7 +317,139 @@ pub(crate) fn merge_batch_turn_metadata(
         };
         attach_peer_reply_capabilities(metadata, deliveries)?;
     }
+    // Batch-level, for the same reason as the reply capabilities above: a
+    // turn that starts with a caller's prompt answers whoever sent it. The
+    // entry is the batch's, never one input's own overlay, so two prompts of
+    // one batch still merge.
+    if inputs.iter().any(|(_, input)| is_callers_prompt(input))
+        && let Some(metadata) = acc.as_mut()
+    {
+        mark_turn_answers_operator_prompt(metadata);
+    }
     Ok(acc.filter(|m| !m.is_empty()))
+}
+
+/// Whether `input` is a caller's prompt: a prompt of the operator origin
+/// ([`crate::input::InputOrigin::Operator`]), which a person or an external
+/// caller sent, that does not say it is host work
+/// ([`prompt_is_host_work`]). A schedule's or a wake's prompt, a job's end
+/// and a continuation are prompts of the `System` origin and are not;
+/// neither is a peer's message, a flow step, an event or an operation. Both
+/// facts are typed (the input's header, and an entry only a trusted host
+/// sets in process), never the prompt's text.
+pub(crate) fn is_callers_prompt(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::Prompt(prompt)
+            if prompt.header.source == crate::input::InputOrigin::Operator
+                && !prompt_is_host_work(prompt)
+    )
+}
+
+/// Whether the host that built `prompt` says it is work the host gives the
+/// agent, on which nobody waits for an answer in prose
+/// ([`meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY`] on
+/// the prompt's own turn metadata).
+pub(crate) fn prompt_is_host_work(prompt: &crate::input::PromptInput) -> bool {
+    prompt
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .and_then(|overlay| {
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+        })
+        == Some(&serde_json::Value::Bool(true))
+}
+
+/// Take the host-work mark off a prompt's own turn metadata, and with it an
+/// overlay that then says nothing, so that the metadata is what the same
+/// prompt carries without the mark.
+fn take_host_work_mark(metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata) {
+    let Some(overlay) = metadata.turn_tool_overlay.as_mut() else {
+        return;
+    };
+    let taken = overlay
+        .dispatch_context
+        .remove(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+        .is_some();
+    if taken && *overlay == meerkat_core::service::TurnToolOverlay::default() {
+        metadata.turn_tool_overlay = None;
+    }
+}
+
+/// Whether a prompt's own turn metadata carries one of the two statements
+/// that are no part of the prompt: the host-work mark, or the runtime's
+/// entry that a turn answers an operator prompt.
+pub(crate) fn prompt_carries_turn_statement(prompt: &crate::input::PromptInput) -> bool {
+    prompt
+        .turn_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+        .is_some_and(|overlay| {
+            overlay
+                .dispatch_context
+                .contains_key(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+                || overlay
+                    .dispatch_context
+                    .contains_key(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        })
+}
+
+/// Take both statements off a prompt's own turn metadata
+/// ([`prompt_carries_turn_statement`]), and with them an overlay that then
+/// says nothing: what is left is what the prompt asks of its turn.
+pub(crate) fn take_turn_statements(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    unmark_turn_answers_operator_prompt(metadata);
+    take_host_work_mark(metadata);
+}
+
+/// Say on a turn's metadata that the turn answers an operator prompt
+/// ([`meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY`]):
+/// whoever sent the prompt waits for an answer, so a declaration of no
+/// action in the turn is refused and the turn goes on. It is one dispatch
+/// context entry and nothing else: the tools the turn is offered are the
+/// tools every turn is offered, so the list does not change between a
+/// caller's turn and a wake's.
+///
+/// Mutates the accumulator minted by [`for_input`]: this is not a second
+/// `RuntimeTurnMetadata` construction site. It writes the entry directly and
+/// cannot conflict: the entry is the runtime's own, and written twice it is
+/// written once.
+pub(crate) fn mark_turn_answers_operator_prompt(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    metadata
+        .turn_tool_overlay
+        .get_or_insert_with(meerkat_core::service::TurnToolOverlay::default)
+        .dispatch_context
+        .insert(
+            meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+}
+
+/// Take the entry [`mark_turn_answers_operator_prompt`] writes off a turn's
+/// metadata again, and with it an overlay that then says nothing: the
+/// metadata is left as it was before the entry was written.
+pub(crate) fn unmark_turn_answers_operator_prompt(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+) {
+    let Some(overlay) = metadata.turn_tool_overlay.as_mut() else {
+        return;
+    };
+    let written = overlay
+        .dispatch_context
+        .remove(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        .is_some();
+    // Only an overlay the entry made is taken away with it: an overlay a
+    // caller gave stays, even an empty one.
+    if written && *overlay == meerkat_core::service::TurnToolOverlay::default() {
+        metadata.turn_tool_overlay = None;
+    }
 }
 
 /// Order-independent fold of a batch's reasoning preferences: which levels
@@ -3231,9 +3376,21 @@ pub(crate) struct RuntimeLoopTeardownSlot {
     /// [`Self::begin_watcher_kickoff`]). Taken under `last_unregister_result`.
     watcher_kickoffs: std::sync::Mutex<usize>,
     watcher_kickoffs_released: tokio::sync::Notify,
+    /// A hold on this slot's watcher right after its wake, for the rows of
+    /// other crates (see [`Self::support_hold_watcher_wake`]).
+    #[cfg(feature = "test-support")]
+    watcher_wake_support_hold: std::sync::Mutex<Option<WatcherWakeSupportHold>>,
     #[cfg(test)]
     watcher_test_hooks: std::sync::Mutex<WatcherTestHooks>,
 }
+
+/// A parked watcher's two halves: the sender reports the park, the receiver
+/// lets the watcher go on.
+#[cfg(feature = "test-support")]
+type WatcherWakeSupportHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// Test holds and witnesses on one slot's watcher and its unregister
 /// publication. A hold parks at its point, reports the park, and resumes once
@@ -3354,6 +3511,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3379,6 +3538,8 @@ impl RuntimeLoopTeardownSlot {
             changed: tokio::sync::Notify::new(),
             watcher_kickoffs: std::sync::Mutex::new(0),
             watcher_kickoffs_released: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            watcher_wake_support_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             watcher_test_hooks: std::sync::Mutex::default(),
         })
@@ -3874,6 +4035,41 @@ impl RuntimeLoopTeardownSlot {
         &self,
     ) -> tokio::sync::oneshot::Receiver<()> {
         self.arm_watcher_test_witness(|hooks, witness| hooks.publication_waits = Some(witness))
+    }
+
+    /// Park this slot's watcher right after its wake, before its kickoff,
+    /// for a row of another crate: the loop has exited and nothing has taken
+    /// its teardown up. The receiver resolves when the watcher parks;
+    /// sending on (or dropping) the returned sender lets it go on. The same
+    /// point as [`Self::test_hold_watcher_wake`], which only this crate's
+    /// own tests can reach.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn support_hold_watcher_wake(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((parked_tx, release_rx));
+        (parked_rx, release_tx)
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_watcher_wake_support_hold(&self) {
+        let hold = self
+            .watcher_wake_support_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((parked_tx, release_rx)) = hold {
+            let _ = parked_tx.send(());
+            let _ = release_rx.await;
+        }
     }
 
     #[cfg(test)]
@@ -6684,6 +6880,8 @@ pub(crate) fn spawn_runtime_loop_with_completions(
     let teardown_session_id = session_id;
     tokio::spawn(async move {
         teardown_watcher_slot.wait_until_published().await;
+        #[cfg(feature = "test-support")]
+        teardown_watcher_slot.run_watcher_wake_support_hold().await;
         #[cfg(test)]
         teardown_watcher_slot
             .run_watcher_test_hold(|hooks| hooks.wake_hold.take())
@@ -15099,6 +15297,333 @@ mod tests {
             context.deliveries[0].peer_id,
             meerkat_core::comms::PeerId::from_uuid(peer_uuid)
         );
+    }
+
+    /// The entry by which a turn says it answers an operator prompt, as the
+    /// batch's merged metadata carries it.
+    fn answers_operator_prompt_entry(
+        metadata: &meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+    ) -> Option<&serde_json::Value> {
+        metadata.turn_tool_overlay.as_ref().and_then(|overlay| {
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY)
+        })
+    }
+
+    /// A wake as a host delivers one: a prompt of the `System` origin.
+    fn make_wake_prompt(text: &str) -> Input {
+        let mut wake = crate::input::PromptInput::new(text, None);
+        wake.header.source = InputOrigin::System;
+        Input::Prompt(wake)
+    }
+
+    /// A batch that holds an operator prompt says on the turn's overlay
+    /// that the turn answers one, and changes nothing else of it: no tool
+    /// is blocked or allowed, so the turn is offered what every turn is.
+    #[test]
+    fn a_batch_with_an_operator_prompt_says_the_turn_answers_one() {
+        let prompt = make_prompt("what is the state of the build?");
+        let semantics = admission_semantics(&prompt);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), prompt)], &[semantics])
+            .expect("a prompt batch merges")
+            .expect("a prompt batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the entry's overlay");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry and nothing else: {:?}",
+            overlay.dispatch_context
+        );
+        assert_eq!(overlay.allowed_tools, None, "no tool is allowed apart");
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+        assert!(overlay.tool_choice_plan.is_empty(), "no tool choice is set");
+    }
+
+    /// A batch that mixes an operator prompt with another input says so
+    /// too, beside what the other input brings: here a peer message's
+    /// reply capability.
+    #[test]
+    fn a_batch_that_mixes_an_operator_prompt_with_a_peer_message_says_so_too() {
+        let prompt = make_prompt("what is the state of the build?");
+        let peer_uuid = uuid::Uuid::from_u128(0x52);
+        let mut peer = make_peer_message(&peer_uuid.to_string(), "hello");
+        if let Input::Peer(peer_input) = &mut peer {
+            peer_input.header.correlation_id =
+                Some(crate::CorrelationId::from_uuid(uuid::Uuid::from_u128(5)));
+        }
+        let semantics = vec![admission_semantics(&peer), admission_semantics(&prompt)];
+        let inputs = vec![(InputId::new(), peer), (InputId::new(), prompt)];
+
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("a peer message and a prompt merge")
+            .expect("the batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the composed overlay");
+        assert_eq!(reply_context_from_overlay(&overlay).deliveries.len(), 1);
+        assert_eq!(overlay.blocked_tools, None, "no tool is blocked");
+    }
+
+    /// A batch without an operator prompt carries no such entry: a wake's
+    /// prompt of the `System` origin and a peer's message start turns that
+    /// may end by a declaration of no action.
+    #[test]
+    fn a_batch_without_an_operator_prompt_carries_no_such_entry() {
+        let wake = make_wake_prompt("a nightly check woke you");
+        let semantics = admission_semantics(&wake);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), wake)], &[semantics])
+            .expect("a wake batch merges")
+            .expect("a wake batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert!(
+            metadata.turn_tool_overlay.is_none(),
+            "a wake's prompt mints no overlay: {:?}",
+            metadata.turn_tool_overlay
+        );
+
+        let mut peer = make_peer_message(&uuid::Uuid::from_u128(0x53).to_string(), "hello");
+        if let Input::Peer(peer_input) = &mut peer {
+            peer_input.header.correlation_id =
+                Some(crate::CorrelationId::from_uuid(uuid::Uuid::from_u128(6)));
+        }
+        let semantics = admission_semantics(&peer);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), peer)], &[semantics])
+            .expect("a peer batch merges")
+            .expect("a peer batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+    }
+
+    /// The entry is the batch's, not one prompt's own overlay: two operator
+    /// prompts of one batch merge as before where only one of them carries a
+    /// caller's overlay, and the caller's overlay stands beside the entry.
+    #[test]
+    fn two_operator_prompts_still_merge_where_one_carries_a_callers_overlay() {
+        let callers = meerkat_core::service::TurnToolOverlay {
+            tool_choice_plan: Vec::new(),
+            allowed_tools: None,
+            blocked_tools: Some(vec![meerkat_core::types::ToolName::from(
+                "blocked_by_caller",
+            )]),
+            dispatch_context: std::collections::BTreeMap::new(),
+        };
+        let with_overlay = Input::Prompt(crate::input::PromptInput::new(
+            "first",
+            Some(
+                meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                    turn_tool_overlay: Some(callers),
+                    ..Default::default()
+                },
+            ),
+        ));
+        let plain = make_prompt("second");
+        let semantics = vec![
+            admission_semantics(&with_overlay),
+            admission_semantics(&plain),
+        ];
+        let inputs = vec![(InputId::new(), with_overlay), (InputId::new(), plain)];
+
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("two prompts merge")
+            .expect("the batch carries metadata");
+
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            metadata
+                .turn_tool_overlay
+                .expect("the caller's overlay with the entry")
+                .blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from(
+                "blocked_by_caller"
+            )]),
+            "the caller's overlay stands"
+        );
+    }
+
+    /// A door's stamped metadata carries the runtime's entry, and a prompt
+    /// can be admitted with that metadata as its own. The entry is the
+    /// runtime's word about a turn, not something the prompt asks of its
+    /// turn: the prompt's own metadata is read without it (so the prompt may
+    /// join a running turn as before), and the batch writes it once.
+    #[test]
+    fn a_prompt_admitted_with_stamped_metadata_is_read_without_the_entry() {
+        let stamped = crate::runtime_stamped_prompt_turn_metadata(None);
+        assert_eq!(
+            answers_operator_prompt_entry(&stamped),
+            Some(&serde_json::json!(true))
+        );
+        let prompt = Input::Prompt(crate::input::PromptInput::new(
+            "what is the state of the build?",
+            Some(stamped),
+        ));
+        assert!(
+            input_own_turn_metadata(&prompt).turn_tool_overlay.is_none(),
+            "the entry is no overlay of the prompt's own"
+        );
+        assert_eq!(
+            crate::input::admission_turn_append_shape(&prompt),
+            crate::input::admission_turn_append_shape(&make_prompt(
+                "what is the state of the build?"
+            ))
+        );
+
+        let semantics = admission_semantics(&prompt);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), prompt)], &[semantics])
+            .expect("the batch merges")
+            .expect("the batch carries metadata");
+        let overlay = metadata.turn_tool_overlay.expect("the batch's entry");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry, written once: {:?}",
+            overlay.dispatch_context
+        );
+    }
+
+    /// An operator prompt as a host builds it for work it gives the agent:
+    /// the host-work mark on the prompt's own turn metadata, beside `own`
+    /// (an overlay of the host's own for this turn, if it has one).
+    fn make_host_work_prompt(
+        text: &str,
+        own: Option<meerkat_core::service::TurnToolOverlay>,
+    ) -> Input {
+        let mut overlay = own.unwrap_or_default();
+        overlay.dispatch_context.insert(
+            meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+            serde_json::json!(true),
+        );
+        Input::Prompt(crate::input::PromptInput::new(
+            text,
+            Some(
+                meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                    turn_tool_overlay: Some(overlay),
+                    ..Default::default()
+                },
+            ),
+        ))
+    }
+
+    /// An operator prompt that says it is host work does not make the turn
+    /// a caller's turn: the batch carries no entry, and the mark itself is
+    /// no part of the turn's metadata (no overlay is minted for it).
+    #[test]
+    fn an_operator_prompt_that_says_it_is_host_work_carries_no_such_entry() {
+        let work = make_host_work_prompt("the nightly schedule fired", None);
+        assert!(!is_callers_prompt(&work));
+        let semantics = admission_semantics(&work);
+        let metadata = merge_batch_turn_metadata(&[(InputId::new(), work)], &[semantics])
+            .expect("a host-work batch merges")
+            .expect("a host-work batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert!(
+            metadata.turn_tool_overlay.is_none(),
+            "the mark mints no overlay: {:?}",
+            metadata.turn_tool_overlay
+        );
+    }
+
+    /// The mark is taken off before anything else reads the prompt's
+    /// metadata: the prompt is classified as the same prompt without it (it
+    /// may join a running turn), an overlay the host gave beside the mark
+    /// stands without it, and two host-work prompts of one batch merge where
+    /// only one carries such an overlay.
+    #[test]
+    fn the_host_work_mark_is_no_part_of_the_turns_metadata() {
+        let plain = make_prompt("work");
+        let marked = make_host_work_prompt("work", None);
+        assert_eq!(
+            input_own_turn_metadata(&marked).turn_tool_overlay,
+            input_own_turn_metadata(&plain).turn_tool_overlay
+        );
+        assert!(input_own_turn_metadata(&marked).joins_running_turn());
+        assert_eq!(
+            crate::input::admission_turn_append_shape(&marked),
+            crate::input::admission_turn_append_shape(&plain)
+        );
+
+        let hosts = meerkat_core::service::TurnToolOverlay {
+            tool_choice_plan: Vec::new(),
+            allowed_tools: None,
+            blocked_tools: Some(vec![meerkat_core::types::ToolName::from("blocked_by_host")]),
+            dispatch_context: std::collections::BTreeMap::new(),
+        };
+        let with_overlay = make_host_work_prompt("first", Some(hosts.clone()));
+        let without = make_host_work_prompt("second", None);
+        let semantics = vec![
+            admission_semantics(&with_overlay),
+            admission_semantics(&without),
+        ];
+        let inputs = vec![(InputId::new(), with_overlay), (InputId::new(), without)];
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("two host-work prompts merge")
+            .expect("the batch carries metadata");
+        assert_eq!(answers_operator_prompt_entry(&metadata), None);
+        assert_eq!(
+            metadata.turn_tool_overlay,
+            Some(hosts),
+            "the host's overlay stands, without the mark"
+        );
+    }
+
+    /// A batch that mixes host work with a caller's prompt is a caller's
+    /// turn: the mark exempts its own prompt and no other.
+    #[test]
+    fn host_work_beside_a_callers_prompt_is_a_callers_turn() {
+        let work = make_host_work_prompt("the nightly schedule fired", None);
+        let asked = make_prompt("what is the state of the build?");
+        let semantics = vec![admission_semantics(&work), admission_semantics(&asked)];
+        let inputs = vec![(InputId::new(), work), (InputId::new(), asked)];
+        let metadata = merge_batch_turn_metadata(&inputs, &semantics)
+            .expect("host work and a caller's prompt merge")
+            .expect("the batch carries metadata");
+        assert_eq!(
+            answers_operator_prompt_entry(&metadata),
+            Some(&serde_json::json!(true))
+        );
+        let overlay = metadata.turn_tool_overlay.expect("the entry's overlay");
+        assert_eq!(
+            overlay.dispatch_context.len(),
+            1,
+            "the entry and not the mark: {:?}",
+            overlay.dispatch_context
+        );
+    }
+
+    /// The mark is the host's word about an operator prompt only: on a
+    /// prompt of another origin it changes nothing, and a value other than
+    /// `true` is no mark.
+    #[test]
+    fn only_true_on_an_operator_prompt_is_the_host_work_mark() {
+        let mut not_true = make_host_work_prompt("work", None);
+        if let Input::Prompt(prompt) = &mut not_true
+            && let Some(overlay) = prompt
+                .turn_metadata
+                .as_mut()
+                .and_then(|metadata| metadata.turn_tool_overlay.as_mut())
+        {
+            overlay.dispatch_context.insert(
+                meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY.to_string(),
+                serde_json::json!("yes"),
+            );
+        }
+        assert!(is_callers_prompt(&not_true));
+
+        let mut wake = make_host_work_prompt("a nightly check woke you", None);
+        if let Input::Prompt(prompt) = &mut wake {
+            prompt.header.source = InputOrigin::System;
+        }
+        assert!(!is_callers_prompt(&wake));
     }
 
     fn make_terminal_peer_response(peer_id: &str, request_id: &str) -> Input {

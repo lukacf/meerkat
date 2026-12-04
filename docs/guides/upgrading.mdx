@@ -121,6 +121,40 @@ into the session's history. Nothing needs changing unless a test or a prompt
 template of yours compares a scheduled turn's whole request context byte for
 byte.
 
+### A deferred scheduled delivery is asked again by its claim
+
+When a target defers a scheduled delivery (it cannot take it now, or cannot
+say whether it admitted it), the schedule driver now asks it again under the
+same claim while the occurrence's misfire window is open: after half a
+second, then after twice the previous wait, never after longer than the
+claim lease ([Scheduling guide](/guides/scheduling#executor-lease-and-crash-recovery)).
+Through 0.9.19 the target was not asked again before the claim lease had
+lapsed, and under the default 60 second lease and 30 second `skip` grace such
+an occurrence ended `misfired`; it is now delivered when the target takes it
+inside the window. Nothing needs changing for this. What to know:
+
+- **A target sees the repeat sooner, and under the same attempt.** A
+  delivery target of your own (`ScheduleTargetDelivery`) that answers
+  `DeliveryRepairDeferred` is asked again with the same delivery identity
+  within half a second, and the occurrence it is handed has the same
+  `attempt_count`. Through 0.9.19 the repeat came with the next claim, after
+  the claim lease. Its deduplication of that identity is what makes the
+  repeats one delivery, as before.
+- **Receipts and attempts.** A repeat takes no claim: `attempt_count` does
+  not grow, and no receipt is written for a deferral.
+- **Under a pause.** A delivery its target deferred before the schedule was
+  paused is still asked again inside its window, and is delivered if the
+  target takes it. Through 0.9.19 it was not delivered.
+- **A window of deferrals ends a little later.** Each repeat renews the
+  claim's lease. When the target defers until the window has closed, the
+  claim lapses, and the target is asked whether it admitted the delivery, up
+  to one lease after the last repeat: under the defaults up to 75.5 seconds
+  after the claim, where it was 60 seconds.
+- **No API, wire or stored-form change.** No public Rust type, wire type or
+  schema changes. An occurrence that is being asked again is stored as any
+  dispatching occurrence with a live lease: 0.9.19 reads it and reclaims it
+  when its lease lapses.
+
 ### Members recorded before the upgrade have no `send_status`
 
 On an installed Connect host. This is by reading Connect's rule for the

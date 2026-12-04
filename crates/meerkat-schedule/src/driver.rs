@@ -17,6 +17,7 @@ use crate::types::{
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::Future;
+use futures::FutureExt as _;
 use futures::future::{self, Either};
 use meerkat_core::SessionId;
 use std::fmt;
@@ -217,9 +218,18 @@ pub trait ScheduleTargetDelivery: Send + Sync {
     /// terminal outcome: the driver waits for it exactly as it waits for a
     /// first admission, and never records a terminal at admission. An ordinary
     /// `Err` is permitted only when no target-side effect was admitted. If an
-    /// implementation cannot prove whether admission happened, it must return
+    /// implementation cannot prove whether admission happened, or the target
+    /// cannot take the delivery now and admitted nothing, it must return
     /// [`ScheduleDomainError::DeliveryRepairDeferred`] so the occurrence stays
-    /// reclaimable and the same stable identity is retried.
+    /// reclaimable and the same stable identity is retried. While the
+    /// occurrence's misfire window is open the driver itself asks again
+    /// under the same claim and the same attempt: after half a second, then
+    /// after twice the previous wait, never longer than the claim lease. So
+    /// one claim can call this method several times with the same identity,
+    /// the first repeat within half a second, where a repeat used to come
+    /// with the next claim: the deduplication above is what makes them one
+    /// delivery. Past the misfire deadline the driver asks no more and the
+    /// claim lapses with its lease.
     async fn deliver_occurrence(
         &self,
         occurrence: &Occurrence,
@@ -306,6 +316,27 @@ impl Default for ScheduleDriverConfig {
             lease_duration: Duration::seconds(60),
         }
     }
+}
+
+/// The wait before a deferred delivery is asked again, as (the first wait in
+/// milliseconds, the factor it grows by with each further try): half a second
+/// before a claim's first redrive and twice the previous wait before each
+/// later one, never longer than the configured claim lease.
+const DEFERRED_REDRIVE_FIRST_WAIT_MS_AND_FACTOR: (i64, i64) = (500, 2);
+
+/// The wait before a claim's redrive number `redrive`, counted from 1
+/// ([`DEFERRED_REDRIVE_FIRST_WAIT_MS_AND_FACTOR`]).
+fn deferred_redrive_wait(redrive: u32, lease_duration: Duration) -> Duration {
+    let (first_wait_ms, factor) = DEFERRED_REDRIVE_FIRST_WAIT_MS_AND_FACTOR;
+    let lease_ms = lease_duration.num_milliseconds().max(0);
+    let mut wait_ms = first_wait_ms;
+    for _ in 1..redrive {
+        if wait_ms >= lease_ms {
+            break;
+        }
+        wait_ms = wait_ms.saturating_mul(factor);
+    }
+    Duration::milliseconds(wait_ms.min(lease_ms))
 }
 
 /// What a tick saw when the store's firing lease is held under this driver
@@ -519,7 +550,10 @@ pub struct ScheduleDriver {
     service: ScheduleService,
     store: Arc<dyn ScheduleStore>,
     probe: Arc<dyn ScheduleTargetProbe>,
-    delivery: Arc<dyn ScheduleTargetDelivery>,
+    dispatcher: OccurrenceDispatcher,
+    /// Dropped with the driver, which ends the tasks that redrive deferred
+    /// deliveries.
+    _redrives_stop: futures::channel::oneshot::Sender<()>,
     owner_id: String,
     executor_owner_id: String,
     executor_lease: crate::tokio::sync::Mutex<Option<ScheduleExecutorLease>>,
@@ -537,11 +571,23 @@ impl ScheduleDriver {
         config: ScheduleDriverConfig,
     ) -> Self {
         let owner_id = owner_id.into();
+        let (redrives_stop, driver_stopped) = futures::channel::oneshot::channel::<()>();
+        let dispatcher = OccurrenceDispatcher {
+            service: service.clone(),
+            store: Arc::clone(&store),
+            delivery,
+            lease_duration: config.lease_duration,
+            redrives: Arc::new(DeferredRedrives {
+                claims: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+                driver_stopped: driver_stopped.shared(),
+            }),
+        };
         Self {
             service,
             store,
             probe,
-            delivery,
+            dispatcher,
+            _redrives_stop: redrives_stop,
             executor_owner_id: format!("{owner_id}:{}", uuid::Uuid::now_v7()),
             owner_id,
             executor_lease: crate::tokio::sync::Mutex::new(None),
@@ -1029,15 +1075,16 @@ impl ScheduleDriver {
                 occurrence,
                 superseded_by_revision,
             } => {
-                self.terminalize_occurrence(
-                    occurrence,
-                    OccurrenceLifecycleInput::Supersede {
-                        superseded_by_revision,
-                        at_utc: store_now_utc,
-                    },
-                    None,
-                )
-                .await?;
+                self.dispatcher
+                    .terminalize_occurrence(
+                        occurrence,
+                        OccurrenceLifecycleInput::Supersede {
+                            superseded_by_revision,
+                            at_utc: store_now_utc,
+                        },
+                        None,
+                    )
+                    .await?;
                 return Ok(ClaimedDispatchStart::Ended { terminalized: true });
             }
         };
@@ -1122,14 +1169,99 @@ impl ScheduleDriver {
                     .to_string(),
             ));
         }
-        let mut dispatching = dispatch_commit.successor().clone();
+        let dispatching = dispatch_commit.successor().clone();
+        match self
+            .dispatcher
+            .deliver(dispatching, &delivery_identity, store_now_utc, existing)
+            .await?
+        {
+            Delivered::Settled { terminalized } => Ok(terminalized),
+            Delivered::Deferred {
+                dispatching,
+                detail,
+            } => {
+                self.dispatcher
+                    .redrive_deferred(dispatching, delivery_identity, existing, &detail);
+                Ok(false)
+            }
+        }
+    }
+}
 
+/// What a delivery of a claimed occurrence came to.
+enum Delivered {
+    /// The delivery is settled for this claim: admitted and handed to its
+    /// completion waiter, ended, or no longer this claim's. `terminalized`
+    /// says whether the occurrence reached a terminal phase.
+    Settled { terminalized: bool },
+    /// The target deferred the delivery: it admitted nothing, or cannot say
+    /// whether it did. The occurrence is as the last lease renewal left it.
+    Deferred {
+        dispatching: Occurrence,
+        detail: String,
+    },
+}
+
+/// The part of a dispatch that follows the recorded dispatch start: the
+/// target's admission and what the driver records of it. The tick runs it for
+/// a claim's first delivery and a redrive task runs it for each later one, so
+/// an admission is recorded and waited for by the same code whoever asked.
+#[derive(Clone)]
+struct OccurrenceDispatcher {
+    service: ScheduleService,
+    store: Arc<dyn ScheduleStore>,
+    delivery: Arc<dyn ScheduleTargetDelivery>,
+    lease_duration: Duration,
+    redrives: Arc<DeferredRedrives>,
+}
+
+/// The claims whose deferred delivery a task is redriving, and the signal
+/// that ends those tasks with the driver.
+struct DeferredRedrives {
+    /// One entry per claim (occurrence id and attempt) with a live task.
+    claims: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
+    /// Resolves when the driver is dropped.
+    driver_stopped: future::Shared<futures::channel::oneshot::Receiver<()>>,
+}
+
+impl DeferredRedrives {
+    fn claims(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<(String, u32)>> {
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Removes a claim from the redriven set when its task ends, however it ends.
+struct RedrivenClaim {
+    redrives: Arc<DeferredRedrives>,
+    claim: (String, u32),
+}
+
+impl Drop for RedrivenClaim {
+    fn drop(&mut self) {
+        self.redrives.claims().remove(&self.claim);
+    }
+}
+
+impl OccurrenceDispatcher {
+    /// Ask the target to admit the delivery of a dispatching occurrence and
+    /// record what it answers: an admission is recorded and handed to a
+    /// completion waiter, a failure ends the occurrence, and a deferral is
+    /// handed back to the caller with the occurrence.
+    async fn deliver(
+        &self,
+        mut dispatching: Occurrence,
+        delivery_identity: &ScheduleDeliveryIdentity,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: Option<ExistingDelivery>,
+    ) -> Result<Delivered, ScheduleDomainError> {
         // The lease is renewed while the target admits the delivery, as it is
         // while the delivery runs: an admission slower than the lease must not
         // let another executor reclaim the occurrence mid-call. A renewal
         // rewrites the durable occurrence, so the writes below start from the
         // renewed one.
-        let lease_duration = self.config.lease_duration;
+        let lease_duration = self.lease_duration;
         let delivered = match existing {
             None => {
                 let (delivered, renewed) = run_with_lease_renewal(
@@ -1137,7 +1269,7 @@ impl ScheduleDriver {
                     &dispatching,
                     lease_duration,
                     self.delivery
-                        .deliver_occurrence(&dispatching, &delivery_identity),
+                        .deliver_occurrence(&dispatching, delivery_identity),
                 )
                 .await;
                 if let Some(renewed) = renewed {
@@ -1152,7 +1284,7 @@ impl ScheduleDriver {
                     lease_duration,
                     self.delivery.deliver_existing_occurrence(
                         &dispatching,
-                        &delivery_identity,
+                        delivery_identity,
                         existing,
                     ),
                 )
@@ -1163,13 +1295,14 @@ impl ScheduleDriver {
                 match answer {
                     Ok(ExistingDeliveryAnswer::Dispatch(dispatch)) => Ok(dispatch),
                     Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline) => {
-                        return self
+                        let terminalized = self
                             .resolve_existing_delivery_not_admitted(
                                 dispatching,
                                 existing,
                                 store_now_utc,
                             )
-                            .await;
+                            .await?;
+                        return Ok(Delivered::Settled { terminalized });
                     }
                     Err(error) => Err(error),
                 }
@@ -1178,13 +1311,10 @@ impl ScheduleDriver {
         let dispatch = match delivered {
             Ok(dispatch) => dispatch,
             Err(ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
-                tracing::warn!(
-                    occurrence_id = %dispatching.occurrence_id,
-                    attempt = dispatching.attempt_count,
-                    detail = %detail,
-                    "delivery repair deferred before adapter dispatch; leaving durable occurrence reclaimable"
-                );
-                return Ok(false);
+                return Ok(Delivered::Deferred {
+                    dispatching,
+                    detail,
+                });
             }
             Err(error) => {
                 let detail = error.to_string();
@@ -1198,7 +1328,7 @@ impl ScheduleDriver {
                     None,
                 )
                 .await?;
-                return Ok(true);
+                return Ok(Delivered::Settled { terminalized: true });
             }
         };
 
@@ -1213,7 +1343,7 @@ impl ScheduleDriver {
         }
 
         let admission_outcome =
-            validate_dispatch_receipt(&dispatching, &delivery_identity, &dispatch)?;
+            validate_dispatch_receipt(&dispatching, delivery_identity, &dispatch)?;
         if dispatch.receipt.stage == crate::DeliveryReceiptStage::DispatchAccepted {
             let admission_outcome = admission_outcome.ok_or_else(|| {
                 ScheduleDomainError::Internal(
@@ -1234,7 +1364,9 @@ impl ScheduleDriver {
                 )
                 .await?
             else {
-                return Ok(false);
+                return Ok(Delivered::Settled {
+                    terminalized: false,
+                });
             };
             let has_dispatch_accepted = accepted_commit
                 .effects()
@@ -1325,9 +1457,218 @@ impl ScheduleDriver {
         };
 
         self.spawn_completion_waiter(dispatching, dispatch.completion);
-        Ok(false)
+        Ok(Delivered::Settled {
+            terminalized: false,
+        })
     }
 
+    /// Start the one task that asks the target again for a claim whose
+    /// delivery it deferred ([`Self::redrive`]).
+    ///
+    /// No task is started for a redelivery the claim scan named as late (an
+    /// unproven dispatch start past the misfire deadline): that claim keeps
+    /// its lease and the late rules decide, as before. A claim that already
+    /// has a task gets no second one.
+    fn redrive_deferred(
+        &self,
+        dispatching: Occurrence,
+        delivery_identity: ScheduleDeliveryIdentity,
+        existing: Option<ExistingDelivery>,
+        detail: &str,
+    ) {
+        let claim = (
+            dispatching.occurrence_id.to_string(),
+            dispatching.attempt_count,
+        );
+        let redriven = existing != Some(ExistingDelivery::UnprovenLate)
+            && self.redrives.claims().insert(claim.clone());
+        tracing::warn!(
+            occurrence_id = %dispatching.occurrence_id,
+            attempt = dispatching.attempt_count,
+            detail = %detail,
+            redriven,
+            "the target deferred the delivery; the occurrence keeps its claim"
+        );
+        if !redriven {
+            return;
+        }
+        let redriven_claim = RedrivenClaim {
+            redrives: Arc::clone(&self.redrives),
+            claim,
+        };
+        let dispatcher = self.clone();
+        crate::tokio::spawn(async move {
+            let _redriven_claim = redriven_claim;
+            dispatcher
+                .redrive(dispatching, delivery_identity, existing)
+                .await;
+        });
+    }
+
+    /// Ask the target again for a delivery it deferred, under the same claim.
+    ///
+    /// A target defers a delivery when it cannot take it now and admitted
+    /// nothing, or cannot say whether it admitted it
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`]). Left to its claim
+    /// lease, such an occurrence is reclaimed only when the lease lapses,
+    /// which under the shipped defaults (a 60 s lease, a 30 s `skip` grace)
+    /// is always past the misfire deadline: the late claim finds no admission
+    /// and the occurrence ends misfired with nothing delivered. This task
+    /// asks again while the misfire window is open, after a wait that grows
+    /// with each try ([`DEFERRED_REDRIVE_FIRST_WAIT_MS_AND_FACTOR`]).
+    ///
+    /// Every try is the same attempt's: the claim is kept, its lease is
+    /// renewed while the task waits, and the target is asked with the same
+    /// [`ScheduleDeliveryIdentity`], so it answers a repeat as a repeat. No
+    /// claim is taken and no attempt is counted, so the reclaims an
+    /// occurrence has past its misfire deadline are what they were. An
+    /// admission is recorded and waited for by [`Self::deliver`], the code
+    /// the tick runs.
+    ///
+    /// The task ends, and asks nothing more, when the delivery is settled;
+    /// when the store's time, read before each try, is past the misfire
+    /// deadline; when the claim cannot be proven to be this attempt's (one
+    /// lease renewal before each try is the proof); and when the driver is
+    /// dropped. A claim it leaves keeps the lease of its last renewal and
+    /// lapses with it, and the expiry and reclaim rules decide as before.
+    /// Nothing of it is stored: a process that ends while the task waits
+    /// leaves the claim to its lease in the same way.
+    async fn redrive(
+        &self,
+        mut dispatching: Occurrence,
+        delivery_identity: ScheduleDeliveryIdentity,
+        existing: Option<ExistingDelivery>,
+    ) {
+        let occurrence_id = dispatching.occurrence_id.clone();
+        let attempt = dispatching.attempt_count;
+        let (Some(claim_token), Some(owner_id)) =
+            (dispatching.claim_token(), dispatching.claimed_by.clone())
+        else {
+            return;
+        };
+        let misfire_deadline = dispatching
+            .misfire_policy
+            .misfire_deadline_utc(dispatching.due_at_utc);
+        let mut tries = 0_u32;
+        loop {
+            tries = tries.saturating_add(1);
+            let wait = deferred_redrive_wait(tries, self.lease_duration)
+                .to_std()
+                .unwrap_or_default();
+            let driver_stopped = self.redrives.driver_stopped.clone();
+            let (stopped, renewed) = run_with_lease_renewal(
+                &self.store,
+                &dispatching,
+                self.lease_duration,
+                async move {
+                    let wait = Box::pin(crate::tokio::time::sleep(wait));
+                    // The stop is read first: a driver that was dropped by
+                    // the time the wait ran out is asked for nothing more.
+                    matches!(future::select(driver_stopped, wait).await, Either::Left(_))
+                },
+            )
+            .await;
+            if let Some(renewed) = renewed {
+                dispatching = renewed;
+            }
+            if stopped {
+                tracing::debug!(
+                    %occurrence_id,
+                    attempt,
+                    "the driver stopped; the deferred delivery is asked no more and its claim lapses with its lease"
+                );
+                return;
+            }
+            let store_now_utc = match self.store.get_store_time_utc().await {
+                Ok(store_now_utc) => store_now_utc,
+                Err(error) => {
+                    tracing::warn!(
+                        %occurrence_id,
+                        attempt,
+                        %error,
+                        "the store's time could not be read; the deferred delivery is asked no more and its claim lapses with its lease"
+                    );
+                    return;
+                }
+            };
+            if misfire_deadline.is_some_and(|deadline| deadline < store_now_utc) {
+                tracing::warn!(
+                    %occurrence_id,
+                    attempt,
+                    tries,
+                    "the target deferred the delivery until its misfire window closed; its claim lapses with its lease"
+                );
+                return;
+            }
+            // No ask without the live claim: one renewal proves the claim is
+            // still this attempt's and gives the store's time of the try.
+            let store_now_utc = match renew_lease_once(
+                &self.store,
+                &dispatching,
+                claim_token,
+                &owner_id,
+                self.lease_duration,
+            )
+            .await
+            {
+                LeaseRenewalAttempt::Renewed {
+                    store_now_utc,
+                    occurrence,
+                } => {
+                    dispatching = occurrence;
+                    store_now_utc
+                }
+                LeaseRenewalAttempt::StaleClaim => {
+                    tracing::debug!(
+                        %occurrence_id,
+                        attempt,
+                        "the claim is no longer this attempt's; the deferred delivery is asked no more"
+                    );
+                    return;
+                }
+                LeaseRenewalAttempt::Transient(error) | LeaseRenewalAttempt::Fatal(error) => {
+                    tracing::warn!(
+                        %occurrence_id,
+                        attempt,
+                        %error,
+                        "the claim could not be proven; the deferred delivery is asked no more and its claim lapses with its lease"
+                    );
+                    return;
+                }
+            };
+            match self
+                .deliver(dispatching, &delivery_identity, store_now_utc, existing)
+                .await
+            {
+                Ok(Delivered::Settled { .. }) => return,
+                Ok(Delivered::Deferred {
+                    dispatching: deferred,
+                    detail,
+                }) => {
+                    tracing::debug!(
+                        %occurrence_id,
+                        attempt,
+                        tries,
+                        detail = %detail,
+                        "the target deferred the delivery again"
+                    );
+                    dispatching = deferred;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %occurrence_id,
+                        attempt,
+                        %error,
+                        "a redriven delivery failed after the target's answer; its claim lapses with its lease"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl ScheduleDriver {
     async fn reconcile_claimed_occurrence_before_dispatch(
         &self,
         occurrence: Occurrence,
@@ -1382,7 +1723,9 @@ impl ScheduleDriver {
             }
         }
     }
+}
 
+impl OccurrenceDispatcher {
     async fn terminalize_occurrence(
         &self,
         occurrence: Occurrence,
@@ -1430,7 +1773,9 @@ impl ScheduleDriver {
             .await?;
         Ok(true)
     }
+}
 
+impl ScheduleDriver {
     /// `existing` is the redelivery the claim named: the occurrence machine
     /// never ends one on a busy target, since it starts no new run.
     async fn resolve_target_probe(
@@ -1643,12 +1988,14 @@ impl ScheduleDriver {
             ))),
         }
     }
+}
 
+impl OccurrenceDispatcher {
     fn spawn_completion_waiter(&self, occurrence: Occurrence, completion: DeliveryCompletion) {
         let store = self.store.clone();
         let schedule_id = occurrence.schedule_id.clone();
         let occurrence_id = occurrence.occurrence_id.clone();
-        let lease_duration = self.config.lease_duration;
+        let lease_duration = self.lease_duration;
         crate::tokio::spawn(async move {
             // While the delivery runs, keep the machine-owned lease alive at
             // ~lease/2 cadence through the RenewLease authority input. A
@@ -10188,6 +10535,950 @@ mod tests {
                 .is_empty()
         );
         Ok(())
+    }
+
+    /// What the injected deferral says.
+    const INJECTED_DEFERRAL: &str = "injected: the target is not ready";
+
+    /// One fresh delivery a target was asked for.
+    #[derive(Clone)]
+    struct FreshAsk {
+        idempotency_key: String,
+        attempt: u32,
+        at: std::time::Instant,
+    }
+
+    /// A target that defers deliveries (`DeliveryRepairDeferred`: it admitted
+    /// nothing): the first `fresh_deferrals` fresh deliveries and the first
+    /// `late_deferrals` redeliveries it is asked for. After that a fresh
+    /// delivery completes at once, and a redelivery past the deadline finds
+    /// no admission, as the trait's default answers.
+    struct DeferringDelivery {
+        fresh_deferrals_left: AtomicUsize,
+        late_deferrals_left: AtomicUsize,
+        fresh_asks: std::sync::Mutex<Vec<FreshAsk>>,
+        existing_asks: AtomicUsize,
+        /// The target admitted the delivery and its reply was lost: it holds
+        /// an admission the driver has no receipt of, which a late question
+        /// finds.
+        admitted_behind_a_lost_reply: bool,
+        completing: CompletingDelivery,
+    }
+
+    impl DeferringDelivery {
+        fn deferring(fresh_deferrals: usize, late_deferrals: usize) -> Self {
+            Self {
+                fresh_deferrals_left: AtomicUsize::new(fresh_deferrals),
+                late_deferrals_left: AtomicUsize::new(late_deferrals),
+                fresh_asks: std::sync::Mutex::new(Vec::new()),
+                existing_asks: AtomicUsize::new(0),
+                admitted_behind_a_lost_reply: false,
+                completing: CompletingDelivery::default(),
+            }
+        }
+
+        /// A target that cannot say whether it admitted the delivery for as
+        /// long as it is asked afresh, and that does hold the admission.
+        fn admitted_behind_a_lost_reply() -> Self {
+            Self {
+                admitted_behind_a_lost_reply: true,
+                ..Self::deferring(usize::MAX, 0)
+            }
+        }
+
+        fn defers_this_ask(left: &AtomicUsize) -> bool {
+            left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        }
+
+        fn deferred() -> ScheduleDomainError {
+            ScheduleDomainError::DeliveryRepairDeferred {
+                detail: INJECTED_DEFERRAL.to_string(),
+            }
+        }
+
+        /// The fresh deliveries the target was asked for so far, in order.
+        fn fresh_asks(&self) -> Vec<FreshAsk> {
+            self.fresh_asks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl ScheduleTargetDelivery for DeferringDelivery {
+        async fn deliver_occurrence(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            self.fresh_asks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(FreshAsk {
+                    idempotency_key: identity.idempotency_key.clone(),
+                    attempt: occurrence.attempt_count,
+                    at: std::time::Instant::now(),
+                });
+            if Self::defers_this_ask(&self.fresh_deferrals_left) {
+                return Err(Self::deferred());
+            }
+            self.completing
+                .deliver_occurrence(occurrence, identity)
+                .await
+        }
+
+        async fn deliver_existing_occurrence(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            existing: ExistingDelivery,
+        ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
+            self.existing_asks.fetch_add(1, Ordering::SeqCst);
+            if Self::defers_this_ask(&self.late_deferrals_left) {
+                return Err(Self::deferred());
+            }
+            match existing {
+                ExistingDelivery::Admitted => self
+                    .completing
+                    .deliver_occurrence(occurrence, identity)
+                    .await
+                    .map(ExistingDeliveryAnswer::Dispatch),
+                ExistingDelivery::UnprovenLate if self.admitted_behind_a_lost_reply => self
+                    .completing
+                    .deliver_occurrence(occurrence, identity)
+                    .await
+                    .map(ExistingDeliveryAnswer::Dispatch),
+                ExistingDelivery::UnprovenLate => {
+                    Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)
+                }
+            }
+        }
+    }
+
+    /// Every fresh delivery the target was asked for carried the occurrence's
+    /// one delivery identity under its first attempt, so the target can
+    /// answer a repeat as a repeat.
+    fn expect_one_identity_under_the_first_attempt(asks: &[FreshAsk], occurrence: &Occurrence) {
+        let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
+        for (index, ask) in asks.iter().enumerate() {
+            assert_eq!(
+                ask.idempotency_key, identity.idempotency_key,
+                "ask {index} carried another delivery identity"
+            );
+            assert_eq!(
+                ask.attempt, 1,
+                "ask {index} came under another attempt than the first claim's"
+            );
+        }
+    }
+
+    /// Tick until the schedule's one occurrence reaches `phase`. Every tick
+    /// must succeed; the number of ticks is returned with the occurrence.
+    async fn tick_until_phase(
+        driver: &ScheduleDriver,
+        service: &ScheduleService,
+        schedule_id: &crate::ScheduleId,
+        phase: OccurrencePhase,
+    ) -> Result<(Occurrence, u32), ScheduleDomainError> {
+        let give_up = std::time::Instant::now() + FACT_WAIT;
+        let mut ticks = 0_u32;
+        loop {
+            driver.tick_once().await?;
+            ticks += 1;
+            let occurrence = only_occurrence(service, schedule_id).await?;
+            if occurrence.phase == phase {
+                return Ok((occurrence, ticks));
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the occurrence never reached {phase:?}: {occurrence:?}"
+            );
+            sleep(FACT_POLL).await;
+        }
+    }
+
+    /// How many receipts of the occurrence say it misfired.
+    fn misfired_receipts(receipts: &[DeliveryReceipt]) -> usize {
+        receipts
+            .iter()
+            .filter(|receipt| receipt.stage == DeliveryReceiptStage::Misfired)
+            .count()
+    }
+
+    /// Under the shipped defaults (60 s lease, 30 s `skip` grace) a claim
+    /// that lapses is always past its misfire deadline. A target that defers
+    /// one delivery after its dispatch start was recorded (it is not ready
+    /// yet, and admitted nothing) must not cost the occurrence: the claim
+    /// that met the deferral asks again half a second later, with the same
+    /// delivery identity under the same attempt, and the occurrence is
+    /// delivered once. No second claim is taken and no further tick is
+    /// needed. The tick that met the deferral succeeds.
+    #[tokio::test]
+    async fn a_delivery_deferred_once_is_asked_again_by_its_claim_and_delivered_once()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request("deferred-once", Duration::seconds(1)))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(1, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        driver.tick_once().await?;
+        let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(deferred.phase, OccurrencePhase::Dispatching);
+        assert_eq!(deferred.attempt_count, 1);
+
+        let completed =
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Completed)
+                .await?;
+        assert_eq!(
+            completed.attempt_count, 1,
+            "delivered by the claim that met the deferral"
+        );
+        assert_eq!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .as_slice(),
+            std::slice::from_ref(&completed.occurrence_id),
+            "delivered exactly once"
+        );
+        let receipts = store.list_receipts(&completed.occurrence_id).await?;
+        assert!(
+            receipts.iter().all(|receipt| !matches!(
+                receipt.stage,
+                DeliveryReceiptStage::Misfired | DeliveryReceiptStage::LeaseExpired
+            )),
+            "the claim neither lapsed nor misfired: {receipts:?}"
+        );
+        let asks = delivery.fresh_asks();
+        assert_eq!(asks.len(), 2, "the deferral and the repeat that was taken");
+        expect_one_identity_under_the_first_attempt(&asks, &completed);
+        assert!(
+            asks[1].at.duration_since(asks[0].at) >= std::time::Duration::from_millis(500),
+            "the repeat waits half a second"
+        );
+        assert_eq!(delivery.existing_asks.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// A pause does not end a delivery whose dispatch has started, and a
+    /// delivery its target deferred is one: it is asked again under the
+    /// paused schedule and delivered once.
+    #[tokio::test]
+    async fn a_deferred_delivery_is_asked_again_under_a_schedule_paused_meanwhile()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(
+                "deferred-then-paused",
+                Duration::seconds(1),
+            ))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(1, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        driver.tick_once().await?;
+        service.pause(&schedule.schedule_id).await?;
+
+        let completed =
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Completed)
+                .await?;
+        assert_eq!(completed.attempt_count, 1);
+        assert_eq!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .as_slice(),
+            std::slice::from_ref(&completed.occurrence_id),
+            "delivered exactly once"
+        );
+        assert_eq!(delivery.fresh_asks().len(), 2);
+        Ok(())
+    }
+
+    /// A schedule that came due 26 s ago under the 30 s grace (the misfire
+    /// window stays open for 4 s) and a driver whose 5 s claim lease
+    /// outlasts that window, as the shipped lease outlasts the shipped grace.
+    /// The driver ticks until the occurrence has ended.
+    async fn deferred_through_a_whole_window(
+        name: &str,
+        delivery: Arc<DeferringDelivery>,
+    ) -> Result<(Occurrence, Vec<DeliveryReceipt>), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(name, Duration::seconds(26)))
+            .await?;
+        let driver = ScheduleDriver::new(
+            service.clone(),
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery,
+            "driver-owner",
+            ScheduleDriverConfig {
+                claim_limit: 32,
+                lease_duration: Duration::seconds(5),
+            },
+        );
+        let give_up = std::time::Instant::now() + FACT_WAIT + FACT_WAIT;
+        let ended = loop {
+            driver.tick_once().await?;
+            let occurrence = only_occurrence(&service, &schedule.schedule_id).await?;
+            if occurrence.is_terminal() {
+                break occurrence;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the occurrence never ended: {occurrence:?}"
+            );
+            sleep(FACT_POLL).await;
+        };
+        let receipts = store.list_receipts(&ended.occurrence_id).await?;
+        Ok((ended, receipts))
+    }
+
+    /// What both rows over a whole window of deferrals show of the window:
+    /// the first claim asked the target again through it, and after it the
+    /// second claim, the first one past the deadline, asked the late
+    /// question once.
+    fn expect_redriven_through_the_window_then_asked_late(
+        delivery: &DeferringDelivery,
+        ended: &Occurrence,
+    ) {
+        let asks = delivery.fresh_asks();
+        assert!(
+            asks.len() >= 3,
+            "the target was asked afresh through the window: {} times",
+            asks.len()
+        );
+        expect_one_identity_under_the_first_attempt(&asks, ended);
+        assert_eq!(
+            delivery.existing_asks.load(Ordering::SeqCst),
+            1,
+            "after the window the target is asked the late question, once"
+        );
+        assert_eq!(
+            ended.attempt_count, 2,
+            "the late claim is the occurrence's second: asking again took none"
+        );
+    }
+
+    /// A target that cannot say whether it admitted the delivery for the
+    /// whole misfire window, and that did admit it (its reply was lost). The
+    /// first claim asks it again through the window. Asking again takes no
+    /// claim, so the claims an occurrence has past its misfire deadline are
+    /// all still there: after the window the target is asked the late
+    /// question, the admission is found, and the occurrence records that
+    /// input's outcome.
+    #[tokio::test]
+    async fn an_admission_behind_a_lost_reply_is_found_by_the_late_question_after_a_window_of_deferrals()
+    -> Result<(), ScheduleDomainError> {
+        let delivery = Arc::new(DeferringDelivery::admitted_behind_a_lost_reply());
+        let (ended, receipts) =
+            deferred_through_a_whole_window("admitted-behind-a-lost-reply", delivery.clone())
+                .await?;
+
+        expect_redriven_through_the_window_then_asked_late(&delivery, &ended);
+        assert_eq!(
+            ended.phase,
+            OccurrencePhase::Completed,
+            "the admission is found and its outcome recorded: {receipts:?}"
+        );
+        assert_eq!(
+            misfired_receipts(&receipts),
+            0,
+            "the occurrence never misfired: {receipts:?}"
+        );
+        assert_eq!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .as_slice(),
+            std::slice::from_ref(&ended.occurrence_id),
+            "the admission is answered once"
+        );
+        Ok(())
+    }
+
+    /// The same window of deferrals for a target that admitted nothing: it
+    /// is still asked the late question after the window, and only its
+    /// answer that it holds no admission ends the occurrence misfired, once.
+    #[tokio::test]
+    async fn a_target_deferring_through_the_window_is_asked_late_before_the_occurrence_misfires()
+    -> Result<(), ScheduleDomainError> {
+        let delivery = Arc::new(DeferringDelivery::deferring(usize::MAX, 0));
+        let (ended, receipts) =
+            deferred_through_a_whole_window("deferred-through-the-window", delivery.clone())
+                .await?;
+
+        expect_redriven_through_the_window_then_asked_late(&delivery, &ended);
+        assert_eq!(ended.phase, OccurrencePhase::Misfired, "{receipts:?}");
+        assert_eq!(
+            misfired_receipts(&receipts),
+            1,
+            "the occurrence misfired once: {receipts:?}"
+        );
+        assert!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .is_empty(),
+            "nothing was delivered"
+        );
+        Ok(())
+    }
+
+    /// A pause for a target that defers through the whole window. The target
+    /// is asked again inside the window, under the paused schedule. Past the
+    /// window the pause changes nothing of the late rules: a paused
+    /// schedule's occurrence is not claimed, and the claim that follows the
+    /// resume asks the late question, as it does without a pause.
+    #[tokio::test]
+    async fn a_delivery_deferred_through_the_window_under_a_pause_is_asked_late_after_the_resume()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        // Due 26 s ago under the 30 s grace: the window stays open for 4 s.
+        let schedule = service
+            .create(skip_once_request(
+                "deferred-and-paused-through-the-window",
+                Duration::seconds(26),
+            ))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(usize::MAX, 0));
+        let driver = ScheduleDriver::new(
+            service.clone(),
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+            "driver-owner",
+            ScheduleDriverConfig {
+                claim_limit: 32,
+                lease_duration: Duration::seconds(5),
+            },
+        );
+
+        driver.tick_once().await?;
+        service.pause(&schedule.schedule_id).await?;
+
+        // Tick through the window and on, until the claim's lease has lapsed.
+        let give_up = std::time::Instant::now() + FACT_WAIT + FACT_WAIT;
+        loop {
+            driver.tick_once().await?;
+            let occurrence = only_occurrence(&service, &schedule.schedule_id).await?;
+            let store_now_utc = store.get_store_time_utc().await?;
+            if occurrence
+                .lease_expires_at_utc
+                .is_some_and(|lease_end| lease_end < store_now_utc)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the claim's lease never lapsed: {occurrence:?}"
+            );
+            sleep(FACT_POLL).await;
+        }
+        driver.tick_once().await?;
+        let lapsed = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(
+            lapsed.phase,
+            OccurrencePhase::Dispatching,
+            "a paused schedule's occurrence is not claimed"
+        );
+        assert_eq!(lapsed.attempt_count, 1);
+        let asks = delivery.fresh_asks();
+        assert!(
+            asks.len() >= 2,
+            "the target was asked again inside the window, under the pause"
+        );
+        expect_one_identity_under_the_first_attempt(&asks, &lapsed);
+        assert_eq!(delivery.existing_asks.load(Ordering::SeqCst), 0);
+
+        service.resume(&schedule.schedule_id).await?;
+        let (misfired, _ticks) = tick_until_phase(
+            &driver,
+            &service,
+            &schedule.schedule_id,
+            OccurrencePhase::Misfired,
+        )
+        .await?;
+        assert_eq!(
+            delivery.existing_asks.load(Ordering::SeqCst),
+            1,
+            "the claim after the resume asks the late question, once"
+        );
+        assert_eq!(misfired.attempt_count, 2);
+        assert_eq!(delivery.fresh_asks().len(), asks.len());
+        let receipts = store.list_receipts(&misfired.occurrence_id).await?;
+        assert_eq!(
+            misfired_receipts(&receipts),
+            1,
+            "the occurrence misfired once: {receipts:?}"
+        );
+        assert!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .is_empty(),
+            "nothing was delivered"
+        );
+        Ok(())
+    }
+
+    /// A target that defers every delivery, fresh and late, under a 1 s
+    /// claim lease, until the occurrence has used up the claims it has past
+    /// its misfire deadline. With `first_driver_ends_after_the_deferral` the
+    /// driver that met the first deferral ends at once, as a process that
+    /// dies there, and a second driver ticks once the occurrence's misfire
+    /// window has closed.
+    async fn deferred_until_the_late_claims_run_out(
+        name: &str,
+        overdue: Duration,
+        first_driver_ends_after_the_deferral: bool,
+    ) -> Result<(Occurrence, Vec<DeliveryReceipt>, Arc<DeferringDelivery>), ScheduleDomainError>
+    {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service.create(skip_once_request(name, overdue)).await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(usize::MAX, usize::MAX));
+        let new_driver = || {
+            ScheduleDriver::new(
+                service.clone(),
+                store.clone(),
+                Arc::new(ReadyProbe),
+                delivery.clone(),
+                "driver-owner",
+                ScheduleDriverConfig {
+                    claim_limit: 32,
+                    lease_duration: Duration::seconds(1),
+                },
+            )
+        };
+        let mut driver = new_driver();
+        driver.tick_once().await?;
+        if first_driver_ends_after_the_deferral {
+            // The driver ends before anything else runs: its executor lease
+            // is taken out and the driver dropped with no await in between.
+            let executor_lease = driver
+                .executor_lease
+                .try_lock()
+                .ok()
+                .and_then(|mut held| held.take());
+            drop(driver);
+            if let Some(executor_lease) = executor_lease {
+                store.release_executor_lease(executor_lease).await?;
+            }
+            // The second driver's first claim is a late one.
+            let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
+            let window_closes = deferred
+                .misfire_policy
+                .misfire_deadline_utc(deferred.due_at_utc)
+                .expect("a skip policy has a misfire deadline");
+            while store.get_store_time_utc().await? <= window_closes {
+                sleep(FACT_POLL).await;
+            }
+            driver = new_driver();
+        }
+        let (misfired, _ticks) = tick_until_phase(
+            &driver,
+            &service,
+            &schedule.schedule_id,
+            OccurrencePhase::Misfired,
+        )
+        .await?;
+        let receipts = store.list_receipts(&misfired.occurrence_id).await?;
+        Ok((misfired, receipts, delivery))
+    }
+
+    /// An occurrence whose dispatch start is recorded has four claims past
+    /// its misfire deadline, each of which asks the target the late
+    /// question. Asking a deferring target again inside the window takes
+    /// none of them: an occurrence asked again through a 3 s window gets as
+    /// many late questions as one that was never asked again, whose driver
+    /// ended at the first deferral and whose next driver came after the
+    /// window (there the claim lapses with its lease and the late question
+    /// is asked, as it always was).
+    #[tokio::test]
+    async fn asking_again_inside_the_window_leaves_the_late_claims_as_they_were()
+    -> Result<(), ScheduleDomainError> {
+        let (
+            (asked_again, asked_again_receipts, asked_again_delivery),
+            (never_again, never_again_receipts, never_again_delivery),
+        ) = tokio::try_join!(
+            deferred_until_the_late_claims_run_out(
+                "asked-again-then-late",
+                Duration::seconds(27),
+                false
+            ),
+            deferred_until_the_late_claims_run_out(
+                "late-and-never-asked-again",
+                Duration::seconds(27),
+                true
+            ),
+        )?;
+
+        let asks = asked_again_delivery.fresh_asks();
+        assert!(
+            asks.len() >= 2,
+            "the first claim asked the target again inside the window"
+        );
+        expect_one_identity_under_the_first_attempt(&asks, &asked_again);
+        assert_eq!(
+            never_again_delivery.fresh_asks().len(),
+            1,
+            "the driver that ended asked once"
+        );
+
+        let late_questions = never_again_delivery.existing_asks.load(Ordering::SeqCst);
+        assert_eq!(
+            late_questions, 4,
+            "an occurrence has four claims past its misfire deadline"
+        );
+        assert_eq!(
+            asked_again_delivery.existing_asks.load(Ordering::SeqCst),
+            late_questions,
+            "asking again {} times inside the window took none of them",
+            asks.len() - 1
+        );
+        assert_eq!(asked_again.attempt_count, 5);
+        assert_eq!(never_again.attempt_count, 5);
+        assert_eq!(misfired_receipts(&asked_again_receipts), 1);
+        assert_eq!(misfired_receipts(&never_again_receipts), 1);
+        Ok(())
+    }
+
+    /// A target that defers every delivery of one schedule and takes every
+    /// other.
+    struct DefersOneScheduleDelivery {
+        deferring: crate::ScheduleId,
+        deferred_asks: AtomicUsize,
+        completing: CompletingDelivery,
+    }
+
+    #[async_trait]
+    impl ScheduleTargetDelivery for DefersOneScheduleDelivery {
+        async fn deliver_occurrence(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            if occurrence.schedule_id == self.deferring {
+                self.deferred_asks.fetch_add(1, Ordering::SeqCst);
+                return Err(DeferringDelivery::deferred());
+            }
+            self.completing
+                .deliver_occurrence(occurrence, identity)
+                .await
+        }
+    }
+
+    /// One schedule whose target defers every delivery does not hold up
+    /// another. A deferral never fails the tick, so the host's loop is not
+    /// slowed for the schedules beside it: an occurrence of a second
+    /// schedule that comes due while the first is being asked again is
+    /// claimed and delivered at its due time.
+    #[tokio::test]
+    async fn a_schedule_due_while_another_is_deferred_is_delivered_on_time()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let deferring = service
+            .create(skip_once_request("always-deferred", Duration::seconds(1)))
+            .await?;
+        let due_at_utc = Utc::now() + Duration::milliseconds(700);
+        let beside = service
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Once { due_at_utc },
+                ..skip_once_request("beside-the-deferred", Duration::zero())
+            })
+            .await?;
+        let delivery = Arc::new(DefersOneScheduleDelivery {
+            deferring: deferring.schedule_id.clone(),
+            deferred_asks: AtomicUsize::new(0),
+            completing: CompletingDelivery::default(),
+        });
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        let (completed, _ticks) = tick_until_phase(
+            &driver,
+            &service,
+            &beside.schedule_id,
+            OccurrencePhase::Completed,
+        )
+        .await?;
+        assert_eq!(completed.attempt_count, 1);
+        let completed_at = completed
+            .completed_at_utc
+            .expect("a completed occurrence records its completion time");
+        // The bound leaves room for a loaded host and is far below the first
+        // schedule's claim lease (60 s).
+        assert!(
+            completed_at - completed.due_at_utc <= Duration::seconds(5),
+            "the second schedule's occurrence is claimed and delivered at its due time: it \
+             completed {} ms after it",
+            (completed_at - completed.due_at_utc).num_milliseconds()
+        );
+        assert_eq!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .as_slice(),
+            std::slice::from_ref(&completed.occurrence_id),
+            "only the second schedule's occurrence was delivered"
+        );
+        assert!(
+            delivery.deferred_asks.load(Ordering::SeqCst) >= 1,
+            "the first schedule's delivery was being deferred meanwhile"
+        );
+        let still_deferred = only_occurrence(&service, &deferring.schedule_id).await?;
+        assert_eq!(still_deferred.phase, OccurrencePhase::Dispatching);
+        assert_eq!(
+            still_deferred.attempt_count, 1,
+            "the first schedule's occurrence is still its first claim's"
+        );
+        Ok(())
+    }
+
+    /// Wait until no task is asking a deferred delivery again.
+    async fn wait_for_no_redrive(redrives: &DeferredRedrives) {
+        let give_up = std::time::Instant::now() + FACT_WAIT;
+        while !redrives.claims().is_empty() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "a task is still asking a deferred delivery again"
+            );
+            sleep(FACT_POLL).await;
+        }
+    }
+
+    /// A claim that is lost while its deferred delivery waits to be asked
+    /// again is asked nothing more: the task proves the claim before each
+    /// try and ends without it. Here the schedule is deleted, which
+    /// supersedes the occurrence and ends its claim.
+    #[tokio::test]
+    async fn a_claim_lost_while_its_delivery_is_deferred_is_asked_nothing_more()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(
+                "deferred-then-deleted",
+                Duration::seconds(1),
+            ))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(usize::MAX, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        driver.tick_once().await?;
+        assert_eq!(
+            driver.dispatcher.redrives.claims().len(),
+            1,
+            "the deferred delivery has its task"
+        );
+        service.delete(&schedule.schedule_id).await?;
+        // Asked before the delete or not, nothing is asked after it.
+        let asks_when_the_claim_was_lost = delivery.fresh_asks().len();
+
+        wait_for_no_redrive(&driver.dispatcher.redrives).await;
+        assert_eq!(
+            delivery.fresh_asks().len(),
+            asks_when_the_claim_was_lost,
+            "the target was asked nothing after the claim was lost"
+        );
+        let superseded = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(superseded.phase, OccurrencePhase::Superseded);
+        assert!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .is_empty(),
+            "nothing was delivered"
+        );
+        Ok(())
+    }
+
+    /// The task that asks a deferred delivery again ends with its driver:
+    /// once the driver is dropped the target is asked nothing more, and the
+    /// claim is left to its lease.
+    #[tokio::test]
+    async fn dropping_the_driver_ends_the_asking_of_a_deferred_delivery()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(
+                "deferred-then-driver-dropped",
+                Duration::seconds(1),
+            ))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(usize::MAX, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        driver.tick_once().await?;
+        let redrives = Arc::clone(&driver.dispatcher.redrives);
+        assert_eq!(
+            redrives.claims().len(),
+            1,
+            "the deferred delivery has its task"
+        );
+        drop(driver);
+
+        wait_for_no_redrive(&redrives).await;
+        assert_eq!(
+            delivery.fresh_asks().len(),
+            1,
+            "the target was asked nothing after the driver was dropped"
+        );
+        let left = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(left.phase, OccurrencePhase::Dispatching);
+        assert_eq!(left.attempt_count, 1);
+        assert!(
+            left.lease_expires_at_utc.is_some(),
+            "the claim is left to its lease"
+        );
+        Ok(())
+    }
+
+    /// A claim has one task that asks its deferred delivery again, however
+    /// often the deferral is reported for it. One task asks after each of
+    /// its waits (half a second, then a second); a second task would ask
+    /// beside it.
+    #[tokio::test]
+    async fn a_claim_has_one_task_asking_its_deferred_delivery_again()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request("deferred-twice", Duration::seconds(1)))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(2, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+
+        driver.tick_once().await?;
+        let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&deferred);
+        driver
+            .dispatcher
+            .redrive_deferred(deferred, identity, None, INJECTED_DEFERRAL);
+        assert_eq!(
+            driver.dispatcher.redrives.claims().len(),
+            1,
+            "the claim is entered once"
+        );
+
+        let completed =
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Completed)
+                .await?;
+        wait_for_no_redrive(&driver.dispatcher.redrives).await;
+        assert_eq!(completed.attempt_count, 1);
+        let asks = delivery.fresh_asks();
+        assert_eq!(asks.len(), 3, "two deferrals and the repeat that was taken");
+        expect_one_identity_under_the_first_attempt(&asks, &completed);
+        assert!(
+            asks[1].at.duration_since(asks[0].at) >= std::time::Duration::from_millis(500),
+            "the first repeat waits half a second"
+        );
+        assert!(
+            asks[2].at.duration_since(asks[1].at) >= std::time::Duration::from_secs(1),
+            "the second repeat waits a second after the first: one task asks, not two"
+        );
+        assert_eq!(
+            delivery
+                .completing
+                .dispatched_occurrences
+                .lock()
+                .await
+                .as_slice(),
+            std::slice::from_ref(&completed.occurrence_id),
+            "delivered exactly once"
+        );
+        Ok(())
+    }
+
+    /// The wait before a deferred delivery is asked again: half a second,
+    /// doubled with each try, never longer than the claim lease. Under the
+    /// shipped defaults five repeats start inside the 30 s `skip` grace
+    /// (0.5 s, 1.5 s, 3.5 s, 7.5 s and 15.5 s after the first ask); the
+    /// sixth would start past it.
+    #[test]
+    fn the_wait_before_a_deferred_delivery_is_asked_again_doubles_up_to_the_claim_lease() {
+        let lease = ScheduleDriverConfig::default().lease_duration;
+        let waits_ms: Vec<i64> = (1..=9)
+            .map(|redrive| deferred_redrive_wait(redrive, lease).num_milliseconds())
+            .collect();
+        assert_eq!(
+            waits_ms,
+            vec![
+                500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000
+            ]
+        );
+        let grace_ms = 30_000;
+        let mut repeat_starts_ms = 0;
+        let repeats_inside_the_grace = waits_ms
+            .iter()
+            .take_while(|wait_ms| {
+                repeat_starts_ms += **wait_ms;
+                repeat_starts_ms <= grace_ms
+            })
+            .count();
+        assert_eq!(repeats_inside_the_grace, 5);
+
+        assert_eq!(deferred_redrive_wait(0, lease).num_milliseconds(), 500);
+        assert_eq!(deferred_redrive_wait(u32::MAX, lease), lease);
+        let short = Duration::milliseconds(300);
+        assert_eq!(deferred_redrive_wait(1, short), short);
     }
 
     #[tokio::test]

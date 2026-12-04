@@ -1,20 +1,31 @@
 name: Builder check
 
-# The check a builder waits for on an ordinary pull request: the code is
-# formatted and every product compiles. It runs no test and no CI self-test.
-# Release candidates still get the whole plan from ci.yml, and release.yml
-# refuses a tag without that run.
+# The required check on a pull request: the code is formatted. It takes
+# about a minute and a half. A pull request compiles nothing here, because a
+# whole-product compile does not fit a required check: on the hosted runners
+# it took 32 minutes for Core, 34 for Meta and over 45 for Connect (run
+# 47383491594, nothing cached), nearly all of it single large crates
+# compiling one after the other (meerkat-meta 17 to 18 minutes,
+# toolkit-mobkit 9.5, meerkat-mob 7 to 8). The builder compiles and tests its
+# change before it pushes.
+#
+# A push to main compiles every product, so a change that breaks the build
+# shows as a failed run on main after its merge. Release candidates still
+# get the whole plan from ci.yml, and release.yml refuses a tag without that
+# run.
 #
 # Jobs:
-#   format   - cargo fmt --check over the workspace
-#   compile  - cargo check of the library and binary targets, one job per
-#              product (Core, Meta, Connect), each in its own Cargo
-#              invocation because Cargo unifies features per invocation
-#   gate     - "Builder check", the one context a ruleset requires
+#   format   - every event: cargo fmt --check over the workspace
+#   compile  - push to main only: cargo check of the library and binary
+#              targets, one job per product (Core, Meta, Connect), each in
+#              its own Cargo invocation because Cargo unifies features per
+#              invocation
+#   gate     - "Builder check", the one context a ruleset requires: format
+#              succeeded, and on a push the compile did too
 #
-# A push to main runs the same jobs. A push is the only event on which
-# sccache writes the shared bucket (.github/actions/setup-sccache-ci), so the
-# main run is what a later pull request compiles from.
+# A push is the only event on which sccache writes the shared bucket
+# (.github/actions/setup-sccache-ci), so each main run starts from the
+# objects of the one before it.
 
 on:
   push:
@@ -27,11 +38,13 @@ on:
       - reopened
       - ready_for_review
 
-# One run per pull request and one for main. A newer push cancels the older
-# run. A cancelled main run has already written the objects it compiled.
+# One run per pull request, and a newer push cancels the older run. On main
+# a run is never cancelled: a compile takes longer than the time between two
+# merges, so cancelling would leave no run that finishes. GitHub keeps one
+# waiting run per group, so the next run to start is the newest main commit.
 concurrency:
   group: builder-check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -73,8 +86,10 @@ jobs:
 
   compile:
     name: Compile (${{ matrix.product }})
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Connect did not finish in 45 minutes with nothing cached.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -134,12 +149,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every job to have succeeded
+      - name: Require the jobs of this event to have succeeded
         env:
           FORMAT: ${{ needs.format.result }}
           COMPILE: ${{ needs.compile.result }}
+          # A pull request skips the compile. A push must have run it.
+          COMPILE_EXPECTED: ${{ github.event_name == 'push' && 'success' || 'skipped' }}
         run: |
           set -euo pipefail
           echo "format: ${FORMAT}"
-          echo "compile: ${COMPILE}"
-          [[ "${FORMAT}" == "success" && "${COMPILE}" == "success" ]]
+          echo "compile: ${COMPILE} (expected ${COMPILE_EXPECTED})"
+          [[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]

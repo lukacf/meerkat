@@ -4,7 +4,7 @@ description: "HTTP endpoints for console access, experience metadata, module ins
 icon: "globe"
 ---
 
-*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [25fa9afdf7c3](https://github.com/lukacf/meerkat/commit/25fa9afdf7c3f4aee724d64bf861d08ad94fee1a) on 2026-12-04; Meta version 0.9.19 at that commit.*
 
 Meta serves a REST API over HTTP using Axum. The API provides console access, runtime inspection, timeline replay, JSON-RPC ingress, legacy console send compatibility, multipart upload/send, and blob retrieval.
 
@@ -104,10 +104,11 @@ two `meta/mob_events/*` methods (`query`, `subscribe`; the address
 `meta/topology/*` methods (`query`, `plan`, `apply`, `operation/get`,
 `audit/query`), thirteen `meta/identity/*` methods (`adopt`, `archive`,
 `changes_hold`, `create`, `directory`, `get`, `list`, `operation`, `plan`,
-`remove`, `unarchive`, `update`, `withdraw`) and twenty-five
+`remove`, `unarchive`, `update`, `withdraw`) and twenty-six
 `meta/workgraph/*` methods (`attention/break_glass_reassign`,
 `attention/list`, `attention/pause`, `attention/prune`,
-`attention/reassign`, `attention/resume`, `block`, `claim`, `close`,
+`attention/reassign`, `attention/reconcile`, `attention/resume`, `block`,
+`claim`, `close`,
 `create`, `events`, `evidence/add`, `facts`, `get`, `goal/confirm`,
 `goal/create`, `goal/request_close`, `goal/status`, `link`, `list`,
 `policy/escalate`, `ready`, `release`, `snapshot`, `update`). A request on one of

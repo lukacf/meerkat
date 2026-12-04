@@ -867,14 +867,13 @@ fn schedule_mob_host_faults(
         .collect()
 }
 
-/// `production` without the definition of `method` in `implementor`'s
-/// block: from the method's line to its closing brace one level in, as
-/// rustfmt writes it. `None` when the implementor or the definition is not
-/// found.
-fn without_method(production: &str, implementor: &str, method: &str) -> Option<String> {
-    let found = trait_impls(production, SCHEDULE_MOB_HOST_TRAIT)
-        .into_iter()
-        .find(|candidate| candidate.name == implementor)?;
+/// The definition of `method` in this implementation, from the method line
+/// through its closing brace one level in, as rustfmt writes it.
+fn method_range(
+    production: &str,
+    found: &TraitImpl<'_>,
+    method: &str,
+) -> Option<std::ops::Range<usize>> {
     let indentation = found.indentation;
     let block = &production[found.block.clone()];
     let start = found.block.start
@@ -887,7 +886,20 @@ fn without_method(production: &str, implementor: &str, method: &str) -> Option<S
         + 1;
     let close = format!("\n{indentation}    }}\n");
     let end = start + production[start..].find(close.as_str())? + close.len();
-    Some(format!("{}{}", &production[..start], &production[end..]))
+    (end <= found.block.end + 1).then_some(start..end)
+}
+
+/// `production` without the definition of `method` in `implementor`'s block.
+fn without_method(production: &str, implementor: &str, method: &str) -> Option<String> {
+    let found = trait_impls(production, SCHEDULE_MOB_HOST_TRAIT)
+        .into_iter()
+        .find(|candidate| candidate.name == implementor)?;
+    let span = method_range(production, &found, method)?;
+    Some(format!(
+        "{}{}",
+        &production[..span.start],
+        &production[span.end..]
+    ))
 }
 
 /// This package's directory.
@@ -1473,9 +1485,10 @@ fn a_schedule_mob_host_is_read_with_what_it_leaves_undecided() {
 /// exactly once in each wrapper.
 ///
 /// What a lane itself delivers is said in one place, the two `lane_fire_of_`
-/// functions, which each wrapper's delivery and redelivery both ask, and its
-/// delivery of a fire with its wake through `lane_fire_of_target`, which
-/// asks them for the occurrence's target: no wrapper spells a target's
+/// functions. Each delivery and redelivery asks the selector for its target;
+/// an expiry wake asks the identity selector without using an occurrence.
+/// A fire that carries a wake uses `lane_fire_of_target`, which asks the
+/// selectors for the occurrence's target. No wrapper spells a target's
 /// action form itself, so a redelivery cannot keep a target its delivery
 /// hands on, and no wrapper resolves a mob for a target of a form its lane
 /// does not deliver (what the wrapped host loads for it is its own). The
@@ -1493,11 +1506,11 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
     let production = production_source(SCHEDULE_WIRING_SOURCE);
     let implementors = trait_impls(&production, SCHEDULE_MOB_HOST_TRAIT);
     for wrapper in LANE_WRAPPERS {
-        let implementation = implementors
+        let implementor = implementors
             .iter()
             .find(|implementor| implementor.name == wrapper)
-            .map(|implementor| &production[implementor.block.clone()])
             .unwrap_or_else(|| panic!("the schedule mob host implementation of {wrapper}"));
+        let implementation = &production[implementor.block.clone()];
         for forward in FORWARDS {
             assert_eq!(
                 occurrences(implementation, forward),
@@ -1513,18 +1526,39 @@ fn both_schedule_mob_host_wrappers_forward_the_resolution_and_the_two_redeliveri
                  is the `lane_fire_of_` functions' to say"
             );
         }
-        for asked in ["lane_fire_of_mob_target(", "lane_fire_of_identity_target("] {
+        let selectors: &[(&str, &[&str])] = &[
+            (
+                "lane_fire_of_mob_target(",
+                &["deliver_mob_target", "deliver_existing_mob_target"],
+            ),
+            (
+                "lane_fire_of_identity_target(",
+                &[
+                    "deliver_identity_target",
+                    "deliver_existing_identity_target",
+                    "deliver_identity_wake",
+                ],
+            ),
+            (
+                "lane_fire_of_target(",
+                &["deliver_owned_occurrence_with_wake"],
+            ),
+        ];
+        for &(selector, methods) in selectors {
             assert_eq!(
-                occurrences(implementation, asked),
-                2,
-                "{wrapper} asks what its lane delivers ({asked}) in its delivery and in its \
-                 redelivery"
+                occurrences(implementation, selector),
+                methods.len(),
+                "{wrapper} must use {selector} only in {methods:?}"
             );
+            for method in methods {
+                let span = method_range(&production, implementor, method)
+                    .unwrap_or_else(|| panic!("{wrapper} must define {method}"));
+                assert_eq!(
+                    occurrences(&production[span], selector),
+                    1,
+                    "{wrapper}::{method} must ask {selector} exactly once"
+                );
+            }
         }
-        assert_eq!(
-            occurrences(implementation, "lane_fire_of_target("),
-            1,
-            "{wrapper} asks what its lane delivers of a fire with its wake, once"
-        );
     }
 }

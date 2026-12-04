@@ -185,8 +185,14 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         top = Path(holder.name)
         shutil.copytree(
-            self.root, top / "meta", ignore=shutil.ignore_patterns(".git", "target")
+            self.root,
+            top / "meta",
+            ignore=shutil.ignore_patterns(".git", "target", "MODULE.bazel"),
         )
+        # In the joined repository Core owns the only Bazel module.
+        root_module = top / "MODULE.bazel"
+        root_module_bytes = b'module(name = "meerkat", version = "0.7.0")\n'
+        root_module.write_bytes(root_module_bytes)
         (top / "scripts").mkdir()
         shutil.copy2(
             SCRIPTS.parent.parent / "scripts/check_inrepo_version_pins.py",
@@ -244,6 +250,9 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         for path in moved:
             self.assertIn(path, staged, f"{path} was moved and not staged")
         self.assertIn("meta/sdk/python/pyproject.toml", staged)
+        self.assertFalse((top / "meta/MODULE.bazel").exists())
+        self.assertNotIn("MODULE.bazel", staged)
+        self.assertEqual(root_module.read_bytes(), root_module_bytes)
         self.assertEqual(unstaged, [], "the hook left changes out of the index")
 
     def test_release_hook_writes_nothing_in_a_dry_run(self):

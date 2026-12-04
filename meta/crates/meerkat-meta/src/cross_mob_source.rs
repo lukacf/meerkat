@@ -242,12 +242,180 @@ impl CrossMobSource {
     }
 }
 
+// Only the future running one old-style send can observe this slot. A
+// nested receiving call has its own slot. A spawned task does not inherit
+// it; no process-wide map, wire field or interaction id is involved.
+// This transports a receipt; it never grants admission or chooses a target.
+tokio::task_local! {
+    static FORWARDED_PLAIN: std::sync::Arc<ForwardedPlain>;
+}
+
+/// The exact call's immutable arguments and the receipt of a native submit
+/// that its old door forwarded. The target lives in this call's allocation:
+/// another alias with the same spelling is not this borrowed argument.
+struct ForwardedPlain {
+    mob_id: meerkat_mob::MobId,
+    incarnation: meerkat_core::service::MobIncarnationId,
+    target: crate::identity_first::AgentRuntimeId,
+    delivery: crate::identity_first::BridgeDelivery,
+    receipt: std::sync::Mutex<NativePlainAdmission>,
+}
+
+#[derive(Default)]
+pub(crate) enum NativePlainAdmission {
+    #[default]
+    Unobserved,
+    One(meerkat_mob::AgentRuntimeId),
+    Multiple,
+}
+
+/// A native submit reached during the matching legacy call. It may record
+/// only the native receipt, never the requested alias or the result session.
+pub(crate) struct ForwardedPlainReceipt(std::sync::Arc<ForwardedPlain>);
+
+impl ForwardedPlainReceipt {
+    pub(crate) fn for_call(
+        handle: &meerkat_mob::MobHandle,
+        target: &crate::identity_first::AgentRuntimeId,
+        delivery: &crate::identity_first::BridgeDelivery,
+    ) -> Option<Self> {
+        FORWARDED_PLAIN
+            .try_with(|call| {
+                let original = &call.delivery;
+                (std::ptr::eq(&call.target, target)
+                    && &call.mob_id == handle.mob_id()
+                    && call.incarnation == handle.incarnation()
+                    && original.content == delivery.content
+                    && original.handling_mode == delivery.handling_mode
+                    && original.system_prompt == delivery.system_prompt
+                    && original.injected_context == delivery.injected_context
+                    && original.interaction_id == delivery.interaction_id
+                    && delivery.delivery_identity.is_none()
+                    && delivery.requester.is_none()
+                    && delivery.request_only_context.is_none()
+                    && delivery.sender_label.is_none()
+                    && delivery.skill_references.is_empty())
+                .then(|| Self(std::sync::Arc::clone(call)))
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn record(self, admitted: &meerkat_mob::WorkDeliveryReceipt) {
+        let mut slot = self
+            .0
+            .receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = if matches!(*slot, NativePlainAdmission::Unobserved) {
+            NativePlainAdmission::One(admitted.runtime_id().clone())
+        } else {
+            // A bridge promised one send. More than one native admission is
+            // not a unique receipt, even when the generation happens to match.
+            NativePlainAdmission::Multiple
+        };
+    }
+}
+
+/// Call only the released plain-send door, exactly once. A synchronous
+/// forwarder can return only the old session answer while this same call
+/// retains its native receipt. An opaque custom bridge supplies none here.
+pub(crate) async fn observe_forwarded_plain_send(
+    handle: &meerkat_mob::MobHandle,
+    bridge: &dyn crate::identity_first::SessionBridge,
+    target: &crate::identity_first::AgentRuntimeId,
+    delivery: crate::identity_first::BridgeDelivery,
+) -> (
+    Result<meerkat_core::SessionId, crate::identity_first::BridgeError>,
+    NativePlainAdmission,
+) {
+    let call = std::sync::Arc::new(ForwardedPlain {
+        mob_id: handle.mob_id().clone(),
+        incarnation: handle.incarnation(),
+        target: target.clone(),
+        delivery,
+        receipt: std::sync::Mutex::default(),
+    });
+    let d = &call.delivery;
+    let result = FORWARDED_PLAIN
+        .scope(
+            std::sync::Arc::clone(&call),
+            bridge.deliver_with_mode_context_and_system_prompt(
+                &call.target,
+                &d.content,
+                d.system_prompt.as_deref(),
+                &d.injected_context,
+                d.handling_mode,
+                d.interaction_id.as_deref(),
+            ),
+        )
+        .await;
+    let admitted = std::mem::take(
+        &mut *call
+            .receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    (result, admitted)
+}
+
+/// Only bridge errors with no contrary admission witness can reach the
+/// identity door's refusal and reload logic. The missing session answer
+/// is not evidence that the admitted turn succeeded or failed.
+#[derive(Debug)]
+pub(crate) enum ReceivingError {
+    Bridge(crate::identity_first::BridgeError),
+    MissingSession(MissingSession),
+}
+
+#[derive(Debug)]
+pub(crate) enum MissingSession {
+    Admitted,
+    NoAdmissionWitness,
+}
+
+impl MissingSession {
+    pub(crate) fn detail(&self) -> &'static str {
+        match self {
+            Self::Admitted => "was admitted, but the bridge returned no session",
+            Self::NoAdmissionWitness => {
+                "has no receipt or session from the legacy bridge; admission unknown"
+            }
+        }
+    }
+}
+
+impl ReceivingError {
+    /// The bridge-facing caller has no retry decision to make. Keep every
+    /// native error intact. A sessionless old-door answer is not evidence
+    /// for a bridge refusal or a turn terminal.
+    fn into_bridge(self) -> crate::identity_first::BridgeError {
+        match self {
+            Self::Bridge(error) => error,
+            Self::MissingSession(evidence) => crate::identity_first::BridgeError::Mob(format!(
+                "cross-mob input {}; turn outcome unknown; do not resend",
+                evidence.detail()
+            )),
+        }
+    }
+
+    /// An admission-only bridge may complete its session receipt without
+    /// waiting for the turn. A missing projection must not authorize retry.
+    fn at_identity_door(self) -> Self {
+        match self {
+            Self::Bridge(crate::identity_first::BridgeError::PostAdmissionResolutionFailed(_)) => {
+                Self::MissingSession(MissingSession::Admitted)
+            }
+            other => other,
+        }
+    }
+}
+
 /// Receipt data known before admission: which host publishes it and what
-/// the sender stated. Only the accepting operation can supply the recipient.
+/// the sender stated. A requested alias alone never identifies the recipient.
 pub(crate) struct ReceivingReport {
     events: Option<crate::unified_runtime::HostMemberEvents>,
-    mob_id: meerkat_mob::MobId,
-    mob_incarnation: meerkat_core::service::MobIncarnationId,
+    handle: Box<meerkat_mob::MobHandle>,
     pub(crate) source: CrossMobSource,
     report: Option<SenderReport>,
 }
@@ -261,8 +429,7 @@ impl ReceivingReport {
     ) -> Self {
         Self {
             events: events.cloned(),
-            mob_id: handle.mob_id().clone(),
-            mob_incarnation: handle.incarnation(),
+            handle: Box::new(handle.observer()),
             source,
             report,
         }
@@ -272,14 +439,47 @@ impl ReceivingReport {
         self.report.is_some()
     }
 
-    /// Keep a plain send on its established bridge door if that bridge cannot
-    /// return a native receipt. An unsupported tagged send delivers nothing.
+    /// The bridge-facing call: its caller has a target alias and receives
+    /// the bridge's session or error. This and the identity door submit the
+    /// same operation, once. A tagged report requires a native receipt.
     pub(crate) async fn deliver(
         &self,
         bridge: &dyn crate::identity_first::bridge::SessionBridge,
         target: &crate::identity_first::AgentRuntimeId,
         delivery: crate::identity_first::bridge::BridgeDelivery,
-    ) -> Result<meerkat_core::SessionId, crate::identity_first::bridge::BridgeError> {
+    ) -> Result<meerkat_core::SessionId, crate::identity_first::BridgeError> {
+        self.deliver_observed(bridge, None, target, delivery)
+            .await
+            .map_err(ReceivingError::into_bridge)
+    }
+
+    /// A caller that owns reload decisions needs the admission evidence of
+    /// a plain legacy send. A tagged call cannot take that legacy path.
+    pub(crate) async fn deliver_to_member(
+        &self,
+        bridge: &dyn crate::identity_first::bridge::SessionBridge,
+        member: &crate::identity_first::AgentIdentity,
+        target: &crate::identity_first::AgentRuntimeId,
+        delivery: crate::identity_first::bridge::BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, ReceivingError> {
+        let answer = if self.tagged() {
+            self.deliver(bridge, target, delivery)
+                .await
+                .map_err(ReceivingError::Bridge)
+        } else {
+            self.deliver_observed(bridge, Some(member), target, delivery)
+                .await
+        };
+        answer.map_err(ReceivingError::at_identity_door)
+    }
+
+    async fn deliver_observed(
+        &self,
+        bridge: &dyn crate::identity_first::bridge::SessionBridge,
+        member: Option<&crate::identity_first::AgentIdentity>,
+        target: &crate::identity_first::AgentRuntimeId,
+        delivery: crate::identity_first::bridge::BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, ReceivingError> {
         use crate::identity_first::bridge::{BridgeError, RECIPIENT_RECEIPT_DELIVERY};
         match bridge
             .deliver_admitted_with_recipient(target, &delivery)
@@ -287,28 +487,79 @@ impl ReceivingReport {
         {
             Ok((admitted, receipt)) => {
                 self.publish(admitted.runtime_id().clone());
-                receipt.wait().await.map_err(BridgeError::from)
+                receipt
+                    .wait()
+                    .await
+                    .map_err(|error| ReceivingError::Bridge(error.into()))
             }
             Err(BridgeError::Unsupported {
                 operation: RECIPIENT_RECEIPT_DELIVERY,
             }) if !self.tagged() => {
-                bridge
-                    .deliver_with_mode_context_and_system_prompt(
-                        target,
-                        &delivery.content,
-                        delivery.system_prompt.as_deref(),
-                        &delivery.injected_context,
-                        delivery.handling_mode,
-                        delivery.interaction_id.as_deref(),
-                    )
-                    .await
+                // Only this pre-admission refusal allows the old door. Its
+                // successful result names a session, not a generation. Begin
+                // the observation before the single send; do not resolve a
+                // recipient from the roster after the fact.
+                let observation = if self.events.is_some() {
+                    // Select a row, not a recipient. The journal and the
+                    // exact projected generation must still agree below.
+                    let member = match member {
+                        Some(identity) => {
+                            crate::member_comms_id::roster_member_id_for_identity(identity.as_str())
+                        }
+                        None => crate::member_comms_id::roster_member_id_for_supplied_id(
+                            target.as_str(),
+                        ),
+                    };
+                    match self.handle.observe_member_session(&member).await {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            tracing::debug!(%error, "legacy receipt could not open a member observation");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (result, native) =
+                    observe_forwarded_plain_send(&self.handle, bridge, target, delivery).await;
+                match native {
+                    NativePlainAdmission::Unobserved => {}
+                    observed => {
+                        if let NativePlainAdmission::One(recipient) = observed {
+                            self.publish(recipient);
+                        }
+                        // A wrapper may report a failure after its native
+                        // submit. Never let a pre-admission error class from
+                        // an enclosing wrapper authorize a second submit.
+                        return result
+                            .map_err(|_| ReceivingError::MissingSession(MissingSession::Admitted));
+                    }
+                }
+                // Once through the opaque door an error is not independent
+                // evidence of refusal. Its caller cannot reload and try again.
+                let session = result.map_err(|_| {
+                    ReceivingError::MissingSession(MissingSession::NoAdmissionWitness)
+                })?;
+                if let Some(observation) = observation {
+                    match observation.finish(&session).await {
+                        Ok(Some(recipient))
+                            if crate::member_comms_id::public_runtime_alias(&recipient)
+                                == target.as_str() =>
+                        {
+                            self.publish(recipient)
+                        }
+                        Ok(_) => {}
+                        Err(_) => tracing::debug!("legacy receipt could not verify the member"),
+                    }
+                }
+                Ok(session)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(ReceivingError::Bridge(error)),
         }
     }
 
-    /// Publish for the native incarnation that accepted the work. This object
-    /// holds no roster or alias resolver that could redirect the event.
+    /// Publish for the native recipient. Publication makes no lookup and
+    /// never substitutes a currently seated member.
     pub(crate) fn publish(&self, admitted: meerkat_mob::AgentRuntimeId) {
         let Some(events) = &self.events else {
             return;
@@ -318,8 +569,8 @@ impl ReceivingReport {
             payload["sender_report"] = serde_json::json!(report);
         }
         events.publish(crate::unified_runtime::HostMemberEvent {
-            mob_id: self.mob_id.clone(),
-            mob_incarnation: self.mob_incarnation,
+            mob_id: self.handle.mob_id().clone(),
+            mob_incarnation: self.handle.incarnation(),
             runtime_id: admitted,
             event_type: REPORT_RECEIVED_EVENT,
             payload,

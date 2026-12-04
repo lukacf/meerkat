@@ -100,6 +100,16 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10)
 pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
     Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
 
+/// How long a retirement waits for the host of a placed member to quiesce
+/// it, before it removes the member from its peers' trust: the host's own
+/// wait for the sends of owed answers (a third of a retire's budget), the
+/// cancels before it and the round trips. Half of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 15 of 30 seconds (5 of 10 in a test
+/// build). A host that does not answer within it is recorded as unavailable
+/// and the retirement goes on with the rest of its budget.
+pub(super) const MEMBER_RETIRE_PLACED_QUIESCE_BOUND: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 2);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2149,6 +2159,29 @@ pub trait MobProvisioner: Send + Sync {
             reason: "governed input is not supported by this provisioner".to_string(),
         })
     }
+    /// Admit one WorkGraph attention continuation to the member's session
+    /// through native admission, as a continuation: no turn request and no
+    /// prompt is built from it. A second handover of the same continuation
+    /// (the same idempotency key) is answered with the admission of the
+    /// first. Returns the session's canonical admission unchanged; a
+    /// refusal stays the runtime's typed verdict. An implementation that
+    /// admits no continuation refuses, and nothing is handed over: that is
+    /// this default.
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        let _ = (member_ref, input, completion_tx);
+        Err(MobError::UnsupportedForMode {
+            mode: crate::MobRuntimeMode::TurnDriven,
+            reason: "a WorkGraph attention continuation is not supported by this provisioner"
+                .to_string(),
+        })
+    }
+
     #[cfg(feature = "runtime-adapter")]
     async fn admit_kickoff_turn(
         &self,
@@ -3504,6 +3537,26 @@ impl MemberSessionDisposalArc {
             runtime_sessions,
             work_guards: super::work_guard::WorkGuardCounter::new(),
         }
+    }
+
+    /// End the work a member's session has admitted, ahead of the member's
+    /// retirement: its current run and what is queued behind it, by the
+    /// cancels a retirement runs before it ends the session. Nothing is
+    /// archived and the session stays registered. A member host calls it for
+    /// a placed member that its mob is retiring.
+    pub(super) async fn cancel_admitted_work_before_retire_until(
+        &self,
+        session_id: &SessionId,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        Self::cancel_active_runtime_turn_before_retire_with_adapter_until(
+            self.runtime_adapter.as_ref(),
+            self.ops_adapter.as_ref(),
+            &self.work_guards,
+            session_id,
+            deadline,
+        )
+        .await
     }
 
     /// Full member-session disposal with the typed first-serve verdict
@@ -6241,6 +6294,13 @@ impl SessionBackend {
                                 .registration_is_current_without_runtime_owner(&registration)
                                 .await
                         {
+                            if own_live != OwnLiveAttachment::Release {
+                                self.set_aside_reporters_for_registration_rebuild(
+                                    adapter,
+                                    &registration,
+                                )
+                                .await;
+                            }
                             let released = match own_live.requeue_for_rebuild() {
                                 None => {
                                     adapter
@@ -6293,6 +6353,16 @@ impl SessionBackend {
                     "exact attachment for '{session_id}' changed before explicit-resume takeover"
                 ))
             })?;
+
+            if own_live != OwnLiveAttachment::Release
+                && let Some(registration) = adapter
+                    .current_session_registration_witness(session_id)
+                    .await
+            {
+                // The retirement lease pins this exact attachment and registration.
+                self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+                    .await;
+            }
 
             // The retirement lease retains exact M. Release B before the
             // process-owned teardown reacquires B for post-stop cleanup.
@@ -6937,6 +7007,25 @@ impl SessionBackend {
         self.runtime_sessions.read().await.get(session_id).cloned()
     }
 
+    /// This registration is being replaced for a member that stays seated,
+    /// not released for good. A reporter on an older registration of the
+    /// same member must not follow it.
+    async fn set_aside_reporters_for_registration_rebuild(
+        &self,
+        adapter: &MeerkatMachine,
+        registration: &meerkat_runtime::RuntimeSessionRegistrationWitness,
+    ) {
+        if let Some(registry) = adapter
+            .ops_lifecycle_registry_if_current_registration(registration)
+            .await
+        {
+            self.ops_adapter.set_aside_reporters_for_rebuild(
+                registration.session_id(),
+                &(registry as Arc<dyn OpsLifecycleRegistry>),
+            );
+        }
+    }
+
     /// Release a detached registration (durability-ready, no committed
     /// executor attachment) so the member can be re-attached (#1248).
     ///
@@ -6971,6 +7060,8 @@ impl SessionBackend {
             unregister = ?unregister,
             "member reload found a detached runtime registration; completing its unregister and re-attaching the session"
         );
+        self.set_aside_reporters_for_registration_rebuild(adapter, &registration)
+            .await;
         let admission = adapter
             .observe_unregister_session_registration_if_current(&registration)
             .await
@@ -7281,6 +7372,45 @@ impl SessionBackend {
         Ok(input)
     }
 
+    /// The turn metadata a member's runtime input takes from a turn
+    /// request, for a prompt and for a flow step alike. The canonical
+    /// `RuntimeTurnMetadata` carrier owns render metadata and skill
+    /// references; only handling and overlay retain a flat fallback on
+    /// `StartTurnRuntimeSemantics`. The metadata's overlay stands before the
+    /// request's flat one, except where it holds only statements about the
+    /// turn or its prompt: those are nobody's tool selection, and the flat
+    /// overlay then decides the turn's tools.
+    fn turn_metadata_from_turn_request(
+        req: &StartTurnRequest,
+    ) -> meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+        let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
+        turn_metadata.handling_mode = Some(
+            turn_metadata
+                .handling_mode
+                .unwrap_or(req.runtime.handling_mode),
+        );
+        turn_metadata.turn_tool_overlay =
+            meerkat_core::service::TurnToolOverlay::of_turn_metadata_or_request(
+                turn_metadata.turn_tool_overlay.take(),
+                req.runtime.turn_tool_overlay.clone(),
+            );
+        turn_metadata
+    }
+
+    fn flow_step_input_from_turn_request(
+        req: &StartTurnRequest,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+    ) -> Input {
+        meerkat_runtime::mob_adapter::create_flow_step_input(
+            step_id.as_str(),
+            req.prompt.clone(),
+            &run_id.to_string(),
+            0,
+            Some(Self::turn_metadata_from_turn_request(req)),
+        )
+    }
+
     fn runtime_input_from_turn_request(req: &StartTurnRequest) -> Result<Input, MobError> {
         Self::lower_runtime_turn_input(req, None)
     }
@@ -7289,18 +7419,7 @@ impl SessionBackend {
         req: &StartTurnRequest,
         kickoff: Option<&AgentRuntimeId>,
     ) -> Result<Input, MobError> {
-        // The canonical `RuntimeTurnMetadata` carrier owns render metadata and
-        // skill references; only handling/overlay retain a flat fallback on
-        // `StartTurnRuntimeSemantics`.
-        let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
-        turn_metadata.handling_mode = Some(
-            turn_metadata
-                .handling_mode
-                .unwrap_or(req.runtime.handling_mode),
-        );
-        if turn_metadata.turn_tool_overlay.is_none() {
-            turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-        }
+        let mut turn_metadata = Self::turn_metadata_from_turn_request(req);
         turn_metadata
             .system_prompts
             .extend(req.system_prompt.iter().cloned());
@@ -7933,6 +8052,20 @@ fn runtime_completion_to_exact_turn(
             terminal,
         });
     }
+    // A wait answered "a later input superseded this one" is a terminal of
+    // its own, typed from the answer; no error text is made from it.
+    let completion = match completion {
+        Err(meerkat_runtime::completion::CompletionWaitError::Superseded { superseded_by }) => {
+            return Ok(super::handle::ExactTurnCompletion {
+                session_id: session_id.clone(),
+                terminal: super::handle::ExactTurnTerminal::Superseded {
+                    input_id: input_id.clone(),
+                    superseded_by,
+                },
+            });
+        }
+        other => other,
+    };
     let outcome = completion.map_err(|error| {
         MobError::Internal(format!("runtime completion waiter failed: {error}"))
     })?;
@@ -12623,6 +12756,91 @@ mod tests {
         );
     }
 
+    /// A turn request whose metadata was stamped by the runtime carries an
+    /// overlay that holds only the runtime's statement, and its caller's
+    /// tool selection as the request's flat overlay.
+    #[cfg(feature = "runtime-adapter")]
+    fn stamped_request_with_a_flat_overlay() -> meerkat_core::service::StartTurnRequest {
+        let stamped = meerkat_runtime::runtime_stamped_prompt_turn_metadata(None);
+        assert!(
+            stamped
+                .turn_tool_overlay
+                .as_ref()
+                .is_some_and(meerkat_core::service::TurnToolOverlay::holds_only_turn_statements),
+            "stamped metadata holds an overlay of statements only"
+        );
+        meerkat_core::service::StartTurnRequest {
+            injected_context: Vec::new(),
+            prompt: meerkat_core::types::ContentInput::Text("do the work".to_string()),
+            system_prompt: None,
+            event_tx: None,
+            runtime: meerkat_core::service::StartTurnRuntimeSemantics::new(
+                meerkat_core::types::HandlingMode::Queue,
+                Some(meerkat_core::service::TurnToolOverlay {
+                    blocked_tools: Some(vec![meerkat_core::types::ToolName::from("shell")]),
+                    ..Default::default()
+                }),
+                Some(stamped),
+            ),
+        }
+    }
+
+    /// The caller's flat tool overlay beside stamped metadata still decides
+    /// the member prompt's tools: the statements-only overlay of the
+    /// metadata does not stand in for it.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn runtime_turn_input_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::runtime_input_from_turn_request(&request)
+            .expect("the request lowers to a prompt input");
+        let meerkat_runtime::Input::Prompt(prompt) = input else {
+            panic!("member turn must lower to a prompt input");
+        };
+        let overlay = prompt
+            .turn_metadata
+            .expect("runtime metadata is always present")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the turn's tools"
+        );
+        assert_eq!(
+            overlay
+                .dispatch_context
+                .get(meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY),
+            Some(&serde_json::json!(true)),
+            "the runtime's statement is carried on it"
+        );
+    }
+
+    /// A flow step's turn metadata takes the flat overlay by the same rule.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn flow_step_turn_metadata_keeps_a_flat_overlay_beside_stamped_metadata() {
+        let request = stamped_request_with_a_flat_overlay();
+        let input = SessionBackend::flow_step_input_from_turn_request(
+            &request,
+            &crate::RunId::new(),
+            &crate::StepId::from("review"),
+        );
+        let meerkat_runtime::Input::FlowStep(step) = input else {
+            panic!("expected a flow step input");
+        };
+        let overlay = step
+            .turn_metadata
+            .expect("flow step metadata")
+            .turn_tool_overlay
+            .expect("the turn's overlay");
+        assert_eq!(
+            overlay.blocked_tools,
+            Some(vec![meerkat_core::types::ToolName::from("shell")]),
+            "the caller's flat overlay decides the step's tools"
+        );
+    }
+
     #[cfg(feature = "runtime-adapter")]
     #[test]
     fn runtime_turn_input_rejects_noncanonical_external_correlation() {
@@ -12988,6 +13206,53 @@ mod tests {
                 (session_id.clone(), input_id.clone())
             ),
             other => panic!("expected the typed expired answer, got {other:?}"),
+        }
+    }
+
+    /// A wait that was answered "a later input superseded this one while it
+    /// waited" reaches the exact-turn carrier as a terminal of its own that
+    /// names both inputs: never an internal error made from the wait
+    /// answer's text. The adapter of a plain mob result answers an internal
+    /// error that names neither input: no typed public answer is defined for
+    /// a superseded member turn.
+    #[test]
+    fn a_superseded_wait_reaches_the_exact_turn_carrier_as_a_value() {
+        use super::super::handle::ExactTurnTerminal;
+        let session_id = SessionId::new();
+        let input_id = meerkat_core::lifecycle::InputId::new();
+        let later = meerkat_core::lifecycle::InputId::new();
+        let superseded_wait = || {
+            Err(
+                meerkat_runtime::completion::CompletionWaitError::Superseded {
+                    superseded_by: later.clone(),
+                },
+            )
+        };
+        let superseded =
+            runtime_completion_to_exact_turn(&session_id, &input_id, superseded_wait(), None)
+                .expect("a superseded wait is carried typed, not as an internal error");
+        assert_eq!(superseded.session_id, session_id);
+        assert!(
+            matches!(
+                &superseded.terminal,
+                ExactTurnTerminal::Superseded { input_id: carried, superseded_by }
+                    if carried == &input_id && superseded_by == &later
+            ),
+            "the carrier names the superseded input and the one that replaced it: {superseded:?}"
+        );
+
+        match runtime_completion_to_mob_result(&session_id, &input_id, superseded_wait(), None) {
+            Err(MobError::Internal(text)) => {
+                assert!(
+                    !text.contains(&input_id.to_string()) && !text.contains(&later.to_string()),
+                    "the internal error names no input: {text}"
+                );
+                assert!(
+                    !text.contains("runtime completion waiter failed"),
+                    "the internal error is not made from the wait answer's text: {text}"
+                );
+            }
+            other => panic!("expected an internal error that names no input, got {other:?}"),
         }
     }
 
@@ -13825,6 +14090,8 @@ pub(super) struct MobSessionRuntimeExecutor {
     bridge_session_id: SessionId,
     state: Arc<RuntimeSessionState>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
+    /// What the runtime's loop stated of the dispatch it makes next.
+    stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -13844,6 +14111,7 @@ impl MobSessionRuntimeExecutor {
             bridge_session_id,
             state,
             runtime_sessions,
+            stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
         }
     }
 }
@@ -14350,6 +14618,14 @@ fn member_reconfigure_apply_failure(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CoreExecutor for MobSessionRuntimeExecutor {
+    fn state_first_dispatch(
+        &mut self,
+        run_id: &meerkat_core::lifecycle::RunId,
+        first_dispatch: meerkat_core::lifecycle::RunFirstDispatch,
+    ) {
+        self.stated_first_dispatch.state(run_id, first_dispatch);
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }
@@ -14475,6 +14751,36 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
                 self.bridge_session_id
             )));
         }
+        // An input stored with a WorkGraph attention projection is turned
+        // away when the store no longer holds that projection as current:
+        // the member's model is not called under a binding that was stopped,
+        // paused, reassigned or revised after the input was made. It is
+        // refused before the turn's context is taken, as the first check of
+        // this apply is. The overlay injected further down is read from the
+        // store at this apply and needs no such check.
+        let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
+        // Re-read membership at dispatch from the executor's own session,
+        // not from the queued projection or the writer that triggered it.
+        let member_reader = match self.workgraph_service.as_ref() {
+            Some(service) if service.audience_membership_installed() => Some(
+                service
+                    .for_session_caller(&self.bridge_session_id)
+                    .await
+                    .map_err(|error| {
+                        CoreExecutorError::apply_failed_primitive_rejected(error.to_string())
+                    })?,
+            ),
+            _ => None,
+        };
+        let workgraph = member_reader.as_ref().or(self.workgraph_service.as_ref());
+        let attention_checked = meerkat::surface::validate_workgraph_attention_turn_overlay(
+            workgraph,
+            primitive
+                .turn_metadata()
+                .and_then(|meta| meta.turn_tool_overlay.as_ref()),
+            meerkat::surface::WorkGraphAttentionTurnDispatch::of(first_dispatch, &primitive),
+        )
+        .await?;
 
         let contributing_input_ids = primitive.contributing_input_ids().to_vec();
         let queued_context = self
@@ -14516,14 +14822,14 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             )
             .with_typed_turn_appends(primitive.typed_turn_appends()),
         };
-        meerkat::surface::inject_workgraph_attention_turn_overlay(
+        let attention_turn = meerkat::surface::inject_checked_workgraph_attention_turn_overlay(
+            attention_checked,
             self.session_service.as_ref(),
-            self.workgraph_service.as_ref(),
+            workgraph,
             &self.bridge_session_id,
             &mut req,
         )
-        .await
-        .map_err(|error| CoreExecutorError::apply_failed_primitive_rejected(error.to_string()))?;
+        .await?;
 
         // A per-turn LLM selection belongs to this exact serialized runtime
         // primitive, not to admission-time mutation of shared session state.
@@ -14550,7 +14856,8 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             llm_identity_application.resolve_success(None);
         }
 
-        self.session_service
+        let applied = self
+            .session_service
             .apply_runtime_turn(
                 &self.bridge_session_id,
                 run_id,
@@ -14561,8 +14868,13 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
                 },
                 contributing_input_ids,
             )
-            .await
-            .map_err(CoreExecutorError::apply_failed_from_session_error)
+            .await;
+        attention_turn
+            .ended(meerkat::surface::WorkGraphAttentionTurnOutcome::of(
+                &applied,
+            ))
+            .await;
+        applied.map_err(CoreExecutorError::apply_failed_from_session_error)
     }
 
     async fn checkpoint_committed_session_snapshot(
@@ -14743,9 +15055,19 @@ impl SessionBackend {
         ) && build.workgraph_tools.is_none()
         {
             build.workgraph_namespace_grant = Some(workgraph.namespace_grant().clone());
-            build.workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-                workgraph.clone(),
-            )));
+            // The member's own copy of the service says who writes through
+            // it: its commit notices carry the member's key, lowered from
+            // the build's member binding, never from a tool argument. A
+            // build with no member binding writes unattributed.
+            let members_own = match build.mob_member_binding.as_ref().and_then(|binding| {
+                meerkat::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member).ok()
+            }) {
+                Some(key) => workgraph
+                    .clone()
+                    .with_commit_origin(meerkat::WorkGraphCommitOrigin::Member(key)),
+                None => workgraph.clone(),
+            };
+            build.workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(members_own)));
         }
         // Every member build carries its external tools inside this runtime's
         // receiver for its session, whatever the member's mob tools: the
@@ -15557,14 +15879,14 @@ impl ProvisionFinish {
                 );
             }
             (None, None, Some(generated_owner_session_id)) => {
-                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding else {
+                let Some((prepared_owner_session_id, registry)) = prepared_ops_binding.as_ref() else {
                     return Err(MobError::Internal(
                         "mob provisioner received generated operation owner authority without prepared generated bindings"
                             .into(),
                     ));
                 };
                 if generated_owner_session_id != created_bridge_session_id
-                    || prepared_owner_session_id != created_bridge_session_id
+                    || prepared_owner_session_id != &created_bridge_session_id
                 {
                     return Err(MobError::Internal(format!(
                         "generated pending spawn operation owner '{generated_owner_session_id}' did not match created bridge session '{created_bridge_session_id}'"
@@ -15584,7 +15906,7 @@ impl ProvisionFinish {
                         created_bridge_session_id.clone(),
                         superseded_ops_binding.as_ref(),
                         generated_owner_session_id,
-                        registry,
+                        Arc::clone(registry),
                     )?;
                     if let super::ops_adapter::RevivedSessionOpsBinding::ParentOwnerEnded {
                         owner_bridge_session_id,
@@ -15610,7 +15932,7 @@ impl ProvisionFinish {
                         .bind_session_registry_installing(
                             created_bridge_session_id.clone(),
                             generated_owner_session_id,
-                            registry,
+                            Arc::clone(registry),
                         )?;
                     #[cfg(test)]
                     if provision_finish_test_hooks::take(
@@ -15714,6 +16036,13 @@ impl ProvisionFinish {
         let operation_id = committed_operation.disarm()?;
         if let Some(transaction) = actor_transaction.as_mut() {
             transaction.commit();
+        }
+        // The fallible attachment commit, operation disarm and provisional
+        // cleanup boundary are all behind us. The local registry that was
+        // prepared for this exact registration is also the right registry
+        // for its reporters when this member itself reports to a parent.
+        if let Some((session_id, local_registry)) = prepared_ops_binding.as_ref() {
+            backend.ops_adapter.owner_registration_published(session_id, local_registry);
         }
         Ok(MemberSpawnReceipt {
             member_ref: MemberRef::from_bridge_session_id(created_bridge_session_id),
@@ -17130,6 +17459,58 @@ impl MobProvisioner for SessionBackend {
     }
 
     #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        let session_id = Self::require_session(member_ref, "admit attention continuation")?;
+        if self.runtime_adapter.is_none() {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "a WorkGraph attention continuation requires a runtime-backed member"
+                    .to_string(),
+            });
+        }
+        if input.continuation_kind != meerkat_runtime::ContinuationKind::WorkgraphAttention {
+            return Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: "only a WorkGraph attention continuation is admitted here".to_string(),
+            });
+        }
+        // The contract of this door, as of the handle's: only the hand-over
+        // of a started attention turn, under that start's key, is admitted.
+        // The provisioner is the last place of the mob before the session,
+        // and a caller that reaches it without the handle is held to the
+        // same.
+        if !super::state::attention_continuation_carries_its_start(&input) {
+            return Err(MobError::AttentionContinuationUnbound { session_id });
+        }
+        // A second handover is matched by the continuation's own key: it
+        // is the attempt key of the started turn the continuation carries.
+        // No operator notice: only host human input carries one, and a
+        // continuation is internal work of the mob.
+        self.admit_runtime_input_with_replay_policy(
+            &session_id,
+            Input::Continuation(input),
+            None,
+            Some(completion_tx),
+            None,
+            meerkat_runtime::accept::InputReplayPolicy::KeyOnly,
+            None,
+            None,
+            None,
+        )
+        .await?
+        .ok_or_else(|| {
+            MobError::Internal(format!(
+                "attention continuation admission returned no canonical input: {session_id}"
+            ))
+        })
+    }
+
+    #[cfg(feature = "runtime-adapter")]
     async fn admit_kickoff_turn(
         &self,
         member_ref: &MemberRef,
@@ -17232,26 +17613,7 @@ impl MobProvisioner for SessionBackend {
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "start flow step")?;
         if self.runtime_adapter.is_some() {
-            let input = meerkat_runtime::mob_adapter::create_flow_step_input(
-                step_id.as_str(),
-                req.prompt.clone(),
-                &run_id.to_string(),
-                0,
-                Some({
-                    // Consume the canonical carrier; flats only backfill
-                    // handling/overlay.
-                    let mut turn_metadata = req.runtime.turn_metadata.clone().unwrap_or_default();
-                    turn_metadata.handling_mode = Some(
-                        turn_metadata
-                            .handling_mode
-                            .unwrap_or(req.runtime.handling_mode),
-                    );
-                    if turn_metadata.turn_tool_overlay.is_none() {
-                        turn_metadata.turn_tool_overlay = req.runtime.turn_tool_overlay.clone();
-                    }
-                    turn_metadata
-                }),
-            );
+            let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
             return self
                 .admit_runtime_input(&session_id, input, req.event_tx, None, None)
                 .await
@@ -21744,6 +22106,26 @@ impl MobProvisioner for MultiBackendProvisioner {
             MemberRef::BackendPeer { .. } => Err(MobError::UnsupportedForMode {
                 mode: crate::MobRuntimeMode::TurnDriven,
                 reason: "governed input requires a local session-backed member".to_string(),
+            }),
+        }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    async fn admit_attention_continuation(
+        &self,
+        member_ref: &MemberRef,
+        input: meerkat_runtime::ContinuationInput,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    ) -> Result<super::handle::MemberInputAdmission, MobError> {
+        match member_ref {
+            MemberRef::Session { .. } => {
+                self.session
+                    .admit_attention_continuation(member_ref, input, completion_tx)
+                    .await
+            }
+            MemberRef::BackendPeer { .. } => Err(MobError::UnsupportedForMode {
+                mode: crate::MobRuntimeMode::TurnDriven,
+                reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
             }),
         }
     }

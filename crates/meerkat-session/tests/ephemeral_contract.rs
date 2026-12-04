@@ -1829,6 +1829,78 @@ async fn test_turn_tool_overlay_enforced_by_runtime_and_resets_next_turn() {
     );
 }
 
+/// Metadata a runtime stamped for a prompt holds an overlay with nothing
+/// but the runtime's statement about the turn. A request's flat overlay
+/// beside such metadata still decides the turn's tools.
+#[tokio::test]
+async fn test_flat_turn_tool_overlay_decides_the_tools_beside_metadata_of_turn_statements() {
+    let provider_visible_tools = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let service = Arc::new(EphemeralSessionService::new(
+        RealAgentBuilder {
+            provider_visible_tools: Arc::clone(&provider_visible_tools),
+            provider_visible_system_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            llm_delay_ms: None,
+            hook_engine: None,
+        },
+        10,
+    ));
+
+    let _ = service
+        .create_session(create_req_deferred("flat overlay beside turn statements"))
+        .await
+        .expect("create deferred session");
+    let session_id = service
+        .list(SessionQuery::default())
+        .await
+        .expect("list sessions")[0]
+        .session_id
+        .clone();
+
+    let statements = TurnToolOverlay {
+        dispatch_context: std::collections::BTreeMap::from([(
+            meerkat_core::service::TURN_ANSWERS_OPERATOR_PROMPT_CONTEXT_KEY.to_string(),
+            json!(true),
+        )]),
+        ..Default::default()
+    };
+    assert!(statements.holds_only_turn_statements());
+
+    service
+        .start_turn(
+            &session_id,
+            StartTurnRequest {
+                injected_context: Vec::new(),
+                runtime: meerkat_core::service::StartTurnRuntimeSemantics::new(
+                    HandlingMode::Queue,
+                    Some(TurnToolOverlay {
+                        blocked_tools: Some(vec!["beta".into()]),
+                        ..Default::default()
+                    }),
+                    Some(
+                        meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
+                            turn_tool_overlay: Some(statements),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..turn_req("turn with a flat overlay")
+            },
+        )
+        .await
+        .expect("turn with a flat overlay should run");
+
+    let calls = provider_visible_tools
+        .lock()
+        .expect("provider_visible_tools lock poisoned")
+        .clone();
+    assert_eq!(calls.len(), 1, "expected one provider call");
+    assert_eq!(
+        calls[0],
+        vec!["alpha".to_string()],
+        "the flat overlay's block list must hold beside metadata of turn statements"
+    );
+}
+
 #[tokio::test]
 async fn test_start_turn_returns_error_when_overlay_clear_fails() {
     let overlay_updates = Arc::new(std::sync::Mutex::new(Vec::new()));

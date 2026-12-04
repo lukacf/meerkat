@@ -88,7 +88,14 @@
 \*     switch;
 \*   - continuity is carried when the host's witness names the ledger, is of
 \*     the ledger's epoch and counts as many committed starts and as many
-\*     committed resolutions as the ledger does; a start commits only while
+\*     committed resolutions as the ledger does, and the store is level with
+\*     the ledger (the ledger's head holds, as the sequence it has seen, the
+\*     store's event sequence as it is read now; a head that holds no value
+\*     is not level); where the witness carries the ledger and the store is
+\*     not level, an arm of its own answers that the store was written past
+\*     the ledger, and writes nothing; a witness that does not carry the
+\*     ledger is answered as such, whatever the store reads; a start commits
+\*     only while
 \*     it is carried, and an Active binding whose host has opted in answers
 \*     "continuity not carried" otherwise, whatever its record says; a
 \*     completion, a withdrawal and a reconciliation are taken only while
@@ -391,7 +398,8 @@
 \* seeds at least one defect into each of these copies the audit composes
 \* (the first record, the completion that clears a mark of a turn with no
 \* own write recorded, the withdrawal, the reconciliation,
-\* the two acknowledgments that keep no mark, the continuity answer and
+\* the two acknowledgments that keep no mark, the continuity answer (each
+\* of its three arms) and
 \* both classifications, each for Paused, Superseded and Stopped, and the
 \* write of the binding's own target on a baselined, on a weighed and on
 \* a started record for Paused) and
@@ -428,10 +436,16 @@
 \* every reading an act is offered under (AuditMachineAnswers), and hands
 \* each act the answers as values: an act is offered once per answer and
 \* records any reading that got that answer, so every pair of a reading
-\* and the machine's answer for it is offered. And one invariant,
-\* AuditContinuityAnswersTheComparison, ties each reading to its answer.
-\* Every other invariant is stated over the answer itself, for both
-\* answers the machine can give: together with that one invariant this
+\* and the machine's answer for it is offered. And the four invariants on
+\* the answer itself ask it, in one whole-space run:
+\* AuditContinuityAnswersTheComparison ties each reading to its answer, of
+\* the three the machine gives (carried, not carried by the witness, the
+\* store written past the ledger), and three say what the store's part of
+\* the answer is (AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore,
+\* AuditCarriedOnlyOnALevelStore, AuditTheStoreObservationWritesNothing).
+\* An act is handed one thing, whether the ledger is carried: every other
+\* invariant is stated over that, for both values it can have: together
+\* with the first of the four this
 \* says what the per-reading form said, and alone it says a little more
 \* (an answer no reading gets is covered too).
 \*
@@ -552,10 +566,11 @@
 \* action property and three of the invariants on what the machine
 \* answers when it is asked (AuditVerdictExactlyOne,
 \* AuditHandOverAgainOnlyForTheStandingAttempt and
-\* AuditAttemptAnswerFollowsTheTable); the third checks the other two
-\* of those (AuditAttemptVerdictExactlyOne and
-\* AuditContinuityAnswersTheComparison); the second checks every other
-\* invariant, the twelve on what the machine takes. What one run checks
+\* AuditAttemptAnswerFollowsTheTable); the third checks the other five
+\* of those (AuditAttemptVerdictExactlyOne,
+\* AuditContinuityAnswersTheComparison and the three on the store's part
+\* of the continuity answer); the second checks every other
+\* invariant, the fourteen on what the machine takes. What one run checks
 \* the others do not, and nothing is checked in none: the runner's lists
 \* say which.
 \* The run one machine step past the bound inside AuditQuietWorld checks
@@ -747,53 +762,148 @@ AuditLeaseEnd == 4
 AuditMaxClaims == 2
 AuditMaxEpoch == 2
 
-\* What the host's continuity witness can say of the ledger. The audit does
-\* not model the witness or the ledger's counts: for every act it hands the
-\* machine's continuity input the six raw values of one of these five
-\* readings, and hands the machine's answer back with the act's own input.
-\* The machine owns the comparison. In these five readings the ledger's own
-\* two counts are 0; a reading that differs in a count says 1.
+\* What the host's continuity witness and the store's event sequence can
+\* say of the ledger. The audit does not model the witness, the ledger's
+\* counts or the store's sequence: for every act it hands the machine's
+\* continuity input the eight raw values of one of these six readings, and
+\* hands the machine's answer back with the act's own input. The machine
+\* owns the comparison. In these six readings the ledger's own two counts
+\* are 0; a reading that differs in a count says 1. The store's event
+\* sequence is 1 in every reading and the ledger's head has seen 1, but in
+\* the sixth, of a store written past the ledger: there the head has seen
+\* 0, and the witness carries the ledger, so the store alone withholds the
+\* answer.
 AuditContinuities ==
-    {"carried", "names_nothing", "other_epoch", "starts_differ", "resolutions_differ"}
+    {"carried", "names_nothing", "other_epoch", "starts_differ", "resolutions_differ",
+     "store_written_past"}
 ObsWitnessNames(continuity) == continuity # "names_nothing"
 ObsWitnessEpoch(continuity) ==
     IF continuity = "other_epoch" THEN audit_ledger_epoch + 1 ELSE audit_ledger_epoch
 ObsWitnessStarts(continuity) == IF continuity = "starts_differ" THEN 1 ELSE 0
 ObsWitnessResolutions(continuity) == IF continuity = "resolutions_differ" THEN 1 ELSE 0
 
-\* In the five readings above a count that differs is the witness's: it
+\* In the six readings above a count that differs is the witness's: it
 \* announces a start or a resolution the ledger does not hold. Every act
 \* is also offered under the two readings of the other direction, in which
 \* the ledger holds a start or a resolution the witness was never told of
 \* (the ledger's count 1, the witness's 0), so a comparison that is closed
 \* in one direction only is refused in the other. The classifications
-\* read the five readings.
+\* read the six readings.
 AuditActReadings ==
     AuditContinuities \cup {"ledger_starts_ahead", "ledger_resolutions_ahead"}
 ObsLedgerStarts(continuity) == IF continuity = "ledger_starts_ahead" THEN 1 ELSE 0
 ObsLedgerResolutions(continuity) ==
     IF continuity = "ledger_resolutions_ahead" THEN 1 ELSE 0
 
-\* The machine's own answer whether a reading of the witness carries the
-\* ledger. The audit asks it of the continuity arm of the binding's phase and
-\* hands it back with every other input, as the store does.
-AuditCarried(continuity) ==
-    \/ (phase = "Active" /\ ENABLED ObserveContinuityCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Paused" /\ ENABLED ObserveContinuityCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-AuditNotCarried(continuity) ==
-    \/ (phase = "Active" /\ ENABLED ObserveContinuityNotCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Paused" /\ ENABLED ObserveContinuityNotCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityNotCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
-    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityNotCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+\* Two more readings of the store, under which the audit asks the answer in
+\* every state but offers no act: an act takes the answer as a boolean, and
+\* under every reading that is not carried it takes the same one. A head
+\* that never recorded how far it has seen the store (no value), and a head
+\* that has seen further than the store's sequence stands now (2 against
+\* 1); in both the witness carries the ledger.
+AuditStoreOnlyReadings == {"store_never_seen", "store_behind_the_ledger"}
+AuditAnswerReadings == AuditActReadings \cup AuditStoreOnlyReadings
+\* The readings in which the witness carries the ledger and the store is not
+\* level with it, in this module's own words: the ones the machine answers
+\* "the store was written past the ledger".
+AuditStoreWrittenPastReadings ==
+    {"store_written_past", "store_never_seen", "store_behind_the_ledger"}
+AuditStoreSequence == 1
+\* The values a head can hold, stated once (the head's "no value" is the
+\* generated None). The carried reading is asked first: it is the one asked
+\* most.
+AuditHeadSawZero == Some(0)
+AuditHeadSawOne == Some(1)
+AuditHeadSawTwo == Some(2)
+ObsLedgerStoreSeen(continuity) ==
+    IF continuity = "carried"
+      THEN AuditHeadSawOne
+      ELSE IF continuity = "store_written_past"
+             THEN AuditHeadSawZero
+             ELSE IF continuity = "store_never_seen"
+                    THEN None
+                    ELSE IF continuity = "store_behind_the_ledger"
+                           THEN AuditHeadSawTwo
+                           ELSE AuditHeadSawOne
 
-\* The answer is the comparison: carried for the reading that names the
-\* ledger, is of its epoch and is level in both counts, and for no other.
+\* The machine's own answer whether a reading of the witness and the store
+\* carries the ledger. The audit asks it of the continuity arm of the
+\* binding's phase and hands it back with every other input, as the store
+\* does.
+AuditCarried(continuity) ==
+    \/ (phase = "Active" /\ ENABLED ObserveContinuityCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Paused" /\ ENABLED ObserveContinuityCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+AuditNotCarried(continuity) ==
+    \/ (phase = "Active" /\ ENABLED ObserveContinuityNotCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Paused" /\ ENABLED ObserveContinuityNotCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityNotCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityNotCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+\* The machine's answer that the store was written past the ledger.
+AuditStoreWrittenPast(continuity) ==
+    \/ (phase = "Active" /\ ENABLED ObserveContinuityStoreWrittenPastActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Paused" /\ ENABLED ObserveContinuityStoreWrittenPastPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityStoreWrittenPastSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityStoreWrittenPastStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence))
+
+\* The answer is the comparison, and it is one answer, under each of the
+\* ten readings: carried for the reading in which the witness names the
+\* ledger, is of its epoch and is level in both counts and the store is
+\* level, and for no other; the store written past the ledger for the three
+\* readings in which the witness carries the ledger and the store is not
+\* level, whichever of the two values is the greater; not carried by the
+\* witness for the six that are left.
 AuditContinuityAnswersTheComparison ==
-    \A continuity \in AuditActReadings :
+    \A continuity \in AuditAnswerReadings :
       /\ AuditCarried(continuity) <=> continuity = "carried"
-      /\ AuditNotCarried(continuity) <=> continuity # "carried"
+      /\ AuditStoreWrittenPast(continuity) <=> continuity \in AuditStoreWrittenPastReadings
+      /\ AuditNotCarried(continuity) <=>
+           (continuity # "carried" /\ continuity \notin AuditStoreWrittenPastReadings)
+
+\* The witness is asked first: beside a store written past the ledger, a
+\* witness that names nothing is still answered "not carried by the
+\* witness", and the store's arm does not answer. The values are handed to
+\* the arms as they are (a witness that names nothing, the ledger's epoch,
+\* level counts, a head that has seen 0 of a sequence at 1): this is no
+\* reading an act is offered under. Each arm is asked in its own phase, as
+\* above.
+AuditAWitnessThatNamesNothingIsAnsweredBeforeTheStore ==
+    /\ \/ (phase = "Active" /\ ENABLED ObserveContinuityNotCarriedActive(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+       \/ (phase = "Paused" /\ ENABLED ObserveContinuityNotCarriedPaused(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+       \/ (phase = "Superseded" /\ ENABLED ObserveContinuityNotCarriedSuperseded(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+       \/ (phase = "Stopped" /\ ENABLED ObserveContinuityNotCarriedStopped(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+    /\ ~(phase = "Active" /\ ENABLED ObserveContinuityStoreWrittenPastActive(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+    /\ ~(phase = "Paused" /\ ENABLED ObserveContinuityStoreWrittenPastPaused(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+    /\ ~(phase = "Superseded" /\ ENABLED ObserveContinuityStoreWrittenPastSuperseded(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+    /\ ~(phase = "Stopped" /\ ENABLED ObserveContinuityStoreWrittenPastStopped(FALSE, audit_ledger_epoch, audit_ledger_epoch, 0, 0, 0, 0, AuditHeadSawZero, AuditStoreSequence))
+
+\* Carried is answered only on a level store, read from the two values the
+\* reading hands the machine and not from the reading's name: the ledger's
+\* head holds a value and that value is the store's sequence. A head that
+\* holds no value is closed, never carried. (Stated from the values to the
+\* answer, so the machine is asked only where the values are not level.)
+AuditCarriedOnlyOnALevelStore ==
+    \A continuity \in AuditAnswerReadings :
+      (\/ ObsLedgerStoreSeen(continuity) = None
+       \/ ObsLedgerStoreSeen(continuity) # Some(AuditStoreSequence)) =>
+        ~AuditCarried(continuity)
+
+\* The observation of a store written past the ledger writes nothing: no
+\* step of its arm, in the binding's phase, changes the phase or a member
+\* of the weighing record. It is asked under the three readings the arm
+\* answers; under the seven others the arm is not enabled at all
+\* (AuditContinuityAnswersTheComparison).
+AuditTheStoreObservationWritesNothing ==
+    \A continuity \in AuditStoreWrittenPastReadings :
+      /\ ~(phase = "Active" /\ ENABLED (/\ ObserveContinuityStoreWrittenPastActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence)
+                                        /\ ~(UNCHANGED <<phase, recordVars>>)))
+      /\ ~(phase = "Paused" /\ ENABLED (/\ ObserveContinuityStoreWrittenPastPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence)
+                                        /\ ~(UNCHANGED <<phase, recordVars>>)))
+      /\ ~(phase = "Superseded" /\ ENABLED (/\ ObserveContinuityStoreWrittenPastSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence)
+                                            /\ ~(UNCHANGED <<phase, recordVars>>)))
+      /\ ~(phase = "Stopped" /\ ENABLED (/\ ObserveContinuityStoreWrittenPastStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity), ObsLedgerStoreSeen(continuity), AuditStoreSequence)
+                                         /\ ~(UNCHANGED <<phase, recordVars>>)))
 
 \* The machine's answer for every reading an act is offered under, as the
 \* set of the pairs of a reading and its answer. The machine's step asks
@@ -2468,7 +2578,7 @@ AuditWitnessOptedOutStartsNothing ==
 \* Continuity alone withholds a start. The host has opted in, the binding is
 \* Active, a turn is owed on a trusted record whose claim stands, and a
 \* start is enabled while the witness carries the ledger. Under each of the
-\* four other readings the verdict is ContinuityNotCarried and no start is
+\* five other readings the verdict is ContinuityNotCarried and no start is
 \* enabled under any offered count; a mark still is.
 AuditWitnessContinuityNotCarriedStartsNothing ==
     /\ audit_enabled
@@ -2482,6 +2592,43 @@ AuditWitnessContinuityNotCarriedStartsNothing ==
          /\ AuditReadsContinuityNotCarriedUnder(continuity)
          /\ ~AuditSomeStartEnabledWith(continuity)
     /\ AuditMarkEnabled
+\* The store alone withholds a start, on a ledger whose head never recorded
+\* how far it has seen the store. Everything else is as a start wants it:
+\* the host has opted in, the binding is Active, a turn is owed on a trusted
+\* record whose claim stands, and a start is enabled under the carried
+\* reading. Under the reading in which the witness carries the ledger and
+\* the head holds no value, the machine answers "the store was written past
+\* the ledger" and neither of the two other answers, and no start is enabled
+\* under any offered count. (The audit offers no act under this reading: the
+\* start arms are asked here with the answer the machine gives for it.)
+AuditWitnessAStoreNeverSeenStartsNothing ==
+    /\ audit_enabled
+    /\ phase = "Active"
+    /\ AuditOwed
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ AuditSomeStartEnabledWith("carried")
+    /\ ObsLedgerStoreSeen("store_never_seen") = None
+    /\ AuditStoreWrittenPast("store_never_seen")
+    /\ ~AuditCarried("store_never_seen")
+    /\ ~AuditNotCarried("store_never_seen")
+    /\ ~AuditSomeStartEnabledWith("store_never_seen")
+\* The same on a ledger whose head has seen the store, but not as far as the
+\* store's sequence stands now: a value that differs withholds the start as
+\* no value does.
+AuditWitnessAStoreWrittenPastStartsNothing ==
+    /\ audit_enabled
+    /\ phase = "Active"
+    /\ AuditOwed
+    /\ AuditClaimStands
+    /\ AuditRecordTrusted
+    /\ AuditSomeStartEnabledWith("carried")
+    /\ ObsLedgerStoreSeen("store_written_past") # None
+    /\ ObsLedgerStoreSeen("store_written_past") # Some(AuditStoreSequence)
+    /\ AuditStoreWrittenPast("store_written_past")
+    /\ ~AuditCarried("store_written_past")
+    /\ ~AuditNotCarried("store_written_past")
+    /\ ~AuditSomeStartEnabledWith("store_written_past")
 \* With the switch off an Active binding answers OptedOut under every
 \* reading of the witness: continuity is not asked.
 AuditWitnessOptedOutIsAnsweredBeforeContinuity ==
@@ -2520,7 +2667,7 @@ AuditWitnessAttemptBesideALostClaim ==
     /\ ~AuditAttemptReadsHandOverAgain(weighing_starts, TRUE, "DurableForTheTarget", "carried")
 \* Continuity alone withholds a turn's end. A completion of the outstanding
 \* start is enabled while the witness carries the ledger and under none of
-\* the four other readings.
+\* the five other readings.
 AuditWitnessUncarriedLedgerTakesNoCompletion ==
     /\ phase = "Active"
     /\ weighing_record = "Started"
@@ -2772,7 +2919,7 @@ AuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
     /\ audit_row_epoch # audit_ledger_epoch
     /\ AuditBoundaryReconcileEnabled
 \* A live claim the record is not bound to takes a bind under the reading
-\* that carries the ledger and under none of the four others.
+\* that carries the ledger and under none of the five others.
 AuditWitnessBindOnlyUnderTheCarriedReading ==
     /\ AuditBindEnabledWith("carried")
     /\ \A continuity \in AuditContinuities \ {"carried"} : ~AuditBindEnabledWith(continuity)
@@ -3088,6 +3235,8 @@ NotAuditWitnessReconciledUnresolvedRecordStartsOnceTheItemMoved ==
 NotAuditWitnessSupersededRecordReconciled == ~AuditWitnessSupersededRecordReconciled
 NotAuditWitnessContinuityNotCarriedStartsNothing ==
     ~AuditWitnessContinuityNotCarriedStartsNothing
+NotAuditWitnessAStoreNeverSeenStartsNothing == ~AuditWitnessAStoreNeverSeenStartsNothing
+NotAuditWitnessAStoreWrittenPastStartsNothing == ~AuditWitnessAStoreWrittenPastStartsNothing
 NotAuditWitnessOptedOutIsAnsweredBeforeContinuity ==
     ~AuditWitnessOptedOutIsAnsweredBeforeContinuity
 NotAuditWitnessStartedAttemptAndItsFourAnswers == ~AuditWitnessStartedAttemptAndItsFourAnswers

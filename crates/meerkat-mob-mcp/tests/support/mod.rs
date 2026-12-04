@@ -545,6 +545,13 @@ impl FixtureContinuations {
         S: meerkat_core::service::SessionServiceControlExt + Send + Sync + 'static,
     {
         let bindings = Arc::new(meerkat::ContinuationHostBindings::default());
+        if source_hints {
+            // A product host gets this install from its persistence bundle,
+            // which makes it for the runtime it builds: the runtime then
+            // tells these bindings each time it, or a host of its sessions,
+            // changes a fact a blocked delivery waits on without a run.
+            bindings.announce_runless_input_terminals_of(runtime);
+        }
         let job_store: Arc<dyn meerkat::DetachedJobStore> =
             Arc::new(meerkat::MemoryDetachedJobStore::new());
         let host = Arc::new(

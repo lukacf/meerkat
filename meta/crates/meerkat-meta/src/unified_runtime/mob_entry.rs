@@ -649,6 +649,14 @@ impl<'rt> MobEntryRef<'rt> {
         self.entry().mob_runtime.workgraph_realm_migration()
     }
 
+    /// How the resolved mob's start left the attention ledger of its
+    /// WorkGraph store.
+    pub(crate) fn workgraph_attention_ledger_start(
+        &self,
+    ) -> Option<crate::workgraph_wiring::WorkGraphAttentionLedgerStart> {
+        self.entry().mob_runtime.workgraph_attention_ledger_start()
+    }
+
     /// The resolved mob's lossy WorkGraph fact hub.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn workgraph_fact_hub(&self) -> Option<crate::workgraph_events::WorkGraphFactHub> {
@@ -856,7 +864,7 @@ impl<'rt> MobEntryRef<'rt> {
         from_local_member: &str,
         remote_member_id: &str,
         remote_mob_id: &str,
-        content: impl Into<meerkat_core::ContentInput>,
+        content: crate::cross_mob_source::CrossMobContent,
         local_identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
     ) -> Result<String, super::cross_mob::CrossMobError> {
         super::cross_mob::send_cross_mob_in(
@@ -864,7 +872,7 @@ impl<'rt> MobEntryRef<'rt> {
             from_local_member,
             remote_member_id,
             remote_mob_id,
-            content.into(),
+            content,
             local_identity_runtime,
         )
         .await
@@ -3691,7 +3699,7 @@ mod tests {
             from,
             remote_member,
             remote_mob,
-            "a message",
+            crate::cross_mob_source::CrossMobContent::Plain("a message".into()),
             None,
         ))
         .await

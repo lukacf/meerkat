@@ -2062,6 +2062,40 @@ if run_part audits-a; then
   TLC_WORKERS="${tlc_workers}" "${durable_decision_audit}" "${DURABLE_DECISION_AUDIT_MAX_STEPS:-6}" --part mutants
 fi
 
+# The host's continuity witness of one attention weighing ledger
+# (WorkAttentionContinuityWitnessMachine: a reading is carried only on a
+# ledger that holds every start the witness confirmed, every resolution the
+# ledger committed after announcing it and no resolution that was never
+# announced; the witness is unseated only after a mismatch or after a kill
+# between a resolution's announcement and its commit, and is seated again by
+# the declared restore only) is model-checked by a hand-written audit over
+# the generated model: one ledger, the process that writes it under the
+# witness's protocol and may be killed between any two steps, one older copy
+# of the root that may be put back, one declared restore and one write the
+# witness never heard of, under every generated invariant plus seven state
+# invariants and five step properties of its own. It requires twenty-one
+# witnesses reached and refuses thirteen seeded defects (--mutants), each by
+# the one property it names; a witness or seeded-defect run counts only with
+# exactly one whole violation line for its own name and a TLC exit status
+# that is neither 0 nor the cap's 3. The step bound is the runner's required
+# first argument, 12 or more (the deepest witness takes 11 machine steps,
+# the deepest seeded defect 12); the lane gives 20. The runner keeps every
+# config, log and trace and removes nothing, so the lane names it a
+# directory of the lane's own and removes that after a run that passed (a
+# failed run's directory stays, with its logs).
+continuity_witness_audit="${workspace_root}/specs/machines/work_attention_continuity_witness/continuity_witness_audit.sh"
+if [[ ! -x "${continuity_witness_audit}" ]]; then
+  echo "error: continuity witness audit runner is missing from workspace runfiles: ${continuity_witness_audit}" >&2
+  exit 1
+fi
+if run_part audits-k; then
+  echo "running bounded continuity witness TLC audit"
+  continuity_witness_kept="$(mktemp -d "${TMPDIR:-/tmp}/continuity-witness-audit.XXXXXX")"
+  CONTINUITY_WITNESS_AUDIT_OUT="${continuity_witness_kept}/kept" TLC_WORKERS="${tlc_workers}" \
+    "${continuity_witness_audit}" "${CONTINUITY_WITNESS_AUDIT_MAX_STEPS:-20}" --mutants
+  rm -rf "${continuity_witness_kept}"
+fi
+
 # Approval-carried child grants (GrantAuthorityMachine: a grant under a child
 # rule has children only through a person's decision for the rule's approver
 # id, and such a child serves its own requester, work and operation, at most
@@ -2122,12 +2156,12 @@ fi
 # over the generated model: one item (its claim, its lease, its revision), a
 # clock, the host's switch and a ledger's row, with every observation handed
 # to the generated arms. It checks every generated invariant plus
-# nineteen invariants and forty-eight action properties over the whole
+# twenty-two invariants and forty-eight action properties over the whole
 # bounded space, in three runs that each explore it under a view and check
 # each property in exactly one of them, and every property again one machine
-# step past the bound in a quiet world; it requires 110
-# witnesses reached (seventy-nine states and thirty-one steps) and refuses
-# 246 seeded defects, each by the one property it names (--mutants).
+# step past the bound in a quiet world; it requires 112
+# witnesses reached (eighty-one states and thirty-one steps) and refuses
+# 254 seeded defects, each by the one property it names (--mutants).
 # 6 steps reach every witness but one, which the runner makes at 7. The
 # lane runs it in nine parts over eight shards, each run in exactly one of
 # them: its three whole-space runs in audits-ae, audits-af and audits-ag
@@ -2435,19 +2469,24 @@ run_machine_verify() {
 # 241 s at the time (one reading; 191 s in the entry of audits-j), not yet
 # measured on a hosted runner. An estimate, not a measurement: about
 # 360-585 s each, at the 1.98-2.52x that run took hosted (477 s and
-# 607 s) against its time on that host;
+# 607 s) against its time on that host. The third run also checks the
+# three invariants on the store's part of the continuity answer, and the
+# continuity answer under ten readings: in one reading of the three runs
+# with those (192, 185 and 262 s, no reference run beside it) it took
+# about 1.4 times the others, so about 520-660 s for audits-ag at that
+# factor;
 # audits-ai = its quiet-world run and the first group of its witnesses
-# (--part quiet, --part witnesses-a; 56 runs): 155 s locally, about
-# 300-375 s estimated; audits-aj = the second group (--part
-# witnesses-b; 55 runs): 141 s locally, about 305-385 s estimated;
+# (--part quiet, --part witnesses-a; 57 runs): 173 s locally, about
+# 325-405 s estimated; audits-aj = the second group (--part
+# witnesses-b; 56 runs): 155 s locally, about 320-405 s estimated;
 # audits-ak, audits-al and audits-am = its three groups of seeded defects
-# (--part mutants-a, mutants-b, mutants-c; 82, 82 and 82 runs):
-# 242, 199 and 215 s locally, about 475-600, 395-495 and 435-545 s
+# (--part mutants-a, mutants-b, mutants-c; 85, 85 and 84 runs):
+# 255, 211 and 221 s locally, about 475-600, 410-515 and 445-560 s
 # estimated. None of the eight is measured on a hosted runner yet; the
 # estimates take a run of 5 s or more locally at that factor and every other
 # run at 4-5 s;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
-# declared apply parts with --mutants, each alone: apply 384-460 (the shard
+# declared apply parts with --mutants, each then alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and
 # 776 s on a pull request's runner) and hosted 353-623 (366-640 s). The
 # legacy part then took 1171 s (the shard 1182 s) on a pull request's run
@@ -2537,6 +2576,15 @@ run_machine_verify() {
 # runs of the MeerkatMachine model: 75 s locally with 4 TLC workers, beside
 # the part's other audits' 288 s in the same local run; not yet measured on
 # a hosted runner).
+# audits-k also runs the continuity witness audit with --mutants at 20 steps
+# (thirty-five TLC runs: one whole-space run, twenty-one witnesses, thirteen
+# seeded defects), which joined it as the lightest shard by the figures
+# above: 28 s locally with 4 TLC workers, its whole-space run 6 s of that
+# (2924313 states generated, 1633714 distinct). It has not run on a hosted
+# runner. An estimate, not a measurement: about 53-71 s at the 1.90-2.52x
+# the durable decision audit's seeded defects, also thirty-five runs, took
+# hosted over their local time (139 s and 184 s against 73 s), so about
+# 450-555 s for the shard.
 # The "about" figures are those runs' job times with the moved audit's own
 # time added or taken away, not yet measured as one job. Hosted time ran
 # about 1.2-3.8x the local times with 4 TLC workers recorded for these

@@ -2277,6 +2277,9 @@ impl From<meerkat_core::lifecycle::CoreApplyFailureCauseKind> for RuntimeApplyFa
                 Self::ExecutorInternal
             }
             meerkat_core::lifecycle::CoreApplyFailureCauseKind::Unknown => Self::Unknown,
+            meerkat_core::lifecycle::CoreApplyFailureCauseKind::RequestRefused => {
+                Self::RequestRefused
+            }
             _ => panic!(
                 "unsupported CoreApplyFailureCauseKind variant; update generated MeerkatMachine mirror"
             ),
@@ -2291,8 +2294,11 @@ impl From<&meerkat_core::lifecycle::CoreApplyFailureCause> for RuntimeApplyFailu
     /// answered by the session's build or by the reconfiguration before the
     /// turn, so nothing was applied, whatever kind the executor gave the
     /// failure. (A level refused inside a run is a failed run with its own
-    /// terminal, never an apply failure.) No kind is added for it, so the
-    /// executor's vocabulary and its text form stay as they are.
+    /// terminal, never an apply failure.) That refusal keeps the kind its
+    /// executor gave it, so what crosses a process boundary for it is as it
+    /// was. An executor that itself refuses a request before anything of it
+    /// ran says so with the kind `RequestRefused`, which is the same cause
+    /// for the machine.
     fn from(cause: &meerkat_core::lifecycle::CoreApplyFailureCause) -> Self {
         if matches!(
             cause.reason(),

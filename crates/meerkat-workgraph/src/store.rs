@@ -42,24 +42,57 @@ use crate::tokio::sync::RwLock;
 use tokio::sync::RwLock;
 
 // The decision whether an owed attention turn may start, and the ledger that
-// remembers it, in both stores. Nothing but the three creating methods
-// calls it yet: the caller of a decision comes with the dispatch of an owed
-// turn, so the module is allowed dead code until then.
+// remembers it, in both stores. Nothing but the three creating methods and
+// `crate::attention_turn_start` calls it, and nothing outside tests calls
+// that caller: no owed turn is dispatched yet, so the module is allowed dead
+// code until then.
 #[allow(dead_code)]
 mod attention_weighing;
 pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
-// What the service's verbs that name their writer build a write's mark from.
-pub(crate) use attention_weighing::{
-    AttentionWriteAttribution, AttentionWriter, the_writers_sessions,
+// The host operator's reconciliation of a weighing record: the entry a host
+// calls. It hands the act to the ledger above and decides nothing.
+mod attention_reconciliation;
+pub use attention_reconciliation::{
+    AttentionAwaitingRecordOutcome, AttentionLedgerNamespaceRows, AttentionMachineRefusal,
+    AttentionOperatorReconciliation, AttentionReconciledRecord, AttentionReconciliationRefusal,
+    AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
 };
-// The continuity witness the ledger's rows keep in memory and the ledger's
-// own answers, for the rows of other modules of this crate.
+// What the caller of a decision names: the offer, the verdict, the record,
+// its row, the ask about one attempt with its answer, and the store's
+// refusals.
+pub(crate) use attention_weighing::{
+    AttentionAttemptAsk, AttentionAttemptReading, AttentionLedgerError, AttentionLedgerRow,
+    AttentionTurnEnd, AttentionTurnNotStartedCause, AttentionTurnStartDecision,
+    AttentionTurnStartOffer, AttentionWeighing, AttentionWriteAttribution, AttentionWriter,
+};
+// The sessions a host says are a named writer's own, answered for the mark
+// of one item write: the service asks it where it builds that mark.
+pub(crate) use attention_weighing::the_writers_sessions;
+// The witness's typed words, nameable outside this module: the condition a
+// reading reports and, on native targets, why a store was not given its
+// file witness.
+#[allow(unused_imports)]
+pub(crate) use attention_weighing::AttentionWitnessCondition;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+pub(crate) use attention_weighing::AttentionWitnessHoldRefusal;
+// What the rows of another module of this crate need to stand in for the
+// host's continuity witness with a witness of their own.
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use attention_weighing::{
-    AttentionLedgerCreation, AttentionReconciliation, AttentionTurnStartDecision,
-    AttentionTurnStartOffer, ForcedCommitFailure, fail_the_next_ledger_commit_call,
-    forced_ledger_commit_failure_is_spent, tests::KeptWitness,
+    AttentionAttemptId, AttentionContinuityReading, AttentionContinuityWitness,
+    AttentionLedgerHeadFacts, AttentionLedgerView,
+};
+// The continuity witness the ledger's rows keep in memory, the ledger's
+// own answers and the forced failure of a ledger commit call, for the rows
+// of other modules of this crate. (The offer and the decision are named in
+// the first block above, for every build.)
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use attention_weighing::{
+    AttentionLedgerCreation, AttentionReconciliation, ForcedCommitFailure,
+    fail_the_next_ledger_commit_call, forced_ledger_commit_failure_is_spent, tests::KeptWitness,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +251,12 @@ pub enum AttentionTurnsClosed {
     /// A continuity witness is enrolled for the ledger and does not carry
     /// it now: the settling reading of this start said so.
     ContinuityNotCarried,
+    /// The store was written past the ledger by a writer that knows no
+    /// ledger (an earlier build, or a store object that holds no witness):
+    /// the store's event sequence is not the one the ledger last recorded,
+    /// or the ledger holds no record of it. How far it was written is in
+    /// the host's log, not in this answer.
+    StoreWrittenPastTheLedger,
 }
 
 /// What a store answers to a host's start for the attention weighing
@@ -699,14 +738,47 @@ pub trait WorkGraphStore: Send + Sync {
     /// reads nothing, writes nothing and answers `NotTaken`, so a host is
     /// never told that a store which ignores the call took its opt-in or
     /// its witness. A store that keeps a durable ledger overrides it and
-    /// answers `Taken`. Nothing reads `opted_in` after the start: every
-    /// decision is handed the host's statement again with its own offer,
-    /// and the machine decides from it.
+    /// answers `Taken`. No decision about a turn reads `opted_in` after the
+    /// start: every decision is handed the host's statement again with its
+    /// own offer, and the machine decides from it.
     async fn attention_ledger_host_start(
         &self,
         _start: &AttentionLedgerHostStart,
     ) -> Result<AttentionLedgerHostStartOutcome, WorkGraphError> {
         Ok(AttentionLedgerHostStartOutcome::NotTaken)
+    }
+
+    /// What the host states about the attention weighing ledger, told to
+    /// the store where the host puts the statement on its service
+    /// (`WorkGraphService::with_attention_ledger_host`): before the host's
+    /// start step, and whether or not that step is ever run on this store
+    /// object. The default is a store that keeps no ledger of its own: it
+    /// does nothing. The durable store keeps one fact from it, that this
+    /// store object was built for a host that opted in, and reads the fact
+    /// in one place, its write seam: such a store object makes no write
+    /// that appends an event over a file that holds a ledger while it holds
+    /// no continuity witness (the write is refused typed, see
+    /// [`WorkGraphError::AttentionMarkNotMade`]). A store that wraps
+    /// another forwards the call, or the store it wraps is not told.
+    fn attention_ledger_host_stated(&self, _statement: &AttentionLedgerHostStart) {}
+
+    /// A host operator's reconciliation of one binding's weighing record,
+    /// for a host that reaches its store through this trait: a gateway
+    /// that serves its console from its service. The default is a store
+    /// with no durable ledger of its own, as for the host start step
+    /// above: it reads nothing, writes nothing and answers `NoLedger`. The
+    /// durable store answers with its own entry
+    /// (`SqliteWorkGraphStore::reconcile_attention_ledger_record`),
+    /// through the handle the host opened, which is the one that holds
+    /// the host's continuity witness.
+    async fn reconcile_attention_ledger_record_for_host(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _binding_id: &WorkAttentionBindingId,
+        _reconciliation: &AttentionOperatorReconciliation,
+    ) -> Result<AttentionReconciledRecord, AttentionReconciliationRefusal> {
+        Err(AttentionReconciliationRefusal::NoLedger)
     }
 
     /// Insert attention for an existing item after proving its revision and
@@ -995,6 +1067,17 @@ pub trait WorkGraphStore: Send + Sync {
             .into_iter()
             .filter_map(|event| event.seq)
             .max())
+    }
+
+    /// The store's attention weighing ledger, as this crate's turn-start
+    /// path reaches it. A store that has none, which is the default, starts
+    /// and completes no attention turn. Only this crate can make the handle,
+    /// so only its own stores answer with one.
+    #[doc(hidden)]
+    fn attention_weighing_ledger(
+        &self,
+    ) -> Option<crate::attention_turn_start::AttentionLedgerHandle<'_>> {
+        None
     }
 
     /// [`Self::list_public_events`] for one reader: the public events the
@@ -1471,6 +1554,23 @@ pub trait WorkGraphStore: Send + Sync {
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         self.insert_goal_with_targets(item, item_event, attention, attention_event, targets)
             .await
+    }
+
+    /// `insert_goal_recreated` with the targets the goal's item starts with,
+    /// in the same write: the targets of `insert_goal_with_targets` and the
+    /// unresolved first record of `insert_goal_recreated`. A store that does
+    /// not provide it refuses: a re-creation is never made as an ordinary
+    /// creation, and a goal is never created first and given its targets by
+    /// a second write.
+    async fn insert_goal_with_targets_recreated(
+        &self,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
+        _targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        Err(unsupported(self.kind()))
     }
 
     /// The sequence of the event that the write of `item_id` to `revision`
@@ -2229,6 +2329,11 @@ struct MemoryWorkGraphState {
     // Whether a continuity witness was enrolled for the ledger, at its
     // creation or by a declared restore.
     attention_ledger_enrolled: bool,
+    // The store's event sequence as the ledger last recorded it: set level
+    // by the ledger's creation and by a declared restore, and moved with
+    // every event while this store holds a witness. `None` before the
+    // ledger exists.
+    attention_ledger_store_seen: Option<u64>,
     // The hand-over target recorded with each start: (binding, the count
     // the start brought the record to) -> the target.
     attention_handover_targets:
@@ -3518,6 +3623,28 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         .await
     }
 
+    async fn insert_goal_with_targets_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: true,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            targets,
+        )
+        .await
+    }
+
     async fn insert_attention_for_existing_item(
         &self,
         attention: WorkAttentionBinding,
@@ -4413,6 +4540,14 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .max())
     }
 
+    fn attention_weighing_ledger(
+        &self,
+    ) -> Option<crate::attention_turn_start::AttentionLedgerHandle<'_>> {
+        Some(crate::attention_turn_start::AttentionLedgerHandle::new(
+            self,
+        ))
+    }
+
     async fn latest_event_seq_for_reader(
         &self,
         filter: WorkGraphEventFilter,
@@ -4664,6 +4799,12 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
 impl MemoryWorkGraphState {
     /// Record `record`. An event that carries its item records the item as
     /// its row holds it: with the targets beside the released members.
+    ///
+    /// The one seam of every write: the event's sequence is given out here
+    /// and never goes back. While this store holds a continuity witness the
+    /// ledger's record of the sequence moves with it, and only from the
+    /// sequence just before: a record that is not level stays so until a
+    /// declared restore.
     fn append_event(&mut self, mut record: WorkGraphEventRecord) -> Result<(), WorkGraphError> {
         if let Some(targets) = record.event.item_id.as_ref().and_then(|id| {
             self.item_targets.get(&item_key(
@@ -4675,10 +4816,21 @@ impl MemoryWorkGraphState {
             let targets = targets.clone();
             record.event = event_with_item_targets(record.event, &targets)?;
         }
+        let before = self.store_sequence();
         self.next_event_seq += 1;
         record.event.seq = Some(self.next_event_seq);
         self.events.push(record);
+        if self.attention_continuity_witness.is_some()
+            && self.attention_ledger_store_seen == Some(before)
+        {
+            self.attention_ledger_store_seen = Some(self.store_sequence());
+        }
         Ok(())
+    }
+
+    /// The store's event sequence: the last one given out, 0 before any.
+    fn store_sequence(&self) -> u64 {
+        u64::try_from(self.next_event_seq).unwrap_or(0)
     }
 
     /// Set the targets half of an item's row. No targets removes the entry.
@@ -5828,6 +5980,12 @@ pub struct SqliteWorkGraphStore {
     // witness and whenever.
     attention_continuity_witness:
         Arc<std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>>,
+    // Whether a host that opted in to the attention weighing ledger put its
+    // statement on a service over this store object
+    // (`WorkGraphStore::attention_ledger_host_stated`). Set, never cleared,
+    // and shared with every view as the witness cell is. Read at the write
+    // seam only (`append_event_tx`).
+    built_for_an_opted_in_host: Arc<std::sync::atomic::AtomicBool>,
     /// Held by this store handle, never by the file: a host lends its timer
     /// to the handle it serves through, and a reopened file starts without
     /// one.
@@ -5844,6 +6002,7 @@ impl SqliteWorkGraphStore {
         let store = Self {
             path: path.into(),
             attention_continuity_witness: Arc::new(std::sync::OnceLock::new()),
+            built_for_an_opted_in_host: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wait_timer: WorkWaitTimerSlot::new(),
             actor: None,
         };
@@ -6236,7 +6395,7 @@ impl SqliteWorkGraphStore {
                 enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
                 insert_item_row_tx(&tx, &item, &targets)?;
                 insert_item_admission_tx(&tx, &item, &admission_key, &request_digest)?;
-                insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+                self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
                 tx.commit()
                     .map_err(|err| WorkGraphError::Store(err.to_string()))?;
                 Ok(WorkItemAdmissionInsert::Inserted(item))
@@ -6312,7 +6471,7 @@ impl SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(&tx, &event, actor.as_ref(), previous_labels.as_ref())?;
+            self.append_event_tx(&tx, &event, actor.as_ref(), previous_labels.as_ref())?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -6402,8 +6561,8 @@ impl SqliteWorkGraphStore {
                 creator,
                 None,
             );
-            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
-            insert_event_record_tx(&tx, &attention_event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &item_event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &attention_event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok((item, attention))
@@ -6416,6 +6575,37 @@ impl SqliteWorkGraphStore {
 impl WorkGraphStore for SqliteWorkGraphStore {
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Sqlite
+    }
+
+    /// The durable store's step of a host's start: it is in
+    /// `crate::attention_ledger_opt_in`, beside the host's statement it
+    /// takes.
+    async fn attention_ledger_host_start(
+        &self,
+        start: &AttentionLedgerHostStart,
+    ) -> Result<AttentionLedgerHostStartOutcome, WorkGraphError> {
+        crate::attention_ledger_opt_in::sqlite_attention_ledger_host_start(self, start)
+    }
+
+    /// The durable store keeps that it was built for a host that opted in.
+    /// A statement of a host that did not opt in changes nothing, whatever
+    /// was stated before it.
+    fn attention_ledger_host_stated(&self, statement: &AttentionLedgerHostStart) {
+        if statement.opted_in {
+            self.built_for_an_opted_in_host
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The durable store's own entry, through this handle.
+    async fn reconcile_attention_ledger_record_for_host(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        reconciliation: &AttentionOperatorReconciliation,
+    ) -> Result<AttentionReconciledRecord, AttentionReconciliationRefusal> {
+        self.reconcile_attention_ledger_record(realm_id, namespace, binding_id, reconciliation)
     }
 
     // The store keeps audiences from its host's opt-in, which takes the
@@ -6539,7 +6729,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
             enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
             insert_item_row_tx(&tx, &item, &targets)?;
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(item)
@@ -6778,9 +6968,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
+                self.append_event_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -6924,9 +7114,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
+                self.append_event_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -7058,7 +7248,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         .unwrap_or(previous.revision),
                 });
             }
-            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &item_event, self.actor.as_ref(), None)?;
             for (binding, expected_revision, event) in &stopped_attention {
                 let changed = update_attention_tx(&tx, binding, *expected_revision)?;
                 if changed == 0 {
@@ -7067,7 +7257,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         binding.binding_id
                     )));
                 }
-                insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
+                self.append_event_tx(&tx, event, self.actor.as_ref(), None)?;
             }
             if let Err(error) = tx.commit() {
                 commit_call_failed.set(true);
@@ -7307,7 +7497,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 bindings.iter(),
             )?;
             insert_execution_binding_tx(&tx, &binding)?;
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(binding)
@@ -7435,7 +7625,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     ))),
                 };
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(binding)
@@ -7577,6 +7767,28 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn insert_goal_with_targets_recreated(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: true,
+                creator: AttentionBindingCreator::NotStated,
+            },
+            targets,
+        )
+        .await
+    }
+
     async fn insert_attention_for_existing_item(
         &self,
         attention: WorkAttentionBinding,
@@ -7644,7 +7856,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 creator,
                 None,
             );
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(attention)
@@ -7688,7 +7900,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
                 return Err(active_target_conflict(&attention, &occupant));
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(attention)
@@ -7767,8 +7979,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 creator,
                 Some(&previous.binding_id),
             );
-            insert_event_record_tx(&tx, &previous_event, self.actor.as_ref(), None)?;
-            insert_event_record_tx(&tx, &replacement_event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &previous_event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &replacement_event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok((previous, replacement))
@@ -7850,7 +8062,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(&tx, &item_event, actor.as_ref(), previous_labels.as_ref())?;
+            self.append_event_tx(&tx, &item_event, actor.as_ref(), previous_labels.as_ref())?;
             for (attention, expected_revision, event) in &attention_updates {
                 let changed = update_attention_tx(&tx, attention, *expected_revision)?;
                 if changed == 0 {
@@ -7878,7 +8090,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 if let Some(occupant) = active_target_occupant_tx(&tx, attention)? {
                     return Err(active_target_conflict(attention, &occupant));
                 }
-                insert_event_record_tx(&tx, event, actor.as_ref(), None)?;
+                self.append_event_tx(&tx, event, actor.as_ref(), None)?;
             }
             // The ledger's mark of this write, in this transaction and
             // after its binding updates.
@@ -8436,7 +8648,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             insert_edge_tx(&tx, &edge)?;
             judge_checklist_waits_of_linked_parent_tx(&tx, &edge, &ended_waits)?;
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             if let Err(error) = tx.commit() {
                 commit_call_failed.set(true);
                 return Err(WorkGraphError::Store(error.to_string()));
@@ -8475,7 +8687,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
             insert_edge_tx(&tx, &edge)?;
             judge_checklist_waits_of_linked_parent_tx(&tx, &edge, &ended_waits)?;
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             if let Err(error) = tx.commit() {
                 commit_call_failed.set(true);
                 return Err(WorkGraphError::Store(error.to_string()));
@@ -8524,6 +8736,14 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         filter: WorkGraphEventFilter,
     ) -> Result<Option<i64>, WorkGraphError> {
         self.with_observation(|conn| latest_sqlite_event_seq(conn, &filter))
+    }
+
+    fn attention_weighing_ledger(
+        &self,
+    ) -> Option<crate::attention_turn_start::AttentionLedgerHandle<'_>> {
+        Some(crate::attention_turn_start::AttentionLedgerHandle::new(
+            self,
+        ))
     }
 
     async fn list_public_events_for_reader(
@@ -8630,6 +8850,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
         Arc::new(Self {
             path: self.path.clone(),
             attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
+            built_for_an_opted_in_host: Arc::clone(&self.built_for_an_opted_in_host),
             // The view shares the timer slot of the store handle it is a
             // view of: a write through a caller's view tells the host's
             // timer as a write through the handle does.
@@ -10450,6 +10671,45 @@ fn map_sqlite_insert_edge_error(err: rusqlite::Error, edge: &WorkEdge) -> WorkGr
             duplicate_edge_error(edge)
         }
         err => WorkGraphError::Store(err.to_string()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SqliteWorkGraphStore {
+    /// Append the event of a write in the write's own transaction, and tell
+    /// the attention weighing ledger of it: a store object that holds the
+    /// continuity witness brings the ledger's record of the store's event
+    /// sequence level with the event (see
+    /// `attention_weighing::account_store_event_in_write_transaction`). A
+    /// store object that holds none appends the event and nothing else, as
+    /// a build that knows no ledger does.
+    ///
+    /// Before the event is appended the write is refused where it would
+    /// pass the ledger by this build's own hand: a store object that was
+    /// built for a host that opted in, holds no witness and writes over a
+    /// file that holds a ledger (see
+    /// `attention_weighing::refuse_a_write_that_would_pass_the_ledger`).
+    /// Every write appends its event in its own transaction and returns
+    /// this error with the transaction dropped, so nothing of a refused
+    /// write is committed.
+    fn append_event_tx(
+        &self,
+        tx: &Transaction<'_>,
+        event: &WorkGraphEvent,
+        actor: Option<&WorkOwnerKey>,
+        previous_labels: Option<&BTreeSet<String>>,
+    ) -> Result<(), WorkGraphError> {
+        attention_weighing::refuse_a_write_that_would_pass_the_ledger(
+            tx,
+            self.built_for_an_opted_in_host
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.holds_attention_continuity_witness(),
+        )?;
+        insert_event_record_tx(tx, event, actor, previous_labels)?;
+        attention_weighing::account_store_event_in_write_transaction(
+            tx,
+            self.holds_attention_continuity_witness(),
+        )
     }
 }
 

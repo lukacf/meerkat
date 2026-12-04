@@ -133,6 +133,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ObserveContinuityNotCarriedStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityStoreWrittenPastActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityStoreWrittenPastPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityStoreWrittenPastSuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `ObserveContinuityStoreWrittenPastStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `ClassifyAttemptOptedOut`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

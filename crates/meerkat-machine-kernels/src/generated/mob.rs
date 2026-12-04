@@ -9233,6 +9233,72 @@ impl std::fmt::Display for PlacedKickoffOutcomeKind {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum PlacedRetirementQuiesce {
+    #[default]
+    #[serde(rename = "Requested")]
+    Requested,
+    #[serde(rename = "Settled")]
+    Settled,
+    #[serde(rename = "SendsOutstanding")]
+    SendsOutstanding,
+    #[serde(rename = "NotLive")]
+    NotLive,
+    #[serde(rename = "HostDoesNotServe")]
+    HostDoesNotServe,
+    #[serde(rename = "HostUnavailable")]
+    HostUnavailable,
+}
+impl PlacedRetirementQuiesce {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Requested => "Requested",
+            Self::Settled => "Settled",
+            Self::SendsOutstanding => "SendsOutstanding",
+            Self::NotLive => "NotLive",
+            Self::HostDoesNotServe => "HostDoesNotServe",
+            Self::HostUnavailable => "HostUnavailable",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for PlacedRetirementQuiesce {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Requested" => Ok(Self::Requested),
+            "Settled" => Ok(Self::Settled),
+            "SendsOutstanding" => Ok(Self::SendsOutstanding),
+            "NotLive" => Ok(Self::NotLive),
+            "HostDoesNotServe" => Ok(Self::HostDoesNotServe),
+            "HostUnavailable" => Ok(Self::HostUnavailable),
+            other => Err(format!("invalid PlacedRetirementQuiesce value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for PlacedRetirementQuiesce {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for PlacedRetirementQuiesce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 #[derive(
     Debug,
     Clone,
@@ -11249,6 +11315,8 @@ pub struct State {
     pub owner_archive_cleanup_cleared: bool,
     pub member_operation_owner_ended: std::collections::BTreeSet<AgentIdentity>,
     pub member_released_from_owner: std::collections::BTreeSet<AgentIdentity>,
+    pub placed_retirement_quiesce:
+        std::collections::BTreeMap<AgentRuntimeId, PlacedRetirementQuiesce>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -12930,6 +12998,9 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct UnmarkMemberOperationOwnerEnded {
         pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+        pub session_id: Option<SessionId>,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReleaseMemberOperationOwner {
@@ -12937,6 +13008,27 @@ pub mod inputs {
         pub conditioned: bool,
         pub closed_live_registration: bool,
         pub reports_to_owner: bool,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+        pub session_id: SessionId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordExplicitResumeMemberOperationOwnerEndedDormant {
+        pub attempt: ResumeAttemptId,
+        pub agent_identity: AgentIdentity,
+        pub binding: ResumeMemberBinding,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BeginPlacedMemberRetirementQuiesce {
+        pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub fence_token: FenceToken,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolvePlacedMemberRetirementQuiesce {
+        pub agent_identity: AgentIdentity,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub outcome: PlacedRetirementQuiesce,
     }
 }
 
@@ -13220,6 +13312,11 @@ pub enum Input {
     MarkMemberOperationOwnerEnded(inputs::MarkMemberOperationOwnerEnded),
     UnmarkMemberOperationOwnerEnded(inputs::UnmarkMemberOperationOwnerEnded),
     ReleaseMemberOperationOwner(inputs::ReleaseMemberOperationOwner),
+    RecordExplicitResumeMemberOperationOwnerEndedDormant(
+        inputs::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+    ),
+    BeginPlacedMemberRetirementQuiesce(inputs::BeginPlacedMemberRetirementQuiesce),
+    ResolvePlacedMemberRetirementQuiesce(inputs::ResolvePlacedMemberRetirementQuiesce),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13580,6 +13677,15 @@ impl Input {
             Self::MarkMemberOperationOwnerEnded(_) => InputKind::MarkMemberOperationOwnerEnded,
             Self::UnmarkMemberOperationOwnerEnded(_) => InputKind::UnmarkMemberOperationOwnerEnded,
             Self::ReleaseMemberOperationOwner(_) => InputKind::ReleaseMemberOperationOwner,
+            Self::RecordExplicitResumeMemberOperationOwnerEndedDormant(_) => {
+                InputKind::RecordExplicitResumeMemberOperationOwnerEndedDormant
+            }
+            Self::BeginPlacedMemberRetirementQuiesce(_) => {
+                InputKind::BeginPlacedMemberRetirementQuiesce
+            }
+            Self::ResolvePlacedMemberRetirementQuiesce(_) => {
+                InputKind::ResolvePlacedMemberRetirementQuiesce
+            }
         }
     }
 }
@@ -13853,6 +13959,9 @@ pub enum InputKind {
     MarkMemberOperationOwnerEnded,
     UnmarkMemberOperationOwnerEnded,
     ReleaseMemberOperationOwner,
+    RecordExplicitResumeMemberOperationOwnerEndedDormant,
+    BeginPlacedMemberRetirementQuiesce,
+    ResolvePlacedMemberRetirementQuiesce,
 }
 
 pub mod signals {
@@ -18738,6 +18847,14 @@ pub enum TransitionId {
     AuthorizeExplicitResumeMemberOperationOwnerEndedRunning,
     AuthorizeExplicitResumeMemberOperationOwnerEndedStopped,
     RecoverMemberSeatBeganCompleted,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantRunning,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantStopped,
+    RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped,
+    BeginPlacedMemberRetirementQuiesceRunning,
+    BeginPlacedMemberRetirementQuiesceStopped,
+    ResolvePlacedMemberRetirementQuiesceRunning,
+    ResolvePlacedMemberRetirementQuiesceStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19153,5 +19270,6 @@ pub fn initial_state() -> State {
         owner_archive_cleanup_cleared: false,
         member_operation_owner_ended: Default::default(),
         member_released_from_owner: Default::default(),
+        placed_retirement_quiesce: Default::default(),
     }
 }

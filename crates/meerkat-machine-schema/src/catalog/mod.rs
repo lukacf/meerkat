@@ -69,6 +69,7 @@ pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
         dsl::dsl_mob_hosted_set_lifecycle_machine(),
         dsl::dsl_host_store_writer_fence_machine(),
         dsl::dsl_work_wait_lifecycle_machine(),
+        dsl::dsl_work_attention_continuity_witness_machine(),
     ]
 }
 
@@ -202,6 +203,11 @@ pub fn canonical_machine_production_owner_relations() -> Vec<MachineProductionOw
             "WorkWaitLifecycleMachine",
             dsl::WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_CRATE,
             dsl::WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkAttentionContinuityWitnessMachine",
+            dsl::WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE,
+            dsl::WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE,
         ),
     ]
 }

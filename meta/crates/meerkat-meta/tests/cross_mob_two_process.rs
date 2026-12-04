@@ -352,7 +352,17 @@ fn boot(
     control_listen: &str,
     contacts_toml: &str,
     control_grants_toml: &str,
+    record_member_events: bool,
 ) -> Result<Gateway, PortTaken> {
+    let mut options = json!({
+        "demo_llm": true,
+        "member_comms_address": "127.0.0.1:0",
+        "contacts_toml": contacts_toml,
+        "control_grants_toml": control_grants_toml,
+    });
+    if record_member_events {
+        options["event_log"] = json!({"storage": "memory"});
+    }
     let mut gateway = Gateway::start(label, control_listen);
     let response = gateway.exchange(
         "init",
@@ -360,12 +370,7 @@ fn boot(
         json!({
             "persistent_state": state,
             "mob_config": mob_config,
-            "runtime_options": {
-                "demo_llm": true,
-                "member_comms_address": "127.0.0.1:0",
-                "contacts_toml": contacts_toml,
-                "control_grants_toml": control_grants_toml,
-            }
+            "runtime_options": options
         }),
         INIT_TIMEOUT,
     );
@@ -419,6 +424,52 @@ fn wired_to(gateway: &mut Gateway, member: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Read the receiver's post-admission notice, not the sender's RPC result.
+/// The event log is filled asynchronously, so wait for the row itself.
+fn bob_report_after(receiver: &mut Gateway, after_seq: Option<u64>) -> (u64, String, Value) {
+    let mut params = json!({"event_types": ["cross_mob_report_received"], "limit": 2});
+    if let Some(seq) = after_seq {
+        params["after_seq"] = json!(seq);
+    }
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "[B] no report receipt for bob after {after_seq:?}"
+        );
+        let answer = receiver.call(
+            "read-bob-report",
+            "meta/query_events",
+            params.clone(),
+            remaining,
+        );
+        let rows = answer["result"]
+            .as_array()
+            .expect("B has a queryable event log");
+        if let Some(row) = rows.first() {
+            assert_eq!(rows.len(), 1, "one receipt for this send");
+            let seq = row["seq"].as_u64().expect("receipt has a sequence number");
+            assert!(after_seq.is_none_or(|previous| seq > previous));
+            let event = &row["event"];
+            assert_eq!(event["kind"], "agent");
+            assert_eq!(event["event_type"], "cross_mob_report_received");
+            let member = event["agent_id"].as_str().expect("receipt has a member");
+            assert_eq!(row["member_id"], member);
+            let (alias, generation) = member
+                .rsplit_once(':')
+                .expect("member alias and generation");
+            assert_eq!(alias, "bob");
+            assert!(
+                generation.parse::<u64>().is_ok(),
+                "invalid member generation"
+            );
+            return (seq, member.to_owned(), event["payload"].clone());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
@@ -491,6 +542,7 @@ fn round_trip(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
         control_a,
         &contacts_a,
         &grants_a,
+        false,
     )?;
     let mut gateway_b = boot(
         "B",
@@ -499,6 +551,7 @@ fn round_trip(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
         control_b,
         &contacts_b,
         &grants_b,
+        true,
     )?;
 
     spawn_member(&mut gateway_a, "alice");
@@ -547,6 +600,44 @@ fn round_trip(control_a: &str, control_b: &str) -> Result<(), PortTaken> {
     assert!(
         response["result"]["session_id"].is_string(),
         "[A] signed cross_mob/send receipt has no remote session id: {response}"
+    );
+
+    let source = json!({"kind": "mob"});
+    let (plain_seq, receiving_member, plain_payload) = bob_report_after(&mut gateway_b, None);
+    assert_eq!(
+        plain_payload,
+        json!({"type": "cross_mob_report_received", "source": source})
+    );
+
+    let sender_report = json!({
+        "status": "blocked",
+        "links": [{"kind": "issue", "id": "fixture-3", "url": "https://example.invalid/3"}],
+        "evidence_refs": [{"kind": "artifact", "id": "fixture-7"}]
+    });
+    let sent = gateway_a.call(
+        "send-tagged-a-to-b",
+        "meta/cross_mob/send",
+        json!({
+            "from_member_id": "alice", "remote_member_id": "bob", "remote_mob_id": "two-proc-b",
+            "content": {"kind": "report", "content": "Ordinary prose says completed.", "sender_report": sender_report}
+        }),
+        RPC_TIMEOUT,
+    );
+    assert_eq!(
+        sent["result"]["accepted"], true,
+        "[A] structured send was not accepted"
+    );
+    let (_, member, tagged_payload) = bob_report_after(&mut gateway_b, Some(plain_seq));
+    assert_eq!(
+        member, receiving_member,
+        "both receipts belong to the same member incarnation"
+    );
+    assert_eq!(
+        tagged_payload,
+        json!({
+            "type": "cross_mob_report_received", "source": source, "sender_report": sender_report
+        }),
+        "[B] the host source and sender fields must survive the signed hop separately"
     );
 
     // Delivery B -> A, over B's own contact directory and A's listener.
@@ -635,6 +726,7 @@ fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(),
         control_a,
         &contacts_a,
         &grants_a,
+        false,
     )?;
     let mut gateway_b = boot(
         "B",
@@ -643,6 +735,7 @@ fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(),
         control_b,
         &contacts_b,
         &grants_b,
+        false,
     )?;
     spawn_member(&mut gateway_a, "alice");
     spawn_member(&mut gateway_b, "bob");

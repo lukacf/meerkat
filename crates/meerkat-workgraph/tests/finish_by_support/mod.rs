@@ -192,6 +192,15 @@ impl WorkGraphStore for HeldSecondRead {
         self.inner.kind()
     }
 
+    // The store behind this one is told what the host states of the
+    // ledger, as a store that wraps another forwards it.
+    fn attention_ledger_host_stated(
+        &self,
+        statement: &meerkat_workgraph::AttentionLedgerHostStart,
+    ) {
+        self.inner.attention_ledger_host_stated(statement);
+    }
+
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
         self.inner.get_store_time_utc().await
     }

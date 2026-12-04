@@ -35,6 +35,7 @@ pub(super) mod member_status_lane;
 pub(super) mod member_wake;
 #[cfg(feature = "runtime-adapter")]
 pub(super) mod member_wake_turn;
+pub(super) mod operation_owner;
 mod operator_instructions;
 mod owned_edges;
 mod placed_external_routes;
@@ -3462,6 +3463,15 @@ enum SubmitWorkDispatchCompletion {
         input: Box<super::state::GovernedInputDelivery>,
         completion_tx: super::handle::ExactTurnCompletionSender,
     },
+    /// A WorkGraph attention continuation for a local session-backed
+    /// member, admitted by that member's lane after readiness.
+    AwaitAttentionContinuationAdmission {
+        agent_identity: AgentIdentity,
+        readiness: Option<LocalTurnAdmissionReadiness>,
+        member_ref: MemberRef,
+        delivery: Box<super::state::AttentionContinuationDelivery>,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    },
     /// Local AutonomousHost delivery: readiness, the steer admission-barrier
     /// probe, and the runtime-admit-or-inbox-inject decision all run in the
     /// member's admission lane (#1102). Only the DSL admission stays inline.
@@ -3514,6 +3524,9 @@ impl SubmitWorkDispatchCompletion {
             Self::Completed => "Completed",
             Self::AwaitTurnAdmission { .. } => "AwaitTurnAdmission",
             Self::AwaitGovernedAdmission { .. } => "AwaitGovernedAdmission",
+            Self::AwaitAttentionContinuationAdmission { .. } => {
+                "AwaitAttentionContinuationAdmission"
+            }
             Self::AwaitAutonomousDispatch { .. } => "AwaitAutonomousDispatch",
             Self::AwaitPolicySpawn { .. } => "AwaitPolicySpawn",
             Self::AwaitTurnCompletion { .. } => "AwaitTurnCompletion",
@@ -3639,6 +3652,13 @@ enum PendingTurnDispatch {
         input: Box<super::state::GovernedInputDelivery>,
         completion_tx: super::handle::ExactTurnCompletionSender,
     },
+    /// A WorkGraph attention continuation, admitted to the member's session
+    /// as a continuation. No turn request is built from it.
+    AttentionContinuation {
+        member_ref: MemberRef,
+        delivery: Box<super::state::AttentionContinuationDelivery>,
+        completion_tx: super::handle::ExactTurnCompletionSender,
+    },
     /// TurnCompleted-ack delivery (local tracked completion or placed
     /// completion with its actor-registered waiter). Routed through the same
     /// lane as IngressAccepted deliveries so a completion-bearing send cannot
@@ -3662,6 +3682,7 @@ impl PendingTurnDispatch {
         match self {
             Self::Admission { member_ref, .. }
             | Self::Governed { member_ref, .. }
+            | Self::AttentionContinuation { member_ref, .. }
             | Self::Completion { member_ref, .. } => {
                 *member_ref = MobActor::member_ref_on_session(member_ref, session);
             }
@@ -4722,6 +4743,9 @@ struct SubmitWorkDispatchRequest {
     /// A caller-bound governed input realized in place of a turn built from
     /// `content` (see `SubmitWorkPayload::governed_input`).
     governed_input: Option<Box<super::state::GovernedInputDelivery>>,
+    /// A WorkGraph attention continuation realized in place of a turn built
+    /// from `content` (see `SubmitWorkPayload::attention_continuation`).
+    attention_continuation: Option<Box<super::state::AttentionContinuationDelivery>>,
     content: ContentInput,
     /// Optional ordinary System message authored for this exact work turn.
     system_prompt: Option<String>,
@@ -4957,6 +4981,25 @@ fn turn_metadata_requests_llm_reconfigure(
         || metadata.auth_binding.is_some()
 }
 
+/// A refusal of [`validate_member_turn_carriers`]: the public error the
+/// delivery is answered with, and the typed fact a submitter in this crate
+/// reads beside it.
+struct TurnCarrierRefusal {
+    error: MobError,
+    /// The member's autonomous inbox lane, which carries no turn context,
+    /// refused a turn that holds one. Nothing was admitted.
+    turn_context_on_autonomous_lane: bool,
+}
+
+impl From<MobError> for TurnCarrierRefusal {
+    fn from(error: MobError) -> Self {
+        Self {
+            error,
+            turn_context_on_autonomous_lane: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_member_turn_carriers(
     entry: &RosterEntry,
@@ -4968,7 +5011,7 @@ fn validate_member_turn_carriers(
     has_completion_sender: bool,
     ack_mode: crate::mob_machine::SubmitWorkAckMode,
     content_attribution: crate::mob_machine::WorkContentAttribution,
-) -> Result<(), MobError> {
+) -> Result<(), TurnCarrierRefusal> {
     let peer_only = remotely_hosted
         || matches!(
             &entry.member_ref,
@@ -4988,7 +5031,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "host human input requires a local session-backed runtime member and stable delivery identity"
                 .to_string(),
-        });
+        }
+        .into());
     }
     let exact_runtime_input = ack_mode == crate::mob_machine::SubmitWorkAckMode::ExactInputAccepted;
     if exact_runtime_input
@@ -5001,7 +5045,8 @@ fn validate_member_turn_carriers(
         return Err(MobError::UnsupportedForMode {
             mode: entry.runtime_mode,
             reason: "exact runtime input admission requires a local queued member turn with stable delivery and completion custody".to_string(),
-        });
+        }
+        .into());
     }
 
     if has_external_delivery_identity && !remotely_hosted && peer_only {
@@ -5009,7 +5054,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "stable input identity is not representable on the legacy peer-only lane"
                 .to_string(),
-        });
+        }
+        .into());
     }
 
     if has_event_sender && (peer_only || autonomous) {
@@ -5021,7 +5067,8 @@ fn validate_member_turn_carriers(
                 "tracked turn event streams are not supported by autonomous inbox delivery"
             }
             .to_string(),
-        });
+        }
+        .into());
     }
     if has_completion_sender
         && ((!remotely_hosted && peer_only) || (autonomous && !exact_runtime_input && !host_human))
@@ -5034,7 +5081,8 @@ fn validate_member_turn_carriers(
                 "tracked turn completion is not supported by autonomous inbox delivery"
             }
             .to_string(),
-        });
+        }
+        .into());
     }
 
     let Some(metadata) = turn_metadata else {
@@ -5045,7 +5093,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "host human input does not support transient turn context on this session-agent path"
                 .to_string(),
-        });
+        }
+        .into());
     }
     if metadata
         .handling_mode
@@ -5055,7 +5104,8 @@ fn validate_member_turn_carriers(
             mode: entry.runtime_mode,
             reason: "turn metadata handling_mode must match the explicit member turn handling mode"
                 .to_string(),
-        });
+        }
+        .into());
     }
     if metadata.transient_turn_context.is_some()
         && handling_mode == meerkat_core::types::HandlingMode::Steer
@@ -5063,15 +5113,22 @@ fn validate_member_turn_carriers(
         return Err(MobError::UnsupportedForMode {
             mode: entry.runtime_mode,
             reason: "transient turn context requires a queued executor turn".to_string(),
-        });
+        }
+        .into());
     }
+    // The autonomous inbox lane is the one lane that carries no turn
+    // context. A refusal there that holds one says so as a typed fact,
+    // taken from the turn's metadata and the lane and not from the names
+    // listed in the refusal's words.
+    let autonomous_inbox_lane =
+        !remotely_hosted && !peer_only && autonomous && !exact_runtime_input && !host_human;
     let unsupported = if remotely_hosted {
         // A placed bounded turn carries its exact interaction identity through
         // `BridgeBoundedResultSpec` and the durable terminal sidecar.
         unsupported_turn_metadata_fields(metadata, handling_mode, false, true, true)
     } else if peer_only {
         unsupported_turn_metadata_fields(metadata, handling_mode, false, false, true)
-    } else if autonomous && !exact_runtime_input && !host_human {
+    } else if autonomous_inbox_lane {
         unsupported_turn_metadata_fields(metadata, handling_mode, true, true, false)
     } else {
         Vec::new()
@@ -5079,13 +5136,17 @@ fn validate_member_turn_carriers(
     if unsupported.is_empty() {
         return Ok(());
     }
-    Err(MobError::UnsupportedForMode {
-        mode: entry.runtime_mode,
-        reason: format!(
-            "{}{}",
-            super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
-            unsupported.join(", ")
-        ),
+    Err(TurnCarrierRefusal {
+        error: MobError::UnsupportedForMode {
+            mode: entry.runtime_mode,
+            reason: format!(
+                "{}{}",
+                super::handle::UNREPRESENTABLE_TURN_METADATA_REASON,
+                unsupported.join(", ")
+            ),
+        },
+        turn_context_on_autonomous_lane: autonomous_inbox_lane
+            && metadata.transient_turn_context.is_some(),
     })
 }
 
@@ -5947,6 +6008,29 @@ mod shutdown_drain_answer_tests {
                 other => panic!("{lane:?}: expected AdmissionClosed, got {other:?}"),
             }
         }
+    }
+
+    /// The mark an admission task asks for at a refused dispatch is that
+    /// task's request: a draining Shutdown refuses it at once, which drops
+    /// its reply, and retains nothing. The task waits for that reply, and
+    /// the drain joins the task: a retained command would be answered only
+    /// after the join it holds up.
+    #[test]
+    fn a_draining_shutdown_refuses_the_mark_of_a_refused_dispatch_at_once() {
+        let (reply_tx, mut reply_rx) = oneshot::channel::<()>();
+        answer(RoutedMobCommand::internal(
+            MobCommand::MarkMemberRefusedByEndedOwner {
+                agent_identity: AgentIdentity::from("reporter"),
+                reply_tx,
+            },
+        ));
+        assert!(
+            matches!(
+                reply_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "the task that asked reads the dropped reply at once"
+        );
     }
 }
 
@@ -7231,13 +7315,11 @@ enum DestroyMemberDisposal {
 }
 
 /// What a destroy admission hands its cleanup: the report so far, whether
-/// the destroy input is still needed, the roster it admitted against and the
-/// retire trust plans it proved.
+/// the destroy input is still needed and the roster it admitted against.
 struct DestroyAdmission {
     report: super::handle::MobDestroyReport,
     destroy_input_needed: bool,
     entries: Vec<crate::roster::RosterEntry>,
-    trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan>,
 }
 
 struct RetireTrustCleanupPlan {
@@ -9764,6 +9846,17 @@ pub(super) struct ExplicitResumeMemberRebuild {
     /// takes when its source holds no overlay in this process by then
     /// (`None` for every other rebuild).
     followed_overlay: Option<super::fork_build::PreparedFollowedOverlay>,
+}
+
+/// What a rebuild of an explicit resume's members left undone
+/// ([`MobActor::rebuild_explicit_resume_member_sessions`]).
+pub(super) struct ExplicitResumeRebuildUndone {
+    /// Members whose rebuild failed before their work was reserved, each
+    /// with its own typed error.
+    pub(super) failed: Vec<(AgentIdentity, MobError)>,
+    /// Members the explicit resume's member authorization reserved nothing
+    /// for, and why.
+    pub(super) not_reserved: Vec<(AgentIdentity, member_wake::ExplicitResumeMemberNotReserved)>,
 }
 
 struct ExplicitResumePreparationContext {
@@ -21030,6 +21123,7 @@ impl MobActor {
             let member_ref = match &dispatch {
                 PendingTurnDispatch::Admission { member_ref, .. }
                 | PendingTurnDispatch::Governed { member_ref, .. }
+                | PendingTurnDispatch::AttentionContinuation { member_ref, .. }
                 | PendingTurnDispatch::Completion { member_ref, .. } => member_ref,
                 PendingTurnDispatch::Autonomous(material) => &material.member_ref,
             };
@@ -21068,6 +21162,9 @@ impl MobActor {
                 placed_incarnation,
                 placed_input_id,
             } => {
+                // A member placed on a member host reports to no registry of
+                // this process: its refusals are its host's.
+                let placed_on_a_member_host = placed_identity.is_some();
                 let result = Self::execute_turn_admission(
                     &context.provisioner,
                     member_ref,
@@ -21085,6 +21182,10 @@ impl MobActor {
                     super::handle::MemberTurnAdmissionTestStage::AfterRuntimeAdmission,
                 )
                 .await;
+                if !placed_on_a_member_host && let Err(refusal) = &result {
+                    Self::record_owner_end_met_by_dispatch(command_tx, &agent_identity, refusal)
+                        .await;
+                }
                 let _ = reply_tx.send(Self::forward_member_input_admission(result, admission_tx));
             }
             PendingTurnDispatch::Autonomous(mut material) => {
@@ -21092,6 +21193,10 @@ impl MobActor {
                 let result = context
                     .dispatch_autonomous(&agent_identity, *material)
                     .await;
+                if let Err(refusal) = &result {
+                    Self::record_owner_end_met_by_dispatch(command_tx, &agent_identity, refusal)
+                        .await;
+                }
                 let _ = reply_tx.send(Self::forward_member_input_admission(result, admission_tx));
             }
             PendingTurnDispatch::Governed {
@@ -21124,6 +21229,43 @@ impl MobActor {
                         reason: "governed input requires the runtime adapter".to_string(),
                     })
                 };
+                if let Err(refusal) = &result {
+                    Self::record_owner_end_met_by_dispatch(command_tx, &agent_identity, refusal)
+                        .await;
+                }
+                let _ = reply_tx.send(result);
+            }
+            PendingTurnDispatch::AttentionContinuation {
+                member_ref,
+                delivery,
+                completion_tx,
+            } => {
+                // The canonical admission reaches the one who handed the
+                // continuation over before the lane answers. A refusal is
+                // the lane's answer and nothing was handed over.
+                #[cfg(feature = "runtime-adapter")]
+                let result = {
+                    let super::state::AttentionContinuationDelivery {
+                        input,
+                        admission_tx,
+                    } = *delivery;
+                    context
+                        .provisioner
+                        .admit_attention_continuation(&member_ref, input, completion_tx)
+                        .await
+                        .map(|admission| {
+                            let _ = admission_tx.send(admission);
+                        })
+                };
+                #[cfg(not(feature = "runtime-adapter"))]
+                let result = {
+                    let _ = (member_ref, delivery, completion_tx);
+                    Err(MobError::UnsupportedForMode {
+                        mode: crate::MobRuntimeMode::TurnDriven,
+                        reason: "a WorkGraph attention continuation requires the runtime adapter"
+                            .to_string(),
+                    })
+                };
                 let _ = reply_tx.send(result);
             }
             PendingTurnDispatch::Completion {
@@ -21144,6 +21286,8 @@ impl MobActor {
                     placed_identity.map(|identity| (command_tx.clone(), identity)),
                     remote,
                     admitted_tx,
+                    command_tx,
+                    &agent_identity,
                 )
                 .await;
             }
@@ -21244,6 +21388,44 @@ impl MobActor {
         reply_rx
             .await
             .map_err(|_| MobError::ActorReplyChannelClosed)?
+    }
+
+    /// A dispatch of `agent_identity` was refused in its admission task.
+    /// When the refusal is that the member's operation owner ended
+    /// ([`MobError::MemberOperationOwnerEnded`]: the registry its dispatched
+    /// work reports to is retired), the actor is asked to mark the member
+    /// and its answer is waited for, so that the mark is recorded before the
+    /// dispatch's caller is answered. Any other refusal asks nothing. An
+    /// actor that is gone answers nothing: the caller's refusal stands as it
+    /// is.
+    ///
+    /// The refusal has two origins: the retired registry's answer, and the
+    /// mob's own verdict for a member that is already marked. Both ask. For
+    /// a member already marked the writer records nothing, so each refused
+    /// dispatch of such a member costs one turn at the actor's mailbox for
+    /// nothing. A refused dispatch is answered after that turn, and the
+    /// member's admission lane is released only after it.
+    async fn record_owner_end_met_by_dispatch(
+        command_tx: &mpsc::Sender<RoutedMobCommand>,
+        agent_identity: &AgentIdentity,
+        refusal: &MobError,
+    ) {
+        if !matches!(refusal, MobError::MemberOperationOwnerEnded) {
+            return;
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(RoutedMobCommand::internal(
+                MobCommand::MarkMemberRefusedByEndedOwner {
+                    agent_identity: agent_identity.clone(),
+                    reply_tx,
+                },
+            ))
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -24093,7 +24275,91 @@ impl ExplicitResumePreparationContext {
 }
 
 impl MobActor {
-    async fn explicit_resume_candidates(&self) -> Result<Vec<ExplicitResumeCandidate>, MobError> {
+    /// The explicit resume's candidates, after MobMachine was told of every
+    /// member the selection found without a live session: a Live member the
+    /// member authorization answers as one whose operation owner ended is
+    /// left alone by the resume, but one whose session has no live
+    /// registration in this process is not Live any more. MobMachine records
+    /// it Dormant, still held, before anything reads it as a Live member
+    /// (the resume's readiness reads every Live member). What its session
+    /// still holds of this process is then retired as a Dormant member's
+    /// is.
+    async fn explicit_resume_candidates_after_recording_members_without_session(
+        &mut self,
+    ) -> Result<Vec<ExplicitResumeCandidate>, MobError> {
+        let (mut candidates, without_session) = self.explicit_resume_candidates().await?;
+        for (entry, member_ref, session_id) in without_session {
+            if self.record_explicit_resume_member_without_session(&entry, &session_id)?
+                && self.session_has_retained_materialization(&session_id).await
+            {
+                candidates.push((
+                    entry,
+                    member_ref,
+                    session_id,
+                    ExplicitResumePreparation::RetireRetained,
+                ));
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Tells MobMachine that the explicit resume found `entry`, a member the
+    /// member authorization answered as one whose operation owner ended,
+    /// without a live session on `session_id`. MobMachine records the member
+    /// Dormant when it holds it as Live, marked and not released, on that
+    /// incarnation and session; in every other state it changes nothing.
+    /// Answers whether the member was recorded Dormant.
+    fn record_explicit_resume_member_without_session(
+        &mut self,
+        entry: &RosterEntry,
+        session_id: &SessionId,
+    ) -> Result<bool, MobError> {
+        let state = self.dsl_authority.state();
+        let attempt = state.explicit_resume_attempt.clone().ok_or_else(|| {
+            MobError::Internal(
+                "record_explicit_resume_member_without_session: explicit resume authority is \
+                 absent"
+                    .to_string(),
+            )
+        })?;
+        let agent_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+        let binding = mob_dsl::ResumeMemberBinding {
+            agent_runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
+            fence_token: mob_dsl::FenceToken::from_domain(entry.fence_token),
+            session_id: mob_dsl::SessionId::from_domain(session_id),
+            definition_epoch: state.definition_epoch,
+        };
+        let effects = self.apply_dsl_input_collect_effects(
+            mob_dsl::MobMachineInput::RecordExplicitResumeMemberOperationOwnerEndedDormant {
+                attempt,
+                agent_identity: agent_identity.clone(),
+                binding,
+            },
+            "record_explicit_resume_member_without_session",
+        )?;
+        let recorded = Self::explicit_resume_member_not_reserved(&effects, &agent_identity)
+            == Some(member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded);
+        if recorded {
+            tracing::info!(
+                mob_id = %self.definition.id,
+                agent_identity = %entry.agent_identity,
+                %session_id,
+                "the explicit resume found a member whose operation owner ended without a live \
+                 session: it is dormant, and held until its host releases it"
+            );
+        }
+        Ok(recorded)
+    }
+
+    async fn explicit_resume_candidates(
+        &self,
+    ) -> Result<
+        (
+            Vec<ExplicitResumeCandidate>,
+            Vec<(RosterEntry, MemberRef, SessionId)>,
+        ),
+        MobError,
+    > {
         let listed = {
             let roster = self.roster.read().await;
             let machine = self.dsl_authority.state();
@@ -24145,6 +24411,9 @@ impl MobActor {
         // operation owner ended there too, and the preparation leaves that
         // member alone in the same way. One fork serves the loop.
         let mut held_probe = self.dsl_authority.fork();
+        // The Live members answered as ones whose operation owner ended
+        // whose session has no live registration in this process.
+        let mut without_session = Vec::new();
         for (entry, member_ref, session_id, dormant) in listed {
             // A Dormant member is a candidate only while its session still
             // has a materialization of this process, which the seam retires
@@ -24159,6 +24428,19 @@ impl MobActor {
                     Self::explicit_resume_reserves_nothing_for(&mut held_probe, &entry, &session_id)
                 {
                     self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
+                    // An in-memory lookup, like the one of a Dormant member's
+                    // retained materialization below: an error of it is not
+                    // an observation, and the member is left as it is.
+                    if answer == member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded
+                        && matches!(
+                            self.session_service
+                                .live_session_actor_registered(&session_id)
+                                .await,
+                            Ok(false)
+                        )
+                    {
+                        without_session.push((entry, member_ref, session_id));
+                    }
                     continue;
                 }
                 ExplicitResumePreparation::Live
@@ -24169,7 +24451,7 @@ impl MobActor {
             };
             candidates.push((entry, member_ref, session_id, preparation));
         }
-        Ok(candidates)
+        Ok((candidates, without_session))
     }
 
     /// What MobMachine's member authorization of the explicit resume answers
@@ -24238,12 +24520,13 @@ impl MobActor {
     ///
     /// One member's failure is that member's: every other member is still
     /// rebuilt. Returns each member whose rebuild failed before its work was
-    /// reserved, with its own typed error.
+    /// reserved, with its own typed error, and each member the member
+    /// authorization reserved nothing for, with its answer.
     async fn rebuild_explicit_resume_member_sessions(
         &mut self,
         mut rebuild: Vec<ExplicitResumeMemberRebuild>,
         progress: &super::state::LifecycleProgressSignal,
-    ) -> Vec<(AgentIdentity, MobError)> {
+    ) -> ExplicitResumeRebuildUndone {
         // A fork-derived member seated with its source's overlay is rebuilt
         // with the overlay its source is rebuilt with, so every source's
         // overlay is retained before its forks are rebuilt.
@@ -24258,6 +24541,7 @@ impl MobActor {
             self.member_residency.verify_concurrency.max(1),
         ));
         let mut failed = Vec::new();
+        let mut not_reserved = Vec::new();
         let mut held_probe = self.dsl_authority.fork();
         for rebuild in rebuild {
             let ExplicitResumeMemberRebuild {
@@ -24296,6 +24580,23 @@ impl MobActor {
                 &bridge_session_id,
             ) {
                 self.note_explicit_resume_member_not_reserved(&entry.agent_identity, answer);
+                // A member marked since the preparation whose session the
+                // preparation left without a materialization is not Live any
+                // more: MobMachine records it Dormant, still held. The
+                // session named is the one MobMachine still binds it to (a
+                // repoint is not applied for a member that is not rebuilt).
+                if answer == member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded
+                    && requires_materialization
+                {
+                    let observed = superseded_session_id.as_ref().unwrap_or(&bridge_session_id);
+                    if let Err(error) =
+                        self.record_explicit_resume_member_without_session(&entry, observed)
+                    {
+                        failed.push((entry.agent_identity.clone(), error));
+                        continue;
+                    }
+                }
+                not_reserved.push((entry.agent_identity.clone(), answer));
                 continue;
             }
             if let Some(superseded_session_id) = superseded_session_id.as_ref() {
@@ -24486,6 +24787,21 @@ impl MobActor {
                             &entry.agent_identity,
                             answer,
                         );
+                        // This member needed a rebuild (the preparation left
+                        // its session without a materialization) and gets
+                        // none: for one whose operation owner ended
+                        // MobMachine records it Dormant, still held.
+                        if answer
+                            == member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded
+                            && let Err(error) = self.record_explicit_resume_member_without_session(
+                                &entry,
+                                &bridge_session_id,
+                            )
+                        {
+                            failed.push((entry.agent_identity.clone(), error));
+                            continue;
+                        }
+                        not_reserved.push((entry.agent_identity.clone(), answer));
                         continue;
                     }
                 }
@@ -24522,7 +24838,10 @@ impl MobActor {
                 Arc::clone(&observation_permits),
             );
         }
-        failed
+        ExplicitResumeRebuildUndone {
+            failed,
+            not_reserved,
+        }
     }
 
     /// Observe one rebuilt member's live and durable session off the actor,
@@ -25343,7 +25662,10 @@ impl MobActor {
         // they are released once every member's attachment and binding
         // check settled (`resume_lifecycle_preparation_resolved`).
 
-        let candidates = match self.explicit_resume_candidates().await {
+        let candidates = match self
+            .explicit_resume_candidates_after_recording_members_without_session()
+            .await
+        {
             Ok(candidates) => candidates,
             Err(error) => {
                 let settled = self.apply_explicit_resume_input(
@@ -25786,10 +26108,12 @@ impl MobActor {
                 // reservation is answered as the resume's typed error, as
                 // v0.9.6 answered it; one that waits on work in flight or a
                 // store that cannot serve it now is not. Every other member
-                // is rebuilt.
+                // is rebuilt. A member the member authorization reserved
+                // nothing for is left as it is.
                 for (identity, error) in self
                     .rebuild_explicit_resume_member_sessions(rebuild, &progress)
                     .await
+                    .failed
                 {
                     tracing::warn!(
                         mob_id = %self.definition.id,
@@ -31446,13 +31770,28 @@ impl MobActor {
                     #[cfg(not(feature = "runtime-adapter"))]
                     let _ = (agent_identity, session_id);
                 }
+                MobCommand::MemberReleaseSettled { settled, reply_tx } => {
+                    self.inline_step_watchdog.set_step("member_release_settled");
+                    Box::pin(self.handle_member_release_settled(*settled, reply_tx)).await;
+                }
+                MobCommand::MarkMemberRefusedByEndedOwner {
+                    agent_identity,
+                    reply_tx,
+                } => {
+                    self.inline_step_watchdog
+                        .set_step("mark_member_refused_by_ended_owner");
+                    Box::pin(self.mark_member_refused_by_ended_owner(&agent_identity)).await;
+                    let _ = reply_tx.send(());
+                }
                 MobCommand::ReleaseMember {
                     agent_identity,
                     scope,
+                    kind,
                     reply_tx,
                 } => {
                     self.inline_step_watchdog.set_step("release_member");
-                    Box::pin(self.handle_release_member(agent_identity, scope, reply_tx)).await;
+                    Box::pin(self.handle_release_member(agent_identity, scope, kind, reply_tx))
+                        .await;
                 }
                 MobCommand::StartupMemberRecovered { cause, outcome } => {
                     self.inline_step_watchdog
@@ -32073,6 +32412,28 @@ impl MobActor {
                                         dispatch: PendingTurnDispatch::Governed {
                                             member_ref,
                                             input,
+                                            completion_tx,
+                                        },
+                                    }),
+                                    reply_tx,
+                                );
+                            }
+                        }
+                        Ok(SubmitWorkDispatchCompletion::AwaitAttentionContinuationAdmission {
+                            agent_identity,
+                            readiness,
+                            member_ref,
+                            delivery,
+                            completion_tx,
+                        }) => {
+                            if !self.respawn_topology_reply_withheld {
+                                self.enqueue_member_turn_admission(
+                                    Box::new(PendingMemberTurnAdmission {
+                                        agent_identity,
+                                        readiness,
+                                        dispatch: PendingTurnDispatch::AttentionContinuation {
+                                            member_ref,
+                                            delivery,
                                             completion_tx,
                                         },
                                     }),
@@ -33288,18 +33649,43 @@ impl MobActor {
                 MobCommand::ProjectMachineSignal { signal } => {
                     let foreign_runtime_id =
                         foreign_runtime_observation(self.dsl_authority.state(), &signal).cloned();
-                    if let Err(error) = self.apply_dsl_signal(signal, "project_machine_signal") {
-                        if let Some(agent_runtime_id) = foreign_runtime_id {
-                            tracing::debug!(
-                                ?agent_runtime_id,
-                                error = %error,
-                                "ignored foreign runtime lifecycle observation"
-                            );
-                        } else {
-                            tracing::error!(
-                                error = %error,
-                                "typed composition signal projection failed"
-                            );
+                    match self.apply_dsl_signal_collect_transition(signal, "project_machine_signal")
+                    {
+                        Ok(transition) => {
+                            // The runtime published the release of a
+                            // registration: its end is known here whichever
+                            // call closed it, a verb of this mob or none.
+                            let released: Vec<mob_dsl::AgentRuntimeId> = transition
+                                .effects()
+                                .iter()
+                                .filter_map(|effect| match effect {
+                                    mob_dsl::MobMachineEffect::MemberMaterializationReleased {
+                                        agent_runtime_id: Some(agent_runtime_id),
+                                        ..
+                                    } => Some(agent_runtime_id.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            for agent_runtime_id in released {
+                                Box::pin(
+                                    self.mark_reporters_of_released_registration(&agent_runtime_id),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(agent_runtime_id) = foreign_runtime_id {
+                                tracing::debug!(
+                                    ?agent_runtime_id,
+                                    error = %error,
+                                    "ignored foreign runtime lifecycle observation"
+                                );
+                            } else {
+                                tracing::error!(
+                                    error = %error,
+                                    "typed composition signal projection failed"
+                                );
+                            }
                         }
                     }
                 }
@@ -35851,12 +36237,17 @@ impl MobActor {
             .await
     }
 
+    /// Recover a restored local member's session binding in MobMachine and
+    /// read what the machine says of its operation owner: the session, when
+    /// the machine authorizes it as the member's operation owner; `None`
+    /// when the machine holds the member as one whose operation owner
+    /// ended, for which it binds the session and authorizes no owner.
     #[cfg(feature = "runtime-adapter")]
     fn authorize_restored_member_operation_owner(
         &mut self,
         entry: &RosterEntry,
         bridge_session_id: &SessionId,
-    ) -> Result<SessionId, MobError> {
+    ) -> Result<Option<SessionId>, MobError> {
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
         let dsl_session_id = mob_dsl::SessionId::from_domain(bridge_session_id);
         let replacing = self
@@ -35874,22 +36265,20 @@ impl MobActor {
             },
             "restore_member_operation_owner_binding",
         )?;
-        let authorized = transition.effects().iter().any(|effect| {
-            matches!(
-                effect,
-                mob_dsl::MobMachineEffect::SessionProvisionOperationOwnerAuthorized {
-                    agent_identity: effect_identity,
-                    session_id,
-                } if effect_identity == &dsl_identity && session_id == &dsl_session_id
-            )
-        });
-        if !authorized {
-            return Err(MobError::Internal(format!(
+        match operation_owner::session_provision_operation_owner(
+            transition.effects(),
+            &dsl_identity,
+            &dsl_session_id,
+        ) {
+            Some(operation_owner::SessionProvisionOperationOwner::Authorized) => {
+                Ok(Some(bridge_session_id.clone()))
+            }
+            Some(operation_owner::SessionProvisionOperationOwner::Ended) => Ok(None),
+            None => Err(MobError::Internal(format!(
                 "MobMachine restore did not authorize operation owner for '{}'",
                 entry.agent_identity
-            )));
+            ))),
         }
-        Ok(bridge_session_id.clone())
     }
 
     #[cfg(feature = "runtime-adapter")]
@@ -36201,10 +36590,15 @@ impl MobActor {
                 Some((operation_id, display_name, recovery_expectation)),
             )
         } else if let Some(bridge_session_id) = entry.member_ref.bridge_session_id().cloned() {
-            (
-                self.authorize_restored_member_operation_owner(&entry, &bridge_session_id)?,
-                None,
-            )
+            // A member MobMachine holds as one whose operation owner ended
+            // gets no operation binding restored: it has no operation owner
+            // until its host releases it, and the resume leaves it as it is.
+            let Some(owner_session_id) =
+                self.authorize_restored_member_operation_owner(&entry, &bridge_session_id)?
+            else {
+                return Ok(None);
+            };
+            (owner_session_id, None)
         } else {
             let Some(owner_bridge_session_id) =
                 self.authorize_restored_peer_only_operation_owner(&entry)?
@@ -52795,8 +53189,10 @@ impl MobActor {
             )
         } else {
             (
-                self.resolve_wiring_endpoint(&local_entry, "unwire").await?,
-                self.resolve_wiring_endpoint(&peer_entry, "unwire").await?,
+                self.resolve_edge_removal_endpoint(&local_entry, "unwire")
+                    .await?,
+                self.resolve_edge_removal_endpoint(&peer_entry, "unwire")
+                    .await?,
             )
         };
         if let (
@@ -56352,6 +56748,7 @@ impl MobActor {
                 .historical_trust_unwire_authorities_by_peer,
             retirement_deadline: None,
             registration_refused: false,
+            destroy_remote_cleanup_ends_at: None,
         }
     }
 
@@ -56454,6 +56851,19 @@ impl MobActor {
                 boxed_arm_future(|| self.dispose_stop_host_loop_for_destroy(ctx))
                     .await
                     .map(|()| None)
+            }
+            DisposalStep::NotifyPeers => {
+                // The destroy cleans a member's wiring in these steps, not
+                // in a retirement's stages. For a placed member the host is
+                // asked to quiesce it first, by the retirement's own steps,
+                // so what its session owes its peers leaves while they
+                // still trust it and MobMachine holds the outcome that the
+                // cleanups of a retiring placed member require.
+                boxed_arm_future(|| {
+                    self.destroy_placed_quiesce(&ctx.entry, ctx.destroy_remote_cleanup_ends_at)
+                })
+                .await?;
+                boxed_arm_future(|| self.execute_step(step, ctx)).await
             }
             _ => boxed_arm_future(|| self.execute_step(step, ctx)).await,
         }
@@ -59139,6 +59549,7 @@ impl MobActor {
         &mut self,
         entry: RosterEntry,
         trust_cleanup_plan: RetireTrustCleanupPlan,
+        cleanup_ends_at: Instant,
     ) -> RemoteDestroyOutcome {
         let identity = entry.agent_identity.clone();
         let agent_identity = entry.agent_identity.clone();
@@ -59166,8 +59577,9 @@ impl MobActor {
             return outcome;
         };
 
-        let ctx =
+        let mut ctx =
             Self::disposal_context_from_entry(&agent_identity, &entry, trust_cleanup_plan, false);
+        ctx.destroy_remote_cleanup_ends_at = Some(cleanup_ends_at);
         // §19.L3/DEC-R2: a PLACED member's one disposal verb is the
         // host-addressed release (dispose_member_for_destroy routes there).
         // The peer-only legs below (observe / force-destroy / supervisor
@@ -59419,7 +59831,7 @@ impl MobActor {
             // bounded; the aggregate deadline is enforced only between these
             // atomic cleanup units so warm retry authority cannot be dropped.
             let outcome = self
-                .destroy_remote_member_for_destroy(entry, trust_cleanup_plan)
+                .destroy_remote_member_for_destroy(entry, trust_cleanup_plan, deadline_at)
                 .await;
 
             if outcome.force_destroyed {
@@ -59851,9 +60263,10 @@ impl MobActor {
 
     /// The admission half of a destroy, shared by a `Destroy` command and a
     /// destroy admitted before start: bind and authority anchors, spawn and
-    /// flow alignment, retire trust plans, then the durable `MobDestroying`
-    /// marker. A retry of an admitted destroy repeats the checks against its
-    /// recovery-owned anchors and appends nothing new.
+    /// flow alignment, then the durable `MobDestroying` marker. A retry of an
+    /// admitted destroy repeats the checks against its recovery-owned anchors
+    /// and appends nothing new. The retire trust plans are not built here:
+    /// the cleanup builds them once every member is marked retiring.
     async fn admit_destroy_cleanup(
         &mut self,
     ) -> Result<DestroyAdmission, super::handle::MobDestroyError> {
@@ -59932,29 +60345,6 @@ impl MobActor {
             let roster = boxed_arm_future(|| self.roster.read()).await;
             roster.list_all().cloned().collect::<Vec<_>>()
         };
-        let mut trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan> =
-            BTreeMap::new();
-        if destroy_input_needed {
-            for entry in &entries {
-                let plan = match boxed_arm_future(|| {
-                    self.member_retire_trust_cleanup_plan(&entry.agent_identity, entry)
-                })
-                .await
-                {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        report.push_error(format!(
-                            "{}: destroy retire trust authority failed: {error}",
-                            entry.agent_identity
-                        ));
-                        return Err(MobDestroyError::Incomplete { report });
-                    }
-                };
-                if plan.has_peers() {
-                    trust_cleanup_plan_by_member.insert(entry.agent_identity.clone(), plan);
-                }
-            }
-        }
         if destroy_input_needed
             && let Err(error) = boxed_arm_future(|| self.record_destroying_event()).await
         {
@@ -59968,7 +60358,6 @@ impl MobActor {
             report,
             destroy_input_needed,
             entries,
-            trust_cleanup_plan_by_member,
         })
     }
 
@@ -59981,7 +60370,6 @@ impl MobActor {
             mut report,
             destroy_input_needed,
             entries,
-            mut trust_cleanup_plan_by_member,
         } = boxed_arm_future(|| self.admit_destroy_cleanup()).await?;
         // Before anything below flushes the routed queue (each member's
         // retire admission does, in cleanup mode), on every attempt.
@@ -60096,6 +60484,34 @@ impl MobActor {
                         entry.agent_identity
                     ));
                     return Err(MobDestroyError::Incomplete { report });
+                }
+            }
+        }
+        // The retire trust plans are built once every member is marked
+        // retiring, so each edge they ask the unwiring authority for has two
+        // retiring ends. An edge between a placed member that is retiring
+        // with no outcome of its host's quiesce and a member that stays is
+        // refused that authority; a destroy leaves no member to stay.
+        let mut trust_cleanup_plan_by_member: BTreeMap<AgentIdentity, RetireTrustCleanupPlan> =
+            BTreeMap::new();
+        if destroy_input_needed {
+            for entry in &entries {
+                let plan = match boxed_arm_future(|| {
+                    self.member_retire_trust_cleanup_plan(&entry.agent_identity, entry)
+                })
+                .await
+                {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        report.push_error(format!(
+                            "{}: destroy retire trust authority failed: {error}",
+                            entry.agent_identity
+                        ));
+                        return Err(MobDestroyError::Incomplete { report });
+                    }
+                };
+                if plan.has_peers() {
+                    trust_cleanup_plan_by_member.insert(entry.agent_identity.clone(), plan);
                 }
             }
         }
@@ -65165,12 +65581,14 @@ impl MobActor {
             bounded_result_spec,
             llm_identity_applied_tx,
             admission_tx,
+            turn_context_refusal_tx,
             mut ack_mode,
             content_attribution,
             requester,
             sender_label,
             operator_notice,
             governed_input,
+            attention_continuation,
         } = *payload;
         let dsl_expected_session_id = expected_session_id
             .as_ref()
@@ -65266,6 +65684,7 @@ impl MobActor {
                 if matches!(origin, WorkOrigin::Internal)
                     || content_attribution == crate::mob_machine::WorkContentAttribution::HostHuman
                     || governed_input.is_some()
+                    || attention_continuation.is_some()
                     || expected_session_id.is_some()
                 {
                     let current_state = self.state();
@@ -65312,12 +65731,14 @@ impl MobActor {
                             bounded_result_spec,
                             llm_identity_applied_tx,
                             admission_tx,
+                            turn_context_refusal_tx,
                             ack_mode,
                             content_attribution,
                             requester,
                             sender_label,
                             operator_notice,
                             governed_input,
+                            attention_continuation,
                         }),
                     });
                 }
@@ -65461,6 +65882,31 @@ impl MobActor {
                 ));
             }
         }
+        // A WorkGraph attention continuation is realized only by a local
+        // session-backed member's native admission, as internal work whose
+        // admission is answered. Refuse anything else before MobMachine
+        // emits an ingress effect: an effect that is emitted and then not
+        // realized is an obligation nobody closes.
+        if attention_continuation.is_some() {
+            if remotely_hosted || entry.member_ref.bridge_session_id().is_none() {
+                return Err(MobError::UnsupportedForMode {
+                    mode: entry.runtime_mode,
+                    reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
+                });
+            }
+            if governed_input.is_some()
+                || origin != WorkOrigin::Internal
+                || completion_tx.is_none()
+                || ack_mode != crate::mob_machine::SubmitWorkAckMode::IngressAccepted
+                || content_attribution != crate::mob_machine::WorkContentAttribution::Conversational
+            {
+                return Err(MobError::Internal(
+                    "a WorkGraph attention continuation requires a tracked internal ingress \
+                     admission"
+                        .to_string(),
+                ));
+            }
+        }
         // The original requester rides only host human input, which always
         // becomes a runtime input of a local session-backed member (see
         // `validate_member_turn_carriers`), and only as a qualified
@@ -65516,7 +65962,7 @@ impl MobActor {
                 });
             }
         }
-        validate_member_turn_carriers(
+        if let Err(refusal) = validate_member_turn_carriers(
             &entry,
             remotely_hosted,
             handling_mode,
@@ -65526,7 +65972,17 @@ impl MobActor {
             completion_tx.is_some(),
             ack_mode,
             content_attribution,
-        )?;
+        ) {
+            // The typed fact goes to the submitter that asked for it before
+            // the refusal answers the delivery, so it is there to read when
+            // the answer is.
+            if refusal.turn_context_on_autonomous_lane
+                && let Some(refusal_tx) = turn_context_refusal_tx
+            {
+                let _ = refusal_tx.send(super::handle::TurnContextRefusedOnAutonomousLane);
+            }
+            return Err(refusal.error);
+        }
         #[cfg(feature = "runtime-adapter")]
         let local_external_identity_supported = self.runtime_adapter.is_some();
         #[cfg(not(feature = "runtime-adapter"))]
@@ -65829,6 +66285,7 @@ impl MobActor {
                     placed_completion_obligation: placed_completion_obligation.clone(),
                     placed_completion_context,
                     governed_input,
+                    attention_continuation,
                 },
             )
             .await
@@ -66047,6 +66504,8 @@ impl MobActor {
         revival: Option<(mpsc::Sender<RoutedMobCommand>, AgentIdentity)>,
         remote: Option<PreparedPlacedCompletionWait>,
         admitted_tx: oneshot::Sender<()>,
+        command_tx: &mpsc::Sender<RoutedMobCommand>,
+        agent_identity: &AgentIdentity,
     ) {
         if remote.is_none() && revival.is_none() && member_ref.bridge_session_id().is_some() {
             let (terminal_tx, terminal_rx) = oneshot::channel();
@@ -66054,6 +66513,7 @@ impl MobActor {
                 .admit_tracked_turn(&member_ref, *req, terminal_tx, None)
                 .await
             {
+                Self::record_owner_end_met_by_dispatch(command_tx, agent_identity, &error).await;
                 let _ = reply_tx.send(Err(error));
                 return;
             }
@@ -66432,6 +66892,7 @@ impl MobActor {
             placed_completion_obligation,
             placed_completion_context,
             governed_input,
+            attention_continuation,
         } = request;
         // The kickoff key rides only the local turn-driven dispatch: a
         // governed input, a placed member and an autonomous member's inbox
@@ -66616,6 +67077,34 @@ impl MobActor {
                 input,
                 completion_tx,
             });
+        }
+
+        // A WorkGraph attention continuation leaves the request here, before
+        // the placed branch and the turn branches below: none of them ever
+        // builds a turn request, and so a prompt, from one. Its target was
+        // proved local and session-backed before the machine's admission; a
+        // member that is not is an error here, never a delivery.
+        if let Some(delivery) = attention_continuation {
+            let completion_tx = completion_tx.ok_or_else(|| {
+                MobError::Internal(
+                    "admitted WorkGraph attention continuation lost its completion".to_string(),
+                )
+            })?;
+            if placed_identity.is_some() || ingress_authority.is_peer_runtime() {
+                return Err(MobError::Internal(
+                    "admitted WorkGraph attention continuation resolved to a non-local member"
+                        .to_string(),
+                ));
+            }
+            return Ok(
+                SubmitWorkDispatchCompletion::AwaitAttentionContinuationAdmission {
+                    agent_identity: entry.agent_identity.clone(),
+                    readiness,
+                    member_ref: machine_member_ref,
+                    delivery,
+                    completion_tx,
+                },
+            );
         }
 
         // Placement selects the physical owner before runtime mode. Both
@@ -69465,10 +69954,56 @@ impl MobActor {
         Ok(spec)
     }
 
+    /// The spec of a live local end whose edge is being removed: projected
+    /// from the comms runtime its session serves, with no report to the
+    /// member's operation owner. A wire reports the member's peer as ready
+    /// to that owner on the way to its spec (`local_wiring_spec`); removing
+    /// an edge reads nothing that report sets, and a member whose operation
+    /// owner ended has no owner to report to, so its edge could not be
+    /// removed. A runtime that projects no spec keeps the reporting form.
+    async fn local_edge_removal_spec(
+        &self,
+        entry: &RosterEntry,
+        member_ref: &MemberRef,
+        comms: &Arc<dyn CoreCommsRuntime>,
+        comms_name: &str,
+        public_key: &str,
+    ) -> Result<TrustedPeerDescriptor, MobError> {
+        match super::provisioner::trusted_peer_spec_from_runtime(comms_name, comms.as_ref())? {
+            Some(spec) => Ok(spec),
+            None => {
+                self.local_wiring_spec(entry, member_ref, comms, comms_name, public_key)
+                    .await
+            }
+        }
+    }
+
+    /// The endpoint of `entry` for a wire, a notice or a delivery: a live
+    /// local end's spec is the reported one.
     async fn resolve_wiring_endpoint(
         &self,
         entry: &RosterEntry,
         context: &'static str,
+    ) -> Result<WiringEndpoint, MobError> {
+        self.resolve_wiring_endpoint_as(entry, context, false).await
+    }
+
+    /// The endpoint of `entry` for the removal of an edge (an unwire): a
+    /// live local end's spec is read without a report
+    /// (`local_edge_removal_spec`).
+    async fn resolve_edge_removal_endpoint(
+        &self,
+        entry: &RosterEntry,
+        context: &'static str,
+    ) -> Result<WiringEndpoint, MobError> {
+        self.resolve_wiring_endpoint_as(entry, context, true).await
+    }
+
+    async fn resolve_wiring_endpoint_as(
+        &self,
+        entry: &RosterEntry,
+        context: &'static str,
+        edge_removal: bool,
     ) -> Result<WiringEndpoint, MobError> {
         let active_placement =
             self.ensure_placed_carrier_binding_active(&entry.agent_identity, context)?;
@@ -69518,9 +70053,13 @@ impl MobActor {
                     entry.agent_identity
                 ))
             })?;
-            let spec = self
-                .local_wiring_spec(entry, &member_ref, &comms, &comms_name, &public_key)
-                .await?;
+            let spec = if edge_removal {
+                self.local_edge_removal_spec(entry, &member_ref, &comms, &comms_name, &public_key)
+                    .await?
+            } else {
+                self.local_wiring_spec(entry, &member_ref, &comms, &comms_name, &public_key)
+                    .await?
+            };
             self.note_member_inbox_handover(
                 entry,
                 &comms,
@@ -72612,12 +73151,14 @@ mod routed_effect_containment_tests {
                 bounded_result_spec: None,
                 llm_identity_applied_tx: None,
                 admission_tx: None,
+                turn_context_refusal_tx: None,
                 ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
                 content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
                 requester: None,
                 sender_label: None,
                 operator_notice: None,
                 governed_input: None,
+                attention_continuation: None,
                 expected_session_id: None,
             })
         };

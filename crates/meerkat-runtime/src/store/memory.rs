@@ -5239,6 +5239,81 @@ pub(crate) mod tests {
     use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
 
     #[tokio::test]
+    async fn same_id_claim_after_a_key_miss_returns_the_concurrent_winners_binding() {
+        use crate::{
+            ContinuationKeyClaim, KeyedSubmitOutcome, RuntimeDeliveryId, RuntimeDeliveryInbox,
+            RuntimeDeliveryKind, RuntimeDeliverySubmission,
+        };
+        use futures::{FutureExt as _, poll};
+        use std::pin::pin;
+
+        let store = Arc::new(InMemoryRuntimeStore::new());
+        let inbox = RuntimeDeliveryInbox::new(store.clone());
+        let address = LogicalRuntimeId::new("rt:session:member");
+        let row = RuntimeDeliverySubmission::new(
+            RuntimeDeliveryId::new("continuation:work").expect("id"),
+            RuntimeDeliveryKind::Continuation,
+            "host",
+            1,
+            "work",
+            b"payload".to_vec(),
+        )
+        .expect("row");
+        let submit = |committed_at_ms| {
+            inbox.submit_with_key_claim(
+                &address,
+                row.clone(),
+                ContinuationKeyClaim {
+                    owner: "member".into(),
+                    key: "work".into(),
+                    submission_digest: "digest".into(),
+                    committed_at_ms,
+                },
+            )
+        };
+        let mut first = pin!(submit(10));
+        let mut second = pin!(submit(20));
+
+        // The store mutex is FIFO. Let the first caller miss the key, then
+        // hold the mutex with its authority read next and the second caller's
+        // key lookup behind it. Neither future runs unless polled here.
+        let held = store.inner.lock().await;
+        assert!(poll!(first.as_mut()).is_pending());
+        let mut gate = pin!(store.inner.lock());
+        assert!(poll!(gate.as_mut()).is_pending());
+        drop(held);
+        assert!(poll!(first.as_mut()).is_pending());
+        let held = gate.now_or_never().expect("gate follows the first lookup");
+        assert!(poll!(second.as_mut()).is_pending());
+        drop(held);
+
+        // First reads empty authority; second misses the key; first commits
+        // both facts. Second now reads authority containing that same ID.
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(second.as_mut()).is_pending());
+        let KeyedSubmitOutcome::Committed { binding, .. } = first
+            .now_or_never()
+            .expect("the first claim can commit")
+            .expect("first claim")
+        else {
+            panic!("the first claim must bind the key");
+        };
+        let replay = second
+            .now_or_never()
+            .expect("no writer is holding the store")
+            .expect("the concurrent binding is not corruption");
+        assert_eq!(replay, KeyedSubmitOutcome::AlreadyBound(binding));
+        assert_eq!(
+            inbox
+                .list_pending(&address, 2)
+                .await
+                .expect("pending")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn direct_member_high_water_rejects_delayed_predecessor() {
         let store = InMemoryRuntimeStore::new();
         let predecessor =

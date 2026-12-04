@@ -196,8 +196,10 @@ async fn a_survivor_released_by_the_host_is_woken_by_its_next_dispatch_as_its_ow
 
     // The host releases the survivor: Dormant, no live session actor, no
     // build, the same seat on the same session.
+    // The release is the one from the operation owner that ended: a
+    // resting release would leave the survivor refused.
     let builds_before = fixture.preparer.prepared_count();
-    tokio::time::timeout(WAIT, host.release_member(&survivor))
+    tokio::time::timeout(WAIT, host.release_member_from_operation_owner(&survivor))
         .await
         .expect("the release answers")
         .expect("the host releases the quiescent survivor");

@@ -68,14 +68,25 @@ pub enum AttentionStartPassDecision {
     /// The record is unresolved: an earlier start was left behind.
     Unresolved,
     /// The record's latest start ended incomplete, with effects unknown,
-    /// and no write by another than a pursuer is marked past it: nothing
-    /// starts. The item waits for such a write or for an operator.
+    /// and no write by a named writer other than the binding's own target
+    /// is marked past it: nothing starts. The item waits for such a write
+    /// or for an operator.
     EndedIncomplete,
     /// A turn is owed and the machine refused this offer of a start.
     OfferRefused,
+    /// A turn is owed and is not started now: members that pursue the item
+    /// answered each other's named writes in a chain, and this start would
+    /// be link `starts` of it, past the `limit`. Nothing was handed over
+    /// and the turn stays owed.
+    ExchangeLimit { starts: u64, limit: u64 },
     /// The host's continuity witness does not carry the ledger: nothing
     /// starts in this store until a declared restore.
     ContinuityNotCarried,
+    /// The host's witness carries the ledger and the store was written past
+    /// it by a writer that knows no ledger (an earlier build, or a store
+    /// object that holds no witness): nothing starts in this store until a
+    /// declared restore.
+    StoreWrittenPastTheLedger,
     /// The store has no weighing ledger.
     NoLedger,
     /// The store has a weighing ledger of a version this binary does not
@@ -514,6 +525,10 @@ mod tests {
                 json!({ "kind": "continuity_not_carried" }),
             ),
             (
+                AttentionStartPassDecision::StoreWrittenPastTheLedger,
+                json!({ "kind": "store_written_past_the_ledger" }),
+            ),
+            (
                 AttentionStartPassDecision::NoLedger,
                 json!({ "kind": "no_ledger" }),
             ),
@@ -545,6 +560,13 @@ mod tests {
                 AttentionStartPassDecision::StoreError,
                 json!({ "kind": "store_error" }),
             ),
+            (
+                AttentionStartPassDecision::ExchangeLimit {
+                    starts: 3,
+                    limit: 3,
+                },
+                json!({ "kind": "exchange_limit", "starts": 3, "limit": 3 }),
+            ),
         ];
         let mut kinds = std::collections::BTreeSet::new();
         for (decision, form) in forms {
@@ -556,7 +578,7 @@ mod tests {
             );
             kinds.insert(form["kind"].as_str().expect("kind").to_string());
         }
-        assert_eq!(kinds.len(), 23, "one wire kind per decision");
+        assert_eq!(kinds.len(), 25, "one wire kind per decision");
         assert!(
             serde_json::from_value::<AttentionStartPassDecision>(json!({ "kind": "idle" }))
                 .is_err(),

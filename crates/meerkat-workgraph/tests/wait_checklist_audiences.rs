@@ -1449,6 +1449,15 @@ impl WorkGraphStore for CannotSayOnce {
         meerkat_workgraph::WorkGraphStoreKind::Custom
     }
 
+    // The wrapped store is told what the host states of the attention
+    // ledger: a store that wraps another forwards it.
+    fn attention_ledger_host_stated(
+        &self,
+        statement: &meerkat_workgraph::AttentionLedgerHostStart,
+    ) {
+        self.rows.attention_ledger_host_stated(statement);
+    }
+
     fn keeps_audiences(&self) -> bool {
         if self.fails_now() {
             false

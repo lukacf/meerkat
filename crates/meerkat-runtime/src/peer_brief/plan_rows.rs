@@ -8,6 +8,12 @@
 //! digest of every plan with the digest recorded from the machine as it was
 //! before that change. Without an earlier input every plan is unchanged.
 //! With one, every plan is unchanged except a peer message's.
+//!
+//! One kind is recorded from a later machine: a continuation. A WorkGraph
+//! attention continuation is planned with the supersede queue mode, and
+//! with an earlier input named that still waits its plan names that input
+//! to supersede. Its two lines are the digests of that machine; a brief
+//! changes neither.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -24,7 +30,9 @@ use crate::meerkat_machine::dsl as mm_dsl;
 /// The digests of the plans of the machine before the change, one line for
 /// each kind of input, first with no earlier input named and then with one
 /// that is tracked and queued. Recorded by running this row against that
-/// machine: the row prints its own table when it differs.
+/// machine: the row prints its own table when it differs. The two
+/// continuation lines are recorded from the machine that plans a WorkGraph
+/// attention continuation with a supersede (see the module's words).
 const PLANS_BEFORE: &str = "\
 earlier=none kind=Prompt planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
 earlier=none kind=PeerMessage planned=64 refused=224 sha256=f6c10f279acd656d9b3bccfcdc3748d1053b3a46d9e85e741f76024ed7bd73ec\n\
@@ -33,7 +41,7 @@ earlier=none kind=PeerResponseProgress planned=48 refused=240 sha256=421e1ff52c2
 earlier=none kind=PeerResponseTerminal planned=48 refused=240 sha256=0782824cb224d8410393f24ceb0e59b7e7ba60b5c56fd9479a10bdb0da5ec3e2\n\
 earlier=none kind=FlowStep planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
 earlier=none kind=ExternalEvent planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
-earlier=none kind=Continuation planned=48 refused=240 sha256=ab86c4941724f1562b91ba2b4711d35ca06d62b3b3edb641d4fba0caa4f53747\n\
+earlier=none kind=Continuation planned=48 refused=240 sha256=50888a48c5dc6988975d3c6fc6a4905296b4b93c0a29ebbc22049dc2063c4bbf\n\
 earlier=none kind=Operation planned=32 refused=256 sha256=cface0acaad9a1731037c0e46b6899a49066f5d266b3c8c031beb9ff3326df6c\n\
 earlier=queued kind=Prompt planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
 earlier=queued kind=PeerMessage planned=64 refused=224 sha256=f6c10f279acd656d9b3bccfcdc3748d1053b3a46d9e85e741f76024ed7bd73ec\n\
@@ -42,7 +50,7 @@ earlier=queued kind=PeerResponseProgress planned=48 refused=240 sha256=5cf5bf1ad
 earlier=queued kind=PeerResponseTerminal planned=48 refused=240 sha256=0782824cb224d8410393f24ceb0e59b7e7ba60b5c56fd9479a10bdb0da5ec3e2\n\
 earlier=queued kind=FlowStep planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
 earlier=queued kind=ExternalEvent planned=64 refused=224 sha256=7dce943d2d261199c846276f04b13232f6ce988f72569603c2cc017a9499a849\n\
-earlier=queued kind=Continuation planned=48 refused=240 sha256=ab86c4941724f1562b91ba2b4711d35ca06d62b3b3edb641d4fba0caa4f53747\n\
+earlier=queued kind=Continuation planned=48 refused=240 sha256=73e94f804b3bb8fe48397a84748e1a3189415aceb98cb859f7969a44d7084423\n\
 earlier=queued kind=Operation planned=32 refused=256 sha256=cface0acaad9a1731037c0e46b6899a49066f5d266b3c8c031beb9ff3326df6c\n";
 
 const KINDS: [mm_dsl::AdmissionInputKind; 9] = [

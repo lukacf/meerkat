@@ -5311,6 +5311,7 @@ async fn host_store_spec(
         None,
         None,
         Vec::new(),
+        meerkat::WorkGraphAttentionHostKeys::default(),
     )
     .await;
     match composed {

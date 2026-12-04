@@ -338,10 +338,14 @@ pub enum InboundIdClaim {
 /// removes it from its peers' trust. So an answer is handed to its
 /// transport while its sender still accepts the member's frames, unless its
 /// send outlasts that wait: it may then meet a peer that drops it, and it
-/// is not sent again. A placed member, whose runtime another host holds, is
-/// not yet covered: its queued inputs are ended only when its host releases
-/// it at the archive, after the trust is removed, and their answers can
-/// still reach nobody. The observer of an input's own
+/// is not sent again. For a placed member, whose runtime another host holds,
+/// the retirement asks that host to do the same before the trust is removed
+/// and waits for its answer under a bound of its own (half of a retire's
+/// budget). A host that does not serve that request is not sent it: for a
+/// member on such a host, and on a host that does not answer in time, the
+/// queued inputs are ended only when the host releases the member at the
+/// archive, after the trust is removed, and their answers can still reach
+/// nobody. The observer of an input's own
 /// end is a task nothing waits for, and it claims before it sends. Its send
 /// is counted for the session from before its claim until it returns, as
 /// the sends of a pass are, so a caller's wait for the sends in flight

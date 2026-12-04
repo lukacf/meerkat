@@ -686,6 +686,17 @@ pub enum MobError {
     )]
     GovernedInputUnbound { member_id: AgentIdentity },
 
+    /// A WorkGraph attention continuation is handed to a member's session
+    /// only as a started attention turn: its overlay carries the start the
+    /// attention ledger recorded, and its key is that start's attempt key.
+    /// One that carries no readable start, or whose key is another, is
+    /// refused before anything is admitted; the mob never supplies or
+    /// substitutes either. Nothing was handed over.
+    #[error(
+        "a WorkGraph attention continuation for session {session_id} does not carry its started attention turn under that start's key"
+    )]
+    AttentionContinuationUnbound { session_id: meerkat_core::SessionId },
+
     /// A durable session could not serve a resume — typed so surfaces can
     /// distinguish archived-but-intact from genuinely absent instead of
     /// parsing prose out of an internal error.

@@ -1234,21 +1234,31 @@ impl MobActor {
                         .as_ref()
                         .map(|dispatch| dispatch.progress.clone())
                 });
-            let mut failed: BTreeMap<AgentIdentity, MobError> = match progress {
-                Some(progress) => self
-                    .rebuild_explicit_resume_member_sessions(rebuild, &progress)
-                    .await
-                    .into_iter()
-                    .collect(),
-                None => reserving
-                    .iter()
-                    .map(|(identity, _, _)| {
-                        (
-                            identity.clone(),
-                            MobError::Internal("the lift lost its explicit resume".to_string()),
-                        )
-                    })
-                    .collect(),
+            let (mut failed, not_reserved): (
+                BTreeMap<AgentIdentity, MobError>,
+                BTreeMap<AgentIdentity, super::member_wake::ExplicitResumeMemberNotReserved>,
+            ) = match progress {
+                Some(progress) => {
+                    let undone = self
+                        .rebuild_explicit_resume_member_sessions(rebuild, &progress)
+                        .await;
+                    (
+                        undone.failed.into_iter().collect(),
+                        undone.not_reserved.into_iter().collect(),
+                    )
+                }
+                None => (
+                    reserving
+                        .iter()
+                        .map(|(identity, _, _)| {
+                            (
+                                identity.clone(),
+                                MobError::Internal("the lift lost its explicit resume".to_string()),
+                            )
+                        })
+                        .collect(),
+                    BTreeMap::new(),
+                ),
             };
             // A member the explicit resume did not reserve still holds its
             // plan attempt, which nothing would realize, and a run-start hold
@@ -1281,6 +1291,24 @@ impl MobActor {
                         },
                     );
                     served.push((mob_dsl::AgentIdentity::from_domain(&identity), attempt));
+                    continue;
+                }
+                // A member the member authorization answered as one whose
+                // operation owner ended is not rebuilt until its host
+                // releases it: the lift closes the attempt its own plan
+                // opened, so the member is Dormant again and stays marked.
+                // It is no restore failure, and nothing of it is in the
+                // resume's answer.
+                if error.is_none()
+                    && not_reserved.get(&identity)
+                        == Some(&super::member_wake::ExplicitResumeMemberNotReserved::OperationOwnerEnded)
+                {
+                    self.abandon_explicit_resume_boot_member(
+                        &identity,
+                        attempt,
+                        "the member's operation owner ended and its host has not released it"
+                            .to_string(),
+                    );
                     continue;
                 }
                 let error = error.unwrap_or_else(|| {

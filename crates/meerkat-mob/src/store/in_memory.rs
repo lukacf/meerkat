@@ -169,6 +169,9 @@ pub struct InMemoryMobEventStore {
     /// Refuses the next append of a terminal flow event.
     #[cfg(any(test, feature = "test-support"))]
     fail_next_terminal_append: AtomicBool,
+    /// Refuses the next append of this member's `MemberRetirementStarted`.
+    #[cfg(any(test, feature = "test-support"))]
+    fail_next_retirement_started_append_of: std::sync::Mutex<Option<AgentIdentity>>,
 }
 
 #[cfg(test)]
@@ -274,6 +277,8 @@ impl Default for InMemoryMobEventStore {
             broadcast_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             fail_next_terminal_append: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next_retirement_started_append_of: std::sync::Mutex::new(None),
         }
     }
 }
@@ -297,6 +302,16 @@ impl InMemoryMobEventStore {
     pub fn fail_member_retired_appends(&self) {
         self.fail_member_retired_appends
             .store(true, Ordering::Relaxed);
+    }
+
+    /// Refuse the next append of `agent_identity`'s `MemberRetirementStarted`,
+    /// once.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_retirement_started_append_of(&self, agent_identity: &AgentIdentity) {
+        *self
+            .fail_next_retirement_started_append_of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(agent_identity.clone());
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -366,6 +381,18 @@ impl InMemoryMobEventStore {
             return Some(MobStoreError::Internal(
                 "forced mob event store terminal append failure".to_string(),
             ));
+        }
+        if let MobEventKind::MemberRetirementStarted { agent_identity, .. } = &event.kind {
+            let mut armed = self
+                .fail_next_retirement_started_append_of
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if armed.as_ref() == Some(agent_identity) {
+                *armed = None;
+                return Some(MobStoreError::Internal(
+                    "forced mob event store member retirement started append failure".to_string(),
+                ));
+            }
         }
         if self.fail_member_retired_appends.load(Ordering::Relaxed)
             && matches!(event.kind, MobEventKind::MemberRetired { .. })

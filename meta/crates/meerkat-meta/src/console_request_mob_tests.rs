@@ -7918,6 +7918,14 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
         r#"{"binding_id":"BINDING","expected_revision":987654,
             "target":{"kind":"owner","owner_key":{"kind":"principal","id":"door-rows-other"}}}"#,
     ),
+    // An access admin's, as this row's caller is. The graph that holds the
+    // binding answers from its ledger; a graph without it answers as it
+    // answers every read of that binding.
+    (
+        "meta/workgraph/attention/reconcile",
+        r#"{"binding_id":"BINDING","expected_revision":987654,"item_revision":987654,
+            "starts":0,"reason":"door rows"}"#,
+    ),
     (
         "meta/workgraph/attention/resume",
         r#"{"binding_id":"BINDING","expected_revision":987654}"#,
@@ -8238,6 +8246,19 @@ fn definition_of_a_hosts_mob(tag: &str) -> meerkat_mob::MobDefinition {
 /// WorkGraph service of its own, and whose requests may resolve the mobs
 /// that set builds for the host.
 async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime {
+    let graph = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "console-door-host-realm".to_string(),
+        meerkat::WorkNamespace::default(),
+    );
+    Box::pin(launch_with_the_graph(temp, graph)).await
+}
+
+/// [`launch_with_a_graph`], with `graph` as the launch's WorkGraph service.
+async fn launch_with_the_graph(
+    temp: &tempfile::TempDir,
+    graph: meerkat::WorkGraphService,
+) -> crate::UnifiedRuntime {
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
     let blobs: Arc<dyn meerkat_core::BlobStore> =
@@ -8265,11 +8286,6 @@ async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime 
     ));
     let launch_definition = definition_of_a_hosts_mob("host");
     let namespace = launch_definition.id.to_string();
-    let graph = meerkat::WorkGraphService::with_scope(
-        Arc::new(meerkat::MemoryWorkGraphStore::new()),
-        "console-door-host-realm".to_string(),
-        meerkat::WorkNamespace::default(),
-    );
     let spec = crate::MobBootstrapSpec::declared(
         launch_definition,
         crate::mob_composition_manifest::DeclaredMobStore::in_memory(),
@@ -9317,6 +9333,9 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
             "meta/workgraph/goal/create",
             // A signed-in person's, asked in the confirmation rows.
             "meta/workgraph/goal/confirm",
+            // An access admin's on a host that opted in to the attention
+            // ledger, asked in the reconciliation row.
+            "meta/workgraph/attention/reconcile",
         ])
         .collect();
     asked.sort_unstable();
@@ -13631,3 +13650,305 @@ async fn a_door_that_was_not_told_the_mobs_of_the_hosts_records_answers_the_laun
 /// its launch mob: the rows share this file's fixtures.
 #[path = "console_door_send_tests.rs"]
 mod console_door_send_tests;
+
+/// The realm of the graph the reconciliation row's launch serves.
+const RECONCILE_ROW_REALM: &str = "console-door-reconcile-realm";
+/// A person the reconciliation row's access rule gives the WorkGraph's view
+/// and every change of it, and who is no access admin.
+const RECONCILE_ROW_MANAGER: &str = "manager@example.test";
+
+/// AN ATTENTION RECORD IS RECONCILED THROUGH THE DOOR BY AN ACCESS ADMIN,
+/// AND BY NOBODY ELSE. A store holds a goal made by a host that had not
+/// opted in to the attention ledger. A host that opted in, with a
+/// continuity witness directory, launches over it: its start records the
+/// older binding "unresolved", which only an operator's reconciliation
+/// resolves, and the launch keeps the store open and holds the witness.
+/// `meta/workgraph/attention/reconcile` is then asked through the console's
+/// door, by each caller, with the values the goal status read shows:
+///
+/// - a signed-in person who holds `workgraph.manage` and is no access admin
+///   is refused (`access_denied`);
+/// - the admin's own sign-in on a console with no access configuration is
+///   refused (`access_denied`): nobody is an access admin there;
+/// - a caller without a token on an open console is refused
+///   (`access_denied`): the receipt would name nobody;
+/// - the access admin with a start count the record does not have is
+///   refused by the ledger's machine (`attention_reconciliation_refused`,
+///   refusal `machine_refused`), and with a `principal` param by the door.
+///
+/// None of them writes anything: the record still reads "unresolved" with
+/// no receipt. The access admin with the values as read is answered the
+/// reconciled record, the status read shows it baselined at the item's
+/// revision with its count kept and one receipt naming the admin and the
+/// reason, and the same request again is the machine's refusal. The
+/// capabilities list offers the method to the access admin alone.
+#[tokio::test]
+async fn an_attention_record_is_reconciled_through_the_door_by_an_access_admin_alone() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tempfile::tempdir().expect("state directory");
+    let witness_dir = tempfile::tempdir().expect("witness directory");
+    // A goal older than the ledger: a host that had not opted in made it.
+    let binding_id = {
+        let host = crate::workgraph_wiring::open_workgraph_service_for_host(
+            state_dir.path(),
+            RECONCILE_ROW_REALM,
+            &meerkat::WorkGraphAttentionHostKeys::default(),
+        )
+        .expect("the store of a host that did not opt in");
+        let goal = host
+            .create_goal(meerkat::GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: "a goal older than the ledger".to_string(),
+                description: None,
+                target: meerkat::GoalAttentionTarget::Owner {
+                    owner_key: meerkat::WorkOwnerKey::principal("reconcile-row-owner")
+                        .expect("owner key"),
+                },
+                mode: meerkat::WorkAttentionMode::Pursue,
+                completion_policy: meerkat::WorkCompletionPolicy::SelfAttest,
+                delegated_authority: meerkat::AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                projection_policy: meerkat::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("a goal older than the ledger");
+        goal.attention.binding_id.as_str().to_string()
+    };
+    let opted_in = meerkat::WorkGraphAttentionHostKeys::from_toml_str(&format!(
+        "[tools]\nworkgraph_attention_ledger_enabled = true\n\
+         workgraph_attention_continuity_witness_dir = \"{}\"\n",
+        witness_dir.path().display()
+    ))
+    .expect("host configuration");
+    let graph = crate::workgraph_wiring::open_workgraph_service_for_host(
+        state_dir.path(),
+        RECONCILE_ROW_REALM,
+        &opted_in,
+    )
+    .expect("the store of the host that opted in");
+    let launch = Box::pin(launch_with_the_graph(&temp, graph)).await;
+
+    let sign_in = || {
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": DOOR_ROWS_SIGNING_SECRET,
+            "email_allowlist": [DOOR_ROWS_ADMIN, RECONCILE_ROW_MANAGER],
+        }))
+        .expect("console sign-in configuration")
+    };
+    let controller = AccessController::new(crate::access::AccessControlConfig {
+        enabled: true,
+        admins: vec![DOOR_ROWS_ADMIN.to_string()],
+        rules: vec![crate::access::AccessRule {
+            id: "manages-the-work-graph".to_string(),
+            subjects: vec![RECONCILE_ROW_MANAGER.to_string()],
+            actions: vec![
+                crate::access::ACTION_WORKGRAPH_VIEW.to_string(),
+                crate::access::ACTION_WORKGRAPH_MANAGE.to_string(),
+            ],
+            ..crate::access::AccessRule::default()
+        }],
+        ..crate::access::AccessControlConfig::default()
+    })
+    .expect("access configuration");
+    let door = |state: ConsoleJsonState| {
+        console_json_router_with_state(state).layer(axum::Extension(launch.mob_resolver()))
+    };
+    let with_access = door(ConsoleJsonState {
+        decisions: sign_in(),
+        access: Some(controller),
+        ..state_over(&launch)
+    });
+    let without_access = door(ConsoleJsonState {
+        decisions: sign_in(),
+        ..state_over(&launch)
+    });
+    let open = door(state_over(&launch));
+    let asked = |app: &Router, email: Option<&'static str>, method: &'static str, params: Value| {
+        let app = app.clone();
+        async move {
+            let request = rpc_request(method, &params);
+            let answer = match email {
+                Some(email) => ask_as(&app, request, email).await,
+                None => ask(&app, request).await,
+            };
+            serde_json::from_str::<Value>(&answer.2).unwrap_or(Value::Null)
+        }
+    };
+    let status = || {
+        asked(
+            &with_access,
+            Some(DOOR_ROWS_ADMIN),
+            "meta/workgraph/goal/status",
+            json!({"binding_id": binding_id}),
+        )
+    };
+    let offered = |app: &Router, email: &'static str| {
+        let capabilities = asked(app, Some(email), "meta/capabilities", json!({}));
+        async move {
+            capabilities.await["result"]["methods"]
+                .as_array()
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|method| method == "meta/workgraph/attention/reconcile")
+                })
+        }
+    };
+    let method = "meta/workgraph/attention/reconcile";
+
+    let mut wrong = Vec::new();
+    let before = status().await;
+    let ledger = &before["result"]["attention_weighing"];
+    if ledger["record"] != json!("unresolved") || ledger["starts"] != json!(0) {
+        wrong.push(format!(
+            "the older binding is not recorded unresolved by the host's start: {before}"
+        ));
+    }
+    let statement = json!({
+        "binding_id": binding_id,
+        "expected_revision": before["result"]["attention"]["machine_state"]["revision"],
+        "item_revision": before["result"]["item"]["revision"],
+        "starts": 0,
+        "reason": "adopted after the host opted in",
+    });
+    let denied = |answer: &Value| {
+        answer["error"]["code"] == json!(ACCESS_DENIED_RPC_CODE)
+            && answer["error"]["data"]["kind"] == json!("access_denied")
+    };
+
+    let by_a_manager = asked(
+        &with_access,
+        Some(RECONCILE_ROW_MANAGER),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !denied(&by_a_manager) {
+        wrong.push(format!(
+            "a person who holds workgraph.manage and is no access admin is not refused: \
+             {by_a_manager}"
+        ));
+    }
+    let with_no_access_configuration = asked(
+        &without_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !denied(&with_no_access_configuration) {
+        wrong.push(format!(
+            "a caller of a console with no access configuration is not refused: \
+             {with_no_access_configuration}"
+        ));
+    }
+    let without_a_token = asked(&open, None, method, statement.clone()).await;
+    if !denied(&without_a_token) {
+        wrong.push(format!(
+            "a caller without a token is not refused: {without_a_token}"
+        ));
+    }
+    let mut another_count = statement.clone();
+    another_count["starts"] = json!(1);
+    let another_count = asked(&with_access, Some(DOOR_ROWS_ADMIN), method, another_count).await;
+    if another_count["error"]["code"] != json!(crate::rpc::WORKGRAPH_CONFLICT_CODE)
+        || another_count["error"]["data"]["kind"] != json!("attention_reconciliation_refused")
+        || another_count["error"]["data"]["refusal"]["kind"] != json!("machine_refused")
+    {
+        wrong.push(format!(
+            "a statement with a start count the record does not have is not the machine's \
+             refusal: {another_count}"
+        ));
+    }
+    let mut naming_a_principal = statement.clone();
+    naming_a_principal["principal"] = json!("somebody-else@example.test");
+    let naming_a_principal = asked(
+        &with_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        naming_a_principal,
+    )
+    .await;
+    if naming_a_principal["error"]["code"] != json!(-32602) {
+        wrong.push(format!(
+            "a request that names a principal is not refused: {naming_a_principal}"
+        ));
+    }
+    let after_the_refusals = status().await;
+    if after_the_refusals["result"]["attention_weighing"] != before["result"]["attention_weighing"]
+    {
+        wrong.push(format!(
+            "a refused reconciliation changed the record: {after_the_refusals}"
+        ));
+    }
+
+    let reconciled = asked(
+        &with_access,
+        Some(DOOR_ROWS_ADMIN),
+        method,
+        statement.clone(),
+    )
+    .await;
+    if !reconciled["error"].is_null()
+        || reconciled["result"]["reconciled"]["record"] != json!("baselined")
+        || reconciled["result"]["reconciled"]["starts"] != json!(0)
+        || reconciled["result"]["reconciled"]["item_revision"]
+            != before["result"]["item"]["revision"]
+    {
+        wrong.push(format!(
+            "the access admin's reconciliation is not answered the reconciled record: \
+             {reconciled}"
+        ));
+    }
+    let after = status().await;
+    let ledger = &after["result"]["attention_weighing"];
+    if ledger["record"] != json!("baselined")
+        || ledger["starts"] != json!(0)
+        || ledger["item_revision"] != before["result"]["item"]["revision"]
+        || ledger["reconciliations"][0]["principal"] != json!(DOOR_ROWS_ADMIN)
+        || ledger["reconciliations"][0]["reason"] != json!("adopted after the host opted in")
+        || ledger["reconciliations"].as_array().map(Vec::len) != Some(1)
+    {
+        wrong.push(format!(
+            "the status read does not show the record baselined with the admin's receipt: \
+             {after}"
+        ));
+    }
+    let again = asked(&with_access, Some(DOOR_ROWS_ADMIN), method, statement).await;
+    if again["error"]["data"]["refusal"]["kind"] != json!("machine_refused") {
+        wrong.push(format!(
+            "the same reconciliation again is not the machine's refusal: {again}"
+        ));
+    }
+
+    if !offered(&with_access, DOOR_ROWS_ADMIN).await {
+        wrong.push("the capabilities list does not offer the method to the access admin".into());
+    }
+    if offered(&with_access, RECONCILE_ROW_MANAGER).await {
+        wrong.push("the capabilities list offers the method to a person who is no admin".into());
+    }
+    if offered(&without_access, DOOR_ROWS_ADMIN).await {
+        wrong.push(
+            "the capabilities list offers the method on a console with no access configuration"
+                .into(),
+        );
+    }
+
+    drop((with_access, without_access, open));
+    launch.shutdown().await;
+    assert!(
+        wrong.is_empty(),
+        "an attention record is not reconciled through the door by an access admin alone:\n{}",
+        wrong.join("\n")
+    );
+}

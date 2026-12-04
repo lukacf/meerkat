@@ -147,6 +147,60 @@ impl std::fmt::Display for AttentionBindingCreator {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum AttentionContinuityCause {
+    #[default]
+    #[serde(rename = "NotCarriedByTheWitness")]
+    NotCarriedByTheWitness,
+    #[serde(rename = "Carried")]
+    Carried,
+    #[serde(rename = "StoreWrittenPast")]
+    StoreWrittenPast,
+}
+impl AttentionContinuityCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotCarriedByTheWitness => "NotCarriedByTheWitness",
+            Self::Carried => "Carried",
+            Self::StoreWrittenPast => "StoreWrittenPast",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for AttentionContinuityCause {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotCarriedByTheWitness" => Ok(Self::NotCarriedByTheWitness),
+            "Carried" => Ok(Self::Carried),
+            "StoreWrittenPast" => Ok(Self::StoreWrittenPast),
+            other => Err(format!("invalid AttentionContinuityCause value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for AttentionContinuityCause {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for AttentionContinuityCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum AttentionDelegatedAuthority {
     #[default]
     #[serde(rename = "AddEvidence")]
@@ -963,6 +1017,8 @@ pub mod inputs {
         pub ledger_starts: u64,
         pub witness_resolutions: u64,
         pub ledger_resolutions: u64,
+        pub ledger_store_seen: Option<u64>,
+        pub store_sequence: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordAttentionTurnEnded {
@@ -1113,6 +1169,7 @@ pub mod effects {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AttentionContinuityObserved {
         pub carried: bool,
+        pub cause: AttentionContinuityCause,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AttentionAnothersWriteMarked {
@@ -1210,6 +1267,10 @@ pub enum TransitionId {
     ObserveContinuityNotCarriedPaused,
     ObserveContinuityNotCarriedSuperseded,
     ObserveContinuityNotCarriedStopped,
+    ObserveContinuityStoreWrittenPastActive,
+    ObserveContinuityStoreWrittenPastPaused,
+    ObserveContinuityStoreWrittenPastSuperseded,
+    ObserveContinuityStoreWrittenPastStopped,
     ClassifyAttemptOptedOut,
     ClassifyAttemptContinuityNotCarried,
     ClassifyAttemptUntrusted,

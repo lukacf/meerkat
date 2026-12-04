@@ -3563,6 +3563,13 @@ async fn handle_unified_rpc_json_inner(
                     "workgraph_realm_migration": mob.workgraph_realm_migration()
                         .map(|report| serde_json::to_value(report.as_ref()).unwrap_or(Value::Null))
                         .unwrap_or(Value::Null),
+                    // How this mob's start left the attention ledger of its
+                    // WorkGraph store, tagged by `outcome`: set once at the
+                    // start (null without a WorkGraph service, and for a
+                    // launch that ran no start steps).
+                    "workgraph_attention_ledger_start": mob.workgraph_attention_ledger_start()
+                        .map(|start| serde_json::to_value(start).unwrap_or(Value::Null))
+                        .unwrap_or(Value::Null),
                     "detached_jobs": job_health
                         .as_ref()
                         .and_then(|projection| projection.get("detached_jobs"))

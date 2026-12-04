@@ -33,7 +33,7 @@ pub use meerkat_machine_schema::catalog::dsl::mob_machine::{
     MemberRestorePolicyKind, MemberWakeAbandonCause, MemberWakeAbandonKind, MemberWakeCause,
     MemberWakeFeedbackVerdict, MemberWakeRefusalKind, MemberWakeRetryableKind,
     MemberWakeVerdictKind, PeerInputClass, PeerNoticeDisposition, PeerTransportKind,
-    RuntimeEpochId,
+    PlacedRetirementQuiesce, RuntimeEpochId,
 };
 // A seated member's unrestored custody restore and the cause it met: the
 // schema's own types, one definition for both instantiations of the machine.
@@ -21642,9 +21642,14 @@ mod tests {
         (verdicts, owner_ended)
     }
 
+    /// The unmark aimed at `member` as it was seated: its incarnation and
+    /// the session it was seated on.
     fn unmark_owner_ended(member: &SeatedMember) -> MobMachineInput {
         MobMachineInput::UnmarkMemberOperationOwnerEnded {
             agent_identity: member.identity.clone(),
+            agent_runtime_id: member.runtime_id.clone(),
+            fence_token: member.fence_token,
+            session_id: Some(member.session_id.clone()),
         }
     }
 
@@ -21677,6 +21682,8 @@ mod tests {
         }
     }
 
+    /// The release aimed at `member` as it was seated: its incarnation and
+    /// the session it was seated on.
     fn release_from_owner(
         member: &SeatedMember,
         conditioned: bool,
@@ -21688,6 +21695,9 @@ mod tests {
             conditioned,
             closed_live_registration,
             reports_to_owner,
+            agent_runtime_id: member.runtime_id.clone(),
+            fence_token: member.fence_token,
+            session_id: member.session_id.clone(),
         }
     }
 
@@ -21862,9 +21872,7 @@ mod tests {
     #[test]
     fn an_owner_end_that_was_not_applied_removes_the_mark_and_records_no_release() {
         let (mut authority, member) = dormant_member_authority("survivor");
-        let unmark = || MobMachineInput::UnmarkMemberOperationOwnerEnded {
-            agent_identity: member.identity.clone(),
-        };
+        let unmark = || unmark_owner_ended(&member);
         assert_no_change(
             "an unmark of a member that is not marked",
             &mut authority,
@@ -22858,6 +22866,431 @@ mod tests {
         }
     }
 
+    /// Stops the mob, marks `member` in the stopped mob when `mark`, and
+    /// begins an explicit resume: with its durable Resume applied, or while
+    /// the mob is still Stopped. Returns the open resume attempt.
+    fn stop_and_begin_resume(
+        authority: &mut MobMachineAuthority,
+        member: &SeatedMember,
+        mark: bool,
+        while_stopped: bool,
+    ) -> ResumeAttemptId {
+        enter_phase(authority, MobPhase::Stopped);
+        if mark {
+            MobMachineMutator::apply(authority, mark_owner_ended(member))
+                .expect("the end of the owner is taken in the stopped mob");
+        }
+        let attempt = ResumeAttemptId(format!("resume-that-finds-{}", member.identity.0));
+        MobMachineMutator::apply(
+            authority,
+            MobMachineInput::BeginExplicitResume {
+                attempt: attempt.clone(),
+            },
+        )
+        .expect("begin resume");
+        if !while_stopped {
+            commit_explicit_resume(authority, &attempt);
+        }
+        attempt
+    }
+
+    /// The explicit resume's record of a member it found without a live
+    /// session, under `attempt` and with `binding`.
+    fn record_found_without_a_session(
+        attempt: &ResumeAttemptId,
+        identity: &AgentIdentity,
+        binding: ResumeMemberBinding,
+    ) -> MobMachineInput {
+        MobMachineInput::RecordExplicitResumeMemberOperationOwnerEndedDormant {
+            attempt: attempt.clone(),
+            agent_identity: identity.clone(),
+            binding,
+        }
+    }
+
+    /// What MobMachine holds for `member`, in words a row can print and
+    /// compare: its phase, whether its registration's epoch is recorded,
+    /// how many of the three startup sets hold its incarnation, whether it
+    /// is marked and released, the wake attempts open, whether resume work
+    /// is recorded for it, and the mob's phase.
+    fn held_member_facts(authority: &MobMachineAuthority, member: &SeatedMember) -> String {
+        let state = authority.state();
+        let startup = [
+            &state.member_startup_binding_requested,
+            &state.member_startup_runtime_ready,
+            &state.member_startup_ready,
+        ]
+        .into_iter()
+        .filter(|set| set.contains(&member.runtime_id))
+        .count();
+        format!(
+            "phase={:?} epoch={} startup={startup} marked={} released={} attempts={} work={} \
+             mob={:?}",
+            state.member_materialization.get(&member.identity),
+            state
+                .member_materialization_epoch
+                .contains_key(&member.identity),
+            marked(authority, member),
+            released(authority, member),
+            state.member_wake_attempts.len(),
+            state
+                .explicit_resume_member_work
+                .contains_key(&member.identity),
+            state.lifecycle_phase
+        )
+    }
+
+    /// What `input` did to `authority`, in words a row can print and
+    /// compare: not taken, or taken with the number of its effects and
+    /// whether anything changed.
+    fn outcome_in_words(authority: &mut MobMachineAuthority, input: MobMachineInput) -> String {
+        let before = authority.state().clone();
+        match MobMachineMutator::apply(authority, input) {
+            Err(_) => "not taken".to_string(),
+            Ok(taken) => format!(
+                "taken effects={} changed={}",
+                taken.effects().len(),
+                authority.state() != &before
+            ),
+        }
+    }
+
+    /// The release verdict of `member`, unscoped, as printed.
+    fn release_verdict_in_words(
+        authority: &mut MobMachineAuthority,
+        member: &SeatedMember,
+    ) -> String {
+        MobMachineMutator::apply(
+            authority,
+            MobMachineInput::ClassifyMemberRelease {
+                agent_identity: member.identity.clone(),
+                scope_agent_runtime_id: None,
+                scope_fence_token: None,
+                scope_session_id: None,
+            },
+        )
+        .expect("the release verdict answers")
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            MobMachineEffect::MemberReleaseClassified { verdict, .. } => {
+                Some(format!("{verdict:?}"))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "no verdict".to_string())
+    }
+
+    /// The explicit resume found a member marked as one whose operation
+    /// owner ended, Live by MobMachine, without a live session: its record
+    /// leaves the member Dormant, its registration's epoch and startup
+    /// entries gone, still marked and not released, with no wake attempt
+    /// and no resume work, and answers by the one effect that says the
+    /// member's operation owner ended. In a running mob (after the durable
+    /// Resume) and while the mob is still Stopped. The record made again
+    /// changes nothing, and the host's release then lifts the hold of the
+    /// recorded member as it lifts any other.
+    #[test]
+    fn a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held()
+    {
+        let mut found: Vec<String> = Vec::new();
+        let mut expected: Vec<String> = Vec::new();
+        for while_stopped in [false, true] {
+            let mob = if while_stopped { "Stopped" } else { "Running" };
+            let mut authority = MobMachineAuthority::new();
+            let member = seat_live_member_with_endpoint(&mut authority, "survivor", 43);
+            authority
+                .apply_signal(MobMachineSignal::ObserveRuntimeReady {
+                    agent_runtime_id: member.runtime_id.clone(),
+                    fence_token: member.fence_token,
+                    runtime_epoch_id: Some(RuntimeEpochId("survivor-epoch".to_string())),
+                })
+                .expect("the routed binding records the registration's epoch");
+            let attempt = stop_and_begin_resume(&mut authority, &member, true, while_stopped);
+            let before = held_member_facts(&authority, &member);
+            let authorized = explicit_resume_answer_of(&mut authority, &member, attempt.clone());
+            let record = |authority: &MobMachineAuthority| {
+                record_found_without_a_session(
+                    &attempt,
+                    &member.identity,
+                    resume_member_binding(authority, &member),
+                )
+            };
+            let input = record(&authority);
+            let recorded = match MobMachineMutator::apply(&mut authority, input) {
+                Ok(taken) => format!(
+                    "effects={} says the owner ended={}",
+                    taken.effects().len(),
+                    taken.effects().iter().any(|effect| matches!(
+                        effect,
+                        MobMachineEffect::ExplicitResumeMemberOperationOwnerEnded { agent_identity }
+                            if agent_identity == &member.identity
+                    ))
+                ),
+                Err(_) => "not taken".to_string(),
+            };
+            let after = held_member_facts(&authority, &member);
+            let input = record(&authority);
+            let again = outcome_in_words(&mut authority, input);
+            let release = outcome_in_words(
+                &mut authority,
+                release_from_owner(&member, false, false, true),
+            );
+            found.push(format!(
+                "{mob} | before: {before} | the authorization: {authorized} | the record: \
+                 {recorded} | after: {after} | the record again: {again} | the host's release: \
+                 {release} marked={} released={}",
+                marked(&authority, &member),
+                released(&authority, &member)
+            ));
+            let held = |phase: &str, epoch: bool, startup: u8| {
+                format!(
+                    "phase=Some({phase}) epoch={epoch} startup={startup} marked=true \
+                     released=false attempts=0 work=false mob={mob}"
+                )
+            };
+            expected.push(format!(
+                "{mob} | before: {} | the authorization: taken owner_ended=1 held=false \
+                 phase=Some(Live) attempts=0 work=false mob={mob} | the record: effects=1 says \
+                 the owner ended=true | after: {} | the record again: taken effects=0 \
+                 changed=false | the host's release: taken effects=1 changed=true marked=false \
+                 released=true",
+                held("Live", true, 1),
+                held("Dormant", false, 0)
+            ));
+        }
+        for line in &found {
+            println!("RECORD OF A MARKED LIVE MEMBER FOUND WITHOUT A SESSION | {line}");
+        }
+        assert_eq!(
+            found, expected,
+            "in a running and in a stopped mob the record leaves the member Dormant, marked and \
+             not released, answers by the one effect, changes nothing when made again, and the \
+             host's release then lifts the hold"
+        );
+    }
+
+    /// Every other state takes the record and changes nothing, in a
+    /// running mob and while the mob is still Stopped: a resume attempt
+    /// that is not the open one, a cancelled resume, a member that is not
+    /// marked, one its host released after the mark, one that owes a host
+    /// preparation, a Dormant member, a binding that names another
+    /// definition, incarnation, fence or session, and a name no member is
+    /// seated under. In the running mob also a member the resume reserved
+    /// before it was marked: it is Waking and resume work is recorded for
+    /// it. A placed member has no row here: the rows of the definition
+    /// hold that alternative.
+    #[test]
+    fn the_record_of_a_member_found_without_a_session_changes_nothing_in_any_other_state() {
+        let mut found: Vec<String> = Vec::new();
+        let mut expected: Vec<String> = Vec::new();
+        for while_stopped in [false, true] {
+            let mob = if while_stopped { "Stopped" } else { "Running" };
+            let live = |mark: bool| {
+                let mut authority = MobMachineAuthority::new();
+                let member = seat_live_member_with_endpoint(&mut authority, "survivor", 43);
+                let attempt = stop_and_begin_resume(&mut authority, &member, mark, while_stopped);
+                (authority, member, attempt)
+            };
+            let own = |authority: &MobMachineAuthority,
+                       member: &SeatedMember,
+                       attempt: &ResumeAttemptId| {
+                record_found_without_a_session(
+                    attempt,
+                    &member.identity,
+                    resume_member_binding(authority, member),
+                )
+            };
+            let mut no_change = |case: &'static str,
+                                 authority: &mut MobMachineAuthority,
+                                 input: MobMachineInput| {
+                found.push(format!(
+                    "{mob}: {case}: {}",
+                    outcome_in_words(authority, input)
+                ));
+                expected.push(format!("{mob}: {case}: taken effects=0 changed=false"));
+            };
+
+            let (mut authority, member, _attempt) = live(true);
+            let input = own(
+                &authority,
+                &member,
+                &ResumeAttemptId("another-attempt".to_string()),
+            );
+            no_change("another resume attempt", &mut authority, input);
+
+            let (mut authority, member, attempt) = live(true);
+            MobMachineMutator::apply(
+                &mut authority,
+                MobMachineInput::CancelExplicitResume {
+                    attempt: attempt.clone(),
+                },
+            )
+            .expect("the resume is cancelled");
+            let input = own(&authority, &member, &attempt);
+            no_change("a cancelled resume", &mut authority, input);
+
+            let (mut authority, member, attempt) = live(false);
+            let input = own(&authority, &member, &attempt);
+            no_change("a member that is not marked", &mut authority, input);
+
+            let (mut authority, member, attempt) = live(true);
+            MobMachineMutator::apply(
+                &mut authority,
+                release_from_owner(&member, false, false, true),
+            )
+            .expect("the host's release is taken");
+            let input = own(&authority, &member, &attempt);
+            no_change(
+                "a member its host released after the mark",
+                &mut authority,
+                input,
+            );
+
+            let (authority, member, attempt) = live(true);
+            let mut state = authority.state().clone();
+            state
+                .member_host_preparation_causes
+                .insert(member.identity.clone(), HostPreparationCause::FirstBootRow);
+            let mut authority = MobMachineAuthority::recover_from_state(state)
+                .expect("a marked member owing its host preparation recovers");
+            let input = own(&authority, &member, &attempt);
+            no_change(
+                "a member that owes a host preparation",
+                &mut authority,
+                input,
+            );
+
+            let (mut authority, member) = dormant_member_authority("survivor");
+            let attempt = stop_and_begin_resume(&mut authority, &member, true, while_stopped);
+            let input = own(&authority, &member, &attempt);
+            no_change("a Dormant member", &mut authority, input);
+
+            for case in [
+                "another definition",
+                "another incarnation",
+                "another fence",
+                "another session",
+            ] {
+                let (mut authority, member, attempt) = live(true);
+                let mut binding = resume_member_binding(&authority, &member);
+                match case {
+                    "another definition" => binding.definition_epoch += 1,
+                    "another incarnation" => {
+                        binding.agent_runtime_id = AgentRuntimeId::from("survivor:9");
+                    }
+                    "another fence" => {
+                        binding.fence_token = FenceToken(binding.fence_token.0 + 1);
+                    }
+                    _ => binding.session_id = SessionId::from("another-session"),
+                }
+                let input = record_found_without_a_session(&attempt, &member.identity, binding);
+                no_change(case, &mut authority, input);
+            }
+
+            let (mut authority, member, attempt) = live(true);
+            let input = record_found_without_a_session(
+                &attempt,
+                &AgentIdentity::from("nobody"),
+                resume_member_binding(&authority, &member),
+            );
+            no_change("a name no member is seated under", &mut authority, input);
+
+            if !while_stopped {
+                let (mut authority, member, attempt) = live(false);
+                let reserved = explicit_resume_answer_of(&mut authority, &member, attempt.clone());
+                assert_eq!(
+                    reserved,
+                    "taken owner_ended=0 held=false phase=Some(Waking) attempts=1 work=true \
+                     mob=Running",
+                    "the resume reserves the member before it is marked"
+                );
+                MobMachineMutator::apply(&mut authority, mark_owner_ended(&member))
+                    .expect("the end of the owner is taken while the member is waking");
+                let input = own(&authority, &member, &attempt);
+                no_change(
+                    "a member reserved before it was marked",
+                    &mut authority,
+                    input,
+                );
+            }
+        }
+        println!("RECORD THAT CHANGES NOTHING | {}", found.join(" | "));
+        assert_eq!(
+            found, expected,
+            "every case is taken, emits nothing and changes nothing, in a running and in a \
+             stopped mob"
+        );
+    }
+
+    /// A marked Live member wired to a placed member is recorded like any
+    /// other. Before the record the release verdict pins it (a live
+    /// registration of a member wired to a placed member is not released);
+    /// the record asks nothing of the wiring and leaves the member Dormant,
+    /// marked and not released, and the wiring as it was. The verdict then
+    /// says nothing is materialized. A marked Live member wired to nobody
+    /// is the contrast: the same record, and the verdict before it is not
+    /// the pin.
+    #[test]
+    fn a_marked_live_member_wired_to_a_placed_member_is_recorded_dormant_like_any_other() {
+        let recorded = |wired_to_a_placed_member: bool| {
+            let (mut authority, _host, _external) = placed_member_with_external_edge();
+            let placed = AgentIdentity::from("placed-ext-worker");
+            let member = seat_live_member_with_endpoint(&mut authority, "survivor", 43);
+            let edge = WiringEdge::new(member.identity.clone(), placed.clone());
+            if wired_to_a_placed_member {
+                authority
+                    .apply_signal(MobMachineSignal::RecoverRosterWiring { edge: edge.clone() })
+                    .expect("the edge to the placed member is recovered");
+            }
+            let attempt = stop_and_begin_resume(&mut authority, &member, true, false);
+            let placed_peer = authority.state().member_placement.contains_key(&placed);
+            let verdict_before = release_verdict_in_words(&mut authority, &member);
+            let record = record_found_without_a_session(
+                &attempt,
+                &member.identity,
+                resume_member_binding(&authority, &member),
+            );
+            let effects = MobMachineMutator::apply(&mut authority, record)
+                .expect("the record is taken")
+                .effects()
+                .len();
+            let after = held_member_facts(&authority, &member);
+            let edge_kept = authority.state().wiring_edges.contains(&edge);
+            let verdict_after = release_verdict_in_words(&mut authority, &member);
+            format!(
+                "the peer placed={placed_peer} | the verdict before: {verdict_before} | effects \
+                 {effects} | after: {after} | the edge held={edge_kept} | the verdict after: \
+                 {verdict_after}"
+            )
+        };
+        let wired = recorded(true);
+        let unwired = recorded(false);
+        println!(
+            "RECORD OF A MARKED LIVE MEMBER WIRED TO A PLACED MEMBER | wired: {wired} | not \
+             wired: {unwired}"
+        );
+        let after = "phase=Some(Dormant) epoch=false startup=0 marked=true released=false \
+                     attempts=0 work=false mob=Running";
+        assert_eq!(
+            wired,
+            format!(
+                "the peer placed=true | the verdict before: PinnedByPlacedPeer | effects 1 | \
+                 after: {after} | the edge held=true | the verdict after: NothingMaterialized"
+            ),
+            "a member wired to a placed member is recorded Dormant and keeps its wiring"
+        );
+        assert!(
+            unwired.starts_with("the peer placed=true | the verdict before: ")
+                && !unwired.contains("PinnedByPlacedPeer")
+                && unwired.ends_with(&format!(
+                    "| effects 1 | after: {after} | the edge held=false | the verdict after: \
+                     NothingMaterialized"
+                )),
+            "the contrast: the same record for a member wired to nobody: {unwired}"
+        );
+    }
+
     /// A pin of what the mark does not do: it refuses what is opened after
     /// it, and an attempt in flight ends by itself. A wake that opened its
     /// attempt before the member was marked runs to its end: the wake's
@@ -23158,6 +23591,573 @@ mod tests {
         assert!(
             marked(&authority, &member) && marking.effects().len() == 1,
             "and the end of its new owner marks the member"
+        );
+    }
+
+    /// The release of `member` from its operation owner, aimed at the
+    /// incarnation `runtime_id` with `fence_token` on `session_id`.
+    fn release_aimed_at(
+        member: &SeatedMember,
+        runtime_id: &AgentRuntimeId,
+        fence_token: FenceToken,
+        session_id: &SessionId,
+    ) -> MobMachineInput {
+        MobMachineInput::ReleaseMemberOperationOwner {
+            agent_identity: member.identity.clone(),
+            conditioned: false,
+            closed_live_registration: false,
+            reports_to_owner: true,
+            agent_runtime_id: runtime_id.clone(),
+            fence_token,
+            session_id: session_id.clone(),
+        }
+    }
+
+    /// The unmark of an end that was not applied for `member`, aimed at the
+    /// incarnation `runtime_id` with `fence_token` on `session_id`.
+    fn unmark_aimed_at(
+        member: &SeatedMember,
+        runtime_id: &AgentRuntimeId,
+        fence_token: FenceToken,
+        session_id: Option<&SessionId>,
+    ) -> MobMachineInput {
+        MobMachineInput::UnmarkMemberOperationOwnerEnded {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: runtime_id.clone(),
+            fence_token,
+            session_id: session_id.cloned(),
+        }
+    }
+
+    /// A Dormant member marked in a running mob, which then enters `phase`.
+    /// A Dormant marked member keeps its runtime id, fence and session
+    /// binding.
+    fn marked_member_in(phase: MobPhase, name: &str) -> (MobMachineAuthority, SeatedMember) {
+        let (mut authority, member) = dormant_member_authority(name);
+        MobMachineMutator::apply(&mut authority, mark_owner_ended(&member))
+            .expect("the end of the owner is taken");
+        enter_phase(&mut authority, phase);
+        let state = authority.state();
+        assert_eq!(
+            (
+                state.identity_to_runtime.get(&member.identity),
+                state.identity_runtime_fence_tokens.get(&member.identity),
+                state.member_session_bindings.get(&member.identity),
+            ),
+            (
+                Some(&member.runtime_id),
+                Some(&member.fence_token),
+                Some(&member.session_id)
+            ),
+            "{phase:?}: the marked member keeps its runtime id, fence and session binding"
+        );
+        assert!(
+            marked(&authority, &member) && !released(&authority, &member),
+            "{phase:?}: the member is marked and not released"
+        );
+        (authority, member)
+    }
+
+    /// A lift that leaves the hold: `input` is taken by `authority`, emits
+    /// nothing and changes nothing, so `member` is still marked and not
+    /// released. Returns what the row prints for the case.
+    fn assert_lift_leaves_the_hold(
+        case: &str,
+        authority: &mut MobMachineAuthority,
+        member: &SeatedMember,
+        input: MobMachineInput,
+    ) -> String {
+        let before = authority.state().clone();
+        let facts_before = (marked(authority, member), released(authority, member));
+        let taken = MobMachineMutator::apply(authority, input)
+            .unwrap_or_else(|error| panic!("{case}: the lift is taken: {error}"));
+        let facts_after = (marked(authority, member), released(authority, member));
+        let printed = format!(
+            "{case}: effects {:?} marked {} -> {} released {} -> {}",
+            taken.effects(),
+            facts_before.0,
+            facts_after.0,
+            facts_before.1,
+            facts_after.1
+        );
+        assert!(taken.effects().is_empty(), "no effect: {printed}");
+        assert_eq!(
+            (facts_before, facts_after),
+            ((true, false), (true, false)),
+            "the member is still marked and not released: {printed}"
+        );
+        assert_eq!(authority.state(), &before, "nothing changes: {printed}");
+        printed
+    }
+
+    /// The three phases the two lifts are taken in.
+    const LIFT_PHASES: [MobPhase; 3] = [MobPhase::Running, MobPhase::Stopped, MobPhase::Completed];
+
+    /// A release that names the member's own incarnation on its own session
+    /// lifts the hold: the mark is removed and the release is recorded,
+    /// with its one effect, in a running, a stopped and a completed mob. A
+    /// Dormant marked member keeps its runtime id, fence and session
+    /// binding, so the release of a member that holds nothing live can
+    /// always name them.
+    #[test]
+    fn a_release_aimed_at_the_incarnation_that_sits_now_lifts_the_hold() {
+        for phase in LIFT_PHASES {
+            let (mut authority, member) = marked_member_in(phase, "survivor");
+            let taken = MobMachineMutator::apply(
+                &mut authority,
+                release_aimed_at(
+                    &member,
+                    &member.runtime_id,
+                    member.fence_token,
+                    &member.session_id,
+                ),
+            )
+            .expect("the release is taken");
+            println!(
+                "RELEASE AIMED AT THE INCARNATION THAT SITS | {phase:?}: effects {:?} marked {} \
+                 released {}",
+                taken.effects(),
+                marked(&authority, &member),
+                released(&authority, &member)
+            );
+            assert_eq!(
+                taken.effects(),
+                [MobMachineEffect::MemberReleasedFromOperationOwner {
+                    agent_identity: member.identity.clone(),
+                }]
+                .as_slice(),
+                "{phase:?}: the release emits its one effect"
+            );
+            assert!(
+                !marked(&authority, &member) && released(&authority, &member),
+                "{phase:?}: the hold is lifted and the release is on record"
+            );
+        }
+    }
+
+    /// A release that names another runtime id, another fence token or
+    /// another session than the member's own is taken and leaves the hold:
+    /// no effect, and the member is still marked and not released. One case
+    /// for each of the three, in a running, a stopped and a completed mob.
+    /// A Dormant marked member keeps its runtime id, fence and session
+    /// binding, so each case differs from the member in exactly one of them.
+    #[test]
+    fn a_release_aimed_at_another_incarnation_or_session_leaves_the_hold() {
+        let other_runtime = AgentRuntimeId::from("another-incarnation:7");
+        let other_session = SessionId("another-session".to_string());
+        for phase in LIFT_PHASES {
+            let (mut authority, member) = marked_member_in(phase, "survivor");
+            let other_fence = FenceToken(member.fence_token.0 + 1);
+            let cases = [
+                (
+                    "another runtime id",
+                    release_aimed_at(
+                        &member,
+                        &other_runtime,
+                        member.fence_token,
+                        &member.session_id,
+                    ),
+                ),
+                (
+                    "another fence token",
+                    release_aimed_at(&member, &member.runtime_id, other_fence, &member.session_id),
+                ),
+                (
+                    "another session",
+                    release_aimed_at(
+                        &member,
+                        &member.runtime_id,
+                        member.fence_token,
+                        &other_session,
+                    ),
+                ),
+            ];
+            let printed: Vec<String> = cases
+                .into_iter()
+                .map(|(case, input)| {
+                    assert_lift_leaves_the_hold(case, &mut authority, &member, input)
+                })
+                .collect();
+            println!(
+                "RELEASE AIMED AT ANOTHER INCARNATION OR SESSION | {phase:?}: {}",
+                printed.join(" | ")
+            );
+        }
+    }
+
+    /// An unmark that names another runtime id, another fence token or
+    /// another session than the member's own is taken and leaves the hold:
+    /// no effect, and the member is still marked. One case for each of the
+    /// three, in a running, a stopped and a completed mob. A Dormant marked
+    /// member keeps its runtime id, fence and session binding.
+    #[test]
+    fn an_unmark_aimed_at_another_incarnation_or_session_leaves_the_hold() {
+        let other_runtime = AgentRuntimeId::from("another-incarnation:7");
+        let other_session = SessionId("another-session".to_string());
+        for phase in LIFT_PHASES {
+            let (mut authority, member) = marked_member_in(phase, "survivor");
+            let other_fence = FenceToken(member.fence_token.0 + 1);
+            let cases = [
+                (
+                    "another runtime id",
+                    unmark_aimed_at(
+                        &member,
+                        &other_runtime,
+                        member.fence_token,
+                        Some(&member.session_id),
+                    ),
+                ),
+                (
+                    "another fence token",
+                    unmark_aimed_at(
+                        &member,
+                        &member.runtime_id,
+                        other_fence,
+                        Some(&member.session_id),
+                    ),
+                ),
+                (
+                    "another session",
+                    unmark_aimed_at(
+                        &member,
+                        &member.runtime_id,
+                        member.fence_token,
+                        Some(&other_session),
+                    ),
+                ),
+            ];
+            let printed: Vec<String> = cases
+                .into_iter()
+                .map(|(case, input)| {
+                    assert_lift_leaves_the_hold(case, &mut authority, &member, input)
+                })
+                .collect();
+            println!(
+                "UNMARK AIMED AT ANOTHER INCARNATION OR SESSION | {phase:?}: {}",
+                printed.join(" | ")
+            );
+        }
+    }
+
+    /// An unmark that names no session, for a member that sits on one, is
+    /// taken and leaves the hold: the session is compared as it is given,
+    /// and no session is not the member's session. It is the one partial
+    /// shape the unmark can be built in.
+    #[test]
+    fn an_unmark_without_the_session_the_member_sits_on_leaves_the_hold() {
+        let (mut authority, member) = marked_member_in(MobPhase::Running, "survivor");
+        let printed = assert_lift_leaves_the_hold(
+            "no session",
+            &mut authority,
+            &member,
+            unmark_aimed_at(&member, &member.runtime_id, member.fence_token, None),
+        );
+        println!("UNMARK WITHOUT THE SESSION THE MEMBER SITS ON | {printed}");
+        let unmarking = MobMachineMutator::apply(&mut authority, unmark_owner_ended(&member))
+            .expect("the unmark that names the member's session is taken");
+        assert_eq!(
+            unmarking.effects().len(),
+            1,
+            "the contrast: the unmark that names the session the member sits on removes the mark"
+        );
+        assert!(!marked(&authority, &member));
+    }
+
+    /// A live entry member is marked and then rotated on its own session:
+    /// the next incarnation sits on the kept session under another runtime
+    /// id and fence token, and is still marked (a rotation never ends a
+    /// mark).
+    /// Returns the machine, the member as it sat before the rotation and
+    /// as it sits after it.
+    fn marked_member_rotated_on_its_session(
+        name: &str,
+    ) -> (MobMachineAuthority, SeatedMember, SeatedMember) {
+        let mut authority = MobMachineAuthority::new();
+        let before = seat_live_entry_member(&mut authority, name, 41);
+        MobMachineMutator::apply(&mut authority, mark_owner_ended(&before))
+            .expect("the end of the owner is taken");
+        MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::BeginMemberRotation {
+                agent_identity: before.identity.clone(),
+                agent_runtime_id: before.runtime_id.clone(),
+                fence_token: before.fence_token,
+                generation: Generation(0),
+                session_id: before.session_id.clone(),
+                peer_endpoint: None,
+                session_archived: false,
+                target: RotationTarget::SameSession,
+                profile_name: "test".to_string(),
+            },
+        )
+        .expect("the rotation of the marked member starts");
+        authorize_rotation_profile(&mut authority, &before);
+        let next = AgentRuntimeId::from(format!("{name}:1"));
+        MobMachineMutator::apply(
+            &mut authority,
+            same_session_commit(&before, &next, MemberSessionDisposal::KeptForSuccessor),
+        )
+        .expect("the rotation puts the next incarnation on the kept session");
+        let state = authority.state();
+        let after = SeatedMember {
+            identity: before.identity.clone(),
+            runtime_id: state
+                .identity_to_runtime
+                .get(&before.identity)
+                .cloned()
+                .expect("the identity is seated after the rotation"),
+            session_id: state
+                .member_session_bindings
+                .get(&before.identity)
+                .cloned()
+                .expect("the next incarnation sits on a session"),
+            fence_token: state
+                .identity_runtime_fence_tokens
+                .get(&before.identity)
+                .copied()
+                .expect("the next incarnation has a fence token"),
+        };
+        assert_eq!(after.runtime_id, next, "the next incarnation sits");
+        assert_ne!(
+            (&after.runtime_id, after.fence_token),
+            (&before.runtime_id, before.fence_token),
+            "under another runtime id and fence token"
+        );
+        assert_eq!(after.session_id, before.session_id, "on the kept session");
+        assert!(
+            marked(&authority, &after) && !released(&authority, &after),
+            "and is still marked"
+        );
+        (authority, before, after)
+    }
+
+    /// A release pinned to the incarnation that sat when it was admitted
+    /// leaves the hold when the member rotated before it applies: the
+    /// release names the incarnation before the rotation, the next
+    /// incarnation sits, and the release is taken, emits nothing and
+    /// changes nothing. It is never applied to the incarnation that
+    /// happens to sit.
+    #[test]
+    fn a_release_pinned_at_admission_leaves_the_hold_when_the_member_rotated_before_it_applies() {
+        let (mut authority, before, after) = marked_member_rotated_on_its_session("pinned-entry");
+        let printed = assert_lift_leaves_the_hold(
+            "the incarnation before the rotation",
+            &mut authority,
+            &after,
+            release_aimed_at(
+                &before,
+                &before.runtime_id,
+                before.fence_token,
+                &before.session_id,
+            ),
+        );
+        println!("RELEASE PINNED BEFORE A ROTATION | {printed}");
+    }
+
+    /// An unmark that names the incarnation the mark was sent for leaves
+    /// the mark when the member rotated since: it is taken, emits nothing
+    /// and changes nothing, so the member stays held until its host
+    /// releases it.
+    #[test]
+    fn a_stale_unmark_after_a_rotation_leaves_the_mark() {
+        let (mut authority, before, after) = marked_member_rotated_on_its_session("unmarked-entry");
+        let printed = assert_lift_leaves_the_hold(
+            "the incarnation before the rotation",
+            &mut authority,
+            &after,
+            unmark_owner_ended(&before),
+        );
+        println!("STALE UNMARK AFTER A ROTATION | {printed}");
+    }
+
+    /// After a rotation the release that names the incarnation sitting now
+    /// lifts the hold: the stale unmark before it left the mark, and the
+    /// release of the next incarnation on its session is recorded with its
+    /// one effect.
+    #[test]
+    fn a_release_with_the_new_incarnations_scope_lifts_the_hold_after_a_rotation() {
+        let (mut authority, before, after) = marked_member_rotated_on_its_session("released-entry");
+        assert_lift_leaves_the_hold(
+            "the stale unmark",
+            &mut authority,
+            &after,
+            unmark_owner_ended(&before),
+        );
+        let taken = MobMachineMutator::apply(
+            &mut authority,
+            release_aimed_at(
+                &after,
+                &after.runtime_id,
+                after.fence_token,
+                &after.session_id,
+            ),
+        )
+        .expect("the release of the incarnation that sits is taken");
+        println!(
+            "RELEASE OF THE NEXT INCARNATION AFTER A ROTATION | effects {:?} marked {} released {}",
+            taken.effects(),
+            marked(&authority, &after),
+            released(&authority, &after)
+        );
+        assert_eq!(
+            taken.effects(),
+            [MobMachineEffect::MemberReleasedFromOperationOwner {
+                agent_identity: after.identity.clone(),
+            }]
+            .as_slice(),
+            "the release emits its one effect"
+        );
+        assert!(
+            !marked(&authority, &after) && released(&authority, &after),
+            "the member is no longer held"
+        );
+    }
+
+    /// A fresh machine that holds `member` as it sat, Dormant, and its mark
+    /// brought back by the replay signal of a recorded end: what a load
+    /// rebuilds from a journal in which no lift of the hold was recorded.
+    fn marked_member_replayed(member: &SeatedMember) -> MobMachineAuthority {
+        let (mut replayed, same) = dormant_member_authority(&member.identity.0);
+        assert_eq!(
+            (
+                &same.identity,
+                &same.runtime_id,
+                same.fence_token,
+                &same.session_id
+            ),
+            (
+                &member.identity,
+                &member.runtime_id,
+                member.fence_token,
+                &member.session_id
+            ),
+            "the fresh machine holds the same incarnation on the same session"
+        );
+        replayed
+            .apply_signal(MobMachineSignal::RecoverMemberOperationOwnerEnded {
+                agent_identity: member.identity.clone(),
+            })
+            .expect("the recorded end replays");
+        assert!(
+            marked(&replayed, member) && !released(&replayed, member),
+            "the replay brings the mark back and no release"
+        );
+        replayed
+    }
+
+    /// A release aimed at another incarnation leaves the hold before and
+    /// after a replay of the mark. The release is taken and changes
+    /// nothing, so nothing of it is recorded; a fresh machine that holds
+    /// the member and the replayed mark still holds the member, and takes
+    /// the same release without a change again. The release that names the
+    /// member's own incarnation and session then lifts the hold.
+    #[test]
+    fn a_release_aimed_at_another_incarnation_leaves_the_hold_across_a_replay_of_the_mark() {
+        let other_runtime = AgentRuntimeId::from("another-incarnation:7");
+        let (mut authority, member) = marked_member_in(MobPhase::Running, "survivor");
+        let aimed_elsewhere = || {
+            release_aimed_at(
+                &member,
+                &other_runtime,
+                member.fence_token,
+                &member.session_id,
+            )
+        };
+        let before = assert_lift_leaves_the_hold(
+            "before the replay",
+            &mut authority,
+            &member,
+            aimed_elsewhere(),
+        );
+        let mut replayed = marked_member_replayed(&member);
+        let after = assert_lift_leaves_the_hold(
+            "after the replay",
+            &mut replayed,
+            &member,
+            aimed_elsewhere(),
+        );
+        let lifted = MobMachineMutator::apply(
+            &mut replayed,
+            release_aimed_at(
+                &member,
+                &member.runtime_id,
+                member.fence_token,
+                &member.session_id,
+            ),
+        )
+        .expect("the release that names the member's own incarnation is taken");
+        println!(
+            "RELEASE AIMED AT ANOTHER INCARNATION ACROSS A REPLAY | {before} | {after} | the \
+             release of its own incarnation: effects {:?} marked {} released {}",
+            lifted.effects(),
+            marked(&replayed, &member),
+            released(&replayed, &member)
+        );
+        assert_eq!(
+            lifted.effects(),
+            [MobMachineEffect::MemberReleasedFromOperationOwner {
+                agent_identity: member.identity.clone(),
+            }]
+            .as_slice(),
+            "the release of the member's own incarnation emits its one effect"
+        );
+        assert!(
+            !marked(&replayed, &member) && released(&replayed, &member),
+            "and lifts the hold"
+        );
+    }
+
+    /// An unmark aimed at another incarnation leaves the hold before and
+    /// after a replay of the mark. The unmark is taken and changes
+    /// nothing, so nothing of it is recorded; a fresh machine that holds
+    /// the member and the replayed mark still holds the member, and takes
+    /// the same unmark without a change again. The unmark that names the
+    /// member's own incarnation and session then removes the mark.
+    #[test]
+    fn an_unmark_aimed_at_another_incarnation_leaves_the_hold_across_a_replay_of_the_mark() {
+        let other_runtime = AgentRuntimeId::from("another-incarnation:7");
+        let (mut authority, member) = marked_member_in(MobPhase::Running, "survivor");
+        let aimed_elsewhere = || {
+            unmark_aimed_at(
+                &member,
+                &other_runtime,
+                member.fence_token,
+                Some(&member.session_id),
+            )
+        };
+        let before = assert_lift_leaves_the_hold(
+            "before the replay",
+            &mut authority,
+            &member,
+            aimed_elsewhere(),
+        );
+        let mut replayed = marked_member_replayed(&member);
+        let after = assert_lift_leaves_the_hold(
+            "after the replay",
+            &mut replayed,
+            &member,
+            aimed_elsewhere(),
+        );
+        let lifted = MobMachineMutator::apply(&mut replayed, unmark_owner_ended(&member))
+            .expect("the unmark that names the member's own incarnation is taken");
+        println!(
+            "UNMARK AIMED AT ANOTHER INCARNATION ACROSS A REPLAY | {before} | {after} | the \
+             unmark of its own incarnation: effects {:?} marked {} released {}",
+            lifted.effects(),
+            marked(&replayed, &member),
+            released(&replayed, &member)
+        );
+        assert_eq!(
+            lifted.effects(),
+            [MobMachineEffect::MemberOperationOwnerEndedUnmarked {
+                agent_identity: member.identity.clone(),
+            }]
+            .as_slice(),
+            "the unmark of the member's own incarnation emits its one effect"
+        );
+        assert!(
+            !marked(&replayed, &member) && !released(&replayed, &member),
+            "and removes the mark, with no release on record"
         );
     }
 

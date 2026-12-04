@@ -162,7 +162,10 @@ pub mod unified_runtime;
 pub mod unobserved;
 pub mod workgraph_admission;
 pub mod workgraph_events;
+pub mod workgraph_pursuit;
 pub mod workgraph_realm;
+pub mod workgraph_reconcile;
+pub mod workgraph_restore;
 pub(crate) mod workgraph_resume_gate;
 pub mod workgraph_wiring;
 

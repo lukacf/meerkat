@@ -1611,6 +1611,15 @@ impl WorkGraphStore for OwnStore {
         WorkGraphStoreKind::Custom
     }
 
+    // The wrapped store is told what the host states of the attention
+    // ledger: a store that wraps another forwards it.
+    fn attention_ledger_host_stated(
+        &self,
+        statement: &meerkat_workgraph::AttentionLedgerHostStart,
+    ) {
+        self.rows.attention_ledger_host_stated(statement);
+    }
+
     async fn get_store_time_utc(&self) -> Result<chrono::DateTime<chrono::Utc>, WorkGraphError> {
         self.rows.get_store_time_utc().await
     }
@@ -3084,6 +3093,15 @@ impl HiddenBeforeTheTargetsAreReadApart {
 impl WorkGraphStore for HiddenBeforeTheTargetsAreReadApart {
     fn kind(&self) -> WorkGraphStoreKind {
         self.rows.kind()
+    }
+
+    // The wrapped store is told what the host states of the attention
+    // ledger: a store that wraps another forwards it.
+    fn attention_ledger_host_stated(
+        &self,
+        statement: &meerkat_workgraph::AttentionLedgerHostStart,
+    ) {
+        self.rows.attention_ledger_host_stated(statement);
     }
 
     fn keeps_audiences(&self) -> bool {

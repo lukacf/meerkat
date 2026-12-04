@@ -60,12 +60,14 @@ async fn submit(
         bounded_result_spec: None,
         llm_identity_applied_tx: None,
         admission_tx: None,
+        turn_context_refusal_tx: None,
         ack_mode: crate::mob_machine::SubmitWorkAckMode::TurnCompleted,
         content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
         requester: None,
         sender_label: None,
         operator_notice: None,
         governed_input: None,
+        attention_continuation: None,
         expected_session_id: None,
     });
     handle

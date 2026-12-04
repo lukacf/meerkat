@@ -26,12 +26,14 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
 - `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
+- `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome
 - `mob_flow_fault_topology_escalation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/flow.rs` — MobMachine flow-step fault, topology-edge, and supervisor-escalation classifiers owned by the flow engine: classify step output fault retry or terminal malformed json into a step fault disposition; evaluate topology edge rule allow deny or default into a policy decision verdict; and escalate to supervisor target found with a real supervisor identity or no eligible target, emitting the step output fault classified, topology edge verdict resolved, supervisor escalation requested, and supervisor escalation failed effects
 
 ### Scenarios
 - `coordination-board-records-and-overlap` — record coordination work intent and resource claim, update coordination work intent and resource claim status across planned active blocked completed cancelled released expired, and observe coordination resource claim overlap with recomputed revision and event sequence
 - `spawn-work-terminal` — member spawn, ensure member, reconcile, runtime-ready observation, work submission, and terminal work closure
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
+- `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
@@ -6324,6 +6326,30 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `RecoverMemberSeatBeganCompleted`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantRunning`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantStopped`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped`
+  - anchors: (unclaimed)
+  - scenarios: `explicit-resume-records-held-member-dormant`
+- `BeginPlacedMemberRetirementQuiesceRunning`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `BeginPlacedMemberRetirementQuiesceStopped`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `ResolvePlacedMemberRetirementQuiesceRunning`
+  - anchors: `mob_placed_retirement_quiesce_authority`
+  - scenarios: (unclaimed)
+- `ResolvePlacedMemberRetirementQuiesceStopped`
+  - anchors: `mob_placed_retirement_quiesce_authority`
   - scenarios: (unclaimed)
 
 ### Effects

@@ -838,6 +838,14 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::OwnerBridgeSessionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: the actor
+        // sends it during an explicit resume, never as a public command of
+        // its own.
+        input: MobMachineCatalogInput::RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        reason: MobMachineRuntimeInternalReason::ExplicitResumeAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyMemberWait,
         reason: MobMachineRuntimeInternalReason::SpawnProfileAuthority,
     },
@@ -1474,6 +1482,18 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
     MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::EndMemberReleaseClose,
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
+    // The quiesce a placed member's host runs for the member's retirement:
+    // the actor applies its begin in the step that starts the stage and its
+    // outcome in the step that ends it, and the retiring member's trust
+    // cleanups require that outcome. Neither is a surface command.
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::BeginPlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ResolvePlacedMemberRetirementQuiesce,
+        reason: MobMachineRuntimeInternalReason::TrustHandoffAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::AdoptLegacyIdentityEntry,

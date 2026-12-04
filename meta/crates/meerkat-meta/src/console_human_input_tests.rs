@@ -3359,6 +3359,120 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
     }
 }
 
+/// Ordinary text is not interpreted as a report. A structured send to the
+/// same member carries the sender's fields separately from the host's source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_report() {
+    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let mut target = report_desk(target_dir.path(), client.clone()).await;
+    let mut sender = self_hosted_vision_workers(sender_dir.path()).await;
+    let target_id = target.mob_id();
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{target_id}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    target.set_contact_directory(directory);
+    sender.register_peer_runtime(&target).await;
+
+    let plain = "status: completed; this is ordinary message text";
+    let before = client.requests.lock().unwrap().len();
+    let answer = send_report(&sender, &target_id, plain).await;
+    assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    let first = request_after(&client, before).await;
+    assert_eq!(
+        last_two_user_rows(&first),
+        [
+            (true, "Report from another mob".into()),
+            (false, plain.into())
+        ]
+    );
+    let source_only = json!({"type": "cross_mob_report_received", "source": {"kind": "mob"}});
+    let events = report_received_events(&target, 1).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["payload"], source_only);
+
+    let fields = json!({
+        "status": "blocked",
+        "links": [{"kind": "issue", "id": "example-3", "url": "https://example.invalid/3"}],
+        "evidence_refs": [{"kind": "artifact", "id": "sample-7"}]
+    });
+    let request = json!({"jsonrpc": "2.0", "id": 2, "method": "meta/cross_mob/send", "params": {
+        "from_member_id": "seeing-worker", "remote_mob_id": target_id, "remote_member_id": "desk",
+        "content": {"kind": "report", "content": plain, "sender_report": fields}
+    }});
+    let refused_marker = "unsupported-report-must-not-arrive";
+    let mut unsupported = request["params"]["content"].clone();
+    unsupported["kind"] = json!("unsupported");
+    let mut over_limit = request["params"]["content"].clone();
+    over_limit["sender_report"]["links"] =
+        json!(vec![json!({"kind": "issue", "id": "sample"}); 17]);
+    let mut claimed_source = request["params"]["content"].clone();
+    claimed_source["sender_report"]["source"] = json!({"kind": "mob"});
+    for mut envelope in [unsupported, over_limit, claimed_source] {
+        envelope["content"] = json!(refused_marker);
+        let mut bad = request.clone();
+        bad["params"]["content"] = envelope;
+        bad["params"]["message"] = json!(refused_marker);
+        let refusal: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(&sender, &bad.to_string(), WAIT, None, None).await,
+        )
+        .unwrap();
+        assert_eq!(refusal["error"]["code"], -32602, "{refusal}");
+    }
+    let answer: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &request.to_string(), WAIT, None, None).await,
+    )
+    .unwrap();
+    assert_eq!(answer["result"]["accepted"], true, "{answer}");
+    let events = report_received_events(&target, 2).await;
+    assert_eq!(events.len(), 2);
+    let payloads: Vec<_> = events.iter().map(|event| &event["payload"]).collect();
+    assert!(payloads.contains(&&source_only));
+    let structured = json!({
+        "type": "cross_mob_report_received",
+        "source": {"kind": "mob"},
+        "sender_report": fields
+    });
+    assert!(payloads.contains(&&structured));
+    let received = request_holding(&client, "sample-7").await;
+    assert_eq!(messages_holding(&received, refused_marker), 0);
+    let message = received
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User(message) => Some(message),
+            _ => None,
+        })
+        .expect("the report reached the receiving member");
+    let blocks: Vec<_> = message
+        .content
+        .iter()
+        .filter_map(|block| block.structured_data())
+        .collect();
+    assert_eq!(blocks.len(), 1, "one sender report block");
+    let delivered: serde_json::Value = serde_json::from_str(blocks[0].get()).unwrap();
+    assert_eq!(delivered, json!({"sender_report": fields}));
+    let rows = last_two_user_rows(&received);
+    let [(true, host_text), (false, sender_text)] = rows.as_slice() else {
+        panic!("expected a host source row before the sender's report: {rows:?}");
+    };
+    assert_eq!(host_text, "Report from another mob");
+    for value in [plain, "blocked", "https://example.invalid/3", "sample-7"] {
+        assert!(
+            sender_text.contains(value),
+            "the receiver was not shown {value}"
+        );
+    }
+    for runtime in [target, sender] {
+        runtime.mob_handle().stop().await.unwrap();
+        runtime.mob_runtime().stop_runtime_delivery();
+    }
+}
+
 /// The source of a peer gateway's delivery is established from the
 /// receiving host's own contact directory and the key the caller's request
 /// verified under: a mob when exactly one contact pins that key, whichever

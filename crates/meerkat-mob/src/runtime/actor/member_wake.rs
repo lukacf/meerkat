@@ -2472,13 +2472,47 @@ impl MobActor {
     /// meanwhile; the close's commit reports its end, which makes the
     /// member Dormant when its registration was closed, in the same actor
     /// step. The caller is answered then.
+    ///
+    /// A release from an operation owner
+    /// (`MobHandle::release_member_from_operation_owner`) is refused or
+    /// answered stale exactly as the release above is, with nothing sent to
+    /// MobMachine. Otherwise it does what that release does and then
+    /// records the member's release for the incarnation it was pinned at
+    /// here (`Self::record_member_owner_release`).
+    ///
+    /// Either release that closes the member's registration ends the
+    /// operation owner of every member whose dispatched work reports to
+    /// that registration's session. Whether it did is asked of the
+    /// registration's own operations registry in the step that answers the
+    /// caller, after the close's end was reported
+    /// (`Self::settle_member_release`): a registry the close retired marks
+    /// those members, whatever the close answered, and a registry it did
+    /// not retire marks nobody.
     pub(in crate::runtime) async fn handle_release_member(
         &mut self,
         identity: AgentIdentity,
         scope: Option<Box<crate::runtime::MemberDeliveryScope>>,
+        kind: crate::runtime::state::MemberReleaseKind,
         reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
     ) {
         use crate::runtime::MemberReleaseDetail;
+        use crate::runtime::state::MemberReleaseKind;
+        // A release from an operation owner is aimed at one incarnation of
+        // the member: the one its scope names or, for a release by name, the
+        // one MobMachine holds at this step, where the release is admitted.
+        // What the member reports to is read here too, before anything is
+        // closed.
+        let owner_release = match kind {
+            MemberReleaseKind::Resting => None,
+            MemberReleaseKind::FromOperationOwner => Some(OwnerRelease {
+                conditioned: scope.is_some(),
+                pin: scope
+                    .as_deref()
+                    .map(super::operation_owner::MemberIncarnationPin::of_scope)
+                    .or_else(|| self.member_incarnation_pin(&identity)),
+                reports_to_owner: self.member_reports_to_an_operation_owner(&identity).await,
+            }),
+        };
         match self
             .prepare_member_release(&identity, scope.as_deref())
             .await
@@ -2490,7 +2524,15 @@ impl MobActor {
                 let _ = reply_tx.send(Ok(MemberReleaseDetail::Stale));
             }
             Ok(MemberReleasePreparation::NothingMaterialized) => {
-                let _ = reply_tx.send(Ok(MemberReleaseDetail::NothingToRelease));
+                let Some(owner_release) = owner_release else {
+                    let _ = reply_tx.send(Ok(MemberReleaseDetail::NothingToRelease));
+                    return;
+                };
+                // Nothing is live to close: the release is the record alone.
+                let answer = self
+                    .record_member_owner_release(&identity, owner_release, false)
+                    .await;
+                let _ = reply_tx.send(answer);
             }
             #[cfg(feature = "runtime-adapter")]
             Ok(MemberReleasePreparation::Target(MemberReleaseTarget::KeepMaterialized {
@@ -2498,10 +2540,25 @@ impl MobActor {
                 session_id,
             })) => {
                 // What the release does when it succeeds: where no durable
-                // session would outlive a close, it closes nothing.
+                // session would outlive a close, it closes nothing. Its
+                // answer goes back to the actor, which records a release
+                // from an operation owner and answers the caller.
+                let command_tx = self.command_tx.clone();
                 self.spawn_work("release_member", async move {
                     let result = keep_member_materialized(adapter, session_id, &identity).await;
-                    let _ = reply_tx.send(result.map(|()| MemberReleaseDetail::NothingToRelease));
+                    let settled = Box::new(MemberReleaseSettled {
+                        identity,
+                        owner_release,
+                        result,
+                    });
+                    // An actor that no longer takes commands has stopped: the
+                    // caller's receiver is dropped with the command and reads
+                    // the stop.
+                    let _ = command_tx
+                        .send(RoutedMobCommand::internal(
+                            MobCommand::MemberReleaseSettled { settled, reply_tx },
+                        ))
+                        .await;
                 });
             }
             // What the release does when it succeeds here: it closes the
@@ -2517,15 +2574,44 @@ impl MobActor {
                 else {
                     // Nothing is registered any more: the release's detail
                     // for a member whose registration it set out to close
-                    // is `Released`, as where the close closes nothing.
-                    let _ = reply_tx.send(Ok(MemberReleaseDetail::Released));
+                    // is `Released`, as where the close closes nothing. A
+                    // release from an operation owner is then the record
+                    // alone.
+                    let answer = match owner_release {
+                        Some(owner_release) => {
+                            self.record_member_owner_release(&identity, owner_release, true)
+                                .await
+                        }
+                        None => Ok(MemberReleaseDetail::Released),
+                    };
+                    let _ = reply_tx.send(answer);
                     return;
                 };
+                // The registry of the registration this release closes, taken
+                // before the close. Its own admission, asked once the close
+                // has ended, says whether the close ended the operation
+                // owner of the members that report to that registration.
+                let closing_registration = adapter
+                    .ops_lifecycle_registry_if_current_registration(&registration)
+                    .await
+                    .map(|registry| ClosingRegistration {
+                        session_id: session_id.clone(),
+                        registry,
+                    });
                 let Some(entry) = self.roster.read().await.get(&identity).cloned() else {
                     let _ = reply_tx.send(Err(MobError::MemberNotFound(identity)));
                     return;
                 };
-                self.dispatch_member_release_close(&entry, adapter, registration, reply_tx);
+                self.dispatch_member_release_close(
+                    &entry,
+                    adapter,
+                    registration,
+                    MemberReleaseSettle {
+                        owner_release,
+                        closing: closing_registration,
+                    },
+                    reply_tx,
+                );
             }
         }
     }
@@ -2534,13 +2620,15 @@ impl MobActor {
     /// fenced to that incarnation. The close begins in the step that starts
     /// it (`begin_member_release_close`), and its commit, or the commit
     /// that stands in for a close that never reported, ends it and answers
-    /// the release's caller (`MemberReleaseCloseCommit`).
+    /// the release's caller (`MemberReleaseCloseCommit`), with what `settle`
+    /// carries for that step.
     #[cfg(feature = "runtime-adapter")]
     fn dispatch_member_release_close(
         &mut self,
         entry: &crate::roster::RosterEntry,
         adapter: Arc<meerkat_runtime::MeerkatMachine>,
         registration: meerkat_runtime::RuntimeSessionRegistrationWitness,
+        settle: MemberReleaseSettle,
         reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
     ) {
         let closing = MemberReleaseClosing {
@@ -2552,6 +2640,7 @@ impl MobActor {
         };
         let shared = Arc::new(std::sync::Mutex::new(MemberReleaseCloseShared {
             reply: Some(reply_tx),
+            settle: Some(settle),
             begun: false,
         }));
         let effect_closing = closing.clone();
@@ -2669,6 +2758,149 @@ impl MobActor {
                 "MobMachine refused the end of a member release's close"
             );
         }
+    }
+
+    /// A release that closes nothing (the session service keeps no durable
+    /// sessions) answered: the release's caller is answered here, on the
+    /// actor, with the record of a release from an operation owner.
+    pub(in crate::runtime) async fn handle_member_release_settled(
+        &mut self,
+        settled: MemberReleaseSettled,
+        reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
+    ) {
+        let MemberReleaseSettled {
+            identity,
+            owner_release,
+            result,
+        } = settled;
+        let answer = self
+            .settle_member_release(&identity, owner_release, None, false, result)
+            .await;
+        let _ = reply_tx.send(answer);
+    }
+
+    /// What a release answers once its close has ended, or once it is known
+    /// that it closes nothing.
+    ///
+    /// The mark follows the state of the registry of the registration the
+    /// release closed, asked here on the registry object taken before the
+    /// close: a registry the close retired serves no member again, so every
+    /// member whose dispatched work reports to that registration's session
+    /// is marked as one whose operation owner ended, whichever release made
+    /// the close and whatever the close answered (an error can follow the
+    /// retire). A registry the close did not retire (a refused release, a
+    /// close that failed before it, a close another call still runs) ended
+    /// nobody's operation owner and marks nobody.
+    ///
+    /// Then the close's answer is the release's: its error, or, for a
+    /// release from an operation owner, the record of the member's own
+    /// release.
+    async fn settle_member_release(
+        &mut self,
+        identity: &AgentIdentity,
+        owner_release: Option<OwnerRelease>,
+        closing: Option<ClosingRegistration>,
+        closes_live_registration: bool,
+        result: Result<(), MobError>,
+    ) -> Result<crate::runtime::MemberReleaseDetail, MobError> {
+        use crate::runtime::MemberReleaseDetail;
+        let marked = match closing {
+            Some(closing)
+                if matches!(
+                    closing.registry.owner_admission(),
+                    Ok(meerkat_core::ops_lifecycle::OpsOwnerAdmission::Retired)
+                ) =>
+            {
+                self.mark_members_of_ended_owner(&closing.session_id).await
+            }
+            _ => Ok(()),
+        };
+        result.and(marked)?;
+        let Some(owner_release) = owner_release else {
+            // A resting release records nothing about the released member's
+            // own operation owner. It set out to close the member's
+            // registration, or, where no durable session would outlive it,
+            // closed nothing.
+            return Ok(if closes_live_registration {
+                MemberReleaseDetail::Released
+            } else {
+                MemberReleaseDetail::NothingToRelease
+            });
+        };
+        self.record_member_owner_release(identity, owner_release, closes_live_registration)
+            .await
+    }
+
+    /// Record the release of `identity` from its operation owner for the
+    /// incarnation the release was pinned at, and answer what the release
+    /// did.
+    ///
+    /// The release is always sent with its pinned incarnation: MobMachine
+    /// records it only for the member seated at exactly that runtime id and
+    /// fence on that session, and takes any other one without a change, so
+    /// a member rotated between the admission and this step is never
+    /// released by a release that was not aimed at it. A member bound to no
+    /// session when the release was admitted has nothing MobMachine would
+    /// record: no release is sent for it.
+    ///
+    /// `Released` is answered when the release was newly recorded or a live
+    /// registration was closed. When nothing was recorded, MobMachine's own
+    /// release verdict for the same pinned incarnation, asked in this same
+    /// step, says whether the release was aimed at another incarnation than
+    /// the one seated now: `Stale` then, whatever was closed.
+    async fn record_member_owner_release(
+        &mut self,
+        identity: &AgentIdentity,
+        release: OwnerRelease,
+        closed_live_registration: bool,
+    ) -> Result<crate::runtime::MemberReleaseDetail, MobError> {
+        use crate::runtime::MemberReleaseDetail;
+        let closed = if closed_live_registration {
+            MemberReleaseDetail::Released
+        } else {
+            MemberReleaseDetail::NothingToRelease
+        };
+        let Some(pin) = release.pin else {
+            return Ok(closed);
+        };
+        let Some(session_id) = pin.session_id.clone() else {
+            return Ok(closed);
+        };
+        let recorded = self
+            .record_member_operation_owner(
+                identity,
+                super::operation_owner::MemberOperationOwnerWord::Released {
+                    conditioned: release.conditioned,
+                    closed_live_registration,
+                    reports_to_owner: release.reports_to_owner,
+                    agent_runtime_id: pin.agent_runtime_id.clone(),
+                    fence_token: pin.fence_token,
+                    session_id: session_id.clone(),
+                },
+            )
+            .await?;
+        if recorded {
+            // The hold is lifted and that is committed: a delivery that was
+            // kept for the member while it was held can be taken now. The
+            // runtime's hint asks whoever holds such a delivery blocked to
+            // try it again. It names no member and grants nothing, and a
+            // release that recorded nothing tells nothing.
+            #[cfg(feature = "runtime-adapter")]
+            if let Some(adapter) = self.runtime_adapter.as_ref() {
+                adapter.hint_blocked_delivery_source_changed();
+            }
+            return Ok(MemberReleaseDetail::Released);
+        }
+        let verdict = self.classify_member_release_for(
+            identity,
+            Some(pin.agent_runtime_id),
+            Some(pin.fence_token),
+            Some(session_id),
+        )?;
+        if verdict == mob_dsl::MemberReleaseVerdict::Stale {
+            return Ok(MemberReleaseDetail::Stale);
+        }
+        Ok(closed)
     }
 
     /// The release, as MobMachine classifies it (`ClassifyMemberRelease`),
@@ -2860,16 +3092,30 @@ impl MobActor {
         identity: &AgentIdentity,
         scope: Option<&crate::runtime::MemberDeliveryScope>,
     ) -> Result<mob_dsl::MemberReleaseVerdict, MobError> {
+        self.classify_member_release_for(
+            identity,
+            scope.map(|scope| mob_dsl::AgentRuntimeId::from_domain(scope.runtime_id())),
+            scope.map(|scope| mob_dsl::FenceToken::from_domain(scope.fence_token())),
+            scope.map(|scope| mob_dsl::SessionId::from_domain(scope.session_id())),
+        )
+    }
+
+    /// [`Self::classify_member_release`] for the incarnation the three
+    /// scope facts name, as MobMachine's own types.
+    fn classify_member_release_for(
+        &mut self,
+        identity: &AgentIdentity,
+        scope_agent_runtime_id: Option<mob_dsl::AgentRuntimeId>,
+        scope_fence_token: Option<mob_dsl::FenceToken>,
+        scope_session_id: Option<mob_dsl::SessionId>,
+    ) -> Result<mob_dsl::MemberReleaseVerdict, MobError> {
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
         let transition = self.apply_dsl_input_collect_transition(
             mob_dsl::MobMachineInput::ClassifyMemberRelease {
                 agent_identity: dsl_identity.clone(),
-                scope_agent_runtime_id: scope
-                    .map(|scope| mob_dsl::AgentRuntimeId::from_domain(scope.runtime_id())),
-                scope_fence_token: scope
-                    .map(|scope| mob_dsl::FenceToken::from_domain(scope.fence_token())),
-                scope_session_id: scope
-                    .map(|scope| mob_dsl::SessionId::from_domain(scope.session_id())),
+                scope_agent_runtime_id,
+                scope_fence_token,
+                scope_session_id,
             },
             "classify_member_release",
         )?;
@@ -2977,6 +3223,37 @@ pub(in crate::runtime) enum PeerNoticeRealization {
     Suppressed,
 }
 
+/// What a release from an operation owner carries from its admission to
+/// the step that records it.
+pub(in crate::runtime) struct OwnerRelease {
+    /// The release named the member's incarnation.
+    conditioned: bool,
+    /// The incarnation the release is aimed at: the one its scope names, or
+    /// the one MobMachine held when a release by name was admitted. `None`
+    /// for a name no member was seated under then.
+    pin: Option<super::operation_owner::MemberIncarnationPin>,
+    /// The member reported its dispatched work to an operation owner when
+    /// the release was admitted.
+    reports_to_owner: bool,
+}
+
+/// The registration a release closes: its session and its operations
+/// registry, taken before the close.
+pub(in crate::runtime) struct ClosingRegistration {
+    session_id: SessionId,
+    registry: Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>,
+}
+
+/// What a release that closes nothing answered (the session service keeps
+/// no durable sessions and the member stays materialized), carried back to
+/// the actor.
+pub(in crate::runtime) struct MemberReleaseSettled {
+    identity: AgentIdentity,
+    /// `Some` for a release from an operation owner.
+    owner_release: Option<OwnerRelease>,
+    result: Result<(), MobError>,
+}
+
 /// What a release does, as MobMachine classified it.
 enum MemberReleasePreparation {
     /// The scope names an incarnation that is not the current one on its
@@ -3042,12 +3319,27 @@ struct MemberReleaseClosing {
     registration: meerkat_runtime::RuntimeSessionRegistrationWitness,
 }
 
+/// What the step that answers a closing release needs beside the close's
+/// end: the release from an operation owner it records, and the
+/// registration whose registry says whether the close ended an operation
+/// owner.
+#[cfg(feature = "runtime-adapter")]
+struct MemberReleaseSettle {
+    /// `Some` for a release from an operation owner.
+    owner_release: Option<OwnerRelease>,
+    /// The registration the release set out to close, when its registry
+    /// could be taken before the close.
+    closing: Option<ClosingRegistration>,
+}
+
 /// What a member release's close and its two commits share: the release's
-/// caller, answered once, and whether MobMachine marked the incarnation as
-/// closing (the close began).
+/// caller, answered once, what the step that answers it settles, taken with
+/// the caller, and whether MobMachine marked the incarnation as closing (the
+/// close began).
 #[cfg(feature = "runtime-adapter")]
 struct MemberReleaseCloseShared {
     reply: Option<oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>>,
+    settle: Option<MemberReleaseSettle>,
     begun: bool,
 }
 
@@ -3088,11 +3380,11 @@ impl super::member_effect_lane::MemberEffectCommit for MemberReleaseCloseCommit 
                 shared,
                 end,
             } = *self;
-            let (reply, begun) = {
+            let (reply, settle, begun) = {
                 let mut shared = shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (shared.reply.take(), shared.begun)
+                (shared.reply.take(), shared.settle.take(), shared.begun)
             };
             let end = match end {
                 Some(end) => end,
@@ -3116,13 +3408,27 @@ impl super::member_effect_lane::MemberEffectCommit for MemberReleaseCloseCommit 
                 actor.end_member_release_close(&closing, end.closed);
             }
             if let Some(reply) = reply {
-                // The release's detail for a member whose registration it
-                // set out to close, as before the close reported its end to
-                // MobMachine: `Released`, whatever the close closed.
-                let _ = reply.send(
-                    end.answer
-                        .map(|()| crate::runtime::MemberReleaseDetail::Released),
-                );
+                // The commit that answers the caller settles the release, in
+                // this same step: the members that report to a registration
+                // this close retired are marked, and a release from an
+                // operation owner is recorded. The release's detail for a
+                // member whose registration it set out to close is
+                // `Released`, whatever the close closed, unless that record
+                // says otherwise.
+                let (owner_release, closing_registration) = match settle {
+                    Some(settle) => (settle.owner_release, settle.closing),
+                    None => (None, None),
+                };
+                let answer = actor
+                    .settle_member_release(
+                        &closing.identity,
+                        owner_release,
+                        closing_registration,
+                        true,
+                        end.answer,
+                    )
+                    .await;
+                let _ = reply.send(answer);
             }
             super::member_effect_lane::MemberEffectAck::Settled
         })
@@ -3148,48 +3454,117 @@ async fn member_registration_stands(closing: &MemberReleaseClosing) -> bool {
             .await
 }
 
+/// How long a release waits before it asks again for the close of a
+/// registration that another call is closing.
+#[cfg(feature = "runtime-adapter")]
+const RELEASE_CLOSE_ASK_AGAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Close `closing`'s registration, the member's registration when MobMachine
 /// classified the release, while it is quiescent, and say whether it is
 /// closed. The release the runtime's unregister saga routes to MobMachine
 /// afterwards finds the member Dormant already.
+///
+/// A registration another call is already closing is asked for again until
+/// that close has ended, no longer than a member's retire may take: the
+/// release calls no join of its own and starts no close except through the
+/// runtime's quiescent close.
 #[cfg(feature = "runtime-adapter")]
 async fn close_member_registration(closing: &MemberReleaseClosing) -> MemberReleaseCloseEnd {
     let identity = &closing.identity;
-    match closing
-        .adapter
-        .unregister_session_registration_until_terminal_if_quiescent(&closing.registration)
-        .await
-    {
-        // The teardown ran to its end in this call.
-        Ok(
-            meerkat_runtime::RuntimeSessionQuiescentClose::Closed
-            | meerkat_runtime::RuntimeSessionQuiescentClose::ClosedOrphanedDrain,
-        ) => MemberReleaseCloseEnd {
-            closed: true,
-            answer: Ok(()),
-        },
-        Ok(meerkat_runtime::RuntimeSessionQuiescentClose::Busy) => MemberReleaseCloseEnd {
-            closed: false,
-            answer: Err(MobError::LifecycleOperationPending {
-                intent: format!("release of member '{identity}': its session has work in flight"),
-            }),
-        },
-        // Already closing under another unregister, or replaced meanwhile:
-        // this call closed nothing. The release the owning close routes
-        // reaches MobMachine (a replaced registration is a newer
-        // materialization, which a later release closes).
-        Ok(_) => MemberReleaseCloseEnd {
-            closed: false,
-            answer: Ok(()),
-        },
-        // The close failed. The error does not say whether it failed before
-        // the registration's teardown took hold or after: the runtime does.
-        Err(error) => MemberReleaseCloseEnd {
-            closed: !member_registration_stands(closing).await,
-            answer: Err(MobError::Internal(format!(
-                "release of member '{identity}' could not close its registration: {error}"
-            ))),
-        },
+    // Set at the first answer that another call is closing the registration.
+    let mut ask_until: Option<tokio::time::Instant> = None;
+    loop {
+        match closing
+            .adapter
+            .unregister_session_registration_until_terminal_if_quiescent(&closing.registration)
+            .await
+        {
+            // The teardown ran to its end in this call.
+            Ok(
+                meerkat_runtime::RuntimeSessionQuiescentClose::Closed
+                | meerkat_runtime::RuntimeSessionQuiescentClose::ClosedOrphanedDrain,
+            ) => {
+                return MemberReleaseCloseEnd {
+                    closed: true,
+                    answer: Ok(()),
+                };
+            }
+            Ok(meerkat_runtime::RuntimeSessionQuiescentClose::Busy) => {
+                return MemberReleaseCloseEnd {
+                    closed: false,
+                    answer: Err(MobError::LifecycleOperationPending {
+                        intent: format!(
+                            "release of member '{identity}': its session has work in flight"
+                        ),
+                    }),
+                };
+            }
+            // Another call is closing this registration, and the runtime
+            // joined nothing for this one. The release asks for the same
+            // quiescent close again, here in its own close, until that
+            // close has ended, so that the step that answers the caller asks
+            // the registry once it has: a registry that close retired marks
+            // the members that report to it, whichever call writes the mark.
+            // The release calls no join of its own: a join starts a close
+            // when the other one is gone, with none of the runtime's checks.
+            // Asking again leaves every close to the runtime's quiescent
+            // close, which never interrupts a run in flight. The asking is
+            // bounded by what a member's retire may take, counted from the
+            // first such answer. Past it the release answers that a
+            // lifecycle operation is still in progress, and its caller asks
+            // again; the close that is under way is not cancelled by that.
+            Ok(meerkat_runtime::RuntimeSessionQuiescentClose::AlreadyClosing) => {
+                let now = tokio::time::Instant::now();
+                let until = *ask_until
+                    .get_or_insert(now + super::super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT);
+                if now >= until {
+                    return MemberReleaseCloseEnd {
+                        closed: false,
+                        answer: Err(MobError::LifecycleOperationPending {
+                            intent: format!(
+                                "release of member '{identity}': another call is closing its registration and its end was not seen"
+                            ),
+                        }),
+                    };
+                }
+                tokio::time::sleep(RELEASE_CLOSE_ASK_AGAIN_INTERVAL).await;
+            }
+            // Replaced meanwhile, or closed by the call that was closing it:
+            // this call closed nothing. The release the owning close routes
+            // reaches MobMachine (a replaced registration is a newer
+            // materialization, which a later release closes).
+            Ok(_) => {
+                return MemberReleaseCloseEnd {
+                    closed: false,
+                    answer: Ok(()),
+                };
+            }
+            // An unregister of this registration is in progress that the
+            // runtime starts no close beside (a predecessor settlement's
+            // registration leaves only through that settlement): the same
+            // retryable answer as a close that outlasts the bound.
+            Err(meerkat_runtime::RuntimeDriverError::UnregisterInProgress { .. }) => {
+                return MemberReleaseCloseEnd {
+                    closed: false,
+                    answer: Err(MobError::LifecycleOperationPending {
+                        intent: format!(
+                            "release of member '{identity}': an unregister of its registration is in progress"
+                        ),
+                    }),
+                };
+            }
+            // The close failed. The error does not say whether it failed
+            // before the registration's teardown took hold or after: the
+            // runtime does.
+            Err(error) => {
+                return MemberReleaseCloseEnd {
+                    closed: !member_registration_stands(closing).await,
+                    answer: Err(MobError::Internal(format!(
+                        "release of member '{identity}' could not close its registration: {error}"
+                    ))),
+                };
+            }
+        }
     }
 }
 

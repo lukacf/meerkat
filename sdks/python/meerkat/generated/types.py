@@ -9510,7 +9510,7 @@ AttentionDelegatedAuthority = Literal['add_evidence', 'close_own_review_item', '
 # Whether the host's witness carries the ledger: the machine's answer for
 # the ledger's values and the witness's, or the witness's own word that
 # this moment is not settled yet.
-AttentionContinuityVerdict = Literal['carried'] | Literal['not_carried'] | Literal['announcement_outstanding'] | str
+AttentionContinuityVerdict = Literal['carried'] | Literal['not_carried'] | Literal['store_written_past'] | Literal['announcement_outstanding'] | str
 
 # Whether a start can be made in this store at all: the ledger's own
 # counts, the witness's, and the machine's verdict over the two. The host
@@ -9558,8 +9558,9 @@ AttentionWitnessView = AttentionWitnessViewNotHeld | AttentionWitnessViewHeld
 
 # Who made the write a record's marked revision stands for. A mark is
 # recorded only for a write whose commit names its writer and whose
-# writer is another than a pursuer of the item: nobody is called
-# "another" without a name. The tag `writer` says which answer it is.
+# writer is not the binding's own target (another member that pursues
+# the item is another for this record): nobody is called "another"
+# without a name. The tag `writer` says which answer it is.
 class AttentionMarkedByViewNotMarked(TypedDict, total=False):
     writer: Required[Literal['not_marked']]
 
@@ -9652,8 +9653,16 @@ class AttentionStartPassDecisionEndedIncomplete(TypedDict, total=False):
 class AttentionStartPassDecisionOfferRefused(TypedDict, total=False):
     kind: Required[Literal['offer_refused']]
 
+class AttentionStartPassDecisionExchangeLimit(TypedDict, total=False):
+    kind: Required[Literal['exchange_limit']]
+    limit: Required[int]
+    starts: Required[int]
+
 class AttentionStartPassDecisionContinuityNotCarried(TypedDict, total=False):
     kind: Required[Literal['continuity_not_carried']]
+
+class AttentionStartPassDecisionStoreWrittenPastTheLedger(TypedDict, total=False):
+    kind: Required[Literal['store_written_past_the_ledger']]
 
 class AttentionStartPassDecisionNoLedger(TypedDict, total=False):
     kind: Required[Literal['no_ledger']]
@@ -9682,7 +9691,7 @@ class AttentionStartPassDecisionStoreError(TypedDict, total=False):
 
 # The variants this SDK knows. A later host may send another: its
 # parser keeps an object whose tag it does not know as it came.
-AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError
+AttentionStartPassDecision = AttentionStartPassDecisionNotAsked | AttentionStartPassDecisionOptedOut | AttentionStartPassDecisionHandedOver | AttentionStartPassDecisionHandOverRefused | AttentionStartPassDecisionHandOverFailed | AttentionStartPassDecisionUpToDate | AttentionStartPassDecisionAlreadyStarted | AttentionStartPassDecisionClaimLost | AttentionStartPassDecisionNotActive | AttentionStartPassDecisionNoRecord | AttentionStartPassDecisionUntrusted | AttentionStartPassDecisionUnresolved | AttentionStartPassDecisionEndedIncomplete | AttentionStartPassDecisionOfferRefused | AttentionStartPassDecisionExchangeLimit | AttentionStartPassDecisionContinuityNotCarried | AttentionStartPassDecisionStoreWrittenPastTheLedger | AttentionStartPassDecisionNoLedger | AttentionStartPassDecisionUnknownLedgerVersion | AttentionStartPassDecisionUnreadableRow | AttentionStartPassDecisionStaleRow | AttentionStartPassDecisionContinuityWitnessFailed | AttentionStartPassDecisionWitnessNotHeld | AttentionStartPassDecisionCommitNotKnown | AttentionStartPassDecisionStoreError
 
 # Why no start-time pass has run for a binding's realm and namespace.
 AttentionStartPassNotRunReason = Literal['no_pass_began'] | Literal['host_does_not_act'] | str
@@ -11161,7 +11170,18 @@ class BridgeCommandReleaseMemberInstructionTarget(TypedDict, total=False):
     protocol_version: Required[BridgeProtocolVersion]
     supervisor: Required[BridgePeerSpec]
 
-BridgeCommand = BridgeCommandBindMember | BridgeCommandAuthorizeSupervisor | BridgeCommandRevokeSupervisor | BridgeCommandDeliverMemberInput | BridgeCommandObserveMember | BridgeCommandInterruptMember | BridgeCommandHardCancelMember | BridgeCommandCancelTrackedMemberInput | BridgeCommandStopMemberRun | BridgeCommandHoldRunStarts | BridgeCommandReleaseRunStarts | BridgeCommandRetireMember | BridgeCommandDestroyMember | BridgeCommandWireMember | BridgeCommandUnwireMember | BridgeCommandDeclareMemberOutboundTaint | BridgeCommandReadMemberHistory | BridgeCommandPollMemberEvents | BridgeCommandOpenMemberLiveChannel | BridgeCommandCloseMemberLiveChannel | BridgeCommandMemberLiveChannelStatus | BridgeCommandControlMemberLiveChannel | BridgeCommandBindHost | BridgeCommandRebindHost | BridgeCommandRevokeHost | BridgeCommandMaterializeMember | BridgeCommandReleaseMember | BridgeCommandInstallPeerTrust | BridgeCommandRemovePeerTrust | BridgeCommandHostStatus | BridgeCommandIssueHostBindingDescriptor | BridgeCommandMemberOperatorRequest | BridgeCommandObserveSupervisorRotation | BridgeCommandCreateForkedParticipant | BridgeCommandRevokeForkedParticipant | BridgeCommandHostFeatures | BridgeCommandReadMemberVisibleTools | BridgeCommandRecordMemberInstructionTarget | BridgeCommandReleaseMemberInstructionTarget
+class BridgeCommandQuiesceMember(TypedDict, total=False):
+    agent_identity: Required[str]
+    binding_generation: Required[int]
+    command: Required[Literal['quiesce_member']]
+    epoch: Required[int]
+    fence_token: Required[int]
+    generation: Required[int]
+    mob_id: Required[str]
+    protocol_version: Required[BridgeProtocolVersion]
+    supervisor: Required[BridgePeerSpec]
+
+BridgeCommand = BridgeCommandBindMember | BridgeCommandAuthorizeSupervisor | BridgeCommandRevokeSupervisor | BridgeCommandDeliverMemberInput | BridgeCommandObserveMember | BridgeCommandInterruptMember | BridgeCommandHardCancelMember | BridgeCommandCancelTrackedMemberInput | BridgeCommandStopMemberRun | BridgeCommandHoldRunStarts | BridgeCommandReleaseRunStarts | BridgeCommandRetireMember | BridgeCommandDestroyMember | BridgeCommandWireMember | BridgeCommandUnwireMember | BridgeCommandDeclareMemberOutboundTaint | BridgeCommandReadMemberHistory | BridgeCommandPollMemberEvents | BridgeCommandOpenMemberLiveChannel | BridgeCommandCloseMemberLiveChannel | BridgeCommandMemberLiveChannelStatus | BridgeCommandControlMemberLiveChannel | BridgeCommandBindHost | BridgeCommandRebindHost | BridgeCommandRevokeHost | BridgeCommandMaterializeMember | BridgeCommandReleaseMember | BridgeCommandInstallPeerTrust | BridgeCommandRemovePeerTrust | BridgeCommandHostStatus | BridgeCommandIssueHostBindingDescriptor | BridgeCommandMemberOperatorRequest | BridgeCommandObserveSupervisorRotation | BridgeCommandCreateForkedParticipant | BridgeCommandRevokeForkedParticipant | BridgeCommandHostFeatures | BridgeCommandReadMemberVisibleTools | BridgeCommandRecordMemberInstructionTarget | BridgeCommandReleaseMemberInstructionTarget | BridgeCommandQuiesceMember
 
 # Outcome of a delivery attempt.
 class BridgeDeliveryOutcomeAccepted(TypedDict, total=False):
@@ -11551,7 +11571,13 @@ class BridgeReplyMemberInstructionTargetReleased(TypedDict, total=False):
     disposition: NotRequired[Optional[Literal['released', 'already_unowned']]]
     result: Required[Literal['member_instruction_target_released']]
 
-BridgeReply = BridgeReplyBindMember | BridgeReplyAck | BridgeReplyObservation | BridgeReplyDelivery | BridgeReplyTrackedInputCancelled | BridgeReplyMemberRunStopped | BridgeReplyRunStartsHeld | BridgeReplyRetire | BridgeReplyDestroy | BridgeReplySupervisorRotationFound | BridgeReplySupervisorRotationNotFound | BridgeReplyRejected | BridgeReplyBindHost | BridgeReplyHostRebound | BridgeReplyHostRevoked | BridgeReplyMemberHistoryPage | BridgeReplyMemberEventsPage | BridgeReplyMemberMaterialized | BridgeReplyMemberReleased | BridgeReplyHostStatus | BridgeReplyHostBindingDescriptorIssued | BridgeReplyMemberLiveChannelOpened | BridgeReplyMemberLiveChannelClosed | BridgeReplyMemberLiveChannelStatusReport | BridgeReplyMemberLiveChannelControlled | BridgeReplyMemberOperatorReply | BridgeReplyForkedParticipantCreated | BridgeReplyForkedParticipantRevoked | BridgeReplyHostFeatures | BridgeReplyMemberVisibleTools | BridgeReplyMemberInstructionTargetRecorded | BridgeReplyMemberInstructionTargetReleased
+class BridgeReplyMemberQuiesced(TypedDict, total=False):
+    agent_identity: Required[str]
+    generation: Required[int]
+    outcome: Required[dict[str, Any]]
+    result: Required[Literal['member_quiesced']]
+
+BridgeReply = BridgeReplyBindMember | BridgeReplyAck | BridgeReplyObservation | BridgeReplyDelivery | BridgeReplyTrackedInputCancelled | BridgeReplyMemberRunStopped | BridgeReplyRunStartsHeld | BridgeReplyRetire | BridgeReplyDestroy | BridgeReplySupervisorRotationFound | BridgeReplySupervisorRotationNotFound | BridgeReplyRejected | BridgeReplyBindHost | BridgeReplyHostRebound | BridgeReplyHostRevoked | BridgeReplyMemberHistoryPage | BridgeReplyMemberEventsPage | BridgeReplyMemberMaterialized | BridgeReplyMemberReleased | BridgeReplyHostStatus | BridgeReplyHostBindingDescriptorIssued | BridgeReplyMemberLiveChannelOpened | BridgeReplyMemberLiveChannelClosed | BridgeReplyMemberLiveChannelStatusReport | BridgeReplyMemberLiveChannelControlled | BridgeReplyMemberOperatorReply | BridgeReplyForkedParticipantCreated | BridgeReplyForkedParticipantRevoked | BridgeReplyHostFeatures | BridgeReplyMemberVisibleTools | BridgeReplyMemberInstructionTargetRecorded | BridgeReplyMemberInstructionTargetReleased | BridgeReplyMemberQuiesced
 
 # Input content that can be either a plain text string or multimodal content blocks.
 #
@@ -12199,9 +12225,17 @@ def parse_attention_start_pass_decision(value: Any) -> "AttentionStartPassDecisi
     if tag == 'offer_refused':
         parsed_offer_refused: dict[str, Any] = {'kind': 'offer_refused'}
         return parsed_offer_refused
+    if tag == 'exchange_limit':
+        parsed_exchange_limit: dict[str, Any] = {'kind': 'exchange_limit'}
+        parsed_exchange_limit['limit'] = _expect_wire_int(_require_wire_field(data, 'limit', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.exchange_limit.limit')
+        parsed_exchange_limit['starts'] = _expect_wire_int(_require_wire_field(data, 'starts', 'AttentionStartPassDecision'), 'AttentionStartPassDecision.exchange_limit.starts')
+        return parsed_exchange_limit
     if tag == 'continuity_not_carried':
         parsed_continuity_not_carried: dict[str, Any] = {'kind': 'continuity_not_carried'}
         return parsed_continuity_not_carried
+    if tag == 'store_written_past_the_ledger':
+        parsed_store_written_past_the_ledger: dict[str, Any] = {'kind': 'store_written_past_the_ledger'}
+        return parsed_store_written_past_the_ledger
     if tag == 'no_ledger':
         parsed_no_ledger: dict[str, Any] = {'kind': 'no_ledger'}
         return parsed_no_ledger

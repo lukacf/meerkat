@@ -982,6 +982,45 @@ macro_rules! mob_catalog_machine_dsl {
             // identity removes it, and the destroy and the reset clear it.
             // Declared after the field above.
             member_released_from_owner: Set<AgentIdentity>,
+            // The quiesce a placed member's host runs for the member's
+            // retirement, by incarnation: Requested from
+            // BeginPlacedMemberRetirementQuiesce, taken in the actor step
+            // that starts the ask, until
+            // ResolvePlacedMemberRetirementQuiesce records how it ended:
+            // Settled or SendsOutstanding as the host answered it, NotLive
+            // where the host holds no live session of that residency (by
+            // its answer, or by a carrier already certified terminal),
+            // HostDoesNotServe for a host that does not serve the quiesce,
+            // HostUnavailable where no host answered it. Two sets of arms
+            // read it. The six that authorize a retiring member's own trust
+            // cleanups (CleanupRetiringMemberWiring and its already-absent
+            // arm, AuthorizeRetiringMemberPeerOverlayCleanup,
+            // AuthorizeRetiringMemberTrustCleanupObserved,
+            // CleanupRetiringExternalPeer and its observed-absent arm)
+            // require an outcome for the retiring incarnation when the
+            // member is host-owned. The eight that unwire an edge or prepare
+            // it (UnwireMembersRunning, AuthorizeMemberTrustUnwiring and
+            // AuthorizeMemberTrustCleanup in both phases,
+            // AuthorizeMemberEndpointMigrationTrustCleanup,
+            // AuthorizeRouteRemovalBeforeUnwire and
+            // AuthorizeExternalRouteRemovalBeforeUnwire) require, for each
+            // endpoint of the edge that is a retiring host-owned member,
+            // that its quiesce has an outcome or that the edge's other
+            // endpoint is retiring too: a retiring placed member is not
+            // unwired from a peer that stays until its host's quiesce has
+            // an outcome. The peer of an external edge is outside the mob
+            // and stays.
+            // Three arms answer the same removal authority and do not read
+            // it: AuthorizeMemberTrustCleanupObserved in both phases, which
+            // needs a recorded restore failure of one endpoint, and
+            // UnwireExternalPeerRunning, which the mob's actor asks for a
+            // placed member only behind
+            // AuthorizeExternalRouteRemovalBeforeUnwire.
+            // No other arm reads it. Keyed by the incarnation, so an entry
+            // of an earlier one never answers for a later one; dropped by
+            // every arm that ends an incarnation and removes its placement,
+            // and cleared with the roster.
+            placed_retirement_quiesce: Map<AgentRuntimeId, PlacedRetirementQuiesce>,
         }
 
         init(Running) {
@@ -1327,6 +1366,7 @@ macro_rules! mob_catalog_machine_dsl {
             owner_archive_cleanup_cleared = false,
             member_operation_owner_ended = EmptySet,
             member_released_from_owner = EmptySet,
+            placed_retirement_quiesce = EmptyMap,
         }
 
         terminal [Destroyed]
@@ -2553,8 +2593,11 @@ macro_rules! mob_catalog_machine_dsl {
             MarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
             // The end a mark was recorded for was not applied (the verb that
             // would have ended the owner answered an error): the mark is
-            // removed. Declared after the input above.
-            UnmarkMemberOperationOwnerEnded { agent_identity: AgentIdentity },
+            // removed. The input names the incarnation the mark was sent
+            // for (its runtime id and fence token) and the session it sat
+            // on then; one that names another incarnation or session is
+            // taken and changes nothing. Declared after the input above.
+            UnmarkMemberOperationOwnerEnded { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: Option<SessionId> },
             // The host's release of a member, as far as its operation owner
             // goes. `conditioned`: the release named the session it expects.
             // `closed_live_registration`: the release closed the member's
@@ -2562,8 +2605,30 @@ macro_rules! mob_catalog_machine_dsl {
             // work reports to a session other than its own. The ordinary
             // release records whenever there is something to record; the
             // conditioned release only when it closed the registration.
-            // Declared after the input above.
-            ReleaseMemberOperationOwner { agent_identity: AgentIdentity, conditioned: bool, closed_live_registration: bool, reports_to_owner: bool },
+            // `agent_runtime_id`, `fence_token` and `session_id` name the
+            // incarnation the release is aimed at, on its session; a release
+            // that names another incarnation or session is taken and
+            // changes nothing. Declared after the input above.
+            ReleaseMemberOperationOwner { agent_identity: AgentIdentity, conditioned: bool, closed_live_registration: bool, reports_to_owner: bool, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, session_id: SessionId },
+            // The explicit resume found a member that is marked as one whose
+            // operation owner ended, and Live by MobMachine, without a live
+            // session: the member is recorded Dormant, still marked and not
+            // released. The fields are the member authorization's
+            // (AuthorizeExplicitResumeMember): the resume attempt, the member
+            // and the binding the resume names for it. Every other state
+            // takes the input without a change. Declared after the input
+            // above.
+            RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt: ResumeAttemptId, agent_identity: AgentIdentity, binding: ResumeMemberBinding },
+            // A retirement, and a destroy's disposal, asks the host of a
+            // placed member to quiesce it: the current, retiring, host-owned
+            // incarnation agent_runtime_id of agent_identity is marked
+            // Requested in the actor step that starts the ask. A retirement
+            // that is taken up again marks it again.
+            BeginPlacedMemberRetirementQuiesce { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken },
+            // How that quiesce ended, for the incarnation marked Requested:
+            // the host's answer, or that the host does not serve it, or that
+            // no host answered it. Requested is no outcome.
+            ResolvePlacedMemberRetirementQuiesce { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce },
         }
 
         surface_only [
@@ -3374,7 +3439,11 @@ macro_rules! mob_catalog_machine_dsl {
             // attempt is opened over it. This is not an
             // `ExplicitResumeMemberHeld`: the member owes no host
             // preparation, and that effect's cause keeps the values it was
-            // released with. Declared after the effect above.
+            // released with. The two arms that record such a member Dormant
+            // when the resume found it Live without a live session
+            // (RecordExplicitResumeMemberOperationOwnerEndedDormantRunning
+            // and its Stopped twin) answer by it too. Declared after the
+            // effect above.
             ExplicitResumeMemberOperationOwnerEnded { agent_identity: AgentIdentity },
         }
 
@@ -12368,6 +12437,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_member_rebind_capability.remove(agent_identity);
                 self.members_to_retire.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if preservation_started && preserve_machine_topology == false {
                     self.topology_epoch += 1;
@@ -12549,6 +12619,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_member_rebind_capability.remove(agent_identity);
                 self.members_to_retire.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if preservation_started && preserve_machine_topology == false {
                     self.topology_epoch += 1;
@@ -15952,6 +16023,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.wiring_edges = mob_machine_wiring_edges_without_identity(self.wiring_edges, agent_identity);
@@ -16073,6 +16145,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
                     self.pending_respawn_topology.insert(agent_identity);
@@ -16216,6 +16289,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.wiring_edges = mob_machine_wiring_edges_without_identity(self.wiring_edges, agent_identity);
@@ -16357,6 +16431,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.wiring_edges = mob_machine_wiring_edges_without_identity(self.wiring_edges, agent_identity);
@@ -16470,6 +16545,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
                     self.pending_respawn_topology.insert(agent_identity);
@@ -16606,6 +16682,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.wiring_edges = mob_machine_wiring_edges_without_identity(self.wiring_edges, agent_identity);
@@ -16680,6 +16757,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
                 self.member_release_closing.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -16828,6 +16906,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
                 self.member_release_closing.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_custody_unrestored.remove(agent_identity);
                 self.member_custody_unrestored_causes.remove(agent_identity);
                 // An identity entry outlives a retirement the declared apply did
@@ -17121,6 +17200,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -17229,6 +17309,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -17331,6 +17412,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -17432,6 +17514,7 @@ macro_rules! mob_catalog_machine_dsl {
                 // §19.L4 teardown completeness: destroy-retirement clears the
                 // placement and materialization-failure facts too.
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.topology_epoch += 1;
                 // Operator instructions: an unseat drops the member's delivery
@@ -17505,6 +17588,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
                 self.member_release_closing.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -17626,6 +17710,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.runtime_retire_pending_sessions.remove(agent_runtime_id);
                 self.identity_to_runtime.remove(agent_identity);
                 self.member_release_closing.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 // A build preparation the host asked to retry goes with the
                 // member.
                 if self.member_host_preparation_causes.get_cloned(agent_identity) == Some(HostPreparationCause::BuildPreparationRetry) {
@@ -18169,6 +18254,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_peer_edges_by_key = EmptyMap;
                 self.identity_to_runtime = EmptyMap;
                 self.member_release_closing = EmptyMap;
+                self.placed_retirement_quiesce = EmptyMap;
                 self.identity_entry_origins = EmptyMap;
                 self.identity_entry_unseated = EmptyMap;
                 self.identity_entry_retiring = EmptySet;
@@ -19109,6 +19195,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input UnwireMembers { edge }
             guard { self.lifecycle_phase == Phase::Running }
             guard "edge_currently_wired" { self.wiring_edges.contains(edge) == true }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == false || self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == false || self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(MobMemberState::Retiring))) }
             update {
                 self.wiring_edges.remove(edge);
                 self.owed_edge_repairs.remove(edge);
@@ -19137,6 +19224,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
             guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(agent_identity) == false || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             update {
                 self.wiring_edges.remove(edge);
                 self.owed_edge_repairs.remove(edge);
@@ -19156,6 +19244,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
             guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(agent_identity) == false || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             update {}
             to Running
         }
@@ -19407,6 +19496,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "edge_b_current_peer_id_matches_endpoint" {
                 self.member_peer_ids.get_cloned(mob_machine_wiring_edge_b(edge)) == Some(mob_machine_member_peer_endpoint_peer_id(self.member_peer_endpoints.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")))
             }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(mob_machine_wiring_edge_a(edge)) == false || self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(mob_machine_wiring_edge_b(edge)) == false || self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_b(edge)) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_b(edge)).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(mob_machine_wiring_edge_a(edge)) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_wiring_edge_a(edge)).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Running
             emit MemberTrustUnwiringRequested {
@@ -19467,6 +19557,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "retiring_generation_matches" { self.identity_runtime_generations.get_copied(retiring_identity) == Some(generation) }
             guard "retiring_fence_matches" { self.identity_runtime_fence_tokens.get_copied(retiring_identity) == Some(fence_token) }
             guard "retiring_member_marked" { self.member_state_markers.get_cloned(retiring_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(retiring_identity) == false || self.placed_retirement_quiesce.get_cloned(retiring_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(retiring_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(retiring_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(retiring_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(retiring_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             guard "retiring_recipient_or_preserved_respawn_topology" { recipient_identity == retiring_identity || self.pending_respawn_topology.contains(retiring_identity) == true }
             guard "retiring_recipient_or_wired_survivor" { recipient_identity == retiring_identity || mob_machine_wiring_contains_pair(self.wiring_edges, recipient_identity, retiring_identity) }
             guard "filtered_overlay_member_endpoints_complete" { mob_machine_member_peer_overlay_without_identity_complete(self.wiring_edges, self.member_peer_endpoints, recipient_identity, retiring_identity) == true }
@@ -19513,6 +19604,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "edge_matches_members" { mob_machine_wiring_edge_matches_members(edge, a_identity, b_identity) }
             guard "a_member_peer_registered" { self.member_peer_ids.contains_key(a_identity) == true }
             guard "b_member_peer_registered" { self.member_peer_ids.contains_key(b_identity) == true }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(a_identity) == false || self.identity_to_runtime.contains_key(a_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(a_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(b_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(b_identity) == false || self.identity_to_runtime.contains_key(b_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(b_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(a_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Running
             emit MemberTrustUnwiringRequested {
@@ -19530,6 +19622,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "edge_matches_members" { mob_machine_wiring_edge_matches_members(edge, a_identity, b_identity) }
             guard "a_member_peer_registered" { self.member_peer_ids.contains_key(a_identity) == true }
             guard "b_member_peer_registered" { self.member_peer_ids.contains_key(b_identity) == true }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(a_identity) == false || self.identity_to_runtime.contains_key(a_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(a_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(b_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(b_identity) == false || self.identity_to_runtime.contains_key(b_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(b_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(a_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Stopped
             emit MemberTrustUnwiringRequested {
@@ -19546,6 +19639,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "edge_matches_members" { mob_machine_wiring_edge_matches_members(edge, a_identity, b_identity) }
             guard "a_member_peer_registered" { self.member_peer_ids.contains_key(a_identity) == true }
             guard "b_member_peer_registered" { self.member_peer_ids.contains_key(b_identity) == true }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(a_identity) == false || self.identity_to_runtime.contains_key(a_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(a_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(b_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(b_identity) == false || self.identity_to_runtime.contains_key(b_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(b_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(a_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Running
             emit MemberTrustUnwiringRequested {
@@ -19562,6 +19656,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "edge_matches_members" { mob_machine_wiring_edge_matches_members(edge, a_identity, b_identity) }
             guard "a_member_peer_registered" { self.member_peer_ids.contains_key(a_identity) == true }
             guard "b_member_peer_registered" { self.member_peer_ids.contains_key(b_identity) == true }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(a_identity) == false || self.identity_to_runtime.contains_key(a_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(a_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(b_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(b_identity) == false || self.identity_to_runtime.contains_key(b_identity) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(b_identity) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(b_identity).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(a_identity) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(a_identity).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Stopped
             emit MemberTrustUnwiringRequested {
@@ -19621,6 +19716,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
             guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(agent_identity) == false || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             update {}
             to Running
             emit MemberTrustUnwiringRequested {
@@ -19785,6 +19881,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
             guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(agent_identity) == false || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             guard "local_member_peer_registered" { self.member_peer_ids.contains_key(agent_identity) == true }
             guard "retiring_runtime_registered" { self.runtime_retire_archive_only.contains(agent_runtime_id) == false }
             update {
@@ -19849,6 +19946,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
             guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
             guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "placed_retirement_quiesce_resolved" { self.member_placement.contains_key(agent_identity) == false || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::HostUnavailable) }
             guard "retiring_peer_endpoint_retained" { self.member_peer_endpoints.contains_key(agent_identity) == true }
             guard "retiring_peer_id_retained" { self.member_peer_ids.get_cloned(agent_identity) == Some(mob_machine_member_peer_endpoint_peer_id(self.member_peer_endpoints.get_cloned(agent_identity).get("value"))) }
             update {
@@ -20626,6 +20724,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_peer_endpoints.contains_key(obligation.edge.a) == true
                 && self.member_peer_endpoints.contains_key(obligation.edge.b) == true
             }
+            guard "retiring_placed_endpoint_quiesce_resolved" { ((self.member_placement.contains_key(obligation.edge.a) == false || self.identity_to_runtime.contains_key(obligation.edge.a) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(obligation.edge.a) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(obligation.edge.b) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(MobMemberState::Retiring))) && ((self.member_placement.contains_key(obligation.edge.b) == false || self.identity_to_runtime.contains_key(obligation.edge.b) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(obligation.edge.b) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.b).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) || (self.identity_to_runtime.contains_key(obligation.edge.a) == true && self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(obligation.edge.a).get("value")) == Some(MobMemberState::Retiring))) }
             update {}
             to Running
             emit RouteInstallRequested { obligation: obligation }
@@ -20693,6 +20792,7 @@ macro_rules! mob_catalog_machine_dsl {
             guard "local_endpoint_published" {
                 self.member_peer_endpoints.contains_key(mob_machine_external_peer_edge_local(obligation.edge)) == true
             }
+            guard "retiring_placed_endpoint_quiesce_resolved" { (self.member_placement.contains_key(mob_machine_external_peer_edge_local(obligation.edge)) == false || self.identity_to_runtime.contains_key(mob_machine_external_peer_edge_local(obligation.edge)) == false || self.member_state_markers.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) != Some(MobMemberState::Retiring)) || (self.identity_to_runtime.contains_key(mob_machine_external_peer_edge_local(obligation.edge)) == true && (self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) == Some(PlacedRetirementQuiesce::Settled) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) == Some(PlacedRetirementQuiesce::SendsOutstanding) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) == Some(PlacedRetirementQuiesce::NotLive) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) == Some(PlacedRetirementQuiesce::HostDoesNotServe) || self.placed_retirement_quiesce.get_cloned(self.identity_to_runtime.get_cloned(mob_machine_external_peer_edge_local(obligation.edge)).get("value")) == Some(PlacedRetirementQuiesce::HostUnavailable))) }
             update {}
             to Running
             emit ExternalRouteInstallRequested { obligation: obligation }
@@ -25777,6 +25877,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.external_peer_edges_by_key = EmptyMap;
                 self.identity_to_runtime = EmptyMap;
                 self.member_release_closing = EmptyMap;
+                self.placed_retirement_quiesce = EmptyMap;
                 self.identity_entry_origins = EmptyMap;
                 self.identity_entry_unseated = EmptyMap;
                 self.identity_entry_retiring = EmptySet;
@@ -30048,6 +30149,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.abandoned_respawn_topology.remove(agent_identity);
@@ -30264,6 +30366,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.abandoned_respawn_topology.remove(agent_identity);
@@ -30446,7 +30549,10 @@ macro_rules! mob_catalog_machine_dsl {
         // Dormant member is left owed a wake (PlacedPeerWired, or
         // EndpointPending with no durable endpoint) as a member wired while
         // Dormant is, and the owner is told (OwedMemberWakesRecorded); an
-        // owed member keeps its cause.
+        // owed member keeps its cause. A member marked as one whose
+        // operation owner ended, and not released from it, is left owed
+        // nothing: no wake of it is taken until its host releases it
+        // (member_may_be_woken), as the wiring arms leave such a member.
         transition ResolveMemberRevivalRetryableRunning {
             on signal ResolveMemberRevivalRetryable { agent_identity, attempt, kind }
             guard { self.lifecycle_phase == Phase::Running }
@@ -30469,6 +30575,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -30515,6 +30623,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -30558,6 +30668,8 @@ macro_rules! mob_catalog_machine_dsl {
                 for placed_id in self.member_placement.keys() {
                     if self.member_placement.contains_key(agent_identity) == false
                         && self.member_boot_obligation_owed.contains_key(agent_identity) == false
+                        && (self.member_operation_owner_ended.contains(agent_identity) == false
+                            || self.member_released_from_owner.contains(agent_identity) == true)
                         && mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)
                     {
                         if self.member_peer_endpoints.contains_key(agent_identity) == true {
@@ -31044,6 +31156,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.abandoned_respawn_topology.remove(agent_identity);
@@ -31271,6 +31384,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_restore_failures.remove(agent_identity);
                 self.member_restore_failure_codes.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 self.pending_respawn_topology.remove(agent_identity);
                 self.abandoned_respawn_topology.remove(agent_identity);
@@ -37521,6 +37635,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
                     self.pending_respawn_topology.insert(agent_identity);
@@ -37646,6 +37761,7 @@ macro_rules! mob_catalog_machine_dsl {
                 self.member_rotation_targets.remove(agent_identity);
                 self.member_rotation_profile_names.remove(agent_identity);
                 self.member_placement.remove(agent_identity);
+                self.placed_retirement_quiesce.remove(agent_runtime_id);
                 self.member_materialization_failures.remove(agent_identity);
                 if self.pending_respawn_topology.contains(agent_identity) == false {
                     self.pending_respawn_topology.insert(agent_identity);
@@ -39766,9 +39882,18 @@ macro_rules! mob_catalog_machine_dsl {
         // The end a mark was recorded for was not applied: the mark goes.
         // This is not a release: nothing is recorded as released.
         transition UnmarkMemberOperationOwnerEndedRunning {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -39777,9 +39902,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChange {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Running
         }
@@ -39791,10 +39925,18 @@ macro_rules! mob_catalog_machine_dsl {
         // release. The conditioned release records only when it closed the
         // member's live registration.
         transition ReleaseMemberOperationOwnerRecorded {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -39813,7 +39955,7 @@ macro_rules! mob_catalog_machine_dsl {
         // marked and either reports to no owner or holds the release
         // already. The input is taken and changes nothing.
         transition ReleaseMemberOperationOwnerNothingRecorded {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -39821,6 +39963,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Running
@@ -40090,9 +40238,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedStopped {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -40101,18 +40258,35 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChangeStopped {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Stopped
         }
 
         transition ReleaseMemberOperationOwnerRecordedStopped {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -40127,7 +40301,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition ReleaseMemberOperationOwnerNothingRecordedStopped {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -40135,6 +40309,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Stopped
@@ -40173,9 +40353,18 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedCompleted {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "marked" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            // The unmark is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own (the session as it is given: none only for a member on
+            // none).
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == session_id
+            }
             update {
                 self.member_operation_owner_ended.remove(agent_identity);
             }
@@ -40184,18 +40373,35 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition UnmarkMemberOperationOwnerEndedNoChangeCompleted {
-            on input UnmarkMemberOperationOwnerEnded { agent_identity }
+            on input UnmarkMemberOperationOwnerEnded { agent_identity, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
-            guard "not_marked" { self.member_operation_owner_ended.contains(agent_identity) == false }
+            // A member that is not marked, or an unmark aimed at another
+            // incarnation or session than the member's own: the input is
+            // taken and changes nothing, so the mark of the incarnation that
+            // sits stays.
+            guard "not_marked_or_scope_not_current" {
+                self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != session_id
+            }
             update {}
             to Completed
         }
 
         transition ReleaseMemberOperationOwnerRecordedCompleted {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "session_binding_present" { self.member_session_bindings.contains_key(agent_identity) == true }
             guard "release_applies" { conditioned == false || closed_live_registration == true }
+            // The release is aimed at the incarnation that sits: the runtime
+            // id, the fence token and the session it names are the member's
+            // own.
+            guard "scope_current" {
+                self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+            }
             guard "something_to_record" {
                 self.member_operation_owner_ended.contains(agent_identity) == true
                 || (reports_to_owner == true
@@ -40210,7 +40416,7 @@ macro_rules! mob_catalog_machine_dsl {
         }
 
         transition ReleaseMemberOperationOwnerNothingRecordedCompleted {
-            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner }
+            on input ReleaseMemberOperationOwner { agent_identity, conditioned, closed_live_registration, reports_to_owner, agent_runtime_id, fence_token, session_id }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "nothing_to_record" {
                 self.member_session_bindings.contains_key(agent_identity) == false
@@ -40218,6 +40424,12 @@ macro_rules! mob_catalog_machine_dsl {
                 || (self.member_operation_owner_ended.contains(agent_identity) == false
                     && (reports_to_owner == false
                         || self.member_released_from_owner.contains(agent_identity) == true))
+                // Or a release aimed at another incarnation or session than
+                // the member's own: it is never applied to the incarnation
+                // that happens to sit.
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
             }
             update {}
             to Completed
@@ -40340,6 +40552,165 @@ macro_rules! mob_catalog_machine_dsl {
                 }
             }
             to Completed
+        }
+
+        // The explicit resume's record for a member it found without a
+        // live session: one marked as a member whose operation owner
+        // ended, and Live by MobMachine. The member authorization above
+        // answers such a member and reserves nothing for it, so the
+        // resume builds it no session. This arm records what the resume
+        // found: the member is Dormant. It writes what the release of a
+        // live registration writes (ReleaseMemberMaterializationReleased):
+        // the phase, the registration's epoch and the incarnation's three
+        // startup entries. It asks nothing of a registration (there is
+        // none to release) and nothing of the member's wiring: a member
+        // wired to a placed member is recorded as any other, since that
+        // wiring keeps a live registration from being released and this
+        // member has none. The mark stays and no release is recorded, so
+        // the member is Dormant and still held: every wake of it is
+        // refused until its host releases it. The arm requires what the
+        // member authorization's answer for a marked member requires, and
+        // that the member holds no release, is a local member (a placed
+        // member's phase is its member host's to say), is Live, and that
+        // the binding names the current definition and the member's own
+        // incarnation, fence and session. It answers by the effect that
+        // says the member's operation owner ended. Declared after the arm
+        // above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantRunning {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "member_local" { self.member_placement.contains_key(agent_identity) == false }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "current_definition" { self.definition_epoch == binding.definition_epoch }
+            guard "current_runtime" { self.identity_to_runtime.get_cloned(agent_identity) == Some(binding.agent_runtime_id) }
+            guard "current_fence" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(binding.fence_token) }
+            guard "current_session" { self.member_session_bindings.get_cloned(agent_identity) == Some(binding.session_id) }
+            update {
+                self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_materialization_epoch.remove(agent_identity);
+                self.member_startup_binding_requested.remove(binding.agent_runtime_id);
+                self.member_startup_runtime_ready.remove(binding.agent_runtime_id);
+                self.member_startup_ready.remove(binding.agent_runtime_id);
+            }
+            to Running
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // Every other state of a running mob takes the record and changes
+        // nothing. The alternatives of its guard are, one for one, the
+        // opposites of the requirements of the arm above, so exactly one
+        // of the two arms takes the input. Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeRunning {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "nothing_to_record" {
+                self.explicit_resume_attempt != Some(attempt)
+                || self.explicit_resume_cancel_requested == true
+                || self.explicit_resume_member_work.contains_key(agent_identity) == true
+                || self.member_host_preparation_causes.contains_key(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_placement.contains_key(agent_identity) == true
+                || self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Live)
+                || self.definition_epoch != binding.definition_epoch
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(binding.agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(binding.fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(binding.session_id)
+            }
+            update {}
+            to Running
+        }
+
+        // The recording arm while the mob is still Stopped (the explicit
+        // resume selects and prepares its members before the durable
+        // Resume), with the Running arm's requirements and writes.
+        // Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantStopped {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "exact_resume_attempt" { self.explicit_resume_attempt == Some(attempt) }
+            guard "resume_not_cancelled" { self.explicit_resume_cancel_requested == false }
+            guard "member_work_not_pending" { self.explicit_resume_member_work.contains_key(agent_identity) == false }
+            guard "host_preparation_settled" { self.member_host_preparation_causes.contains_key(agent_identity) == false }
+            guard "operation_owner_ended" { self.member_operation_owner_ended.contains(agent_identity) == true }
+            guard "not_released_from_owner" { self.member_released_from_owner.contains(agent_identity) == false }
+            guard "member_local" { self.member_placement.contains_key(agent_identity) == false }
+            guard "member_live" { self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live) }
+            guard "current_definition" { self.definition_epoch == binding.definition_epoch }
+            guard "current_runtime" { self.identity_to_runtime.get_cloned(agent_identity) == Some(binding.agent_runtime_id) }
+            guard "current_fence" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(binding.fence_token) }
+            guard "current_session" { self.member_session_bindings.get_cloned(agent_identity) == Some(binding.session_id) }
+            update {
+                self.member_materialization.insert(agent_identity, MemberMaterializationPhase::Dormant);
+                self.member_materialization_epoch.remove(agent_identity);
+                self.member_startup_binding_requested.remove(binding.agent_runtime_id);
+                self.member_startup_runtime_ready.remove(binding.agent_runtime_id);
+                self.member_startup_ready.remove(binding.agent_runtime_id);
+            }
+            to Stopped
+            emit ExplicitResumeMemberOperationOwnerEnded { agent_identity: agent_identity }
+        }
+
+        // Every other state of a stopped mob takes the record and changes
+        // nothing, as in a running mob. Declared after the arm above.
+        transition RecordExplicitResumeMemberOperationOwnerEndedDormantNoChangeStopped {
+            on input RecordExplicitResumeMemberOperationOwnerEndedDormant { attempt, agent_identity, binding }
+            guard { self.lifecycle_phase == Phase::Stopped }
+            guard "nothing_to_record" {
+                self.explicit_resume_attempt != Some(attempt)
+                || self.explicit_resume_cancel_requested == true
+                || self.explicit_resume_member_work.contains_key(agent_identity) == true
+                || self.member_host_preparation_causes.contains_key(agent_identity) == true
+                || self.member_operation_owner_ended.contains(agent_identity) == false
+                || self.member_released_from_owner.contains(agent_identity) == true
+                || self.member_placement.contains_key(agent_identity) == true
+                || self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Live)
+                || self.definition_epoch != binding.definition_epoch
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(binding.agent_runtime_id)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(binding.fence_token)
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(binding.session_id)
+            }
+            update {}
+            to Stopped
+        }
+
+        // A retirement asks the host of a placed member to quiesce it. Only
+        // the current, retiring, host-owned incarnation is marked. A
+        // retirement that is taken up again marks it again: its stage asks
+        // the host again, and the host finds nothing left to end.
+        transition BeginPlacedMemberRetirementQuiesce {
+            per_phase [Running, Stopped]
+            on input BeginPlacedMemberRetirementQuiesce { agent_identity, agent_runtime_id, fence_token }
+            guard "identity_binding_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "fence_token_matches" { self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token) }
+            guard "member_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring) }
+            guard "member_host_owned" { self.member_placement.contains_key(agent_identity) == true }
+            update {
+                self.placed_retirement_quiesce.insert(agent_runtime_id, PlacedRetirementQuiesce::Requested);
+            }
+            to Running
+        }
+
+        // How the quiesce of the marked incarnation ended. The entry then
+        // holds the outcome, which is what the retiring member's trust
+        // cleanups require. An incarnation that is not marked Requested has
+        // no arm: an outcome is recorded once for each request.
+        transition ResolvePlacedMemberRetirementQuiesce {
+            per_phase [Running, Stopped]
+            on input ResolvePlacedMemberRetirementQuiesce { agent_identity, agent_runtime_id, outcome }
+            guard "identity_binding_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
+            guard "quiesce_requested" { self.placed_retirement_quiesce.get_cloned(agent_runtime_id) == Some(PlacedRetirementQuiesce::Requested) }
+            guard "outcome_resolves" { outcome != PlacedRetirementQuiesce::Requested }
+            update {
+                self.placed_retirement_quiesce.insert(agent_runtime_id, outcome);
+            }
+            to Running
         }
     }
         }
@@ -43082,6 +43453,29 @@ pub enum MemberBootObligationCause {
     Obligation,
     EndpointPending,
     PlacedPeerWired,
+}
+
+/// Where the quiesce a placed member's host runs for the member's retirement
+/// stands. `Requested`: the ask has started and no outcome is recorded.
+/// Every other value is an outcome. `Settled` and `SendsOutstanding` are the
+/// host's answers: the member's admitted work is ended and what its session
+/// owed its peers is sent, or the same with a send still in flight at the
+/// host's bound. `NotLive`: the host holds no live session of that
+/// residency, by its own answer or because the member's carrier is already
+/// certified terminal and no host was asked. `HostDoesNotServe`: the host
+/// does not serve the quiesce and was not sent it. `HostUnavailable`: no
+/// host answered it (no committed carrier or bound host to ask, a refusal,
+/// or no answer within the bound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
+pub enum PlacedRetirementQuiesce {
+    #[default]
+    Requested,
+    Settled,
+    SendsOutstanding,
+    NotLive,
+    HostDoesNotServe,
+    HostUnavailable,
 }
 
 /// The machine's release verdict for one member: the shell's release path

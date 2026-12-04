@@ -3155,6 +3155,9 @@ pub struct ScriptedV7State {
     /// `UnsupportedProtocolVersion`: a host downgraded after it answered
     /// the probe.
     refuse_next_v7_materialize: bool,
+    /// The outcome word this host answers a `QuiesceMember` with while it
+    /// answers the probe (`Features`): `None` never answers it.
+    quiesce_outcome: Option<&'static str>,
     /// The `command` name of every request received, in order.
     command_kinds: Vec<String>,
     /// The `command` name and the cause of every request this host refused,
@@ -3225,6 +3228,19 @@ fn scripted_v7_answer(
             Some(ScriptedV7Answer::Reply(
                 serde_json::json!({ "result": "host_features", "features": features }),
             ))
+        }
+        // The quiesce of a retiring placed member: the scripted outcome,
+        // with the residency the command names echoed, or no answer.
+        ScriptedV7Mode::Features(_) if kind == "quiesce_member" => {
+            Some(match state.quiesce_outcome {
+                Some(outcome) => ScriptedV7Answer::Reply(serde_json::json!({
+                    "result": "member_quiesced",
+                    "agent_identity": params["agent_identity"],
+                    "generation": params["generation"],
+                    "outcome": { "outcome": outcome },
+                })),
+                None => ScriptedV7Answer::Hold,
+            })
         }
         _ if kind == "materialize_member"
             && std::mem::take(&mut state.refuse_next_v7_materialize) =>
@@ -3410,6 +3426,12 @@ impl ScriptedHostPeer {
     /// How this host answers commands stamped above protocol V6.
     pub fn serve_v7(&self, mode: ScriptedV7Mode) {
         self.v7_state().mode = mode;
+    }
+
+    /// The outcome word this host answers a `QuiesceMember` with while it
+    /// answers the `HostFeatures` probe; `None` never answers it.
+    pub fn script_quiesce_outcome(&self, outcome: Option<&'static str>) {
+        self.v7_state().quiesce_outcome = outcome;
     }
 
     /// Refuse the next V7 `MaterializeMember` with

@@ -565,13 +565,17 @@ async fn send_member_unchecked(
     peer: &PeerMobAuthority,
     member_id: &str,
     mob_id: &str,
-    content: meerkat_core::ContentInput,
+    content: crate::cross_mob_source::CrossMobContent,
 ) -> Result<String, CrossMobError> {
     let handle = &peer.handle;
     let source = crate::cross_mob_source::CrossMobSource::Mob;
     let member_id = crate::member_comms_id::runtime_alias_str(member_id).into_owned();
     let member = crate::member_comms_id::mob_member_id(&member_id);
     let _member = handle.member(&member).await.map_err(CrossMobError::Mob)?;
+    let (content, report) = content
+        .into_delivery(handle, &member_id)
+        .await
+        .map_err(|err| CrossMobError::PeerSpec(err.to_string()))?;
     crate::mob_handle_runtime::send_with_host_context_on_mob(
         handle,
         &member,
@@ -580,8 +584,14 @@ async fn send_member_unchecked(
     )
     .await
     .map_err(CrossMobError::Mob)?;
-    crate::cross_mob_source::report_received(peer.host_events.as_ref(), handle, &member_id, source)
-        .await;
+    crate::cross_mob_source::report_received(
+        peer.host_events.as_ref(),
+        handle,
+        &member_id,
+        source,
+        report,
+    )
+    .await;
     handle
         .resolve_bridge_session_id(&member)
         .await
@@ -2014,7 +2024,7 @@ pub(super) async fn send_cross_mob_in(
     from_local_member: &str,
     remote_member_id: &str,
     remote_mob_id: &str,
-    content: meerkat_core::ContentInput,
+    content: crate::cross_mob_source::CrossMobContent,
     local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
 ) -> Result<String, CrossMobError> {
     let from_local_member =
@@ -2071,6 +2081,10 @@ pub(super) async fn send_cross_mob_in(
         // The host's own door resolved this send in a mob of this process:
         // that, and nothing the request says, is the delivery's source.
         let source = crate::cross_mob_source::CrossMobSource::Mob;
+        let (content, report) = content
+            .into_delivery(&authority.handle, &remote_member_id)
+            .await
+            .map_err(|error| CrossMobError::PeerSpec(error.to_string()))?;
         let sent = match sender {
             Some(sender) => {
                 identity_runtime
@@ -2100,6 +2114,7 @@ pub(super) async fn send_cross_mob_in(
                 &authority.handle,
                 &remote_member_id,
                 source,
+                report,
             )
             .await;
         }
@@ -3095,7 +3110,7 @@ impl UnifiedRuntime {
             from_local_member,
             remote_member_id,
             remote_mob_id,
-            content.into(),
+            crate::cross_mob_source::CrossMobContent::Plain(content.into()),
             self.identity_runtime_ref(),
         )
         .await

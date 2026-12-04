@@ -52,6 +52,7 @@ pub mod session_persistence_version_authority;
 pub mod session_turn_admission;
 pub mod temporary_council_lifecycle;
 pub mod tool_grant_lifecycle;
+pub mod work_attention_continuity_witness;
 pub mod work_attention_lifecycle;
 pub mod work_execution_lifecycle;
 pub mod work_item_admission;
@@ -230,6 +231,9 @@ pub const WORK_EXECUTION_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "execution_mac
 pub const MOB_HOST_BINDING_AUTHORITY_PRODUCTION_RUST_CRATE: &str = "meerkat-mob";
 pub const MOB_HOST_BINDING_AUTHORITY_PRODUCTION_RUST_MODULE: &str =
     "machines::mob_host_binding_authority";
+pub const WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE: &str =
+    "machines::work_attention_continuity_witness";
 
 fn with_production_rust_binding(
     mut schema: MachineSchema,
@@ -4564,6 +4568,17 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
                 &["Obligation", "EndpointPending", "PlacedPeerWired"],
             ),
             NamedTypeBinding::string_enum(
+                "PlacedRetirementQuiesce",
+                &[
+                    "Requested",
+                    "Settled",
+                    "SendsOutstanding",
+                    "NotLive",
+                    "HostDoesNotServe",
+                    "HostUnavailable",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
                 "MemberReleaseVerdict",
                 &[
                     "Release",
@@ -5621,6 +5636,12 @@ runtime_internal_inputs!(
         BeginMemberReleaseClose,
         ResolveMemberReleaseClosed,
         EndMemberReleaseClose,
+        // The quiesce a placed member's host runs for the member's
+        // retirement: the actor marks it in the step that starts the stage
+        // and records its outcome in the step that ends it. Neither is a
+        // surface command.
+        BeginPlacedMemberRetirementQuiesce,
+        ResolvePlacedMemberRetirementQuiesce,
         // Identity entries: the handle's legacy adoption and the actor's
         // agent-lane member admission. Neither is a surface command.
         AdoptLegacyIdentityEntry,
@@ -5706,6 +5727,10 @@ runtime_internal_inputs!(
         MarkMemberOperationOwnerEnded,
         UnmarkMemberOperationOwnerEnded,
         ReleaseMemberOperationOwner,
+        // The explicit resume's record of a member it found without a live
+        // session, marked as one whose operation owner ended: sent by the
+        // actor during an explicit resume. Not a surface command of its own.
+        RecordExplicitResumeMemberOperationOwnerEndedDormant,
     ]
 );
 
@@ -5958,6 +5983,17 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![],
     )
     .with_ci_step_limit(3)
+    // The CI profile gives the occurrence id one value, the occurrence's
+    // own, and a later due occurrence is another occurrence: without a
+    // second id for the input that names it, the latest-wins supersede of a
+    // pending occurrence cannot fire in the CI sweep.
+    .with_input_field_domain(
+        input_variant_id("SupersedeByLaterDue"),
+        crate::identity::FieldId::from_trusted_catalog_literal("later_occurrence_id"),
+        crate::InputFieldDomainKind::CiSamples(vec![crate::TlcValue::String(
+            "occurrence-1".into(),
+        )]),
+    )
 }
 
 pub fn dsl_workgraph_lifecycle_machine() -> MachineSchema {
@@ -6598,6 +6634,10 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                 "AttentionWriteAttribution",
                 &["NotStated", "AnotherThanAPursuer"],
             ),
+            NamedTypeBinding::string_enum(
+                "AttentionContinuityCause",
+                &["NotCarriedByTheWitness", "Carried", "StoreWrittenPast"],
+            ),
         ],
         vec![],
     )
@@ -7034,6 +7074,93 @@ fn durable_decision_tlc_model() -> crate::MachineTlcModel {
         deep: two_keys(),
         ci_limits: crate::MachineTlcStateLimits {
             step_limit: 6,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    }
+}
+
+pub fn dsl_work_attention_continuity_witness_machine() -> MachineSchema {
+    work_attention_continuity_witness_schema_metadata().attach_to(
+        work_attention_continuity_witness::WorkAttentionContinuityWitnessMachineState::schema(),
+    )
+}
+
+pub fn dsl_work_attention_continuity_witness_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_attention_continuity_witness_machine(),
+        WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE,
+        WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE,
+    )
+}
+
+pub fn work_attention_continuity_witness_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkAttentionContinuityWitnessPhase",
+                &["Absent", "Seated", "Unseated"],
+            ),
+            NamedTypeBinding::string("AttentionLedgerIdentity"),
+            NamedTypeBinding::string("AttentionAttemptBinding"),
+            NamedTypeBinding::string_enum(
+                "AttentionWitnessStartSettlement",
+                &[
+                    "NotRead",
+                    "NothingPending",
+                    "RolledForward",
+                    "RolledBack",
+                    "Left",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "AttentionWitnessCondition",
+                &[
+                    "Absent",
+                    "Unseated",
+                    "OtherLedger",
+                    "Names",
+                    "AnnouncementOutstanding",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    .with_tlc_model(work_attention_continuity_witness_tlc_model())
+}
+
+/// The continuity witness's explicit TLC model. Every arm that tells one
+/// ledger from another, or the pending start from another attempt, needs two
+/// distinct keys, so both key types sample `alpha` and `beta`; every count
+/// the ledger hands in ranges over `0..2`, which puts the ledger below, at
+/// and above what the witness counts and announces. Every arm is reached
+/// within four steps (the deepest: enroll, announce a start, commit it, read
+/// a ledger that lacks it; seat, read a ledger behind, then describe or
+/// announce to the unseated witness), so the CI run requires each of them to
+/// generate a state.
+#[allow(clippy::expect_used)]
+fn work_attention_continuity_witness_tlc_model() -> crate::MachineTlcModel {
+    let two_keys = || crate::MachineTlcProfile {
+        named_values: ["AttentionLedgerIdentity", "AttentionAttemptBinding"]
+            .into_iter()
+            .map(|name| {
+                (
+                    crate::identity::NamedTypeId::parse(name).expect("valid named-type slug"),
+                    vec![
+                        crate::TlcValue::String("alpha".to_owned()),
+                        crate::TlcValue::String("beta".to_owned()),
+                    ],
+                )
+            })
+            .collect(),
+    };
+    crate::MachineTlcModel {
+        ci: two_keys(),
+        deep: two_keys(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 4,
             seq_limit: 1,
             set_limit: 1,
             map_limit: 1,

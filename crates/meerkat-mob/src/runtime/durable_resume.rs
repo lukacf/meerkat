@@ -59,6 +59,21 @@ pub struct DurableResumeRequest {
     /// attention: it answers [`DurableResumeVerdict::Unavailable`] (or
     /// `Superseded`) when this is set.
     pub attention_projection_unreadable: Option<String>,
+    /// The started attention turn the run carries, when one of its inputs
+    /// was handed over under a start the WorkGraph's attention weighing
+    /// ledger recorded and the runtime could read its carrier. `None`
+    /// otherwise: a run that was not started through the ledger, one whose
+    /// overlay the runtime did not supply, or one whose carrier could not
+    /// be read (then [`Self::started_attention_turn_unreadable`] says why).
+    /// A gate over a WorkGraph asks the ledger about it before the run
+    /// resumes (`WorkGraphService::resumed_attention_turn`).
+    pub started_attention_turn: Option<meerkat::StartedAttentionTurn>,
+    /// Why the carrier of the run's started attention turn could not be
+    /// read, when its turn tool overlay holds one this build cannot read.
+    /// A gate must not treat such a run as one that carries no started
+    /// turn: it answers [`DurableResumeVerdict::Unavailable`] when this
+    /// is set.
+    pub started_attention_turn_unreadable: Option<String>,
 }
 
 impl DurableResumeRequest {
@@ -80,6 +95,8 @@ impl DurableResumeRequest {
             bound_input_ids,
             attention_projection: None,
             attention_projection_unreadable: None,
+            started_attention_turn: None,
+            started_attention_turn_unreadable: None,
         }
     }
 
@@ -98,6 +115,24 @@ impl DurableResumeRequest {
     #[must_use]
     pub fn with_attention_projection_unreadable(mut self, reason: Option<String>) -> Self {
         self.attention_projection_unreadable = reason;
+        self
+    }
+
+    /// The same request with the started attention turn the run carries.
+    #[must_use]
+    pub fn with_started_attention_turn(
+        mut self,
+        turn: Option<meerkat::StartedAttentionTurn>,
+    ) -> Self {
+        self.started_attention_turn = turn;
+        self
+    }
+
+    /// The same request with why the carrier of the run's started
+    /// attention turn could not be read.
+    #[must_use]
+    pub fn with_started_attention_turn_unreadable(mut self, reason: Option<String>) -> Self {
+        self.started_attention_turn_unreadable = reason;
         self
     }
 }
@@ -184,6 +219,24 @@ impl DurableWorkerResumeAdmission {
                     (None, Some(error.to_string()))
                 }
             };
+        // The same for the carrier of a started attention turn: one that
+        // cannot be read reaches the host as unreadable, never as a run
+        // that carries none.
+        let (started_attention_turn, started_attention_turn_unreadable) =
+            match meerkat::workgraph_attention_started_turn_from_overlay(
+                request.turn_tool_overlay.as_ref(),
+            ) {
+                Ok(turn) => (turn, None),
+                Err(refusal) => {
+                    tracing::warn!(
+                        session_id = %request.session_id,
+                        run_id = %request.run_id,
+                        ?refusal,
+                        "a durable worker's resumed run carries a started attention turn that cannot be read"
+                    );
+                    (None, Some(format!("{refusal:?}")))
+                }
+            };
         DurableResumeRequest::new(
             self.mob_id.clone(),
             self.agent_identity.clone(),
@@ -194,6 +247,8 @@ impl DurableWorkerResumeAdmission {
         )
         .with_attention_projection(attention_projection)
         .with_attention_projection_unreadable(attention_projection_unreadable)
+        .with_started_attention_turn(started_attention_turn)
+        .with_started_attention_turn_unreadable(started_attention_turn_unreadable)
     }
 }
 
@@ -438,6 +493,8 @@ mod tests {
             assert_eq!(asked.bound_input_ids, request.bound_input_ids);
             assert_eq!(asked.attention_projection, None);
             assert_eq!(asked.attention_projection_unreadable, None);
+            assert_eq!(asked.started_attention_turn, None);
+            assert_eq!(asked.started_attention_turn_unreadable, None);
         }
     }
 
@@ -479,6 +536,62 @@ mod tests {
             "{:?}",
             asked.attention_projection_unreadable
         );
+    }
+
+    /// The started attention turn of the run reaches the gate when the
+    /// runtime supplies the overlay that carries it, beside the projection
+    /// on the same overlay; a carrier this build cannot read reaches it as
+    /// unreadable, with the reason, not as a run that carries none.
+    #[tokio::test]
+    async fn the_gate_sees_the_started_attention_turn_the_run_carries() {
+        let session_id = SessionId::new();
+        let turn = meerkat::StartedAttentionTurn::from_carrier(&serde_json::json!({
+            "version": 1,
+            "attempt": {
+                "realm_id": "realm-a",
+                "namespace": "ns-1",
+                "binding_id": "binding-1",
+                "starts": 2,
+            },
+            "item_revision": 4,
+        }))
+        .expect("a carrier of the known version");
+        let gate = RecordingGate::new(DurableResumeVerdict::Continue);
+        let overlay = meerkat::workgraph_attention_overlay_with_started_turn(
+            meerkat::WorkGraphToolSurface::turn_overlay_for_attention_projection(&projection())
+                .expect("attention overlay"),
+            &turn,
+        );
+        let request = runtime_request(&session_id).with_turn_tool_overlay(Some(overlay));
+        admission(Arc::clone(&gate))
+            .admit_resumed_run(&request)
+            .await;
+        let asked = &gate.asked()[0];
+        assert_eq!(asked.started_attention_turn, Some(turn));
+        assert_eq!(asked.started_attention_turn_unreadable, None);
+        assert_eq!(asked.attention_projection, Some(projection()));
+
+        for unreadable in [
+            serde_json::json!({ "version": 2, "attempt": {}, "item_revision": 4 }),
+            serde_json::json!({ "not": "a carrier" }),
+        ] {
+            let gate = RecordingGate::new(DurableResumeVerdict::Continue);
+            let mut overlay = meerkat_core::TurnToolOverlay::default();
+            overlay.dispatch_context.insert(
+                meerkat::WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY.to_string(),
+                unreadable.clone(),
+            );
+            let request = runtime_request(&session_id).with_turn_tool_overlay(Some(overlay));
+            admission(Arc::clone(&gate))
+                .admit_resumed_run(&request)
+                .await;
+            let asked = &gate.asked()[0];
+            assert_eq!(asked.started_attention_turn, None, "{unreadable}");
+            assert!(
+                asked.started_attention_turn_unreadable.is_some(),
+                "{unreadable}: an unreadable carrier is not a run without one"
+            );
+        }
     }
 
     fn create_session_request(

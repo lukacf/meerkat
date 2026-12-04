@@ -3312,13 +3312,19 @@ fn persisted_session_member_match_rank(
         .then_some(1)
 }
 
-fn authorize_seeded_session_provision_operation_owner(
+/// Recover `agent_identity`'s session binding on the seeded authority and
+/// answer what MobMachine says of the member's operation owner on that
+/// session: authorized, or ended (the member is marked as one whose
+/// operation owner ended and its host has not released it: the binding is
+/// recorded, the member is seated Dormant, and no operation owner is
+/// authorized for it). Read by the reader every session provision uses.
+fn seeded_session_provision_operation_owner(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     agent_identity: &crate::ids::AgentIdentity,
     agent_runtime_id: &crate::ids::AgentRuntimeId,
     bridge_session_id: &meerkat_core::types::SessionId,
     context: &'static str,
-) -> Result<meerkat_core::types::SessionId, MobError> {
+) -> Result<super::actor::operation_owner::SessionProvisionOperationOwner, MobError> {
     use crate::machines::mob_machine as mob_dsl;
 
     let dsl_identity = mob_dsl::AgentIdentity::from_domain(agent_identity);
@@ -3338,21 +3344,42 @@ fn authorize_seeded_session_provision_operation_owner(
         },
         context,
     )?;
-    let authorized = transition.effects().iter().any(|effect| {
-        matches!(
-            effect,
-            mob_dsl::MobMachineEffect::SessionProvisionOperationOwnerAuthorized {
-                agent_identity: effect_identity,
-                session_id,
-            } if effect_identity == &dsl_identity && session_id == &dsl_session_id
-        )
-    });
-    if !authorized {
-        return Err(MobError::Internal(format!(
+    super::actor::operation_owner::session_provision_operation_owner(
+        transition.effects(),
+        &dsl_identity,
+        &dsl_session_id,
+    )
+    .ok_or_else(|| {
+        MobError::Internal(format!(
             "MobMachine seeded authority ({context}) produced no session provision operation owner for '{agent_identity}'"
-        )));
+        ))
+    })
+}
+
+/// The seeded authorization for a site that builds the member under its
+/// session: a member whose operation owner ended is not built, and the
+/// site is answered the typed refusal.
+fn authorize_seeded_session_provision_operation_owner(
+    authority: &mut crate::machines::mob_machine::MobMachineAuthority,
+    agent_identity: &crate::ids::AgentIdentity,
+    agent_runtime_id: &crate::ids::AgentRuntimeId,
+    bridge_session_id: &meerkat_core::types::SessionId,
+    context: &'static str,
+) -> Result<meerkat_core::types::SessionId, MobError> {
+    match seeded_session_provision_operation_owner(
+        authority,
+        agent_identity,
+        agent_runtime_id,
+        bridge_session_id,
+        context,
+    )? {
+        super::actor::operation_owner::SessionProvisionOperationOwner::Authorized => {
+            Ok(bridge_session_id.clone())
+        }
+        super::actor::operation_owner::SessionProvisionOperationOwner::Ended => {
+            Err(MobError::MemberOperationOwnerEnded)
+        }
     }
-    Ok(bridge_session_id.clone())
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -3364,13 +3391,31 @@ async fn bind_seeded_session_operation_owner_context(
     bridge_session_id: &meerkat_core::types::SessionId,
     context: &'static str,
 ) -> Result<(), MobError> {
-    let generated_owner_session_id = authorize_seeded_session_provision_operation_owner(
+    // A member whose operation owner ended is held: MobMachine has recorded
+    // its binding and seated it Dormant, and no operation owner is bound for
+    // it under its session, live or not. The load goes on; the member stays
+    // seated, bound and held until its host releases it.
+    let generated_owner_session_id = match seeded_session_provision_operation_owner(
         authority,
         &entry.agent_identity,
         &entry.agent_runtime_id,
         bridge_session_id,
         context,
-    )?;
+    )? {
+        super::actor::operation_owner::SessionProvisionOperationOwner::Authorized => {
+            bridge_session_id.clone()
+        }
+        super::actor::operation_owner::SessionProvisionOperationOwner::Ended => {
+            tracing::info!(
+                agent_identity = %entry.agent_identity,
+                %bridge_session_id,
+                context,
+                "the load binds no operation owner for a member whose operation owner ended; \
+                 the member is held until its host releases it"
+            );
+            return Ok(());
+        }
+    };
     if &generated_owner_session_id != bridge_session_id {
         return Err(MobError::Internal(format!(
             "MobMachine seeded authority ({context}) authorized operation owner '{generated_owner_session_id}' for '{}' but restore bridge session is '{bridge_session_id}'",
@@ -23373,20 +23418,56 @@ mod tests {
             |member: &AgentIdentity| mob_dsl::MobMachineInput::MarkMemberOperationOwnerEnded {
                 agent_identity: dsl(member),
             };
-        let release =
-            |member: &AgentIdentity| mob_dsl::MobMachineInput::ReleaseMemberOperationOwner {
+        // Each lift is aimed at the member as it sits: its runtime id, its
+        // fence token and the session it is on, read from the machine the
+        // journal's first rows built.
+        let scope = |member: &AgentIdentity| {
+            let state = live.state();
+            let identity = dsl(member);
+            (
+                state
+                    .identity_to_runtime
+                    .get(&identity)
+                    .cloned()
+                    .expect("a seated member has a runtime id"),
+                state
+                    .identity_runtime_fence_tokens
+                    .get(&identity)
+                    .copied()
+                    .expect("a seated member has a fence token"),
+                state
+                    .member_session_bindings
+                    .get(&identity)
+                    .cloned()
+                    .expect("the member is seated on a session"),
+            )
+        };
+        let release = |member: &AgentIdentity| {
+            let (agent_runtime_id, fence_token, session_id) = scope(member);
+            mob_dsl::MobMachineInput::ReleaseMemberOperationOwner {
                 agent_identity: dsl(member),
                 conditioned: false,
                 closed_live_registration: false,
                 reports_to_owner: true,
-            };
+                agent_runtime_id,
+                fence_token,
+                session_id,
+            }
+        };
+        let unmark = |member: &AgentIdentity| {
+            let (agent_runtime_id, fence_token, session_id) = scope(member);
+            mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded {
+                agent_identity: dsl(member),
+                agent_runtime_id,
+                fence_token,
+                session_id: Some(session_id),
+            }
+        };
         let [marked, unmarked, released] = &members;
         let inputs = [
             mark(marked),
             mark(unmarked),
-            mob_dsl::MobMachineInput::UnmarkMemberOperationOwnerEnded {
-                agent_identity: dsl(unmarked),
-            },
+            unmark(unmarked),
             mark(released),
             release(released),
         ];

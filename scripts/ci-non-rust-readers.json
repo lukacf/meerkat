@@ -3030,6 +3030,11 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
+      "literal": "../x/..",
+      "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."
+    },
+    {
       "source": "crates/meerkat/src/host_confinement.rs",
       "literal": "lower_workspace(workspace_root)",
       "why": "Lowers the configured workspace confinement for the host's runtime workspace; reads nothing in the checkout."

@@ -1999,6 +1999,10 @@ pub enum SupervisorBridgeCommandKind {
     // admitted and served by the host daemon, as `ReleaseMember` is.
     RecordMemberInstructionTarget,
     ReleaseMemberInstructionTarget,
+    // Protocol V7 (a placed member that is being retired): the
+    // host-addressed quiesce of its session, admitted and served by the
+    // host daemon, as `ReleaseMember` is.
+    QuiesceMember,
 }
 
 impl SupervisorBridgeCommandKind {
@@ -2042,6 +2046,7 @@ impl SupervisorBridgeCommandKind {
         Self::ReadMemberVisibleTools,
         Self::RecordMemberInstructionTarget,
         Self::ReleaseMemberInstructionTarget,
+        Self::QuiesceMember,
     ];
 
     /// Wire enum variant identifier this kind mirrors.
@@ -2087,6 +2092,7 @@ impl SupervisorBridgeCommandKind {
             Self::ReadMemberVisibleTools => "ReadMemberVisibleTools",
             Self::RecordMemberInstructionTarget => "RecordMemberInstructionTarget",
             Self::ReleaseMemberInstructionTarget => "ReleaseMemberInstructionTarget",
+            Self::QuiesceMember => "QuiesceMember",
         }
     }
 
@@ -2136,9 +2142,8 @@ impl SupervisorBridgeCommandKind {
             | Self::MemberOperatorRequest
             | Self::HostFeatures
             | Self::RecordMemberInstructionTarget
-            | Self::ReleaseMemberInstructionTarget => {
-                SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed
-            }
+            | Self::ReleaseMemberInstructionTarget
+            | Self::QuiesceMember => SupervisorBridgeCommandAdmissionRoute::NotMemberAddressed,
         }
     }
 
@@ -2199,10 +2204,12 @@ impl SupervisorBridgeCommandKind {
             // V7: the effect-free feature probe, answered by the host
             // daemon's serving loop like `HostStatus`, and a placed member's
             // operator-instruction record and release, served by it like
-            // `ReleaseMember`.
+            // `ReleaseMember`. So is the quiesce of a placed member that is
+            // being retired.
             | Self::HostFeatures
             | Self::RecordMemberInstructionTarget
-            | Self::ReleaseMemberInstructionTarget => {
+            | Self::ReleaseMemberInstructionTarget
+            | Self::QuiesceMember => {
                 SupervisorBridgeCommandRealization::RealizedOffDrain {
                 by: OffDrainResponder::HostDaemon,
                 }

@@ -3212,6 +3212,7 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         | MobError::WorkInputIdempotencyConflict { .. }
         | MobError::MemberInputRefused { .. }
         | MobError::GovernedInputUnbound { .. }
+        | MobError::AttentionContinuationUnbound { .. }
         | MobError::WorkInputCompletionUnavailable { .. }
         | MobError::MemberInputRequeuedAcrossStop { .. }
         | MobError::MemberInputRequeueExpired { .. }
@@ -3648,15 +3649,22 @@ impl OwnerBridgeSessionLifecycle {
 pub enum MemberReleaseDetail {
     /// The member's live registration in this process was closed, or the
     /// release set out to close it and found it already gone or being
-    /// closed by another call.
+    /// closed by another call. From a release from the member's operation
+    /// owner ([`MobHandle::release_member_from_operation_owner`] and its
+    /// at-scope form): the call closed the member's live registration, or
+    /// recorded the member's release from that owner, or both.
     Released,
     /// This call released nothing: nothing of the member was materialized
     /// here, or the session service keeps no durable sessions and the
-    /// member stays materialized.
+    /// member stays materialized. A release from the member's operation
+    /// owner that answers this recorded nothing either.
     NothingToRelease,
     /// The scope names an incarnation that is not current (another runtime
     /// id, fence or session, another incarnation of the mob, or no member):
-    /// nothing is released.
+    /// nothing is released and nothing is recorded. A release by name from
+    /// the member's operation owner answers this when the incarnation it
+    /// was admitted for is no longer the member's by the time its record
+    /// is made.
     Stale,
 }
 
@@ -3724,38 +3732,32 @@ pub enum MobRespawnError {
 
 /// The start of the mob actor's refusal of turn metadata a member's delivery
 /// lane cannot carry. The names of the fields it refuses follow it,
-/// separated by ", ".
+/// separated by ", ". The words are for a reader of the error; no code
+/// decides by them.
 pub(crate) const UNREPRESENTABLE_TURN_METADATA_REASON: &str =
     "turn metadata fields are not representable on this member delivery path: ";
 
 /// The name of the request-only turn context among those fields.
 pub(crate) const TRANSIENT_TURN_CONTEXT_FIELD: &str = "transient_turn_context";
 
-/// Whether `error` is the mob actor's refusal of a turn's request-only
-/// context on an autonomous member's delivery lane.
+/// The mob actor's typed fact that it refused a turn's request-only context
+/// on an autonomous member's delivery lane.
 ///
 /// An autonomous member takes work through its inbox, which carries no turn
-/// context. The actor refuses a send that holds one when it validates the
-/// send, before anything is admitted, so a caller that gets this answer may
-/// send again without the context under the same delivery identity
-/// ([`MemberHandle::send_scheduled_wake`] does). Every other refusal answers
-/// false, another refusal of an autonomous member included.
-#[must_use]
-pub fn turn_context_refused_on_autonomous_lane(error: &MobError) -> bool {
-    match error {
-        MobError::UnsupportedForMode {
-            mode: crate::MobRuntimeMode::AutonomousHost,
-            reason,
-        } => reason
-            .strip_prefix(UNREPRESENTABLE_TURN_METADATA_REASON)
-            .is_some_and(|fields| {
-                fields
-                    .split(", ")
-                    .any(|field| field == TRANSIENT_TURN_CONTEXT_FIELD)
-            }),
-        _ => false,
-    }
-}
+/// context. The actor refuses a submit that holds one when it validates it,
+/// before anything is admitted, and tells this fact to the submitter that
+/// asked for it before it answers, so such a submitter may submit again
+/// without the context under the same delivery identity
+/// ([`MemberHandle::send_scheduled_wake`] and
+/// [`MobHandle::submit_scheduled_wake`] do). No other refusal tells it,
+/// another refusal of an autonomous member included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnContextRefusedOnAutonomousLane;
+
+/// The channel a submitter hands the actor to be told
+/// [`TurnContextRefusedOnAutonomousLane`].
+pub(crate) type TurnContextRefusalSender =
+    tokio::sync::oneshot::Sender<TurnContextRefusedOnAutonomousLane>;
 
 /// Whether a scheduled wake's request-only context rode the turn the wake
 /// started ([`MemberHandle::send_scheduled_wake`]).
@@ -3836,7 +3838,35 @@ pub(crate) enum ExactTurnTerminal {
     RequeueExpired {
         input_id: meerkat_core::lifecycle::InputId,
     },
+    /// A later input of the admitted input's supersession key replaced it
+    /// while it still waited: it ended superseded and does not run
+    /// ([`meerkat_runtime::completion::CompletionWaitError::Superseded`]).
+    /// Only a WorkGraph attention continuation ends this way, and the mob
+    /// admits one only through its crate-private hand-over. A governed-input
+    /// door admits through the exact-prompt replay contract, under which the
+    /// runtime refuses every input that is no prompt, so no turn a public
+    /// door hands out carries this terminal. The mob's idle pursuit waits
+    /// for it on the continuations it handed over, and reads which
+    /// terminal it is, not its members.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the pursuit that waits for this terminal reads no member of it"
+        )
+    )]
+    Superseded {
+        input_id: meerkat_core::lifecycle::InputId,
+        superseded_by: meerkat_core::lifecycle::InputId,
+    },
 }
+
+/// What the two public readers of an exact-turn completion answer for a
+/// superseded terminal: an internal error, because no typed public answer is
+/// defined for a superseded member turn. It is not a result of the turn and
+/// not a failure of its work. The text names no input.
+const SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER: &str =
+    "the member turn's input was superseded by a later input while it waited; it does not run";
 
 pub(crate) type ExactTurnCompletionSender =
     tokio::sync::oneshot::Sender<Result<ExactTurnCompletion, MobError>>;
@@ -3852,6 +3882,9 @@ pub(super) struct MemberTurnObservers {
     pub(super) completion_tx: Option<ExactTurnCompletionSender>,
     pub(super) bounded_result_spec: Option<BoundedResultSpec>,
     pub(super) llm_identity_applied_tx: Option<MemberTurnLlmIdentityAppliedSender>,
+    /// Told when the actor refuses the turn because the member's autonomous
+    /// inbox lane carries no turn context.
+    pub(super) turn_context_refusal_tx: Option<TurnContextRefusalSender>,
 }
 
 /// Host-owned options for one member turn.
@@ -4142,6 +4175,21 @@ impl MemberTurnHandle {
         })?
     }
 
+    /// The exact terminal of this turn, as the runtime answered it. For
+    /// the mob's idle pursuit, which waits for the end of a WorkGraph
+    /// attention continuation it handed over and reads which typed
+    /// terminal ended it. Nothing public reads it.
+    #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+    pub(crate) async fn exact_terminal(self) -> Result<ExactTurnTerminal, MobError> {
+        match self.completion_rx.await {
+            Ok(Ok(completion)) => Ok(completion.terminal),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(MobError::Internal(
+                "member turn completion channel closed before terminal outcome".to_string(),
+            )),
+        }
+    }
+
     pub async fn wait(self) -> Result<MemberDeliveryReceipt, MobError> {
         match self.completion_rx.await {
             Ok(Ok(completion)) => legacy_exact_turn_result(completion).map(|_| self.receipt),
@@ -4295,12 +4343,15 @@ fn submit_work_payload(
         llm_identity_applied_tx,
         // Set by the submitter that reads it back (`submit_work_command`).
         admission_tx: None,
+        // Set by a scheduled wake's submitter, which reads it back.
+        turn_context_refusal_tx: None,
         ack_mode,
         content_attribution,
         requester: spec.requester,
         sender_label: spec.sender_label,
         operator_notice: spec.operator_notice,
         governed_input: None,
+        attention_continuation: None,
     }))
 }
 
@@ -5491,6 +5542,12 @@ fn bounded_exact_turn_result(
             session_id,
             input_id,
         }),
+        // A later input superseded this turn's input (see the terminal's
+        // doc). No typed public answer is defined for it.
+        ExactTurnTerminal::Superseded { .. } => Err(BoundedTurnFailure::CompletionPlumbing {
+            admitted_session_id: admitted_session_id.clone(),
+            error: MobError::Internal(SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER.to_string()),
+        }),
         ExactTurnTerminal::PlacedBounded(result) => {
             let result_session_id = SessionId::parse(&result.session_id).map_err(|_| {
                 BoundedTurnFailure::ResultAttributionMismatch {
@@ -5721,6 +5778,13 @@ pub(crate) fn legacy_exact_turn_result(
                 session_id,
                 input_id,
             });
+        }
+        // A later input superseded this turn's input (see the terminal's
+        // doc). No typed public answer is defined for it.
+        ExactTurnTerminal::Superseded { .. } => {
+            return Err(MobError::Internal(
+                SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER.to_string(),
+            ));
         }
     };
     match outcome {
@@ -9607,18 +9671,33 @@ impl MobHandle {
     fn execute_machine_command(&self, command: MobMachineCommand) -> BoxedMachineCommandFuture {
         let handle = self.clone();
         match command {
-            MobMachineCommand::SubmitWork(cmd) => {
-                Box::pin(async move { handle.submit_work_command(cmd).await })
-            }
+            MobMachineCommand::SubmitWork(cmd) => self.execute_submit_work(cmd, None),
             command => Box::pin(meerkat_runtime::stack_relief::relieve_caller_stack(
                 move || async move { handle.execute_machine_command_inner(command).await },
             )),
         }
     }
 
+    /// The inline SubmitWork route of [`Self::execute_machine_command`], for
+    /// a submitter that hands the actor a channel for its typed refusal of a
+    /// turn context on an autonomous lane.
+    fn execute_submit_work(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> BoxedMachineCommandFuture {
+        let handle = self.clone();
+        Box::pin(async move {
+            handle
+                .submit_work_command(cmd, turn_context_refusal_tx)
+                .await
+        })
+    }
+
     async fn submit_work_command(
         &self,
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
     ) -> Result<MobMachineCommandResult, MobError> {
         // Shell dispatch is a thin forward: the mob actor owns work-origin
         // legality via the MobMachine DSL. There is no origin re-decision
@@ -9626,6 +9705,7 @@ impl MobHandle {
         // rejects.
         let receipt_work_ref = cmd.work_ref.clone();
         let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         // The member lane sends the runtime's canonical admission before it
         // answers, so once the answer is in it is read without waiting.
         let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
@@ -9750,7 +9830,7 @@ impl MobHandle {
                     .await??;
                 Ok(MobMachineCommandResult::Unit)
             }
-            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd).await,
+            MobMachineCommand::SubmitWork(cmd) => self.submit_work_command(cmd, None).await,
             MobMachineCommand::CancelWork { work_ref } => {
                 // No work-tracking ledger backs per-unit cancellation, so
                 // there is no authority that can locate and cancel an
@@ -11142,6 +11222,21 @@ impl MobHandle {
             &self.machine_state_watch_rx.borrow(),
             &crate::machines::mob_machine::AgentIdentity::from_domain(identity),
         )
+    }
+
+    /// Where MobMachine holds the quiesce of each retiring placed member's
+    /// host, one value for each marked incarnation, for tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn placed_retirement_quiesce_for_test(
+        &self,
+    ) -> Vec<crate::machines::mob_machine::PlacedRetirementQuiesce> {
+        self.machine_state_watch_rx
+            .borrow()
+            .placed_retirement_quiesce
+            .values()
+            .copied()
+            .collect()
     }
 
     /// The witness that this mob's runtime runs at [`Self::incarnation`], for
@@ -14987,6 +15082,7 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The governed delivery forwards its admission itself.
             admission_tx: None,
+            turn_context_refusal_tx: None,
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             // A governed input's requester is its own association's; the
@@ -15002,6 +15098,7 @@ impl MobHandle {
                 admission_tx,
                 custody,
             })),
+            attention_continuation: None,
         });
         self.send_actor_command(|reply_tx| MobCommand::SubmitWork { payload, reply_tx })
             .await??;
@@ -15009,6 +15106,138 @@ impl MobHandle {
         let admission = admission_rx.await.map_err(|_| {
             MobError::Internal(
                 "governed input was admitted without its canonical admission".to_string(),
+            )
+        })?;
+        Ok(MemberTurnHandle {
+            receipt: MemberDeliveryReceipt {
+                identity: identity.clone(),
+                agent_runtime_id: runtime_id,
+                fence_token,
+                handling_mode,
+                // The handle answers it (`MemberTurnHandle::admission`).
+                admission: None,
+            },
+            session_id: Some(session_id),
+            completion_rx,
+            llm_identity_applied_rx: None,
+            admission: Some(admission),
+        })
+    }
+
+    /// Hand one WorkGraph attention continuation to a member's current
+    /// session through its native admission, as internal work of the mob.
+    ///
+    /// It is ordinary internal work to the mob: the same MobMachine
+    /// SubmitWork admission and ingress effect, the same per-member
+    /// admission lane, ordering and wake (a member that is seated and not
+    /// materialized is woken for it, as for any delivery of content); only
+    /// the realization admits the continuation instead of building a turn
+    /// from content. No prompt is ever built from it. The answer comes once
+    /// the member's session admitted the continuation: the handle carries
+    /// the session's canonical admission, which says whether an earlier
+    /// handover of the same continuation was matched. Everything else is a
+    /// refusal and nothing was handed over: a member hosted elsewhere or
+    /// without a session binding ([`MobError::UnsupportedForMode`]), a wake
+    /// that was refused or failed, a provisioner that admits no
+    /// continuation, and the session's own refusal
+    /// ([`MobError::MemberInputRefused`]).
+    ///
+    /// Its one caller is the mob's idle pursuit, which exists on native
+    /// targets only.
+    #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+    pub(crate) async fn start_attention_continuation(
+        &self,
+        identity: &AgentIdentity,
+        input: meerkat_runtime::ContinuationInput,
+    ) -> Result<MemberTurnHandle, MobError> {
+        if input.continuation_kind != meerkat_runtime::ContinuationKind::WorkgraphAttention {
+            return Err(MobError::Internal(
+                "only a WorkGraph attention continuation is handed over through this door"
+                    .to_string(),
+            ));
+        }
+        let handling_mode = input.handling_mode;
+        let domain_identity = AgentIdentity::from(identity.as_str());
+        let machine_state = self.machine_state_watch_rx.borrow().clone();
+        let Some((runtime_id, fence_token)) = machine_state
+            .member_runtime_material_for_identity(&mob_dsl::AgentIdentity::from_domain(
+                &domain_identity,
+            ))
+            .map(|material| material.to_domain_for_identity(&domain_identity))
+        else {
+            return Err(self
+                .resolve_submit_work_missing_runtime_rejection(
+                    identity,
+                    WorkOrigin::Internal,
+                    "start_attention_continuation",
+                )
+                .await);
+        };
+        let session_id =
+            Self::machine_bridge_session_id_for_identity(&domain_identity, &machine_state)
+                .ok_or_else(|| MobError::UnsupportedForMode {
+                    mode: crate::MobRuntimeMode::TurnDriven,
+                    reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
+                })?;
+        // The contract of this door: the continuation is the hand-over of a
+        // started attention turn, under that start's key. One that carries
+        // no readable start, or another key, is refused here, before
+        // anything is admitted: it would run as an ordinary input, which no
+        // check before dispatch keeps from being sent again.
+        if !super::state::attention_continuation_carries_its_start(&input) {
+            return Err(MobError::AttentionContinuationUnbound { session_id });
+        }
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
+        // The same SubmitWork admission, member lane and settlement as any
+        // internal work; only the realization carries the continuation.
+        let payload = Box::new(super::state::SubmitWorkPayload {
+            runtime_id: runtime_id.clone(),
+            fence_token,
+            work_ref: WorkRef::new(),
+            content: meerkat_core::types::ContentInput::Text(String::new()),
+            origin: WorkOrigin::Internal,
+            system_prompt: None,
+            injected_context: Vec::new(),
+            interaction_id: None,
+            objective_id: None,
+            handling_mode,
+            external_delivery_identity: None,
+            turn_metadata: None,
+            event_tx: None,
+            completion_tx: Some(completion_tx),
+            bounded_result_spec: None,
+            llm_identity_applied_tx: None,
+            // The continuation's delivery forwards its admission itself.
+            admission_tx: None,
+            // This hands over a started turn with no request-only context;
+            // it has no scheduled-wake refusal receiver.
+            turn_context_refusal_tx: None,
+            ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
+            // Not read for a continuation: no turn request is built from it,
+            // so nothing is lowered from this value.
+            content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
+            requester: None,
+            sender_label: None,
+            // No operator notice: only host human input carries one, and
+            // a continuation is internal work of the mob.
+            operator_notice: None,
+            // Bound to the session read above: the admission refuses it if
+            // the member's binding moved since.
+            expected_session_id: Some(session_id.clone()),
+            governed_input: None,
+            attention_continuation: Some(Box::new(super::state::AttentionContinuationDelivery {
+                input,
+                admission_tx,
+            })),
+        });
+        self.send_actor_command(|reply_tx| MobCommand::SubmitWork { payload, reply_tx })
+            .await??;
+        // The member lane forwards the native admission before it answers.
+        let admission = admission_rx.await.map_err(|_| {
+            MobError::Internal(
+                "a WorkGraph attention continuation was admitted without its canonical admission"
+                    .to_string(),
             )
         })?;
         Ok(MemberTurnHandle {
@@ -17918,7 +18147,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         let admission = match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, observers.turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt { admission, .. } => admission,
@@ -18737,6 +18966,29 @@ impl MobHandle {
         handling_mode: HandlingMode,
         delivery_identity: crate::store::MobDeliveryIdentity,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_with_delivery_identity_observed(
+            runtime_id,
+            fence_token,
+            spec,
+            handling_mode,
+            delivery_identity,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity`], with the
+    /// channel on which the actor tells its typed refusal of a turn context
+    /// on an autonomous lane.
+    async fn submit_work_with_delivery_identity_observed(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         delivery_identity.validate()?;
         let work_ref = WorkRef::for_delivery(
             &self.definition.id,
@@ -18760,7 +19012,7 @@ impl MobHandle {
             expected_session_id: None,
         });
         match self
-            .execute_machine_command(MobMachineCommand::SubmitWork(cmd))
+            .execute_submit_work(cmd, turn_context_refusal_tx)
             .await?
         {
             MobMachineCommandResult::WorkReceipt {
@@ -18774,6 +19026,63 @@ impl MobHandle {
             _ => Err(MobError::Internal(
                 "unexpected command result variant".into(),
             )),
+        }
+    }
+
+    /// Submit a scheduled wake's work under one stable caller-owned delivery
+    /// identity ([`Self::submit_work_with_mode_and_delivery_identity`]),
+    /// with the request-only context its host composed for the turn it
+    /// starts. `spec` is the work without that context.
+    ///
+    /// The context rides the turn where the member's delivery lane carries
+    /// one. An autonomous member's inbox delivery carries none: the mob
+    /// actor refuses such a submit when it validates it, before anything is
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. The work is then submitted again under the same delivery
+    /// identity, without the context, and the answer says
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is returned
+    /// as it is, another refusal of an autonomous member included. Which
+    /// lane carries a context is the actor's rule and is not read here, and
+    /// neither are the words of its refusal.
+    pub async fn submit_scheduled_wake(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_with_delivery_identity_observed(
+                runtime_id.clone(),
+                fence_token,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_with_delivery_identity_observed(
+                    runtime_id,
+                    fence_token,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
         }
     }
 
@@ -18850,6 +19159,29 @@ impl MobHandle {
         delivery_identity: crate::store::MobDeliveryIdentity,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_at_scope_bounded_observed(
+            scope,
+            spec,
+            handling_mode,
+            delivery_identity,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`], with
+    /// the channel on which the actor tells its typed refusal of a turn
+    /// context on an autonomous lane.
+    async fn submit_work_at_scope_bounded_observed(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         self.require_scope_incarnation(scope).await?;
         delivery_identity.validate()?;
         let runtime_id = scope.runtime_id().clone();
@@ -18874,7 +19206,56 @@ impl MobHandle {
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             expected_session_id: Some(scope.session_id().clone()),
         });
-        self.submit_work_command_bounded(cmd, deadline).await
+        self.submit_work_command_bounded_observed(cmd, deadline, turn_context_refusal_tx)
+            .await
+    }
+
+    /// [`Self::submit_scheduled_wake`] to the exact member session a host
+    /// captured with [`Self::capture_member_delivery_scope`], with a caller
+    /// deadline: the scope and deadline contract of
+    /// [`Self::submit_work_with_mode_and_delivery_identity_bounded`] holds
+    /// for the submit with the context and for the one without it, and both
+    /// share the one `deadline`. `spec` is the work without the context.
+    pub async fn submit_scheduled_wake_bounded(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+    ) -> Result<(WorkDeliveryReceipt, ScheduledWakeContext), MobError> {
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let submitted = self
+            .submit_work_at_scope_bounded_observed(
+                scope,
+                spec.clone().with_transient_turn_context(context),
+                handling_mode,
+                delivery_identity.clone(),
+                deadline,
+                Some(refusal_tx),
+            )
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match submitted {
+            Ok(receipt) => Ok((receipt, ScheduledWakeContext::Carried)),
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the work is submitted without the context
+            // under the same delivery identity.
+            Err(_) if context_refused => self
+                .submit_work_at_scope_bounded_observed(
+                    scope,
+                    spec,
+                    handling_mode,
+                    delivery_identity,
+                    deadline,
+                    None,
+                )
+                .await
+                .map(|receipt| (receipt, ScheduledWakeContext::NotCarried)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Submit conversational human input explicitly designated by a trusted host.
@@ -19115,13 +19496,27 @@ impl MobHandle {
         cmd: Box<crate::mob_machine::SubmitWorkCommand>,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        self.submit_work_command_bounded_observed(cmd, deadline, None)
+            .await
+    }
+
+    /// [`Self::submit_work_command_bounded`], with the channel on which the
+    /// actor tells its typed refusal of a turn context on an autonomous
+    /// lane.
+    async fn submit_work_command_bounded_observed(
+        &self,
+        cmd: Box<crate::mob_machine::SubmitWorkCommand>,
+        deadline: Instant,
+        turn_context_refusal_tx: Option<TurnContextRefusalSender>,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
         let runtime_id = cmd.runtime_id.clone();
         let work_ref = cmd.work_ref.clone();
         let stage = WorkAdmissionStage::from_ack(cmd.ack_mode);
         // Generated SubmitWork authority admitted this exact session when one
         // was named (it refuses a moved binding as StaleSessionBinding).
         let session_id = cmd.expected_session_id.clone();
-        let payload = submit_work_payload(cmd)?;
+        let mut payload = submit_work_payload(cmd)?;
+        payload.turn_context_refusal_tx = turn_context_refusal_tx;
         self.send_actor_command_until(deadline, |reply_tx| MobCommand::SubmitWork {
             payload,
             reply_tx,
@@ -23596,7 +23991,10 @@ impl MobHandle {
     /// has nothing to release. Refused retryably
     /// ([`MobError::LifecycleOperationPending`]) while it is being woken,
     /// while its runtime binding has not landed yet (right after a spawn),
-    /// or while it has work in flight: nothing is closed or interrupted. A
+    /// while it has work in flight, or while another call is closing its
+    /// registration and that close does not end within the bound of a
+    /// member's retire: nothing is closed or interrupted by this call. The
+    /// release waits for such a close, so it may take up to that bound. A
     /// placed member, and a member wired to a placed member (which reaches
     /// it only while it is live), is refused with
     /// [`MobError::UnsupportedForMode`].
@@ -23611,20 +24009,66 @@ impl MobHandle {
     /// discard the session it keeps, and its next delivery could not wake it
     /// on that session. A host that releases idle members to free memory
     /// frees nothing on such a service.
+    ///
+    /// A release that closes the member's registration ends the operations
+    /// its reporters run under it (the members whose dispatched work reports
+    /// to its session): each reporter is refused until its host releases it
+    /// by name ([`Self::release_member_from_operation_owner`]); waking the
+    /// member again does not rebind them.
     pub async fn release_member(&self, identity: &AgentIdentity) -> Result<(), MobError> {
         self.release_member_detailed(identity).await.map(|_| ())
     }
 
     /// [`Self::release_member`], answering what the release did: the
     /// member's live registration was closed, or the call released nothing.
+    /// It records nothing about the owner the member's dispatched work
+    /// reports to ([`Self::release_member_from_operation_owner`] does).
     pub async fn release_member_detailed(
         &self,
         identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(identity, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// The host's release of `identity` from an operation owner that ended.
+    ///
+    /// A member whose dispatched work reports to another member's session is
+    /// held once that session's member ended: an explicit resume does not
+    /// rebuild it until its host releases it. This is that release. It does
+    /// what [`Self::release_member`] does, with the same refusals, and
+    /// records the release for the member incarnation that sat when the call
+    /// was admitted: its runtime id and fence on its session, read in the
+    /// actor step that admits the call. A member that was rotated before the
+    /// release applied is not released from its owner: the answer is
+    /// [`MemberReleaseDetail::Stale`] and the hold stands for the
+    /// incarnation that sits now. Nothing is recorded for a member that has
+    /// no session.
+    ///
+    /// Answers [`MemberReleaseDetail::Released`] when the member's live
+    /// registration was closed or its release was newly recorded, and
+    /// [`MemberReleaseDetail::NothingToRelease`] otherwise.
+    pub async fn release_member_from_operation_owner(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release(
+            identity,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release(
+        &self,
+        identity: &AgentIdentity,
+        kind: super::state::MemberReleaseKind,
     ) -> Result<MemberReleaseDetail, MobError> {
         let agent_identity = identity.clone();
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: None,
+            kind,
             reply_tx,
         })
         .await?
@@ -23656,10 +24100,37 @@ impl MobHandle {
 
     /// [`Self::release_member_at_scope`], answering what the release did:
     /// the member's live registration was closed, the call released
-    /// nothing, or the scope is not current.
+    /// nothing, or the scope is not current. It records nothing about the
+    /// owner the member's dispatched work reports to
+    /// ([`Self::release_member_from_operation_owner_at_scope`] does).
     pub async fn release_member_at_scope_detailed(
         &self,
         scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(scope, super::state::MemberReleaseKind::Resting)
+            .await
+    }
+
+    /// [`Self::release_member_from_operation_owner`] for exactly the member
+    /// incarnation `scope` names, checked as
+    /// [`Self::release_member_at_scope`] checks it. A scope that is not
+    /// current answers [`MemberReleaseDetail::Stale`]: nothing is released
+    /// and nothing is recorded.
+    pub async fn release_member_from_operation_owner_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+    ) -> Result<MemberReleaseDetail, MobError> {
+        self.send_member_release_at_scope(
+            scope,
+            super::state::MemberReleaseKind::FromOperationOwner,
+        )
+        .await
+    }
+
+    async fn send_member_release_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        kind: super::state::MemberReleaseKind,
     ) -> Result<MemberReleaseDetail, MobError> {
         // A scope from another incarnation of this mob names no member of
         // this one.
@@ -23673,6 +24144,7 @@ impl MobHandle {
         self.send_actor_command(move |reply_tx| MobCommand::ReleaseMember {
             agent_identity,
             scope: Some(scope),
+            kind,
             reply_tx,
         })
         .await?
@@ -24634,11 +25106,14 @@ impl MemberHandle {
     /// The context rides the turn where the member's delivery lane carries
     /// one. An autonomous member's inbox delivery carries none: the mob
     /// actor refuses such a send when it validates it, before anything is
-    /// admitted, and this method then makes the released delivery
+    /// admitted, and tells this method so as a typed fact beside the
+    /// refusal. This method then makes the released delivery
     /// ([`Self::send_with_render_metadata_and_external_identity`]) under
     /// the same identity, without the context, and answers
-    /// [`ScheduledWakeContext::NotCarried`]. Which lane carries one is the
-    /// actor's rule and is not read here.
+    /// [`ScheduledWakeContext::NotCarried`]. Every other refusal is
+    /// returned as it is, another refusal of an autonomous member included.
+    /// Which lane carries a context is the actor's rule and is not read
+    /// here, and neither are the words of its refusal.
     pub async fn send_scheduled_wake(
         &self,
         content: impl Into<meerkat_core::types::ContentInput>,
@@ -24652,21 +25127,29 @@ impl MemberHandle {
             transient_turn_context: Some(context),
             ..Default::default()
         };
-        match self
-            .send_with_internal_turn_metadata(
+        let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+        let sent = self
+            .mob
+            .external_turn_for_member(
+                self.agent_identity.clone(),
                 content.clone(),
                 HandlingMode::Queue,
                 Some(with_context),
                 Some(identity.clone()),
-                None,
-                None,
+                MemberTurnObservers {
+                    turn_context_refusal_tx: Some(refusal_tx),
+                    ..Default::default()
+                },
             )
-            .await
-        {
+            .await;
+        // The actor tells the fact before it answers, so it is here to read.
+        let context_refused = refusal_rx.try_recv().is_ok();
+        match sent {
             Ok(_) => Ok(ScheduledWakeContext::Carried),
-            // Refused at validation, before anything was admitted: the
-            // released delivery is made under the same identity.
-            Err(error) if turn_context_refused_on_autonomous_lane(&error) => {
+            // Refused at validation, before anything was admitted, and the
+            // actor told why: the released delivery is made under the same
+            // identity.
+            Err(_) if context_refused => {
                 tracing::info!(
                     member = %self.agent_identity,
                     "a scheduled wake reaches an autonomous member without its request-only context: the member's inbox delivery carries none"
@@ -24715,6 +25198,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: None,
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -24766,6 +25250,7 @@ impl MemberHandle {
                     completion_tx: Some(completion_tx),
                     bounded_result_spec: Some(result_spec),
                     llm_identity_applied_tx: Some(llm_identity_applied_tx),
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -24812,6 +25297,7 @@ impl MemberHandle {
                     completion_tx,
                     bounded_result_spec: None,
                     llm_identity_applied_tx: None,
+                    turn_context_refusal_tx: None,
                 },
             )
             .await?;
@@ -26712,6 +27198,183 @@ mod tests {
                 }) if expired_session == &session_id && expired_input == &input_id
             ),
             "{expired:?}"
+        );
+    }
+
+    /// A superseded terminal is an internal error at the two public readers
+    /// of an exact-turn completion: no typed public answer is defined for it.
+    /// Each answers the same text, which names no input, the bounded one
+    /// inside its plumbing failure with the admitted session.
+    #[test]
+    fn a_superseded_terminal_is_an_internal_error_at_the_public_readers() {
+        let session_id = SessionId::new();
+        let input_id = meerkat_core::lifecycle::InputId::new();
+        let later = meerkat_core::lifecycle::InputId::new();
+        let superseded = || ExactTurnCompletion {
+            session_id: session_id.clone(),
+            terminal: ExactTurnTerminal::Superseded {
+                input_id: input_id.clone(),
+                superseded_by: later.clone(),
+            },
+        };
+        let names_no_input = |text: &str| {
+            !text.contains(&input_id.to_string()) && !text.contains(&later.to_string())
+        };
+
+        match legacy_exact_turn_result(superseded()) {
+            Err(MobError::Internal(text)) => {
+                assert_eq!(text, SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER);
+                assert!(names_no_input(&text), "{text}");
+            }
+            other => panic!("expected an internal error, got {other:?}"),
+        }
+
+        let spec = BoundedResultSpec::new("superseded", 64).expect("bounded spec");
+        match bounded_exact_turn_result(superseded(), &session_id, &spec) {
+            Err(BoundedTurnFailure::CompletionPlumbing {
+                admitted_session_id,
+                error: MobError::Internal(text),
+            }) => {
+                assert_eq!(admitted_session_id, session_id);
+                assert_eq!(text, SUPERSEDED_TURN_HAS_NO_PUBLIC_ANSWER);
+                assert!(names_no_input(&text), "{text}");
+            }
+            other => panic!("expected a plumbing failure, got {other:?}"),
+        }
+    }
+
+    /// The superseded terminal is made in one place, the completion adapter,
+    /// from the typed wait answer; nothing else in the provisioner makes
+    /// one. Which doors can hand out a turn that ends this way is another
+    /// row's: only the mob's own hand-over of a continuation can, since a
+    /// governed input is admitted through the exact-prompt contract.
+    #[test]
+    fn the_superseded_terminal_is_made_in_one_place_from_the_typed_wait_answer() {
+        // The needles are built from parts so this row's own text is not
+        // what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let start = provisioner_source
+            .find("fn runtime_completion_to_exact_turn")
+            .expect("exact runtime completion adapter");
+        let end = provisioner_source[start..]
+            .find("fn runtime_completion_to_mob_result")
+            .map(|offset| start + offset)
+            .expect("next adapter boundary");
+        let exact_adapter = &provisioner_source[start..end];
+        let made = ["ExactTurnTerminal::", "Superseded {"].concat();
+        let answer = ["CompletionWaitError::", "Superseded {"].concat();
+        assert_eq!(
+            exact_adapter.matches(&made).count(),
+            1,
+            "the adapter makes the superseded terminal once"
+        );
+        assert!(
+            exact_adapter.contains(&answer),
+            "the superseded terminal is made from the typed wait answer"
+        );
+        // Product code names the terminal by its path from this module; the
+        // provisioner's own rows name it through an import. The file has
+        // product code after its first test module, so the whole file is
+        // read.
+        let made_by_path = ["super::handle::ExactTurnTerminal::", "Superseded {"].concat();
+        assert_eq!(
+            provisioner_source.matches(&made_by_path).count(),
+            1,
+            "the provisioner makes a superseded terminal at one place"
+        );
+        assert!(
+            exact_adapter.contains(&made_by_path),
+            "that place is the completion adapter"
+        );
+    }
+
+    /// A member's governed input is admitted through the exact-prompt replay
+    /// contract and through no other: every governed admission of the
+    /// provisioner that reaches the runtime's admission names that contract.
+    /// The runtime refuses every input that is no prompt under it, so a
+    /// governed-input door hands no continuation to a member.
+    #[test]
+    fn a_governed_input_is_admitted_through_the_exact_prompt_contract_only() {
+        // The whole file is read: its product code continues after its
+        // first test module. The needles are built from parts so this
+        // row's own text is not what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let governed = ["async fn admit_", "governed_input("].concat();
+        let admits = ["admit_runtime_input_with_", "replay_policy("].concat();
+        let exact_prompt = ["InputReplayPolicy::", "ExactPrompt"].concat();
+        let key_only = ["InputReplayPolicy::", "KeyOnly"].concat();
+        let mut admitting = 0;
+        for (start, _) in provisioner_source.match_indices(&governed) {
+            // One method: to the first closing brace at a method's depth.
+            let rest = &provisioner_source[start + governed.len()..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let body = &rest[..end];
+            if !body.contains(&admits) {
+                continue;
+            }
+            admitting += 1;
+            assert!(
+                body.contains(&exact_prompt),
+                "a governed admission that reaches the runtime names the exact-prompt contract"
+            );
+            assert!(
+                !body.contains(&key_only),
+                "a governed admission never names the key-only contract"
+            );
+        }
+        assert_eq!(
+            admitting, 1,
+            "one governed admission of the provisioner reaches the runtime's admission"
+        );
+    }
+
+    /// A WorkGraph attention continuation is internal work of the mob and
+    /// carries no operator notice: only host human input carries one. The
+    /// hand-over's payload states none, and the one admission of a
+    /// continuation that reaches the runtime's admission hands it none.
+    #[test]
+    fn an_attention_continuation_is_handed_over_with_no_operator_notice() {
+        // The whole files are read; the needles are built from parts so
+        // this row's own text is not what it finds.
+        let provisioner_source = include_str!("provisioner.rs");
+        let continuation = ["async fn admit_", "attention_continuation("].concat();
+        let admits = ["admit_runtime_input_with_", "replay_policy("].concat();
+        let mut admitting = 0;
+        for (start, _) in provisioner_source.match_indices(&continuation) {
+            // One method: to the first closing brace at a method's depth.
+            let rest = &provisioner_source[start + continuation.len()..];
+            let end = rest.find("\n    }\n").unwrap_or(rest.len());
+            let body = &rest[..end];
+            let Some(call_at) = body.find(&admits) else {
+                continue;
+            };
+            admitting += 1;
+            let call = &body[call_at..];
+            let arguments = &call[..call.find("\n        )").expect("the end of the call")];
+            // The call's last two arguments are the custody and the
+            // operator notice.
+            let last_two: Vec<&str> = arguments.lines().rev().take(2).map(str::trim).collect();
+            assert_eq!(
+                last_two,
+                vec!["None,", "None,"],
+                "a continuation is admitted with no custody and no operator notice: {arguments}"
+            );
+        }
+        assert_eq!(
+            admitting, 1,
+            "one admission of a continuation reaches the runtime's admission"
+        );
+
+        let handle_source = include_str!("handle.rs");
+        let door = ["async fn start_", "attention_continuation("].concat();
+        let start = handle_source.find(&door).expect("the hand-over's door");
+        let rest = &handle_source[start..];
+        let end = rest.find("\n    }\n").unwrap_or(rest.len());
+        let stated = ["operator_", "notice: None,"].concat();
+        assert_eq!(
+            rest[..end].matches(&stated).count(),
+            1,
+            "the hand-over's payload states no operator notice"
         );
     }
 

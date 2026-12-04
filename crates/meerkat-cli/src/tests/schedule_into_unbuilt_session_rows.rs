@@ -79,7 +79,11 @@ fn a_run_stack_with(
     };
     let default_workgraph_tools = workgraph_tools.then(|| {
         Arc::new(meerkat::WorkGraphToolSurface::new(
-            scoped_workgraph_service(scope, &persistence),
+            scoped_workgraph_service(
+                scope,
+                &persistence,
+                &meerkat_core::WorkGraphAttentionHostKeys::default(),
+            ),
         )) as Arc<dyn AgentToolDispatcher>
     });
     let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
@@ -169,6 +173,7 @@ async fn one_turn_in(
         .await
         .expect("the created session has a live actor");
     let executor = Box::new(CliRuntimeExecutor {
+        stated_first_dispatch: meerkat::surface::StatedRunFirstDispatch::default(),
         service: Arc::clone(&service) as Arc<dyn meerkat_core::service::SessionService>,
         persistent_service: Some(Arc::clone(&service)),
         publication_actor_witness: Some(publication_actor_witness),

@@ -2586,7 +2586,7 @@ fn set_default_workgraph_tools_from_persistence(
         );
         crate::surface::set_default_workgraph_tools(
             builder,
-            Some(Arc::new(crate::WorkGraphToolSurface::new(service))),
+            Some(crate::surface::session_workgraph_tools(service)),
         );
     }
 }
@@ -3939,7 +3939,7 @@ mod tests {
                 None,
             ),
         };
-        crate::surface::inject_workgraph_attention_turn_overlay(
+        let _turn_end = crate::surface::prepare_workgraph_attention_turn(
             &service,
             Some(&workgraph),
             &created.session_id,
@@ -6453,6 +6453,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
+mod attention_continuation_tests;
 #[cfg(all(test, feature = "session-store", not(target_arch = "wasm32")))]
 #[allow(clippy::expect_used)]
 mod tool_application_tests;

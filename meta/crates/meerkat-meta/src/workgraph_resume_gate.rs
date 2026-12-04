@@ -1778,6 +1778,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl WorkGraphStore for SlowListStore {
+        fn keeps_audiences(&self) -> bool {
+            self.inner.keeps_audiences()
+        }
+
+        fn audience_keeping(&self) -> meerkat::WorkGraphAudienceKeeping {
+            self.inner.audience_keeping()
+        }
+
+        fn attention_ledger_host_stated(&self, statement: &meerkat::AttentionLedgerHostStart) {
+            self.inner.attention_ledger_host_stated(statement);
+        }
+
+        async fn attention_ledger_host_start(
+            &self,
+            start: &meerkat::AttentionLedgerHostStart,
+        ) -> Result<meerkat::AttentionLedgerHostStartOutcome, meerkat::WorkGraphError> {
+            self.inner.attention_ledger_host_start(start).await
+        }
+
         fn kind(&self) -> WorkGraphStoreKind {
             self.inner.kind()
         }

@@ -1150,6 +1150,9 @@ rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--status complet
 rkat workgraph attention-list [--namespace <NS>] [--status <STATUS>] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph attention-declare-restore --witness-dir <DIR> [--apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --binding <BINDING_ID> [--mob <MOB_ID>] [--namespace <NS>] [--starts <N> --binding-revision <N> --item-revision <N> --principal <WHO> --reason <WHY> --apply] [--json]
+rkat workgraph attention-reconcile --witness-dir <DIR> --all-awaiting [--mob <MOB_ID>] [--namespace <NS>] [--principal <WHO> --reason <WHY> --apply] [--json]
 rkat workgraph waits [--namespace <NS>] [--session <SESSION_ID>] [--wait <WAIT_ID>] [--item <ID>] [--owed] [--limit <N>] [--json]
 ```
 
@@ -1180,6 +1183,27 @@ method `workgraph/waits` answers it.
 Agents mutate WorkGraph through `workgraph_*` tools. The CLI exposes only the
 narrow trusted goal/attention controls above; attention continuation injection
 remains runtime-host owned rather than a REST-backed CLI command.
+
+`attention-declare-restore` and `attention-reconcile` are the operator's two
+offline acts on the attention ledger of the selected realm's WorkGraph store,
+for a realm whose host opted in
+([Attention ledger on the stock Core hosts](/reference/workgraph-reference#attention-ledger-on-the-stock-core-hosts)).
+Stop the realm's host first: both are refused while a host holds a lease on
+the realm, and both need the host's witness directory (`--witness-dir`, the
+value of `workgraph_attention_continuity_witness_dir`), which they hold while
+they run. Without `--apply` a run writes nothing to the store.
+`attention-declare-restore` declares that the realm's files were put back
+from an older copy, or opens a ledger that exists with no witness enrolled
+for it.
+`attention-reconcile` leaves a record baselined at its item's revision:
+`--binding` names one record, and `--apply` then needs what you read
+(`--starts`, `--binding-revision`, `--item-revision`); `--all-awaiting`
+names every record that awaits a reconciliation behind a boundary, as the
+ledger itself lists them. `--mob` selects the records of a mob's members;
+without it the records are those of the realm's own sessions. An apply run
+names who reconciles and why (`--principal`, `--reason`), which the store
+keeps in a receipt. The exit status is non-zero when a run was refused or a
+record was not reconciled.
 
 ## capabilities
 

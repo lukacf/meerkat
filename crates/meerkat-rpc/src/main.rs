@@ -508,6 +508,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?;
     config.apply_env_overrides()?;
+    // What the realm's documents state about the WorkGraph attention
+    // ledger. The two keys are read from the documents: the typed
+    // configuration does not carry them.
+    let workgraph_attention_keys =
+        meerkat_core::EffectiveConfigReader::new(Arc::clone(&realm_config_source))
+            .workgraph_attention_host_keys(&locator.realm)
+            .await
+            .map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "failed to read the WorkGraph attention keys of realm '{}': {err}",
+                        locator.realm
+                    ),
+                )
+            })?;
     // The operator's flags replace the documents' `[confinement]`.
     config.apply_cli_overrides(meerkat_core::config::CliOverrides {
         confinement: cli_confinement(&cli)?,
@@ -645,14 +661,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&config_store),
         realm_paths.root.join("config_state.json"),
     ));
-    let runtime = meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store(
-        factory,
-        config.clone(),
-        Arc::clone(&config_store),
-        config.max_sessions(),
-        persistence,
-        meerkat_rpc::router::NotificationSink::noop(),
-    )?;
+    let runtime =
+        meerkat_rpc::session_runtime::SessionRuntime::new_with_config_store_and_workgraph_attention(
+            factory,
+            config.clone(),
+            Arc::clone(&config_store),
+            &workgraph_attention_keys,
+            config.max_sessions(),
+            persistence,
+            meerkat_rpc::router::NotificationSink::noop(),
+        )?;
     runtime.set_skill_identity_roots(
         cli.context_root.clone(),
         cli_user_root.clone().or(default_user_root.clone()),
@@ -699,6 +717,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let runtime = Arc::new(runtime);
+
+    // The attention ledger's step of this host's start, before the mob set
+    // is composed (its restore loads mobs and revives their members) and
+    // before a connection is served. A failed step fails the start.
+    runtime.run_workgraph_host_start().await?;
 
     #[cfg(feature = "mob")]
     {

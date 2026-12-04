@@ -83,9 +83,54 @@ impl MemberOpsKey {
     }
 }
 
+/// A binding is either active, or set aside while its exact owner registration
+/// is replaced. Both maps share the lock used by exact provision receipts.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Default)]
+struct MemberBindings {
+    active: HashMap<MemberOpsKey, MemberOpsBinding>,
+    awaiting_owner: HashMap<SessionId, AwaitingOwnerRegistration>,
+}
+
+#[cfg(feature = "runtime-adapter")]
+struct AwaitingOwnerRegistration {
+    owner: SessionId,
+    predecessor: std::sync::Weak<dyn OpsLifecycleRegistry>,
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl MemberBindings {
+    fn install(&mut self, key: MemberOpsKey, binding: MemberOpsBinding) {
+        if let MemberOpsKey::Session(child) = &key {
+            self.awaiting_owner.remove(child);
+        }
+        self.active.insert(key, binding);
+    }
+
+    fn restore_reporters(&mut self, owner: &SessionId, registry: &Arc<dyn OpsLifecycleRegistry>) {
+        let successor = Arc::downgrade(registry);
+        self.awaiting_owner.retain(|child, waiting| {
+            if &waiting.owner != owner || waiting.predecessor.ptr_eq(&successor) {
+                return true;
+            }
+            // Its old operation ended at unregister. The next dispatch finds
+            // or registers the child's operation in the successor registry.
+            let mut binding = MobOpsAdapter::new_generic_session_binding(
+                child.clone(),
+                owner.clone(),
+                Arc::clone(registry),
+            );
+            binding.unpublished_attempt = false;
+            self.active
+                .insert(MemberOpsKey::Session(child.clone()), binding);
+            false
+        });
+    }
+}
+
 #[cfg(feature = "runtime-adapter")]
 pub(crate) struct MobOpsAdapter {
-    member_bindings: Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: Arc<Mutex<MemberBindings>>,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -110,6 +155,7 @@ impl MobOpsAdapter {
         };
         Some(
             bindings
+                .active
                 .values()
                 .map(|binding| {
                     (
@@ -389,7 +435,7 @@ pub(crate) enum ReloadRequiredSessionBindingCapture {
 /// the handoff if no later binding or claim has replaced it.
 #[cfg(feature = "runtime-adapter")]
 pub(crate) struct PreparedSessionRegistryRebind {
-    member_bindings: Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: Arc<Mutex<MemberBindings>>,
     member_key: MemberOpsKey,
     binding_id: uuid::Uuid,
     prior_registry: Arc<dyn OpsLifecycleRegistry>,
@@ -402,7 +448,7 @@ pub(crate) struct PreparedSessionRegistryRebind {
 /// operation/binding incarnation carrying this claim.
 #[cfg(feature = "runtime-adapter")]
 pub(crate) struct PreparedMemberProvisionOperation {
-    member_bindings: Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: Arc<Mutex<MemberBindings>>,
     member_key: MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -419,7 +465,7 @@ pub(crate) struct PreparedMemberProvisionOperation {
 /// is cancelled, Drop terminalizes the operation this claim started.
 #[cfg(feature = "runtime-adapter")]
 pub(crate) struct CommittedMemberProvisionOperation {
-    member_bindings: Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: Arc<Mutex<MemberBindings>>,
     member_key: MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -431,7 +477,7 @@ pub(crate) struct CommittedMemberProvisionOperation {
 
 #[cfg(feature = "runtime-adapter")]
 fn exact_claim_still_bound(
-    member_bindings: &Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: &Arc<Mutex<MemberBindings>>,
     member_key: &MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -439,6 +485,7 @@ fn exact_claim_still_bound(
     member_bindings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active
         .get(member_key)
         .is_some_and(|binding| {
             binding.binding_id == binding_id && binding.provision_claim == Some(claim_id)
@@ -447,7 +494,7 @@ fn exact_claim_still_bound(
 
 #[cfg(feature = "runtime-adapter")]
 fn clear_exact_provision_claim(
-    member_bindings: &Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: &Arc<Mutex<MemberBindings>>,
     member_key: &MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -456,15 +503,15 @@ fn clear_exact_provision_claim(
     let mut bindings = member_bindings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let exact = bindings.get(member_key).is_some_and(|binding| {
+    let exact = bindings.active.get(member_key).is_some_and(|binding| {
         binding.binding_id == binding_id && binding.provision_claim == Some(claim_id)
     });
     if !exact {
         return false;
     }
     if remove_binding {
-        bindings.remove(member_key);
-    } else if let Some(binding) = bindings.get_mut(member_key) {
+        bindings.active.remove(member_key);
+    } else if let Some(binding) = bindings.active.get_mut(member_key) {
         binding.provision_claim = None;
     }
     true
@@ -472,7 +519,7 @@ fn clear_exact_provision_claim(
 
 #[cfg(feature = "runtime-adapter")]
 fn publish_exact_provision_claim(
-    member_bindings: &Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: &Arc<Mutex<MemberBindings>>,
     member_key: &MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -480,7 +527,7 @@ fn publish_exact_provision_claim(
     let mut bindings = member_bindings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(binding) = bindings.get_mut(member_key)
+    if let Some(binding) = bindings.active.get_mut(member_key)
         && binding.binding_id == binding_id
         && binding.provision_claim == Some(claim_id)
     {
@@ -551,7 +598,7 @@ pub(crate) fn ops_registry_address_for_test<T: ?Sized>(registry: &Arc<T>) -> usi
 impl MobOpsAdapter {
     pub(crate) fn new() -> Self {
         Self {
-            member_bindings: Arc::new(Mutex::new(HashMap::new())),
+            member_bindings: Arc::new(Mutex::new(MemberBindings::default())),
         }
     }
 
@@ -560,6 +607,7 @@ impl MobOpsAdapter {
         self.member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .contains_key(&MemberOpsKey::Session(child_session_id.clone()))
     }
 
@@ -571,6 +619,7 @@ impl MobOpsAdapter {
         self.member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .get(&MemberOpsKey::Session(child_session_id.clone()))
             .map(|binding| Arc::clone(&binding.registry))
     }
@@ -591,14 +640,15 @@ impl MobOpsAdapter {
     /// The sessions whose mob-child operation is owned by
     /// `owner_session_id`, a session other than their own: session members
     /// seated under that session's owner context whose binding has not been
-    /// replaced by one under their own session since. Their dispatch reports
-    /// go to that owner's registry, whatever its admission is now. Sorted.
+    /// replaced by one under their own session since. Includes reporters
+    /// waiting for that owner's registration to be rebuilt. Sorted.
     pub(crate) fn sessions_reporting_to(&self, owner_session_id: &SessionId) -> Vec<SessionId> {
         let bindings = self
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut sessions: Vec<SessionId> = bindings
+            .active
             .iter()
             .filter_map(|(key, binding)| {
                 let MemberOpsKey::Session(child_session_id) = key else {
@@ -613,8 +663,92 @@ impl MobOpsAdapter {
                 .then(|| child_session_id.clone())
             })
             .collect();
+        sessions.extend(
+            bindings
+                .awaiting_owner
+                .iter()
+                .filter_map(|(child, waiting)| {
+                    (&waiting.owner == owner_session_id).then(|| child.clone())
+                }),
+        );
         sessions.sort();
         sessions
+    }
+
+    /// Whether this child's active binding reports to a different session
+    /// whose registry is retired. A child set aside for an owner rebuild
+    /// has no active binding: it is pending, not held for an owner end.
+    /// Check the bound registry itself so an owner outside this mob counts.
+    pub(crate) fn session_reports_to_a_retired_owner(&self, child_session_id: &SessionId) -> bool {
+        self.member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .get(&MemberOpsKey::Session(child_session_id.clone()))
+            .is_some_and(|binding| {
+                &binding.owner_bridge_session_id != child_session_id
+                    && binding.display_name.is_none()
+                    && binding.exact_operation_id.is_none()
+                    && binding.operation_source
+                        == OperationSource::session_child(child_session_id.clone())
+                    && matches!(
+                        binding.registry.owner_admission(),
+                        Ok(OpsOwnerAdmission::Retired)
+                    )
+            })
+    }
+
+    /// Stop routing published reporters to the exact registration being
+    /// replaced. Never move a binding on another registry of the same session,
+    /// a provision still in flight, a placed operation, or the owner's own row.
+    pub(crate) fn set_aside_reporters_for_rebuild(
+        &self,
+        owner: &SessionId,
+        predecessor: &Arc<dyn OpsLifecycleRegistry>,
+    ) {
+        let mut bindings = self
+            .member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let MemberBindings {
+            active,
+            awaiting_owner,
+        } = &mut *bindings;
+        active.retain(|key, binding| {
+            let MemberOpsKey::Session(child) = key else {
+                return true;
+            };
+            if child == owner
+                || &binding.owner_bridge_session_id != owner
+                || binding.unpublished_attempt
+                || !Arc::ptr_eq(&binding.registry, predecessor)
+                || !Self::is_unclaimed_generic_session_binding(binding, child)
+            {
+                return true;
+            }
+            awaiting_owner.insert(
+                child.clone(),
+                AwaitingOwnerRegistration {
+                    owner: owner.clone(),
+                    predecessor: Arc::downgrade(predecessor),
+                },
+            );
+            false
+        });
+    }
+
+    /// The attachment and its operation have committed. Reporters wait for
+    /// this member's local registry, whether the member's own work reports
+    /// there or to a different session. A provisional bind is not publication.
+    pub(crate) fn owner_registration_published(
+        &self,
+        owner: &SessionId,
+        registry: &Arc<dyn OpsLifecycleRegistry>,
+    ) {
+        self.member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restore_reporters(owner, registry);
     }
 
     /// Bind `child_session_id`'s operation owner to `registry`. An identical
@@ -649,7 +783,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = bindings.get(&member_key) {
+        if let Some(existing) = bindings.active.get(&member_key) {
             let exact_retry = existing.owner_bridge_session_id == owner_bridge_session_id
                 && Arc::ptr_eq(&existing.registry, &registry)
                 && Self::is_unclaimed_generic_session_binding(existing, &child_session_id);
@@ -683,7 +817,7 @@ impl MobOpsAdapter {
             owner_bridge_session_id,
             generic_session_child: true,
         };
-        bindings.insert(member_key, binding);
+        bindings.install(member_key, binding);
         Ok(Some(installed))
     }
 
@@ -727,35 +861,53 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(existing) = bindings.get(&member_key) else {
-            bindings.insert(
-                member_key,
-                Self::new_generic_session_binding(
-                    child_session_id,
-                    generated_owner_session_id,
-                    generated_registry,
-                ),
-            );
-            return Ok(ExplicitResumeSessionBindingRestore::EstablishedGenerated);
+        let restored = match bindings.active.get(&member_key) {
+            None => {
+                if let Some(waiting) = bindings.awaiting_owner.get(&child_session_id) {
+                    ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
+                        owner_bridge_session_id: waiting.owner.clone(),
+                    }
+                } else {
+                    bindings.install(
+                        member_key,
+                        Self::new_generic_session_binding(
+                            child_session_id.clone(),
+                            generated_owner_session_id,
+                            Arc::clone(&generated_registry),
+                        ),
+                    );
+                    ExplicitResumeSessionBindingRestore::EstablishedGenerated
+                }
+            }
+            Some(existing)
+                if Self::is_unclaimed_generic_session_binding(existing, &child_session_id) =>
+            {
+                if existing.owner_bridge_session_id == generated_owner_session_id
+                    && Arc::ptr_eq(&existing.registry, &generated_registry)
+                {
+                    ExplicitResumeSessionBindingRestore::GeneratedAlreadyCurrent
+                } else if existing.owner_bridge_session_id != generated_owner_session_id
+                    && !existing.unpublished_attempt
+                {
+                    ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
+                        owner_bridge_session_id: existing.owner_bridge_session_id.clone(),
+                    }
+                } else {
+                    return Err(Self::different_session_binding_incarnation(
+                        &child_session_id,
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(Self::different_session_binding_incarnation(
+                    &child_session_id,
+                ));
+            }
         };
-        let generic = Self::is_unclaimed_generic_session_binding(existing, &child_session_id);
-        if generic
-            && existing.owner_bridge_session_id == generated_owner_session_id
-            && Arc::ptr_eq(&existing.registry, &generated_registry)
-        {
-            return Ok(ExplicitResumeSessionBindingRestore::GeneratedAlreadyCurrent);
-        }
-        if generic
-            && existing.owner_bridge_session_id != generated_owner_session_id
-            && !existing.unpublished_attempt
-        {
-            return Ok(ExplicitResumeSessionBindingRestore::RetainedOwnerContext {
-                owner_bridge_session_id: existing.owner_bridge_session_id.clone(),
-            });
-        }
-        Err(Self::different_session_binding_incarnation(
-            &child_session_id,
-        ))
+        // Unlike a provision's initial bind this restore runs after the
+        // explicit resume commit. Its registry can already serve reporters.
+        bindings.restore_reporters(&child_session_id, &generated_registry);
+        Ok(restored)
     }
 
     /// Whether `existing` is stale because the runtime unregistered the
@@ -833,6 +985,7 @@ impl MobOpsAdapter {
         self.member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .get(&MemberOpsKey::Session(child_session_id.clone()))
             .map(|binding| SessionOpsBindingWitness {
                 binding_id: binding.binding_id,
@@ -854,7 +1007,7 @@ impl MobOpsAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let member_key = MemberOpsKey::Session(child_session_id.clone());
-        let Some(binding) = bindings.get(&member_key) else {
+        let Some(binding) = bindings.active.get(&member_key) else {
             return Ok(ReloadRequiredSessionBindingCapture::NeverBound);
         };
         let snapshots = Self::matching_operations_for_binding(&member_key, binding)?;
@@ -904,7 +1057,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = bindings.get_mut(&member_key).ok_or_else(|| {
+        let current = bindings.active.get_mut(&member_key).ok_or_else(|| {
             MobError::Internal(format!(
                 "operation-registry binding for session '{child_session_id}' disappeared during durability-reload recovery"
             ))
@@ -978,7 +1131,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = bindings.get(&member_key) else {
+        let Some(current) = bindings.active.get(&member_key) else {
             return Ok(ExplicitResumeSessionBindingRelease::Absent);
         };
         let Some(expected) = expected else {
@@ -1003,7 +1156,7 @@ impl MobOpsAdapter {
                 owner_bridge_session_id: owner_bridge_session_id.clone(),
             });
         }
-        bindings.remove(&member_key);
+        bindings.active.remove(&member_key);
         Ok(ExplicitResumeSessionBindingRelease::Cleared)
     }
 
@@ -1025,14 +1178,14 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let unpublished = bindings.get(&member_key).is_some_and(|current| {
+        let unpublished = bindings.active.get(&member_key).is_some_and(|current| {
             current.binding_id == installed.binding_id
                 && Arc::ptr_eq(&current.registry, &installed.registry)
                 && current.unpublished_attempt
                 && current.provision_claim.is_none()
         });
         if unpublished {
-            bindings.remove(&member_key);
+            bindings.active.remove(&member_key);
         }
         unpublished
     }
@@ -1062,7 +1215,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = bindings.get(&member_key) else {
+        let Some(current) = bindings.active.get(&member_key) else {
             return Ok(SpawnRollbackSessionBindingRelease::Absent);
         };
         let Some(expected) = expected else {
@@ -1083,7 +1236,7 @@ impl MobOpsAdapter {
             )));
         }
         let Some(owner_bridge_session_id) = expected.parent_owner(child_session_id).cloned() else {
-            bindings.remove(&member_key);
+            bindings.active.remove(&member_key);
             return Ok(SpawnRollbackSessionBindingRelease::Cleared);
         };
         let settlement = match operation_id {
@@ -1095,7 +1248,7 @@ impl MobOpsAdapter {
                 operation_id,
             )?,
         };
-        bindings.remove(&member_key);
+        bindings.active.remove(&member_key);
         Ok(SpawnRollbackSessionBindingRelease::ClearedParentOwner {
             owner_bridge_session_id,
             settlement,
@@ -1208,7 +1361,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = bindings.get(&superseded_key) else {
+        let Some(current) = bindings.active.get(&superseded_key) else {
             return Ok(SessionRepointOpsBinding::NoRetainedBinding);
         };
         if current.provision_claim.is_some() {
@@ -1234,7 +1387,7 @@ impl MobOpsAdapter {
             ParentOwnerContextState::Ended {
                 terminalized_operation_id,
             } => {
-                bindings.remove(&superseded_key);
+                bindings.active.remove(&superseded_key);
                 return Ok(SessionRepointOpsBinding::ParentOwnerEnded {
                     owner_bridge_session_id,
                     terminalized_operation_id,
@@ -1242,9 +1395,9 @@ impl MobOpsAdapter {
             }
             ParentOwnerContextState::Live(operation_id) => operation_id,
         };
-        if bindings.contains_key(&successor_key) {
+        if bindings.active.contains_key(&successor_key) {
             Self::complete_parent_operation_retirement(&registry, &retired_operation_id)?;
-            bindings.remove(&superseded_key);
+            bindings.active.remove(&superseded_key);
             return Ok(SessionRepointOpsBinding::SuccessorAlreadyBound {
                 owner_bridge_session_id,
                 retired_operation_id,
@@ -1294,8 +1447,8 @@ impl MobOpsAdapter {
                 error,
             ));
         }
-        bindings.remove(&superseded_key);
-        bindings.insert(
+        bindings.active.remove(&superseded_key);
+        bindings.install(
             successor_key,
             MemberOpsBinding {
                 binding_id: uuid::Uuid::new_v4(),
@@ -1360,7 +1513,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = bindings.get(&member_key) else {
+        let Some(current) = bindings.active.get(&member_key) else {
             return Ok(());
         };
         let Some(observed) = observed else {
@@ -1380,7 +1533,7 @@ impl MobOpsAdapter {
                 "operation-registry binding for session '{child_session_id}' still has an exact provision claim during a member revival"
             )));
         }
-        bindings.remove(&member_key);
+        bindings.active.remove(&member_key);
         Ok(())
     }
 
@@ -1418,8 +1571,8 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = bindings.get(&member_key) else {
-            bindings.insert(
+        let Some(current) = bindings.active.get(&member_key) else {
+            bindings.install(
                 member_key,
                 Self::new_generic_session_binding(
                     child_session_id,
@@ -1469,7 +1622,7 @@ impl MobOpsAdapter {
                 }
             }
         };
-        bindings.insert(
+        bindings.install(
             member_key,
             Self::new_generic_session_binding(
                 child_session_id,
@@ -1604,6 +1757,7 @@ impl MobOpsAdapter {
         } = &member_key
         {
             let same_peer_keys = bindings
+                .active
                 .keys()
                 .filter(|key| {
                     matches!(
@@ -1615,7 +1769,7 @@ impl MobOpsAdapter {
                 .cloned()
                 .collect::<Vec<_>>();
             if let [existing_key] = same_peer_keys.as_slice() {
-                let existing = bindings.get(existing_key).ok_or_else(|| {
+                let existing = bindings.active.get(existing_key).ok_or_else(|| {
                     MobError::Internal(format!(
                         "member peer '{incoming_peer_id}' binding disappeared during admission"
                     ))
@@ -1636,7 +1790,7 @@ impl MobOpsAdapter {
                 )));
             }
         }
-        bindings.insert(
+        bindings.install(
             member_key,
             MemberOpsBinding {
                 binding_id: uuid::Uuid::new_v4(),
@@ -1679,7 +1833,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if bindings.keys().any(|key| {
+        if bindings.active.keys().any(|key| {
             matches!(
                 key,
                 MemberOpsKey::BackendPeer { peer_id, .. } if peer_id == incoming_peer_id
@@ -1702,7 +1856,7 @@ impl MobOpsAdapter {
                 expect_peer_channel: true,
             })
             .map_err(|error| MobError::Internal(error.to_string()))?;
-        bindings.insert(
+        bindings.install(
             member_key,
             MemberOpsBinding {
                 binding_id: uuid::Uuid::new_v4(),
@@ -1940,12 +2094,13 @@ impl MobOpsAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let same_operation_keys = bindings
+            .active
             .iter()
             .filter(|(_, binding)| binding.exact_operation_id.as_ref() == Some(&operation_id))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         if let [existing_key] = same_operation_keys.as_slice() {
-            let existing = bindings.get(existing_key).ok_or_else(|| {
+            let existing = bindings.active.get(existing_key).ok_or_else(|| {
                 MobError::Internal(format!(
                     "exact placed operation '{operation_id}' binding disappeared during exact admission"
                 ))
@@ -1955,7 +2110,7 @@ impl MobOpsAdapter {
                 && existing.operation_source == operation_source
                 && existing_key == &member_key;
             if exact_replay {
-                let existing = bindings.get_mut(existing_key).ok_or_else(|| {
+                let existing = bindings.active.get_mut(existing_key).ok_or_else(|| {
                     MobError::Internal(format!(
                         "exact placed operation '{operation_id}' binding disappeared during registry refresh"
                     ))
@@ -1976,6 +2131,7 @@ impl MobOpsAdapter {
             )));
         }
         let same_peer_keys = bindings
+            .active
             .keys()
             .filter(|key| {
                 matches!(
@@ -1994,7 +2150,7 @@ impl MobOpsAdapter {
                 "placed member endpoint '{member_key:?}' is already bound to a different lifecycle operation"
             )));
         }
-        bindings.insert(
+        bindings.install(
             member_key,
             MemberOpsBinding {
                 binding_id: uuid::Uuid::new_v4(),
@@ -2014,6 +2170,7 @@ impl MobOpsAdapter {
         self.member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .get(member_key)
             .cloned()
     }
@@ -2023,7 +2180,18 @@ impl MobOpsAdapter {
         member_key: &MemberOpsKey,
         operation: &str,
     ) -> Result<MemberOpsBinding, MobError> {
-        self.binding_for_key(member_key).ok_or_else(|| {
+        let bindings = self
+            .member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings.active.get(member_key).cloned().ok_or_else(|| {
+            if let MemberOpsKey::Session(child) = member_key
+                && let Some(waiting) = bindings.awaiting_owner.get(child)
+            {
+                return MobError::LifecycleOperationPending {
+                    intent: format!("operation_owner_registration_rebuild:{}", waiting.owner),
+                };
+            }
             MobError::Internal(format!(
                 "mob ops adapter cannot {operation} for member '{member_key:?}': missing generated owner operation binding"
             ))
@@ -2036,6 +2204,7 @@ impl MobOpsAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if bindings
+            .active
             .get(member_key)
             .is_some_and(|binding| binding.provision_claim.is_some())
         {
@@ -2043,7 +2212,7 @@ impl MobOpsAdapter {
                 "cannot clear member binding '{member_key:?}' while an exact provision claim is armed"
             )));
         }
-        bindings.remove(member_key);
+        bindings.active.remove(member_key);
         Ok(())
     }
 
@@ -2062,6 +2231,7 @@ impl MobOpsAdapter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let exact_keys = bindings
+            .active
             .iter()
             .filter(|(_, binding)| binding.exact_operation_id.as_ref() == Some(operation_id))
             .map(|(key, _)| key.clone())
@@ -2069,7 +2239,7 @@ impl MobOpsAdapter {
         match exact_keys.as_slice() {
             [] => Ok(()),
             [key] => {
-                let binding = bindings.get(key).ok_or_else(|| {
+                let binding = bindings.active.get(key).ok_or_else(|| {
                     MobError::Internal(format!(
                         "exact placed operation '{operation_id}' binding disappeared during cleanup"
                     ))
@@ -2081,7 +2251,7 @@ impl MobOpsAdapter {
                         "exact placed operation '{operation_id}' binding conflicts with its carrier owner/display tuple"
                     )));
                 }
-                bindings.remove(key);
+                bindings.active.remove(key);
                 Ok(())
             }
             _ => Err(MobError::Internal(format!(
@@ -2103,7 +2273,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(binding) = bindings.get(&member_key) else {
+        let Some(binding) = bindings.active.get(&member_key) else {
             return Ok(());
         };
         if binding.exact_operation_id.as_ref() != Some(operation_id)
@@ -2115,7 +2285,7 @@ impl MobOpsAdapter {
                 "generic member reservation '{member_key:?}' conflicts with cleanup authority"
             )));
         }
-        bindings.remove(&member_key);
+        bindings.active.remove(&member_key);
         Ok(())
     }
 
@@ -2957,7 +3127,7 @@ impl MobOpsAdapter {
                 .member_bindings
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current = bindings.get_mut(&member_key).ok_or_else(|| {
+            let current = bindings.active.get_mut(&member_key).ok_or_else(|| {
                 MobError::Internal(format!(
                     "mob provision binding for session '{session_id}' disappeared before exact claim"
                 ))
@@ -3450,7 +3620,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let binding = bindings.get(&member_key).ok_or_else(|| {
+        let binding = bindings.active.get(&member_key).ok_or_else(|| {
             MobError::Internal(format!(
                 "recovered operation-registry binding for session '{child_session_id}' disappeared before retirement"
             ))
@@ -3528,7 +3698,7 @@ impl MobOpsAdapter {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let binding = bindings.get(&member_key).ok_or_else(|| {
+        let binding = bindings.active.get(&member_key).ok_or_else(|| {
             MobError::Internal(format!(
                 "recovered operation-retirement receipt for session '{child_session_id}' disappeared before unregister completion"
             ))
@@ -3554,7 +3724,7 @@ impl MobOpsAdapter {
                 snapshot.id == expected.operation_id || Self::snapshot_is_terminal(snapshot)
             })
         {
-            bindings.remove(&member_key);
+            bindings.active.remove(&member_key);
             Ok(())
         } else {
             Err(MobError::Internal(format!(
@@ -3715,7 +3885,7 @@ impl Drop for PreparedSessionRegistryRebind {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(current) = bindings.get_mut(&self.member_key)
+        if let Some(current) = bindings.active.get_mut(&self.member_key)
             && current.binding_id == self.binding_id
             && current.provision_claim.is_none()
             && Arc::ptr_eq(&current.registry, &self.installed_registry)
@@ -3729,7 +3899,7 @@ impl Drop for PreparedSessionRegistryRebind {
 #[cfg(feature = "runtime-adapter")]
 #[allow(clippy::too_many_arguments)]
 fn rollback_exact_provision_operation(
-    member_bindings: &Arc<Mutex<HashMap<MemberOpsKey, MemberOpsBinding>>>,
+    member_bindings: &Arc<Mutex<MemberBindings>>,
     member_key: &MemberOpsKey,
     binding_id: uuid::Uuid,
     claim_id: uuid::Uuid,
@@ -3833,6 +4003,7 @@ impl PreparedMemberProvisionOperation {
             .member_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .get(&self.member_key)
             .cloned()
             .ok_or_else(|| {
@@ -4110,6 +4281,53 @@ mod tests {
             .await
             .expect("publish coordinator-owned operation");
         (child, owner, owner_registry, operation_id)
+    }
+
+    #[tokio::test]
+    async fn reporter_waits_for_the_exact_owners_successor_or_its_own_new_binding() {
+        for self_owned in [false, true] {
+            let adapter = MobOpsAdapter::new();
+            let (child, owner, old, _) = published_owner_context_binding(&adapter).await;
+            let predecessor: Arc<dyn OpsLifecycleRegistry> = old;
+            let successor: Arc<dyn OpsLifecycleRegistry> =
+                Arc::new(RuntimeOpsLifecycleRegistry::new());
+            let own: Arc<dyn OpsLifecycleRegistry> = Arc::new(RuntimeOpsLifecycleRegistry::new());
+            adapter.set_aside_reporters_for_rebuild(&owner, &successor);
+            let member = MemberRef::from_bridge_session_id(child.clone());
+            adapter
+                .report_member_progress(&member, "still current")
+                .await
+                .expect("wrong incarnation leaves reporter alone");
+            adapter.set_aside_reporters_for_rebuild(&owner, &predecessor);
+            assert_eq!(adapter.sessions_reporting_to(&owner), vec![child.clone()]);
+            assert!(adapter.binding_registry_for_test(&child).is_none());
+            assert!(matches!(
+                adapter
+                    .report_member_progress(&member, "while replacing")
+                    .await,
+                Err(MobError::LifecycleOperationPending { .. })
+            ));
+            if self_owned {
+                adapter
+                    .bind_session_registry(child.clone(), child.clone(), own.clone())
+                    .expect("child rebound");
+            }
+            adapter
+                .bind_session_registry(owner.clone(), owner.clone(), successor.clone())
+                .expect("owner rebound");
+            adapter.owner_registration_published(&owner, &successor);
+            let registry = adapter
+                .binding_registry_for_test(&child)
+                .expect("reporter now bound");
+            assert!(Arc::ptr_eq(
+                &registry,
+                if self_owned { &own } else { &successor }
+            ));
+            adapter
+                .report_member_progress(&member, "after replacement")
+                .await
+                .expect("reporter served");
+        }
     }
 
     #[tokio::test]

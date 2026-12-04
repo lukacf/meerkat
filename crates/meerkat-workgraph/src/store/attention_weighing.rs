@@ -110,6 +110,16 @@ use crate::types::{
     WorkItemId, WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind,
 };
 
+mod adoption;
+mod witness;
+// Named by the host start's callers: why the witness does or does not name
+// the ledger, and why a store was not given its file witness.
+#[allow(unused_imports)]
+pub(crate) use witness::AttentionWitnessCondition;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+pub(crate) use witness::AttentionWitnessHoldRefusal;
+
 type WeighingKey = (String, WorkNamespace, WorkAttentionBindingId);
 type WeighingRefusal = attention_dsl::WorkAttentionLifecycleMachineTransitionError;
 
@@ -725,6 +735,14 @@ pub(crate) enum AttentionLedgerError {
     /// listed: a reconciliation is taken only on a carried ledger, so the
     /// declared restore comes first.
     ContinuityNotCarried,
+    /// A read of the ledger's records, or a resolution, was asked on a
+    /// store that a writer which knows no ledger wrote past the ledger: the
+    /// store's event sequence is not the one the ledger's head last
+    /// recorded, or the head holds no record of it. No record is listed and
+    /// nothing is written until the declared restore. It carries the cause
+    /// and no number: how far the store was written is in the host's log
+    /// only.
+    StoreWrittenPastTheLedger,
     /// A read of the ledger's records was asked while the host's continuity
     /// witness holds a resolution it was told of and has not counted yet.
     /// Not settled yet, and not closed: the next act that settles counts
@@ -791,6 +809,10 @@ pub(crate) enum AttentionTurnStartDecision {
     /// and nothing is written until a declared restore sets the witness in
     /// place again and the record is reconciled.
     ContinuityNotCarried,
+    /// The host's witness carries the ledger and the store was written past
+    /// it by a writer that knows no ledger: nothing starts and nothing is
+    /// written until a declared restore, whatever the record says.
+    StoreWrittenPastTheLedger,
     /// An incomplete end, with effects unknown, stands unacknowledged and
     /// no write by a named writer other than the binding's target is marked
     /// past the
@@ -1068,6 +1090,64 @@ struct ContinuityObservation {
     reading: AttentionContinuityReading,
     ledger_starts: u64,
     ledger_resolutions: u64,
+    /// The store's own side: its event sequence and the ledger's record of
+    /// it, read in the same transaction as the rest.
+    store: StoreLevel,
+}
+
+/// The store's event sequence beside the ledger's record of it.
+///
+/// Every write of an item, an attention binding, an edge or an execution
+/// binding appends an event to the store, whichever build makes it, and the
+/// sequence of those events never goes back. A writer that holds the
+/// continuity witness brings the ledger's record level with the sequence in
+/// the transaction of its own write; a writer that knows no ledger (a
+/// 0.9.19 build, or a store object of this build that holds no witness)
+/// moves the sequence and not the record. A store that is not level with
+/// the record was written past the ledger and is carried by nothing until
+/// the declared restore.
+///
+/// What this sees is every write that appends an event. It does not see a
+/// prune of ended bindings or a rebuild of the item rows from the events by
+/// a build that knows no ledger: neither appends an event, and neither
+/// moves an item or a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreLevel {
+    /// The sequence the ledger's head last recorded. `None` when the head
+    /// never recorded one: a missing record is never read as level.
+    pub(crate) ledger_store_seen: Option<u64>,
+    /// The store's event sequence as the act's transaction reads it.
+    pub(crate) store_sequence: u64,
+}
+
+impl StoreLevel {
+    /// A level pair, for an observation that reads no store.
+    const LEVEL: Self = Self {
+        ledger_store_seen: Some(0),
+        store_sequence: 0,
+    };
+}
+
+/// The machine's answer to a continuity observation: whether the ledger is
+/// carried, and which comparison said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContinuityAnswer {
+    pub(crate) carried: bool,
+    pub(crate) cause: attention_dsl::AttentionContinuityCause,
+}
+
+/// The typed refusal for a ledger that is not carried: which of the two
+/// comparisons closed it. It carries the cause and no number.
+fn not_carried(cause: attention_dsl::AttentionContinuityCause) -> AttentionLedgerError {
+    match cause {
+        attention_dsl::AttentionContinuityCause::StoreWrittenPast => {
+            AttentionLedgerError::StoreWrittenPastTheLedger
+        }
+        attention_dsl::AttentionContinuityCause::NotCarriedByTheWitness
+        | attention_dsl::AttentionContinuityCause::Carried => {
+            AttentionLedgerError::ContinuityNotCarried
+        }
+    }
 }
 
 impl ContinuityObservation {
@@ -1086,6 +1166,7 @@ impl ContinuityObservation {
             },
             ledger_starts: 0,
             ledger_resolutions: 0,
+            store: StoreLevel::LEVEL,
         }
     }
 
@@ -1093,6 +1174,7 @@ impl ContinuityObservation {
         reading: AttentionContinuityReading::names_nothing(),
         ledger_starts: 0,
         ledger_resolutions: 0,
+        store: StoreLevel::LEVEL,
     };
 }
 
@@ -1135,6 +1217,8 @@ struct WeighingScene {
     /// The machine's answer whether `continuity` carries the ledger. A
     /// reading that asked no witness is not carried.
     continuity_carried: bool,
+    /// Which comparison gave that answer.
+    continuity_cause: attention_dsl::AttentionContinuityCause,
     /// The hand-over target the ledger recorded with the record's latest
     /// start, when it recorded one.
     handover_target: Option<String>,
@@ -1154,14 +1238,34 @@ impl WeighingScene {
         mut self,
         continuity: ContinuityObservation,
     ) -> Result<Self, WorkGraphError> {
-        self.continuity_carried = observe_continuity_carried(
+        let answer = observe_continuity_carried(
             &self.binding,
             self.weighing,
             continuity,
             self.evidence.ledger_epoch,
         )?;
+        self.continuity_carried = answer.carried;
+        self.continuity_cause = answer.cause;
         self.continuity = continuity;
         Ok(self)
+    }
+
+    /// The typed refusal of a read on a ledger this reading says is not
+    /// carried.
+    fn not_carried(&self) -> AttentionLedgerError {
+        not_carried(self.continuity_cause)
+    }
+
+    /// A resolution (a completion, a withdrawal, a turn's end, a
+    /// reconciliation and with it the acknowledgment) is not taken on a
+    /// store written past the ledger, and the refusal says so: the machine
+    /// refuses every resolution while nothing is carried, and this names
+    /// the cause before it is asked. Nothing is written.
+    fn resolution_on_a_level_store(&self) -> Result<(), AttentionLedgerError> {
+        if self.continuity_cause == attention_dsl::AttentionContinuityCause::StoreWrittenPast {
+            return Err(AttentionLedgerError::StoreWrittenPastTheLedger);
+        }
+        Ok(())
     }
 
     /// The same reading as if the host's witness carried the ledger. For
@@ -1194,7 +1298,7 @@ fn observe_continuity_carried(
     weighing: AttentionWeighing,
     continuity: ContinuityObservation,
     ledger_epoch: u64,
-) -> Result<bool, WorkGraphError> {
+) -> Result<ContinuityAnswer, WorkGraphError> {
     let input = attention_dsl::WorkAttentionLifecycleInput::ObserveAttentionContinuity {
         witness_names_ledger: continuity.reading.names_ledger,
         witness_epoch: continuity.reading.epoch,
@@ -1203,14 +1307,23 @@ fn observe_continuity_carried(
         ledger_starts: continuity.ledger_starts,
         witness_resolutions: continuity.reading.resolutions,
         ledger_resolutions: continuity.ledger_resolutions,
+        ledger_store_seen: continuity.store.ledger_store_seen,
+        store_sequence: continuity.store.store_sequence,
     };
     let (_, transition) = apply_weighing(binding, weighing, input)
         .map_err(|refusal| refused(binding, "the continuity observation", &refusal))?;
     let mut observed = None;
     for effect in transition.effects() {
-        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved { carried } =
-            effect
-            && observed.replace(*carried).is_some()
+        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved {
+            carried,
+            cause,
+        } = effect
+            && observed
+                .replace(ContinuityAnswer {
+                    carried: *carried,
+                    cause: *cause,
+                })
+                .is_some()
         {
             return Err(WorkGraphError::Store(format!(
                 "attention binding {} emitted multiple continuity answers",
@@ -1235,6 +1348,15 @@ fn ledger_continuity_carried(
     continuity: ContinuityObservation,
     ledger_epoch: u64,
 ) -> Result<bool, WorkGraphError> {
+    Ok(ledger_continuity_answer(continuity, ledger_epoch)?.carried)
+}
+
+/// The machine's whole answer for the ledger itself: whether the
+/// observation carries it, and the cause.
+fn ledger_continuity_answer(
+    continuity: ContinuityObservation,
+    ledger_epoch: u64,
+) -> Result<ContinuityAnswer, WorkGraphError> {
     let input = attention_dsl::WorkAttentionLifecycleInput::ObserveAttentionContinuity {
         witness_names_ledger: continuity.reading.names_ledger,
         witness_epoch: continuity.reading.epoch,
@@ -1243,6 +1365,8 @@ fn ledger_continuity_carried(
         ledger_starts: continuity.ledger_starts,
         witness_resolutions: continuity.reading.resolutions,
         ledger_resolutions: continuity.ledger_resolutions,
+        ledger_store_seen: continuity.store.ledger_store_seen,
+        store_sequence: continuity.store.store_sequence,
     };
     let failed = |what: String| {
         WorkGraphError::Store(format!(
@@ -1258,9 +1382,16 @@ fn ledger_continuity_carried(
             .map_err(|refusal| failed(format!("was refused: {refusal:?}")))?;
     let mut observed = None;
     for effect in transition.effects() {
-        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved { carried } =
-            effect
-            && observed.replace(*carried).is_some()
+        if let attention_dsl::WorkAttentionLifecycleEffect::AttentionContinuityObserved {
+            carried,
+            cause,
+        } = effect
+            && observed
+                .replace(ContinuityAnswer {
+                    carried: *carried,
+                    cause: *cause,
+                })
+                .is_some()
         {
             return Err(failed("was answered more than once".to_string()));
         }
@@ -1350,6 +1481,7 @@ fn weighing_scene(
         evidence: observe_evidence(binding, row, ledger_epoch),
         continuity: ContinuityObservation::NOT_READ,
         continuity_carried: false,
+        continuity_cause: attention_dsl::AttentionContinuityCause::NotCarriedByTheWitness,
         handover_target: None,
     })
 }
@@ -2012,6 +2144,19 @@ fn decide_in(
             AttentionTurnStartDecision::Unresolved
         }
         attention_dsl::AttentionWeighingVerdict::OptedOut => AttentionTurnStartDecision::OptedOut,
+        attention_dsl::AttentionWeighingVerdict::ContinuityNotCarried
+            if scene.continuity_cause
+                == attention_dsl::AttentionContinuityCause::StoreWrittenPast =>
+        {
+            tracing::warn!(
+                binding_id = %binding.binding_id,
+                item_id = %binding.work_ref.item_id,
+                ledger_store_seen = ?scene.continuity.store.ledger_store_seen,
+                store_sequence = scene.continuity.store.store_sequence,
+                "the store was written past the attention weighing ledger by a writer that knows no ledger; no turn is started until a declared restore"
+            );
+            AttentionTurnStartDecision::StoreWrittenPastTheLedger
+        }
         attention_dsl::AttentionWeighingVerdict::ContinuityNotCarried => {
             tracing::warn!(
                 binding_id = %binding.binding_id,
@@ -2126,6 +2271,7 @@ fn complete_in(
     offered_starts: u64,
     weighed_through_item_revision: u64,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
+    scene.resolution_on_a_level_store()?;
     apply_weighing(
         &scene.binding,
         scene.weighing,
@@ -2187,6 +2333,7 @@ fn withdraw_in(
     item_revision: u64,
     offered_starts: u64,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
+    scene.resolution_on_a_level_store()?;
     apply_weighing(
         &scene.binding,
         scene.weighing,
@@ -2281,6 +2428,7 @@ fn end_turn_in(
     scene: &WeighingScene,
     end: &AttentionTurnEnd,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
+    scene.resolution_on_a_level_store()?;
     apply_weighing(&scene.binding, scene.weighing, turn_end_input(scene, end))
         .map(|(ended, _)| {
             if ended.record == attention_dsl::AttentionWeighingRecord::EndedIncomplete {
@@ -2522,6 +2670,7 @@ fn reconcile_in(
     reconciliation: &AttentionReconciliation,
     now: DateTime<Utc>,
 ) -> Result<(AttentionWeighing, AttentionReconciliationReceipt), AttentionLedgerError> {
+    scene.resolution_on_a_level_store()?;
     if reconciliation.principal.trim().is_empty() {
         return Err(WorkGraphError::InvalidInput(
             "an attention reconciliation requires a non-empty principal".to_string(),
@@ -3018,6 +3167,15 @@ impl MemoryWorkGraphState {
         }
     }
 
+    /// The store's event sequence beside the ledger's record of it, under
+    /// the store's lock.
+    fn store_level(&self) -> StoreLevel {
+        StoreLevel {
+            ledger_store_seen: self.attention_ledger_store_seen,
+            store_sequence: self.store_sequence(),
+        }
+    }
+
     /// The continuity observation of a decision: the witness this store
     /// holds, read with the ledger as it stands under the store's lock, and
     /// the ledger's own two counts. A store with no witness names nothing.
@@ -3030,6 +3188,7 @@ impl MemoryWorkGraphState {
             reading,
             ledger_starts: self.attention_ledger_committed_starts,
             ledger_resolutions: self.attention_ledger_committed_resolutions,
+            store: self.store_level(),
         }
     }
 
@@ -3080,7 +3239,7 @@ impl MemoryWorkGraphState {
             };
             let scene = scene.with_continuity(continuity)?;
             if !scene.continuity_carried {
-                return Err(AttentionLedgerError::ContinuityNotCarried);
+                return Err(scene.not_carried());
             }
             if let Some(record) = record_awaiting(&scene, scope)? {
                 awaiting.push(record);
@@ -3130,12 +3289,14 @@ impl MemoryWorkGraphState {
             reading,
             ledger_starts: self.attention_ledger_committed_starts,
             ledger_resolutions: self.attention_ledger_committed_resolutions,
+            store: self.store_level(),
         };
         if continuity.reading.not_settled_yet_at(ledger_epoch) {
             return Err(AttentionLedgerError::AnnouncementOutstanding);
         }
-        if !ledger_continuity_carried(continuity, ledger_epoch)? {
-            return Err(AttentionLedgerError::ContinuityNotCarried);
+        let answer = ledger_continuity_answer(continuity, ledger_epoch)?;
+        if !answer.carried {
+            return Err(not_carried(answer.cause));
         }
         Ok((ledger_epoch, continuity))
     }
@@ -3553,6 +3714,8 @@ impl MemoryWorkGraphStore {
         guard.attention_ledger_epoch = Some(1);
         guard.attention_ledger_identity = identity;
         guard.attention_ledger_enrolled = enrolled;
+        // The ledger begins level with the store it is created in.
+        guard.attention_ledger_store_seen = Some(guard.store_sequence());
         // The boundary: every item that exists now is older than the
         // ledger.
         guard.attention_older_items = guard.items.keys().cloned().collect();
@@ -3611,6 +3774,9 @@ impl MemoryWorkGraphStore {
             .ok_or(AttentionLedgerError::NoLedger)?
             + 1;
         guard.attention_ledger_epoch = Some(epoch);
+        // The declared restore is the one act that brings the ledger's
+        // record level with a store that was written past it.
+        guard.attention_ledger_store_seen = Some(guard.store_sequence());
         if guard.attention_continuity_witness.is_some() {
             guard.attention_ledger_enrolled = true;
         }
@@ -3808,14 +3974,25 @@ pub(crate) const ATTENTION_WEIGHING_DOMAIN: meerkat_sqlite::SchemaDomain =
                 name: "incomplete-end-acknowledgment-and-mark-writer",
                 apply: migration_0002_acknowledgment_and_mark_writer,
             },
+            meerkat_sqlite::Migration {
+                version: 3,
+                name: "store-seen",
+                apply: migration_0003_store_seen,
+            },
         ],
         initialize_current: initialize_current_attention_weighing_ledger,
-        allowed_existing_versions: &[1, 2],
+        allowed_existing_versions: &[1, 2, 3],
         bridge_recoverable_versions: &[],
-        released_predecessors: &[meerkat_sqlite::SchemaPredecessor {
-            version: 1,
-            verify: verify_first_attention_weighing_ledger,
-        }],
+        released_predecessors: &[
+            meerkat_sqlite::SchemaPredecessor {
+                version: 1,
+                verify: verify_first_attention_weighing_ledger,
+            },
+            meerkat_sqlite::SchemaPredecessor {
+                version: 2,
+                verify: verify_second_attention_weighing_ledger,
+            },
+        ],
         owned_objects: &[
             meerkat_sqlite::SchemaObject {
                 kind: meerkat_sqlite::SchemaObjectKind::Table,
@@ -3938,12 +4115,152 @@ fn migration_0002_acknowledgment_and_mark_writer(
     )
 }
 
+/// Version 3 of the ledger: the head records how far the store's event
+/// sequence had come when a writer that holds the witness last wrote
+/// (`StoreLevel`). The column is nullable and the migration writes no
+/// value: a head that was made before the record existed cannot say how far
+/// the store had been written when it was last level, and a missing record
+/// is never read as level. Such a ledger is closed, with the cause, until
+/// the declared restore.
+#[cfg(not(target_arch = "wasm32"))]
+fn migration_0003_store_seen(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
+        r"
+        ALTER TABLE workgraph_attention_weighing_head
+            ADD COLUMN store_seen INTEGER;
+        ",
+    )
+}
+
+/// The ledger as its version 2 built it.
+#[cfg(not(target_arch = "wasm32"))]
+fn build_second_attention_weighing_ledger(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    migration_0001_attention_weighing_ledger(tx)?;
+    migration_0002_acknowledgment_and_mark_writer(tx)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn initialize_current_attention_weighing_ledger(
     tx: &Transaction<'_>,
 ) -> Result<(), rusqlite::Error> {
-    migration_0001_attention_weighing_ledger(tx)?;
-    migration_0002_acknowledgment_and_mark_writer(tx)
+    build_second_attention_weighing_ledger(tx)?;
+    migration_0003_store_seen(tx)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_second_attention_weighing_ledger(conn: &Connection) -> Result<(), String> {
+    meerkat_sqlite::verify_released_schema_fingerprint(
+        conn,
+        &ATTENTION_WEIGHING_DOMAIN,
+        FIRST_ATTENTION_WEIGHING_LEDGER_OBJECTS,
+        build_second_attention_weighing_ledger,
+    )
+}
+
+/// The store's event sequence: the highest sequence its event table ever
+/// gave out, as SQLite keeps it for a table that never reuses one. 0 for a
+/// store that holds no event yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_event_sequence(conn: &Connection) -> Result<u64, WorkGraphError> {
+    let sequence: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'workgraph_events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(ledger_store_error)?;
+    u64::try_from(sequence.unwrap_or(0)).map_err(ledger_store_error)
+}
+
+/// The store's event sequence beside the ledger's record of it, read in
+/// the caller's transaction.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_level_in(conn: &Connection) -> Result<StoreLevel, WorkGraphError> {
+    let seen: Option<i64> = conn
+        .query_row(
+            "SELECT store_seen FROM workgraph_attention_weighing_head WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(ledger_store_error)?
+        .flatten();
+    Ok(StoreLevel {
+        ledger_store_seen: seen
+            .map(|seen| u64::try_from(seen).map_err(ledger_store_error))
+            .transpose()?,
+        store_sequence: store_event_sequence(conn)?,
+    })
+}
+
+/// The seam of every write of the durable store: called in the write's own
+/// transaction after each event it appends. A store object that holds the
+/// continuity witness, on a ledger of the version this binary knows, brings
+/// the ledger's record level with the event just appended, and only where
+/// the record stood at the sequence just before it: a store that was
+/// already written past the ledger stays so, whoever writes next. The
+/// comparison is made on the stored value inside the transaction, so two
+/// store objects that each hold a witness keep the record level between
+/// them. A store object that holds no witness never moves the record.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn account_store_event_in_write_transaction(
+    conn: &Connection,
+    handle_holds_witness: bool,
+) -> Result<(), WorkGraphError> {
+    if !handle_holds_witness {
+        return Ok(());
+    }
+    if !matches!(ledger_head(conn), LedgerHead::Current { .. }) {
+        return Ok(());
+    }
+    let sequence = ledger_number(store_event_sequence(conn)?)?;
+    conn.execute(
+        "UPDATE workgraph_attention_weighing_head
+            SET store_seen = ?1 WHERE id = 1 AND store_seen = ?1 - 1",
+        params![sequence],
+    )
+    .map_err(ledger_store_error)?;
+    Ok(())
+}
+
+/// The refusal of the durable store's write seam, asked in the write's own
+/// transaction before its event is appended. A store object that was built
+/// for a host that opted in and holds no continuity witness makes no write
+/// that appends an event over a file that holds a ledger (a prune of ended
+/// bindings appends none and is made): the write would pass the ledger, and
+/// the host that holds the witness would find attention turns closed by a
+/// writer of its own build. The refusal is typed
+/// (`WorkGraphError::AttentionMarkNotMade`, naming no binding); the caller
+/// returns it with its transaction dropped, so nothing of the write is
+/// committed. Its text holds no number.
+///
+/// Untouched: a store object that holds the witness; a store object no
+/// opted-in host's statement reached (a host that did not opt in writes as
+/// before, and its write over a ledger is what the ledger then finds); and
+/// every write over a file that holds no ledger, which has nothing to pass
+/// (a ledger created afterwards begins level with it). A ledger of another
+/// version and a head that does not read are a ledger: the write is
+/// refused over them too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_a_write_that_would_pass_the_ledger(
+    conn: &Connection,
+    built_for_an_opted_in_host: bool,
+    handle_holds_witness: bool,
+) -> Result<(), WorkGraphError> {
+    if !built_for_an_opted_in_host || handle_holds_witness {
+        return Ok(());
+    }
+    if matches!(ledger_head(conn), LedgerHead::Absent) {
+        return Ok(());
+    }
+    Err(WorkGraphError::AttentionMarkNotMade {
+        binding_id: None,
+        detail: "this realm's host opted in to the attention weighing ledger and this store \
+                 object holds no continuity witness, so its write would pass the ledger; make \
+                 the write through the host that holds the witness"
+            .to_string(),
+    })
 }
 
 /// The objects of the ledger's version 1: the same six as now.
@@ -4003,11 +4320,14 @@ fn create_ledger_in_transaction(
         },
         (None, None) => (1, false, None),
     };
+    // The ledger begins level with the store it is created in.
+    let sequence = ledger_number(store_event_sequence(tx)?)?;
     tx.execute(
         "INSERT INTO workgraph_attention_weighing_head
-            (id, epoch, store_identity, committed_starts, committed_resolutions, enrolled)
-         VALUES (1, ?1, ?2, 0, 0, ?3)",
-        params![epoch, identity, enrolled],
+            (id, epoch, store_identity, committed_starts, committed_resolutions, enrolled,
+             store_seen)
+         VALUES (1, ?1, ?2, 0, 0, ?3, ?4)",
+        params![epoch, identity, enrolled, sequence],
     )
     .map_err(ledger_store_error)?;
     // The boundary: every item that exists now is older than the ledger.
@@ -5200,6 +5520,7 @@ fn continuity_settled_by_a_read_in(
                 reading: AttentionContinuityReading::names_nothing(),
                 ledger_starts: head.committed_starts,
                 ledger_resolutions: head.committed_resolutions,
+                store: store_level_in(conn)?,
             },
             ledger_epoch,
         )?));
@@ -5213,6 +5534,7 @@ fn continuity_settled_by_a_read_in(
             reading,
             ledger_starts: head.committed_starts,
             ledger_resolutions: head.committed_resolutions,
+            store: store_level_in(conn)?,
         },
         ledger_epoch,
     )?;
@@ -5227,6 +5549,17 @@ fn settle_continuity_in(
     conn: &Connection,
     witness: Option<&dyn AttentionContinuityWitness>,
 ) -> Result<bool, AttentionLedgerError> {
+    Ok(settle_continuity_answer_in(conn, witness)?.0.carried)
+}
+
+/// The settling reading with the machine's whole answer and the store's
+/// two numbers it was given: for a host's start, which says why a ledger is
+/// not carried and logs how far the store was written.
+#[cfg(not(target_arch = "wasm32"))]
+fn settle_continuity_answer_in(
+    conn: &Connection,
+    witness: Option<&dyn AttentionContinuityWitness>,
+) -> Result<(ContinuityAnswer, StoreLevel), AttentionLedgerError> {
     let ledger_epoch = require_ledger_epoch(conn)?;
     let head = ledger_head_facts(conn)?;
     if head.enrolled && witness.is_none() {
@@ -5239,14 +5572,17 @@ fn settle_continuity_in(
         }),
         None => AttentionContinuityReading::names_nothing(),
     };
-    Ok(ledger_continuity_carried(
+    let store = store_level_in(conn)?;
+    let answer = ledger_continuity_answer(
         ContinuityObservation {
             reading,
             ledger_starts: head.committed_starts,
             ledger_resolutions: head.committed_resolutions,
+            store,
         },
         ledger_epoch,
-    )?)
+    )?;
+    Ok((answer, store))
 }
 
 /// The head of a read of the durable ledger's records: the ledger's epoch
@@ -5276,12 +5612,14 @@ fn carried_continuity_for_a_read_in(
         reading,
         ledger_starts: head.committed_starts,
         ledger_resolutions: head.committed_resolutions,
+        store: store_level_in(conn)?,
     };
     if continuity.reading.not_settled_yet_at(ledger_epoch) {
         return Err(AttentionLedgerError::AnnouncementOutstanding);
     }
-    if !ledger_continuity_carried(continuity, ledger_epoch)? {
-        return Err(AttentionLedgerError::ContinuityNotCarried);
+    let answer = ledger_continuity_answer(continuity, ledger_epoch)?;
+    if !answer.carried {
+        return Err(not_carried(answer.cause));
     }
     Ok((ledger_epoch, continuity))
 }
@@ -5407,7 +5745,7 @@ fn records_awaiting_in(
         let scene = weighing_scene(&binding, &item, Some(&row), ledger_epoch, now)?
             .with_continuity(continuity)?;
         if !scene.continuity_carried {
-            return Err(AttentionLedgerError::ContinuityNotCarried);
+            return Err(scene.not_carried());
         }
         if let Some(record) = record_awaiting(&scene, scope)? {
             awaiting.push(record);
@@ -5738,6 +6076,7 @@ fn weigh_in_transaction<T>(
             reading,
             ledger_starts: head.committed_starts,
             ledger_resolutions: head.committed_resolutions,
+            store: store_level_in(conn)?,
         })?;
     }
     let (answer, written) = weigh(&scene)?;
@@ -5990,9 +6329,29 @@ impl SqliteWorkGraphStore {
             }
             Err(refusal) => return Err(refusal),
         }
-        match self.settle_attention_continuity() {
-            Ok(true) => Ok(Outcome::Taken),
-            Ok(false) => Ok(Outcome::TakenAttentionTurnsClosed {
+        // A ledger the witness carries is read and nothing more. One that
+        // is not carried is asked once more, for the cause.
+        let settled = match self.settle_attention_continuity() {
+            Ok(true) => return Ok(Outcome::Taken),
+            Ok(false) => self.settle_attention_continuity_answer(),
+            Err(error) => Err(error),
+        };
+        match settled {
+            Ok((answer, _)) if answer.carried => Ok(Outcome::Taken),
+            Ok((answer, store))
+                if answer.cause == attention_dsl::AttentionContinuityCause::StoreWrittenPast =>
+            {
+                // The two numbers go to the host's log and nowhere else.
+                tracing::warn!(
+                    ledger_store_seen = ?store.ledger_store_seen,
+                    store_sequence = store.store_sequence,
+                    "the store was written past the attention weighing ledger by a writer that knows no ledger (an earlier build, or a store object that holds no witness): attention turns stay closed until a declared restore"
+                );
+                Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: Closed::StoreWrittenPastTheLedger,
+                })
+            }
+            Ok(_) => Ok(Outcome::TakenAttentionTurnsClosed {
                 reason: Closed::ContinuityNotCarried,
             }),
             Err(AttentionLedgerError::UnknownLedgerVersion { version }) => {
@@ -6080,10 +6439,14 @@ impl SqliteWorkGraphStore {
             };
             // With a witness on this handle the ledger is enrolled from
             // now on, whether or not the witness can be bound below.
+            // The declared restore is the one act that brings the ledger's
+            // record level with a store that was written past it.
+            let sequence = ledger_number(store_event_sequence(&tx)?)?;
             tx.execute(
                 "UPDATE workgraph_attention_weighing_head
-                    SET epoch = ?1, enrolled = MAX(enrolled, ?2) WHERE id = 1",
-                params![ledger_number(epoch + 1)?, holds_witness],
+                    SET epoch = ?1, enrolled = MAX(enrolled, ?2), store_seen = ?3
+                  WHERE id = 1",
+                params![ledger_number(epoch + 1)?, holds_witness, sequence],
             )
             .map_err(ledger_store_error)?;
             // The boundary moves with the restore: an item whose record
@@ -6488,6 +6851,22 @@ impl SqliteWorkGraphStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(ledger_store_error)?;
             Ok(settle_continuity_in(&tx, witness))
+        })?
+    }
+
+    /// The settling reading once more, inside the file's write
+    /// serialization, with the machine's whole answer and the store's two
+    /// numbers: for a host's start whose ledger is not carried, which says
+    /// why and logs how far the store was written.
+    pub(crate) fn settle_attention_continuity_answer(
+        &self,
+    ) -> Result<(ContinuityAnswer, StoreLevel), AttentionLedgerError> {
+        let witness = self.attention_continuity_witness();
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(ledger_store_error)?;
+            Ok(settle_continuity_answer_in(&tx, witness))
         })?
     }
 
@@ -6916,7 +7295,13 @@ pub(super) mod tests {
             );
             let service =
                 WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+            // Made by its own target: the service carries the target's key
+            // as its commit origin, so the binding begins baselined.
+            let target = GoalAttentionTarget::Session {
+                session_id: meerkat_core::SessionId::new(),
+            };
             let goal = service
+                .as_the_target_of(&target)
                 .create_goal(GoalCreateRequest {
                     failed_child_join_policy: Default::default(),
                     cancelled_child_join_policy: Default::default(),
@@ -6932,9 +7317,7 @@ pub(super) mod tests {
                     namespace: None,
                     title: title.to_string(),
                     description: None,
-                    target: GoalAttentionTarget::Session {
-                        session_id: meerkat_core::SessionId::new(),
-                    },
+                    target,
                     mode: WorkAttentionMode::Pursue,
                     completion_policy: WorkCompletionPolicy::SelfAttest,
                     delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
@@ -8000,8 +8383,11 @@ pub(super) mod tests {
             mode: WorkAttentionMode,
             target: GoalAttentionTarget,
         ) -> (WorkItem, WorkAttentionBinding) {
+            // Made by its own target: the service carries the target's key
+            // as its commit origin, so the binding begins baselined.
             let goal = self
                 .service
+                .as_the_target_of(&target)
                 .create_goal(goal_request(title, mode, target))
                 .await
                 .expect("create goal");
@@ -8073,7 +8459,9 @@ pub(super) mod tests {
         /// Bind the item once more, to `target`.
         async fn bind(&self, item: &WorkItem, target: GoalAttentionTarget) -> WorkAttentionBinding {
             let current = self.item(item).await;
+            // Bound by its own target: see `goal_for`.
             self.service
+                .as_the_target_of(&target)
                 .bind_goal_attention(GoalBindExistingRequest {
                     item_id: current.id.clone(),
                     expected_item_revision: current.revision,
@@ -8096,8 +8484,10 @@ pub(super) mod tests {
             binding: &WorkAttentionBinding,
             target: GoalAttentionTarget,
         ) -> (WorkAttentionBinding, WorkAttentionBinding) {
+            // Reassigned by the replacement's own target: see `goal_for`.
             let reassigned = self
                 .service
+                .as_the_target_of(&target)
                 .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
                     binding_id: binding.binding_id.clone(),
                     realm_id: None,
@@ -8443,11 +8833,14 @@ pub(super) mod tests {
             None
         );
         memory.ensure_attention_weighing_ledger().await;
+        // Made by its own target: see `goal_for`.
+        let target = session_target();
         let goal = service
+            .as_the_target_of(&target)
             .create_goal(goal_request(
                 "a memory store with its ledger",
                 WorkAttentionMode::Pursue,
-                session_target(),
+                target,
             ))
             .await
             .expect("create goal");
@@ -8765,7 +9158,7 @@ pub(super) mod tests {
         let moved = scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 3
+                "UPDATE meerkat_schema SET version = 4
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -8784,7 +9177,7 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     scene.mark(binding),
-                    Err(AttentionLedgerError::UnknownLedgerVersion { version: 3 })
+                    Err(AttentionLedgerError::UnknownLedgerVersion { version: 4 })
                 ),
                 "a ledger of an unknown version is reported as that"
             );
@@ -8792,14 +9185,17 @@ pub(super) mod tests {
     }
 
     async fn memory_bind(scene: &Scene) -> WorkAttentionBinding {
+        // Bound by its own target: see `Scene::new`.
+        let target = session_target();
         scene
             .service
+            .as_the_target_of(&target)
             .bind_goal_attention(GoalBindExistingRequest {
                 item_id: scene.item.id.clone(),
                 expected_item_revision: scene.item.revision,
                 realm_id: None,
                 namespace: None,
-                target: session_target(),
+                target,
                 mode: WorkAttentionMode::Pursue,
                 delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
                 projection_policy: AttentionProjectionPolicy::default(),
@@ -8822,14 +9218,17 @@ pub(super) mod tests {
         binding: &WorkAttentionBinding,
         expected_revision: u64,
     ) -> (WorkAttentionBinding, WorkAttentionBinding) {
+        // Reassigned by the replacement's own target: see `Scene::new`.
+        let target = session_target();
         let reassigned = scene
             .service
+            .as_the_target_of(&target)
             .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
                 binding_id: binding.binding_id.clone(),
                 realm_id: None,
                 namespace: None,
                 expected_revision,
-                target: session_target(),
+                target,
                 principal: "operator".to_string(),
                 reason: "the row replaces the binding".to_string(),
             })
@@ -10575,11 +10974,16 @@ pub(super) mod tests {
     /// START, AND RECONCILES. Over a copy of a real version 1 file: before
     /// any start this binary neither reads nor writes the ledger and says
     /// that it is of an earlier version; the start of a host that opted in
-    /// migrates it to version 2 and is taken; the rows read as they were
-    /// written, with no marker, no mark and no writer; the receipt written
-    /// by the earlier build reads with nothing acknowledged; the start that
-    /// build left outstanding reconciles, and its receipt is written into
-    /// the migrated table; the next start only reads.
+    /// migrates it to the version this binary writes. The migrated head
+    /// holds no record of the store's event sequence (the earlier form kept
+    /// none), and a missing record is never read as level: the start goes
+    /// on with attention turns closed, naming the store written past the
+    /// ledger, until the declared restore. After it the rows read as they
+    /// were written, with no marker, no mark and no writer; the receipt
+    /// written by the earlier build reads with nothing acknowledged; the
+    /// start that build left outstanding reconciles, and its receipt is
+    /// written into the migrated table; the next start only reads and is
+    /// taken.
     #[tokio::test]
     async fn attention_ledger_file_of_version_1_is_migrated_at_the_host_start_and_reconciles() {
         use crate::store::AttentionLedgerHostStartOutcome as Outcome;
@@ -10664,10 +11068,38 @@ pub(super) mod tests {
         );
         assert_eq!(ledger_version(&scene), 1);
 
-        // The start of a host that opted in migrates the ledger, once.
+        // The start of a host that opted in migrates the ledger, once. The
+        // migrated head holds no record of the store's event sequence, so
+        // the start goes on closed, with that cause.
+        let current = super::ATTENTION_WEIGHING_DOMAIN.supported_version();
         let start = scene.store.start_attention_ledger_for_an_opted_in_host();
-        assert!(matches!(start, Ok(Outcome::Taken)), "{start:?}");
-        assert_eq!(ledger_version(&scene), 2);
+        assert!(
+            matches!(
+                start,
+                Ok(Outcome::TakenAttentionTurnsClosed {
+                    reason: crate::store::AttentionTurnsClosed::StoreWrittenPastTheLedger
+                })
+            ),
+            "{start:?}"
+        );
+        assert_eq!(ledger_version(&scene), current);
+        let seen: Option<i64> = scene
+            .raw()
+            .query_row(
+                "SELECT store_seen FROM workgraph_attention_weighing_head WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the migrated head");
+        assert_eq!(seen, None, "the migration writes no record");
+
+        // The declared restore opens it; the rest runs behind that restore.
+        scene
+            .store
+            .declare_attention_weighing_restored()
+            .expect("the declared restore");
+        let restored = scene.store.start_attention_ledger_for_an_opted_in_host();
+        assert!(matches!(restored, Ok(Outcome::Taken)), "{restored:?}");
 
         let row = scene
             .row(&binding)
@@ -10710,7 +11142,7 @@ pub(super) mod tests {
         let scene = scene.reopen();
         let again = scene.store.start_attention_ledger_for_an_opted_in_host();
         assert!(matches!(again, Ok(Outcome::Taken)), "{again:?}");
-        assert_eq!(ledger_version(&scene), 2);
+        assert_eq!(ledger_version(&scene), current);
     }
 
     /// A RECEIPT KEEPS THE TIME OF ITS ACT. The durable store's receipt
@@ -14313,6 +14745,7 @@ pub(super) mod tests {
                     },
                     ledger_starts: counts[1],
                     ledger_resolutions: counts[3],
+                    store: super::StoreLevel::LEVEL,
                 })
                 .expect("the continuity's answer")
         };
@@ -17138,7 +17571,7 @@ pub(super) mod tests {
         scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 3
+                "UPDATE meerkat_schema SET version = 4
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -17148,14 +17581,14 @@ pub(super) mod tests {
         assert!(
             matches!(
                 later,
-                Err(AttentionLedgerNotEnrolled::UnknownVersion { version: 3 })
+                Err(AttentionLedgerNotEnrolled::UnknownVersion { version: 4 })
             ),
             "{later:?}"
         );
         assert_eq!(scene.ledger_rows(), rows, "nothing is written");
         assert!(matches!(
             scene.mark(&binding),
-            Err(AttentionLedgerError::UnknownLedgerVersion { version: 3 })
+            Err(AttentionLedgerError::UnknownLedgerVersion { version: 4 })
         ));
     }
 
@@ -17507,7 +17940,7 @@ pub(super) mod tests {
         scene
             .raw()
             .execute(
-                "UPDATE meerkat_schema SET version = 3
+                "UPDATE meerkat_schema SET version = 4
                   WHERE domain = 'workgraph-attention-weighing'",
                 [],
             )
@@ -17518,11 +17951,11 @@ pub(super) mod tests {
         assert!(
             matches!(
                 &refusal,
-                AttentionLedgerNotEnrolled::UnknownVersion { version: 3 }
+                AttentionLedgerNotEnrolled::UnknownVersion { version: 4 }
             ),
             "{refusal:?}"
         );
-        assert!(refusal.to_string().contains("version 3"), "{refusal}");
+        assert!(refusal.to_string().contains("version 4"), "{refusal}");
     }
 
     /// The trigger a row uses to cut the head's write after a start's
@@ -17898,11 +18331,15 @@ pub(super) mod tests {
             title: &str,
             gate: DateTime<Utc>,
         ) -> (WorkItem, WorkAttentionBinding) {
+            // Made by its own target, so that the binding's first record
+            // is baselined: one made by another begins never weighed.
+            let target = session_target();
             let goal = self
                 .service
+                .as_the_target_of(&target)
                 .create_goal(GoalCreateRequest {
                     not_before: Some(gate),
-                    ..goal_request(title, WorkAttentionMode::Pursue, session_target())
+                    ..goal_request(title, WorkAttentionMode::Pursue, target)
                 })
                 .await
                 .expect("create goal");
@@ -19665,8 +20102,11 @@ pub(super) mod tests {
             mode: WorkAttentionMode,
         ) -> WorkAttentionBinding {
             let current = scene.item(item).await;
+            // Bound by its own target, so that its first record is
+            // baselined: a binding made by another begins never weighed.
             scene
                 .service
+                .as_the_target_of(&target)
                 .bind_goal_attention(GoalBindExistingRequest {
                     item_id: current.id.clone(),
                     expected_item_revision: current.revision,
@@ -20126,14 +20566,17 @@ pub(super) mod tests {
         // member writes: its own record owes a turn and is left as it is,
         // and the first one's is marked in its turn.
         let scene = Scene::new("two pursuers in the memory store").await;
+        // Bound by its own target: see `bind_as` above.
+        let second_target = session_target();
         let second = scene
             .service
+            .as_the_target_of(&second_target)
             .bind_goal_attention(GoalBindExistingRequest {
                 item_id: scene.item.id.clone(),
                 expected_item_revision: scene.item.revision,
                 realm_id: None,
                 namespace: None,
-                target: session_target(),
+                target: second_target,
                 mode: WorkAttentionMode::Pursue,
                 delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
                 projection_policy: AttentionProjectionPolicy::default(),
@@ -20225,8 +20668,10 @@ pub(super) mod tests {
             target: GoalAttentionTarget,
             mode: WorkAttentionMode,
         ) -> WorkAttentionBinding {
+            // Bound by its own target: see `bind_as` above.
             scene
                 .service
+                .as_the_target_of(&target)
                 .bind_goal_attention(GoalBindExistingRequest {
                     item_id: scene.item.id.clone(),
                     expected_item_revision: scene.item.revision,
@@ -21085,8 +21530,10 @@ pub(super) mod tests {
     }
 
     /// A REFRESHING WRITE OVER AN EARLIER OBLIGATION MOVES NOTHING AT EITHER
-    /// REVISION. A handle that holds no witness writes the item by one
-    /// revision, which nobody marks: the pursuer's record stands behind. The
+    /// REVISION. A write that names nobody moves the item by one revision,
+    /// and nobody marks it: the pursuer's record stands behind. (It is made
+    /// through the scene's own store object: a write through a store object
+    /// that holds no witness closes the ledger.) The
     /// pursuer's own claim, or its readiness observation, then refreshes a
     /// stale blocker count and takes its own step, two revisions in one
     /// call. The first application is refused, since the chain is broken,
@@ -21102,10 +21549,10 @@ pub(super) mod tests {
                 .await;
             let (next, event) = renamed(&item);
             let moved = scene
-                .handle_with_no_witness()
+                .store
                 .update_item_cas(next, item.revision, event)
                 .await
-                .expect("the write through a handle with no witness");
+                .expect("the write that names nobody");
             assert_eq!(moved.revision, item.revision + 1);
             leave_a_stale_blocker_count(&scene, &moved);
             let moved = scene.item(&moved).await;
@@ -21302,14 +21749,17 @@ pub(super) mod tests {
         let scene = Durable::new(true);
         let (item, pursuer) = scene.goal("pursued by one, reviewed by another").await;
         let current = scene.item(&item).await;
+        // Bound by its own target, so that its first record is baselined.
+        let holder_target = session_target();
         let holder = scene
             .service
+            .as_the_target_of(&holder_target)
             .bind_goal_attention(GoalBindExistingRequest {
                 item_id: current.id.clone(),
                 expected_item_revision: current.revision,
                 realm_id: None,
                 namespace: None,
-                target: session_target(),
+                target: holder_target,
                 mode: WorkAttentionMode::Review,
                 delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
                 projection_policy: AttentionProjectionPolicy::default(),
@@ -21403,11 +21853,15 @@ pub(super) mod tests {
             title: &str,
             not_before: Option<DateTime<Utc>>,
         ) -> (WorkItem, WorkAttentionBinding) {
+            // Made by its own target, so that the binding's first record
+            // is baselined.
+            let target = session_target();
             let goal = memory
                 .service
+                .as_the_target_of(&target)
                 .create_goal(GoalCreateRequest {
                     not_before,
-                    ..goal_request(title, WorkAttentionMode::Pursue, session_target())
+                    ..goal_request(title, WorkAttentionMode::Pursue, target)
                 })
                 .await
                 .expect("create goal");
@@ -21523,14 +21977,17 @@ pub(super) mod tests {
         // a turn.
         let memory = new_memory().await;
         let (item, one) = goal(&memory, "two pursuers, one writes", None).await;
+        // Bound by its own target, so that its first record is baselined.
+        let other_target = session_target();
         let other = memory
             .service
+            .as_the_target_of(&other_target)
             .bind_goal_attention(GoalBindExistingRequest {
                 item_id: item.id.clone(),
                 expected_item_revision: item.revision,
                 realm_id: None,
                 namespace: None,
-                target: session_target(),
+                target: other_target,
                 mode: WorkAttentionMode::Pursue,
                 delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
                 projection_policy: AttentionProjectionPolicy::default(),
@@ -21675,14 +22132,17 @@ pub(super) mod tests {
         // resume the first offer starts one turn.
         let memory = new_memory().await;
         let (item, one) = goal(&memory, "one pursuer paused while the other writes", None).await;
+        // Bound by its own target, so that its first record is baselined.
+        let paused_target = session_target();
         let other = memory
             .service
+            .as_the_target_of(&paused_target)
             .bind_goal_attention(GoalBindExistingRequest {
                 item_id: item.id.clone(),
                 expected_item_revision: item.revision,
                 realm_id: None,
                 namespace: None,
-                target: session_target(),
+                target: paused_target,
                 mode: WorkAttentionMode::Pursue,
                 delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
                 projection_policy: AttentionProjectionPolicy::default(),
@@ -21857,6 +22317,21 @@ pub(super) mod tests {
                     not_before: gate,
                     ..goal_request(title, WorkAttentionMode::Pursue, session_target())
                 })
+                .await
+                .expect("create goal");
+            (goal.item, goal.attention)
+        }
+
+        /// A goal made by its own target: the service carries the target's
+        /// key as its commit origin, so the binding begins baselined. A
+        /// goal made through the service as it is (`goal`) is made by
+        /// another than its target and begins owing its start.
+        async fn goal_made_by_its_target(&self, title: &str) -> (WorkItem, WorkAttentionBinding) {
+            let target = session_target();
+            let goal = self
+                .service()
+                .as_the_target_of(&target)
+                .create_goal(goal_request(title, WorkAttentionMode::Pursue, target))
                 .await
                 .expect("create goal");
             (goal.item, goal.attention)
@@ -23909,7 +24384,11 @@ pub(super) mod tests {
         use attention_dsl::AttentionWeighingRecord as Record;
         let member = member_bound_by_its_session();
         for kept in Kept::both().await {
-            let (item, binding) = kept.goal("a member bound by its session", None).await;
+            // Made by its own target, so the binding begins baselined and
+            // the member's write has a record to move.
+            let (item, binding) = kept
+                .goal_made_by_its_target("a member bound by its session")
+                .await;
             assert_ne!(session_of(&binding), member);
 
             // Outside any turn.
@@ -27605,4 +28084,7 @@ pub(super) mod tests {
             "with its targets, in that one write"
         );
     }
+    /// Rows for a store that a writer which knows no ledger wrote past the
+    /// ledger. They use this module's scenes.
+    mod store_written_past;
 }

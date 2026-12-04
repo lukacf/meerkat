@@ -246,3 +246,7 @@ docs/reference/mob-architecture.mdx	rkat mob inspect ./dist/mob.mobpack
 docs/reference/mob-architecture.mdx	rkat mob validate ./dist/mob.mobpack --trust-policy permissive
 docs/reference/mob-architecture.mdx	rkat mob run ./dist/mob.mobpack --prompt "run this mob" --trust-policy permissive
 docs/reference/mob-architecture.mdx	rkat mob web build ./dist/mob.mobpack -o ./dist/web --wasm ./meerkat-web-runtime/pkg --trust-policy permissive
+docs/reference/workgraph-reference.mdx	rkat --realm ops workgraph attention-reconcile --witness-dir /var/lib/meerkat-witness --all-awaiting --mob review-team
+docs/reference/workgraph-reference.mdx	rkat --realm ops workgraph attention-reconcile --witness-dir /var/lib/meerkat-witness --all-awaiting --mob review-team --principal ops --reason opted-in --apply
+docs/reference/workgraph-reference.mdx	rkat --realm ops workgraph attention-declare-restore --witness-dir /var/lib/meerkat-witness
+docs/reference/workgraph-reference.mdx	rkat --realm ops workgraph attention-declare-restore --witness-dir /var/lib/meerkat-witness --apply

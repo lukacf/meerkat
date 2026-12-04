@@ -1587,6 +1587,7 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/workgraph/attention/break_glass_reassign",
   "meta/workgraph/attention/list",
   "meta/workgraph/attention/prune",
+  "meta/workgraph/attention/reconcile",
   "meta/workgraph/block",
   "meta/workgraph/create",
   "meta/workgraph/evidence/add",

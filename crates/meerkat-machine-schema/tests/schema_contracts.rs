@@ -131,6 +131,11 @@ fn canonical_machine_registry_contains_kernel_and_perimeter_entries() {
             // Work wait owns ONE wait on a work item: its deadline, its one
             // ending, and the wakes it owes. Record-scoped and clock-free.
             "WorkWaitLifecycleMachine",
+            // The continuity witness owns the life of the host's witness of
+            // one attention weighing ledger: seated, unseated, what a
+            // reading settles and what each bracket changes. Store-scoped;
+            // the file witness persists exactly its state.
+            "WorkAttentionContinuityWitnessMachine",
         ]
     );
 

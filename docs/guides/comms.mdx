@@ -1240,12 +1240,25 @@ learned nothing about its input.
   to its transport while its sender still accepts the member's frames,
   unless its send outlasts that wait: the retirement goes on, the answer is
   no longer owed, and it may meet a peer that no longer trusts the member
-  and drops it. This does not yet hold for a placed member, whose runtime
-  another host holds: the cancels and the wait act on the runtime of the
-  retiring process, a placed member's queued inputs are ended only when its
-  host releases it at the archive, after the trust is removed, and their
-  answers can still reach nobody (established by reading the stages; no
-  test shows it yet). A requester whose own queue is full and never drained for
+  and drops it. For a placed member, whose runtime another host holds, the
+  retirement asks that host to do the same before it removes the member
+  from its peers' trust: the host ends what the member's session has
+  admitted, detaches the member's ingress, has the runtime send what the
+  session still owes and waits for those sends, for at most the same 10
+  seconds. The retirement waits for the host's answer for at most 15 seconds
+  (half of the 30 seconds a retire gives its caller) and goes on whatever
+  the answer is. A mob's destroy asks each placed member's host in the same
+  way before it cleans that member's wiring. A host that does not serve this request (it does not list
+  the feature `retirement_quiesce`) is not sent it: for a member placed on
+  such a host, and on a host that does not answer in time, the queued inputs
+  are ended only when the host releases the member at the archive, after the
+  trust is removed, and their answers can still reach nobody. A host that
+  answers the request late is recorded as unavailable and the retirement
+  goes on; the controller's next commands to that host queue behind the
+  host's work on the request. Where a placed spawn fails and is undone, the
+  host is asked in the same way before the undoing removes the member from
+  its peers' trust; an undoing whose host does not answer ends incomplete
+  with that trust in place, and a retire of the member takes it up again. A requester whose own queue is full and never drained for
   that whole wait gets no answer from a retiring member. A peer's input that
   the member accepts before its ingress is detached, while the retirement's
   first cancels run or after them, is ended by the cancels that follow the

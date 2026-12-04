@@ -19,7 +19,8 @@ use crate::machines::work_item_admission as admission_dsl;
 use crate::machines::workgraph_lifecycle as wg_dsl;
 use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
-    WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
+    AttentionBindingCreator, AttentionWriteAttribution, AttentionWriter, WorkGraphAdmissionFence,
+    WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
 };
 use crate::targets::{WorkItemTargets, WorkItemView};
 use crate::types::{
@@ -176,18 +177,23 @@ pub struct WorkGraphService {
     namespace_grant: WorkGraphNamespaceGrant,
     audience: AudienceWord,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
-    /// The host's start-time passes, when the host reports them
-    /// (`crate::attention_start_pass`). Asked by the goal status read only.
-    attention_start_pass_source: Option<Arc<dyn AttentionStartPassSource>>,
+    commit_observer: Option<Arc<dyn WorkGraphCommitObserver>>,
+    commit_origin: WorkGraphCommitOrigin,
     /// The host's opt-in to the attention weighing ledger beside the durable
     /// store the host opened, as the host put them here
     /// (`crate::attention_ledger_opt_in`). Carried, never judged here.
     pub(crate) attention_ledger_host: crate::AttentionLedgerHost,
+    /// The host's start-time passes, when the host reports them
+    /// (`crate::attention_start_pass`). Asked by the goal status read only.
+    attention_start_pass_source: Option<Arc<dyn AttentionStartPassSource>>,
     /// The session one call was dispatched in, as the host's dispatch names
     /// it. Set only by [`Self::for_session_caller`], on the copy it makes
-    /// for that one call; no request carries it, and a copy made by
-    /// [`Self::for_caller`] holds none. Read in one place: where the mark
-    /// of an item write is built ([`Self::item_write_mark`]).
+    /// for that one call; no request carries it, and every other value
+    /// holds none: a copy made by [`Self::for_caller`], a value given
+    /// another origin ([`Self::with_commit_origin`]) or another resolver
+    /// ([`Self::with_attention_realm_resolver`]) and the execution bridge's
+    /// copy included. Read in one place: where the mark of an item write
+    /// is built ([`Self::sessions_the_host_says_are`]).
     call_session: Option<SessionId>,
     /// What this service knows of its store's answer to
     /// [`WorkGraphStore::audience_history`]: not asked yet, said "never
@@ -237,6 +243,160 @@ enum BoundAudience {
     /// and nothing of any other, its answers say so, and a write that needs
     /// its membership is refused.
     Unreadable,
+}
+
+/// Who made a committed write, as the service that made it was told.
+///
+/// The origin belongs to a service value: a host hands a member's tools a
+/// copy of its service with the member's key set, and the requests of a
+/// person one of its doors signed in a copy with that person's principal
+/// ([`WorkGraphService::with_commit_origin`]). It is never read from a
+/// request, it has no wire form, and a named writer is never concluded
+/// from the absence of another: a write through a service nobody set an
+/// origin on is attributed to nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WorkGraphCommitOrigin {
+    /// Attributed to nobody: a host's own write, or a write through a
+    /// service no origin was set on.
+    #[default]
+    Unattributed,
+    /// Made through the WorkGraph tools of the member this key names.
+    Member(WorkOwnerKey),
+    /// Made by a host operator that a door of the host authenticated:
+    /// `principal` is the one that door signed in. A host sets it only
+    /// where it holds that authentication. A door with no signed-in
+    /// principal sets nothing, and its writes stay unattributed.
+    Operator { principal: String },
+}
+
+/// What one committed write advanced, by identifiers only.
+///
+/// A notice names one thing whose revision the write advanced. Without a
+/// binding id it is the item. With one it is that attention binding, and
+/// the item id is the binding's item. A write that advances both (a goal
+/// creates its item and its binding) is told once for each.
+///
+/// A notice is made by a [`WorkGraphService`] at a commit and by nothing
+/// else: its members are private and it has no constructor, so the only
+/// notices that exist are the ones a service made, each carrying the
+/// origin that service value was given. It can be copied and read. What
+/// reads a writer from a notice (the mark of another's write on an
+/// attention record) therefore reads what a host set, never what a caller
+/// typed.
+///
+/// ```compile_fail
+/// use meerkat_workgraph::{WorkGraphCommitNotice, WorkGraphCommitOrigin};
+///
+/// // No code outside this crate names a notice's members.
+/// fn forged(notice: &WorkGraphCommitNotice) -> WorkGraphCommitNotice {
+///     WorkGraphCommitNotice {
+///         origin: WorkGraphCommitOrigin::Unattributed,
+///         ..notice.clone()
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkGraphCommitNotice {
+    realm_id: String,
+    namespace: WorkNamespace,
+    item_id: WorkItemId,
+    binding_id: Option<WorkAttentionBindingId>,
+    item_revision: Option<u64>,
+    origin: WorkGraphCommitOrigin,
+}
+
+impl WorkGraphCommitNotice {
+    /// The realm of the written work.
+    pub fn realm_id(&self) -> &str {
+        &self.realm_id
+    }
+
+    /// The namespace of the written work.
+    pub fn namespace(&self) -> &WorkNamespace {
+        &self.namespace
+    }
+
+    /// The written item, or the item of the written binding.
+    pub fn item_id(&self) -> &WorkItemId {
+        &self.item_id
+    }
+
+    /// The written attention binding, on a notice that names one.
+    pub fn binding_id(&self) -> Option<&WorkAttentionBindingId> {
+        self.binding_id.as_ref()
+    }
+
+    /// The revision the write left the item at, as the store answered it,
+    /// on a notice that names the item. `None` on a notice that names a
+    /// binding: that write advanced the binding, not the item.
+    pub fn item_revision(&self) -> Option<u64> {
+        self.item_revision
+    }
+
+    /// Who made the write, as the service value that made it was told.
+    pub fn origin(&self) -> &WorkGraphCommitOrigin {
+        &self.origin
+    }
+}
+
+/// Who a commit origin names as the maker of an item write, as the
+/// attention weighing ledger takes it. An origin that names nobody states
+/// nothing; a member is named by the owner key its tools write under, a
+/// host's operator by the principal its door authenticated. Nothing but
+/// the origin is read: no request, no tool argument, no text.
+fn writer_of(origin: &WorkGraphCommitOrigin) -> AttentionWriteAttribution {
+    match origin {
+        WorkGraphCommitOrigin::Unattributed => AttentionWriteAttribution::NotStated,
+        WorkGraphCommitOrigin::Member(key) => AttentionWriteAttribution::AnotherThanAPursuer {
+            writer: AttentionWriter::Member(key.clone()),
+        },
+        WorkGraphCommitOrigin::Operator { principal } => {
+            AttentionWriteAttribution::AnotherThanAPursuer {
+                writer: AttentionWriter::HostOperator {
+                    principal: principal.clone(),
+                },
+            }
+        }
+    }
+}
+
+/// Told of the writes a [`WorkGraphService`] committed.
+///
+/// A host installs one with [`WorkGraphService::with_commit_observer`]; the
+/// copies of that service share it. It is called after the store answered
+/// the write, once for each item or binding whose revision the write
+/// advanced, and never for a refused write or a read. One write is told for
+/// less than it advanced: the close of an item also stops the item's
+/// bindings, and it is told for the item alone. A link between two items
+/// and the writes of an execution binding advance neither an item nor an
+/// attention binding and are not told. The call is synchronous, on the
+/// path of the write: an observer must not block and must not write. It is
+/// told identifiers; what it needs of the state it reads from the store,
+/// which holds the write by then.
+pub trait WorkGraphCommitObserver: Send + Sync {
+    fn committed(&self, notice: WorkGraphCommitNotice);
+
+    /// Told that a started attention turn was resolved through the
+    /// service: its completion or the withdrawal of its start was
+    /// recorded in the attention ledger. It is called after the
+    /// ledger answered, on the path of that call, under the same
+    /// rules as [`Self::committed`]: it must not block and must not
+    /// write. A resolution the ledger refused is not told, and
+    /// neither is a start that the start entry itself takes back
+    /// after a refused hand-over. An observer that does not care
+    /// keeps the default, which does nothing.
+    fn attention_turn_resolved(&self, _notice: AttentionTurnResolvedNotice) {}
+}
+
+/// A started attention turn of a binding was resolved: the binding's
+/// record in the attention ledger no longer reads "started" for that
+/// attempt. It names the binding; what the record says now is read
+/// from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionTurnResolvedNotice {
+    pub realm_id: String,
+    pub namespace: WorkNamespace,
+    pub binding_id: WorkAttentionBindingId,
 }
 
 /// Resolves a `Session` attention target to the mob member that owns the
@@ -296,8 +456,10 @@ impl WorkGraphService {
             },
             audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
-            attention_start_pass_source: None,
+            commit_observer: None,
+            commit_origin: WorkGraphCommitOrigin::Unattributed,
             attention_ledger_host: crate::AttentionLedgerHost::default(),
+            attention_start_pass_source: None,
             call_session: None,
             store_audience_history: Arc::default(),
         }
@@ -362,17 +524,43 @@ impl WorkGraphService {
     /// targets are held to the same realm rule as `Owner` targets. A rescoped
     /// copy of this service (see `meerkat_mob::mob_scoped_workgraph_service`)
     /// should carry the resolver along with
-    /// [`Self::attention_realm_resolver`].
+    /// [`Self::attention_realm_resolver`]. A value that held the session of
+    /// a call holds none afterwards: it was held on the word of the
+    /// resolver the value had.
     pub fn with_attention_realm_resolver(
         mut self,
         resolver: Arc<dyn AttentionTargetRealmResolver>,
     ) -> Self {
         self.attention_realm_resolver = Some(resolver);
+        self.call_session = None;
         self
     }
 
     pub fn attention_realm_resolver(&self) -> Option<Arc<dyn AttentionTargetRealmResolver>> {
         self.attention_realm_resolver.clone()
+    }
+
+    /// Install the observer that is told of the writes this service and its
+    /// copies commit ([`WorkGraphCommitObserver`]). A rescoped copy of this
+    /// service should carry it along with [`Self::commit_observer`].
+    pub fn with_commit_observer(mut self, observer: Arc<dyn WorkGraphCommitObserver>) -> Self {
+        self.commit_observer = Some(observer);
+        self
+    }
+
+    pub fn commit_observer(&self) -> Option<Arc<dyn WorkGraphCommitObserver>> {
+        self.commit_observer.clone()
+    }
+
+    /// Set who the writes made through this service value are attributed to
+    /// in its commit notices. The copies made of it afterwards carry the
+    /// same origin; the value it was copied from keeps its own. A value
+    /// that held the session of a call holds none afterwards: the session
+    /// was held for the writer the value had.
+    pub fn with_commit_origin(mut self, origin: WorkGraphCommitOrigin) -> Self {
+        self.commit_origin = origin;
+        self.call_session = None;
+        self
     }
 
     /// Install the host's source of start-time passes, so the goal status
@@ -598,8 +786,10 @@ impl WorkGraphService {
             namespace_grant,
             audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
-            attention_start_pass_source: None,
+            commit_observer: None,
+            commit_origin: WorkGraphCommitOrigin::Unattributed,
             attention_ledger_host: crate::AttentionLedgerHost::default(),
+            attention_start_pass_source: None,
             call_session: None,
             store_audience_history: Arc::default(),
         })
@@ -619,9 +809,10 @@ impl WorkGraphService {
     /// authority. Embedders that distribute untrusted code must retain the
     /// service behind an admitted surface rather than handing it out.
     pub fn execution_bridge(&self) -> WorkExecutionBridge {
-        WorkExecutionBridge {
-            service: self.clone(),
-        }
+        // The bridge outlives a call: it holds no call's session.
+        let mut service = self.clone();
+        service.call_session = None;
+        WorkExecutionBridge { service }
     }
 
     pub fn default_realm_id(&self) -> &str {
@@ -655,7 +846,9 @@ impl WorkGraphService {
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;
         let (item, event) = WorkGraphMachine::create_item(request, realm_id, namespace, now)?;
-        self.store.insert_item(item, event).await
+        let item = self.store.insert_item(item, event).await?;
+        self.notify_item(&item);
+        Ok(item)
     }
 
     /// [`Self::create`] for an item that is confidential to `audience` from
@@ -689,7 +882,9 @@ impl WorkGraphService {
         let (item, event) = WorkGraphMachine::create_item_in_audience(
             request, realm_id, namespace, now, &audience,
         )?;
-        self.store.insert_item(item, event).await
+        let item = self.store.insert_item(item, event).await?;
+        self.notify_item(&item);
+        Ok(item)
     }
 
     /// Set or clear the audience of an item, bound to the revision the
@@ -717,8 +912,7 @@ impl WorkGraphService {
         let expected_previous_revision = item.revision;
         let (item, event) =
             WorkGraphMachine::set_audience(item, expected_revision, audience.as_ref(), now)?;
-        self.store
-            .update_item_cas(item, expected_previous_revision, event)
+        self.update_item_as_written(item, expected_previous_revision, event, now)
             .await
     }
 
@@ -894,7 +1088,10 @@ impl WorkGraphService {
             }
         };
         match inserted {
-            WorkItemAdmissionInsert::Inserted(item) => Ok(WorkAdmissionOutcome::Created(item)),
+            WorkItemAdmissionInsert::Inserted(item) => {
+                self.notify_item(&item);
+                Ok(WorkAdmissionOutcome::Created(item))
+            }
             WorkItemAdmissionInsert::Existing {
                 item: existing,
                 admission: existing_admission,
@@ -1030,7 +1227,7 @@ impl WorkGraphService {
                 .insert_goal_recreated(item, item_event, attention, attention_event)
                 .await?
         } else {
-            match self.binding_creator(&attention.target).await {
+            match self.binding_creator(&attention.target, None).await {
                 Some(creator) => {
                     self.store
                         .insert_goal_created_by(
@@ -1049,6 +1246,8 @@ impl WorkGraphService {
                 }
             }
         };
+        self.notify_item(&item);
+        self.notify_binding(&attention);
         Ok(GoalCreateResult { item, attention })
     }
 
@@ -1090,7 +1289,7 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let attention = match self.binding_creator(&attention.target).await {
+        let attention = match self.binding_creator(&attention.target, None).await {
             Some(creator) => {
                 self.store
                     .insert_attention_for_existing_item_created_by(
@@ -1111,6 +1310,9 @@ impl WorkGraphService {
                     .await?
             }
         };
+        // The item's revision is proved, not advanced: the binding alone is
+        // told.
+        self.notify_binding(&attention);
         Ok(GoalCreateResult { item, attention })
     }
 
@@ -1532,6 +1734,7 @@ impl WorkGraphService {
             .store
             .update_attention_cas(paused, expected_previous_revision, event)
             .await?;
+        self.notify_binding(&attention);
         Ok(AttentionBindingResult { attention })
     }
 
@@ -1568,6 +1771,7 @@ impl WorkGraphService {
             .store
             .update_attention_cas(resumed, expected_previous_revision, event)
             .await?;
+        self.notify_binding(&attention);
         Ok(AttentionBindingResult { attention })
     }
 
@@ -1726,7 +1930,10 @@ impl WorkGraphService {
             now,
             replacement_payload,
         );
-        let (previous, attention) = match self.binding_creator(&replacement.target).await {
+        let (previous, attention) = match self
+            .binding_creator(&replacement.target, Some(&previous))
+            .await
+        {
             Some(creator) => {
                 self.store
                     .reassign_attention_cas_created_by(
@@ -1751,6 +1958,8 @@ impl WorkGraphService {
                     .await?
             }
         };
+        self.notify_binding(&previous);
+        self.notify_binding(&attention);
         Ok(AttentionReassignResult {
             previous,
             attention,
@@ -2573,6 +2782,7 @@ impl WorkGraphService {
             }
         };
         if let Some(claimed) = claimed {
+            self.notify_item(&claimed);
             return Ok((claimed, ClaimWrite::Claimed));
         }
         let terminal = self
@@ -2855,13 +3065,16 @@ impl WorkGraphService {
             .await?;
         let expected = item.revision;
         let (item, event) = WorkGraphMachine::observe_lease_expiry(item, request)?;
-        match self.clock_of_a_named_write().await? {
+        let item = match self.clock_of_a_named_write().await? {
             Some(marked_at) => {
-                self.update_item_as_written(item, expected, event, marked_at)
-                    .await
+                return self
+                    .update_item_as_written(item, expected, event, marked_at)
+                    .await;
             }
-            None => self.store.update_item_cas(item, expected, event).await,
-        }
+            None => self.store.update_item_cas(item, expected, event).await?,
+        };
+        self.notify_item(&item);
+        Ok(item)
     }
 
     /// Trusted host seam for a Schedule-owned readiness sweep. The caller
@@ -2901,6 +3114,7 @@ impl WorkGraphService {
             }
         };
         if let Some(observed) = observed {
+            self.notify_item(&observed);
             return Ok(observed);
         }
         self.propagate_parent_join(
@@ -3630,6 +3844,9 @@ impl WorkGraphService {
                     .await?
             }
         };
+        // The bindings this write stopped are the closed item's own: the
+        // item's notice stands for them.
+        self.notify_item(&closed);
         // Dependent readiness and parent joins are derived from the committed
         // graph by the next atomic claim/readiness observation. Returning from
         // this method never reports failure after the close already committed.
@@ -4785,7 +5002,7 @@ impl WorkGraphService {
             .await
     }
 
-    fn scope(
+    pub(crate) fn scope(
         &self,
         realm_id: Option<String>,
         namespace: Option<WorkNamespace>,
@@ -4801,6 +5018,13 @@ impl WorkGraphService {
             )));
         }
         Ok((realm_id, namespace))
+    }
+
+    /// The host's switch for starting attention turns, for this crate's
+    /// other modules: the value [`Self::attention_turn_starts_enabled`]
+    /// reads, passed on as it is.
+    pub(crate) fn attention_turn_starts_switch(&self) -> bool {
+        self.attention_turn_starts_enabled()
     }
 
     fn normalize_item_filter(
@@ -4874,9 +5098,161 @@ impl WorkGraphService {
         expected_revision: u64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
-        self.store
+        let reconciled = self
+            .store
             .reconcile_child_join_atomically(realm_id, namespace, parent_id, expected_revision, now)
-            .await
+            .await?;
+        // A parent that was terminal already is answered as it stands, with
+        // nothing written: only a parent this call closed is told.
+        if let Some(parent) = reconciled.as_ref()
+            && parent.revision != expected_revision
+        {
+            self.notify_item(parent);
+        }
+        Ok(reconciled)
+    }
+
+    /// Tell the observer, when one is installed, that a committed write
+    /// advanced `item`'s revision.
+    /// For rows: this service as the tools of the member `target` names,
+    /// so that a binding made through it onto `target` is made by its own
+    /// target and begins baselined. A row that wants a binding made by
+    /// another than its target makes it through the service as it is.
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    pub(crate) fn as_the_target_of(&self, target: &GoalAttentionTarget) -> Self {
+        let key = target
+            .to_attention_target()
+            .owner_key()
+            .expect("a target has an owner key");
+        self.clone()
+            .with_commit_origin(WorkGraphCommitOrigin::Member(key))
+    }
+
+    /// Tell the commit observer that the started turn `attempt` names was
+    /// resolved. For the two service entries that record a turn's end
+    /// (`complete_attention_turn`, `withdraw_attention_turn_start`),
+    /// after the ledger answered.
+    pub(crate) fn notify_attention_turn_resolved(
+        &self,
+        attempt: &crate::attention_turn_start::AttentionTurnAttempt,
+    ) {
+        if let Some(observer) = self.commit_observer.as_ref() {
+            observer.attention_turn_resolved(AttentionTurnResolvedNotice {
+                realm_id: attempt.realm_id.clone(),
+                namespace: attempt.namespace.clone(),
+                binding_id: attempt.binding_id.clone(),
+            });
+        }
+    }
+
+    fn notify_item(&self, item: &WorkItem) {
+        if let Some(observer) = self.commit_observer.as_ref() {
+            observer.committed(WorkGraphCommitNotice {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                item_id: item.id.clone(),
+                binding_id: None,
+                item_revision: Some(item.revision),
+                origin: self.commit_origin.clone(),
+            });
+        }
+    }
+
+    /// Who makes a new attention binding onto `target` through a value
+    /// bound to no caller: the raw fact the attention ledger's machine
+    /// takes with the binding's first record, read from this service
+    /// value's commit origin and the binding's target, and never from a
+    /// request (nor from a break-glass request's principal, which is a
+    /// text).
+    ///
+    /// - A host that did not opt in to the attention weighing ledger states
+    ///   no creator, whatever origin the value names: the binding is made
+    ///   through the store's method that states none, as before the ledger
+    ///   existed. The mark of an item write follows the same rule
+    ///   ([`Self::commit_origin_write_mark`]).
+    /// - A value with no origin is the host's own, on a host that opted
+    ///   in. A binding it MAKES (a goal's first binding, or one made onto
+    ///   an item that exists) is made by another than the target, so a
+    ///   binding that pursues its item owes its target the first turn: that
+    ///   the target made its own binding is never concluded from a maker
+    ///   nobody stated. A binding that REPLACES a standing one (`replaced`
+    ///   is the binding the verb supersedes) states no creator, as before:
+    ///   nobody can authenticate who replaced it, so over a binding that
+    ///   was owed a turn the replacement begins unresolved and the owed
+    ///   turn waits for a reconciliation. A write of an item through such
+    ///   a value still names nobody ([`Self::commit_origin_write_mark`]).
+    /// - An operator the host named is another than the target.
+    /// - A member whose own tools carry this value is the target when the
+    ///   target is known to be that member: the target's owner key is of
+    ///   the same kind as the member's and equal to it, or the target is a
+    ///   session that the host's resolver says is that member's.
+    /// - It is another than the target when the target is known to be
+    ///   somebody else: a key of the same kind that differs, or a session
+    ///   the resolver says is another member's.
+    /// - Where the target cannot be told (a session with no resolver here,
+    ///   a session the resolver does not know or cannot answer for, keys
+    ///   of unlike kinds), nothing is stated: a target that makes its own
+    ///   binding never owes itself a start for want of knowing.
+    async fn commit_origin_binding_creator(
+        &self,
+        target: &crate::types::WorkAttentionTarget,
+        replaced: Option<&WorkAttentionBinding>,
+    ) -> Option<AttentionBindingCreator> {
+        if !self.attention_turn_starts_enabled() {
+            return None;
+        }
+        let writer = match &self.commit_origin {
+            // The host's own value. Of a binding it makes, nobody said who
+            // made it, and a maker nobody stated is not taken to be the
+            // target itself. Of a replacement it states nothing: nobody can
+            // authenticate who replaced the standing binding.
+            WorkGraphCommitOrigin::Unattributed => {
+                return match replaced {
+                    None => Some(AttentionBindingCreator::AnotherThanTheTarget),
+                    Some(_) => None,
+                };
+            }
+            WorkGraphCommitOrigin::Operator { .. } => {
+                return Some(AttentionBindingCreator::AnotherThanTheTarget);
+            }
+            WorkGraphCommitOrigin::Member(writer) => writer,
+        };
+        if let Ok(key) = target.owner_key()
+            && key.kind == writer.kind
+        {
+            return Some(if &key == writer {
+                AttentionBindingCreator::Target
+            } else {
+                AttentionBindingCreator::AnotherThanTheTarget
+            });
+        }
+        if let crate::types::WorkAttentionTarget::Session { session_id } = target
+            && let Some(resolver) = self.attention_realm_resolver.as_ref()
+            && let Ok(Some(owner)) = resolver.member_owner_key_for_session(session_id).await
+        {
+            return Some(if &owner == writer {
+                AttentionBindingCreator::Target
+            } else {
+                AttentionBindingCreator::AnotherThanTheTarget
+            });
+        }
+        Some(AttentionBindingCreator::NotStated)
+    }
+
+    /// Tell the observer, when one is installed, that a committed write
+    /// advanced `binding`'s revision or made the binding.
+    fn notify_binding(&self, binding: &WorkAttentionBinding) {
+        if let Some(observer) = self.commit_observer.as_ref() {
+            observer.committed(WorkGraphCommitNotice {
+                realm_id: binding.work_ref.realm_id.clone(),
+                namespace: binding.work_ref.namespace.clone(),
+                item_id: binding.work_ref.item_id.clone(),
+                binding_id: Some(binding.binding_id.clone()),
+                item_revision: None,
+                origin: self.commit_origin.clone(),
+            });
+        }
     }
 }
 
@@ -5352,7 +5728,11 @@ impl WorkGraphService {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::store::AttentionItemWriteMark> {
         use crate::store::{AttentionWriteAttribution, AttentionWriter};
-        let caller = self.caller()?;
+        let Some(caller) = self.caller() else {
+            return self
+                .commit_origin_write_mark(realm_id, namespace, item_id, now)
+                .await;
+        };
         let writer = match caller.kind {
             crate::types::WorkOwnerKind::Principal => AttentionWriter::HostOperator {
                 principal: caller.id.clone(),
@@ -5368,6 +5748,41 @@ impl WorkGraphService {
         );
         let sessions = self
             .sessions_the_host_says_are(caller, realm_id, namespace, item_id)
+            .await;
+        Some(mark.with_the_writers_sessions(sessions))
+    }
+
+    /// Whether a value bound to no caller still names a writer: its host
+    /// opted in to the attention weighing ledger and gave the value a commit
+    /// origin that names somebody ([`Self::with_commit_origin`]). A value
+    /// with neither a caller nor such an origin names nobody.
+    fn commit_origin_names_a_writer(&self) -> bool {
+        self.attention_turn_starts_enabled()
+            && !matches!(self.commit_origin, WorkGraphCommitOrigin::Unattributed)
+    }
+
+    /// The mark of an item write of a value bound to no caller, on a host
+    /// that opted in: the writer its commit origin names, read at `now`,
+    /// and, for a member, the sessions the host says are that member's own.
+    /// `None` where the origin names nobody or the host did not opt in.
+    async fn commit_origin_write_mark(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        item_id: &WorkItemId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::store::AttentionItemWriteMark> {
+        if !self.commit_origin_names_a_writer() {
+            return None;
+        }
+        let mark = crate::store::AttentionItemWriteMark::new(writer_of(&self.commit_origin), now);
+        // Only a member is bound by a session it writes in under a key of
+        // its own. An operator's write asks nothing.
+        let WorkGraphCommitOrigin::Member(writer) = &self.commit_origin else {
+            return Some(mark);
+        };
+        let sessions = self
+            .sessions_the_host_says_are(writer, realm_id, namespace, item_id)
             .await;
         Some(mark.with_the_writers_sessions(sessions))
     }
@@ -5481,9 +5896,13 @@ impl WorkGraphService {
     /// the resolver does not know, against a key of another kind; a
     /// member's key against a mob's or a label's), nothing is stated: a
     /// target that makes its own binding never owes itself a start for
-    /// want of knowing. `None` for a value bound to nobody: the binding is
-    /// then made through the store's method that states no creator, as it
-    /// was before.
+    /// want of knowing. For a value bound to nobody the value's commit
+    /// origin answers ([`Self::commit_origin_binding_creator`]), and only
+    /// there `replaced`, the standing binding the verb supersedes, is
+    /// read: `None` on a host that did not opt in, and for a replacement
+    /// through a value nobody is named for, where the binding is made
+    /// through the store's method that states no creator, as it was
+    /// before.
     ///
     /// The doubt is resolved the other way here than for a write's mark.
     /// A creator that is not stated owes nothing: on a host with no
@@ -5500,10 +5919,13 @@ impl WorkGraphService {
     async fn binding_creator(
         &self,
         target: &crate::types::WorkAttentionTarget,
+        replaced: Option<&WorkAttentionBinding>,
     ) -> Option<crate::store::AttentionBindingCreator> {
         use crate::store::AttentionBindingCreator;
         use crate::types::{WorkAttentionTarget, WorkOwnerKind};
-        let caller: &WorkOwnerKey = self.caller()?;
+        let Some(caller) = self.caller() else {
+            return self.commit_origin_binding_creator(target, replaced).await;
+        };
         if let Ok(key) = target.owner_key()
             && key.kind == caller.kind
         {
@@ -5539,21 +5961,24 @@ impl WorkGraphService {
     /// The clock a write's mark is read at, for the two verbs that take
     /// their observation time from the request and read no clock of their
     /// own: the store's clock, as every other verb's mark is read at, and
-    /// never the request's time. `None` for a value bound to nobody, which
-    /// builds no mark: nothing is read for it.
+    /// never the request's time. `None` for a value that names no writer
+    /// (bound to nobody, and given no commit origin that names one on a
+    /// host that opted in): it builds no mark, and nothing is read for it.
     async fn clock_of_a_named_write(
         &self,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, WorkGraphError> {
-        match self.caller() {
-            Some(_) => Ok(Some(self.store.get_store_time_utc().await?)),
-            None => Ok(None),
+        if self.caller().is_some() || self.commit_origin_names_a_writer() {
+            Ok(Some(self.store.get_store_time_utc().await?))
+        } else {
+            Ok(None)
         }
     }
 
     /// One revision-checked update of an item by this service value: through
     /// the store's method that carries who writes when the host bound the
     /// value to a caller ([`Self::item_write_mark`]), through the method
-    /// without the suffix otherwise.
+    /// without the suffix otherwise. The commit observer is told of the
+    /// write once the store answered it.
     async fn update_item_as_written(
         &self,
         item: WorkItem,
@@ -5561,7 +5986,7 @@ impl WorkGraphService {
         event: WorkGraphEvent,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<WorkItem, WorkGraphError> {
-        match self
+        let item = match self
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await
         {
@@ -5572,14 +5997,16 @@ impl WorkGraphService {
                     .update_item_cas_written_by(item, expected_previous_revision, event, written_by)
                     .await;
                 self.answer_of_a_marked_write(&realm_id, &namespace, written)
-                    .await
+                    .await?
             }
             None => {
                 self.store
                     .update_item_cas(item, expected_previous_revision, event)
-                    .await
+                    .await?
             }
-        }
+        };
+        self.notify_item(&item);
+        Ok(item)
     }
 
     /// The answer of an item write that carried a mark, as the caller of
@@ -6142,6 +6569,309 @@ mod tests {
         }
     }
 
+    /// THE SESSION OF A CALL IS HELD BY THE COPY MADE FOR THAT CALL AND BY
+    /// NO OTHER VALUE. A service holds none. The copy made for a session's
+    /// call holds that session, and the value it was made from is left as
+    /// it was. A copy bound to a key holds none, made from the service or
+    /// from a copy that held one; so does a copy given another origin, and
+    /// the execution bridge's copy. Where the host gives the session to a
+    /// member, the call is that member's whatever origin the value was
+    /// given, and the copy holds the session.
+    #[tokio::test]
+    async fn the_session_of_a_call_is_held_only_by_the_copy_made_for_that_call() {
+        use super::WorkGraphCommitOrigin;
+
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        assert_eq!(service.call_session, None, "a service holds no session");
+
+        let session = meerkat_core::SessionId::new();
+        let for_the_call = service
+            .for_session_caller(&session)
+            .await
+            .expect("the copy for the call");
+        assert_eq!(for_the_call.call_session.as_ref(), Some(&session));
+        assert_eq!(
+            service.call_session, None,
+            "the value the copy was made from is left as it was"
+        );
+
+        let key = WorkOwnerKey::agent("mob/rows/agent/caller").expect("a member's key");
+        let bound_to_a_key = service
+            .for_caller(key.clone())
+            .await
+            .expect("the copy bound to a key");
+        assert_eq!(bound_to_a_key.call_session, None);
+        let rebound = for_the_call
+            .for_caller(key.clone())
+            .await
+            .expect("the copy bound to a key");
+        assert_eq!(
+            rebound.call_session, None,
+            "a copy bound to a key holds no session, whatever it was made from"
+        );
+        assert_eq!(
+            for_the_call
+                .clone()
+                .with_commit_origin(WorkGraphCommitOrigin::Member(key.clone()))
+                .call_session,
+            None,
+            "a copy given another origin holds no session"
+        );
+        assert_eq!(
+            for_the_call.execution_bridge().service.call_session,
+            None,
+            "the execution bridge's copy holds no session"
+        );
+        assert_eq!(
+            for_the_call
+                .clone()
+                .with_attention_realm_resolver(Arc::new(EverySessionOf(key.clone())))
+                .call_session,
+            None,
+            "a copy given another resolver holds no session"
+        );
+
+        // The host gives every session to one member: a call made in the
+        // session is that member's, whatever origin the value was given.
+        let another = WorkOwnerKey::agent("mob/rows/agent/another").expect("a member's key");
+        let hosted = service
+            .clone()
+            .with_attention_realm_resolver(Arc::new(EverySessionOf(key.clone())));
+        let as_that_member = hosted
+            .clone()
+            .with_commit_origin(WorkGraphCommitOrigin::Member(key.clone()))
+            .for_session_caller(&session)
+            .await
+            .expect("the copy for the call");
+        assert_eq!(
+            as_that_member.call_session.as_ref(),
+            Some(&session),
+            "the session's own member writes in it"
+        );
+        let given_another_origin = hosted
+            .with_commit_origin(WorkGraphCommitOrigin::Member(another))
+            .for_session_caller(&session)
+            .await
+            .expect("the copy for the call");
+        assert_eq!(
+            given_another_origin.caller(),
+            Some(&key),
+            "the call is bound to the member the host gives the session to"
+        );
+        assert_eq!(
+            given_another_origin.call_session.as_ref(),
+            Some(&session),
+            "and the copy holds the session of the call"
+        );
+    }
+
+    #[test]
+    fn the_item_write_mark_names_the_writer_of_the_commit() {
+        use super::{WorkGraphCommitOrigin, writer_of};
+        use crate::store::{AttentionWriteAttribution, AttentionWriter};
+
+        let member = WorkOwnerKey::agent("mob/rows/agent/writer").expect("a member's key");
+        assert_eq!(
+            writer_of(&WorkGraphCommitOrigin::Unattributed),
+            AttentionWriteAttribution::NotStated
+        );
+        assert_eq!(
+            writer_of(&WorkGraphCommitOrigin::Member(member.clone())),
+            AttentionWriteAttribution::AnotherThanAPursuer {
+                writer: AttentionWriter::Member(member)
+            }
+        );
+        assert_eq!(
+            writer_of(&WorkGraphCommitOrigin::Operator {
+                principal: "writer".into()
+            }),
+            AttentionWriteAttribution::AnotherThanAPursuer {
+                writer: AttentionWriter::HostOperator {
+                    principal: "writer".into()
+                }
+            }
+        );
+    }
+
+    /// THE STORE'S MARKED WRITES ARE USED ONLY ON A HOST THAT OPTED IN TO THE
+    /// ATTENTION LEDGER. The four entries that reach the store's four
+    /// item-moving methods (an update, a claim, a readiness observation, a
+    /// close) are run over a store that counts its plain item-moving calls
+    /// and answers every call that carries a mark as a commit call that
+    /// failed, writing nothing.
+    ///
+    /// On a host that did not opt in, each entry goes through the plain
+    /// method and answers as it always has, also when the service writes
+    /// for a named member: no call carries a mark. On a host that opted
+    /// in, each entry goes through the method that carries the mark, the
+    /// mark names the member the service writes for, and the failed commit
+    /// call is answered as the store error that says the outcome is not
+    /// known, with nothing written.
+    #[tokio::test]
+    async fn item_writes_carry_their_writer_only_on_a_host_that_opted_in() {
+        use crate::attention_ledger_opt_in::{AttentionLedgerHost, AttentionLedgerOptIn};
+
+        const WRITER: &str = "mob/rows/agent/writer";
+
+        struct Scene {
+            store: Arc<RefreshConflictStore>,
+            service: WorkGraphService,
+            items: [WorkItem; 4],
+            gate: DateTime<Utc>,
+        }
+
+        async fn scene(opt_in: AttentionLedgerOptIn) -> Scene {
+            let store = Arc::new(RefreshConflictStore::new());
+            // Every write that carries a mark is a commit call that failed.
+            store.fail_marked_writes_as_commits();
+            let member = WorkOwnerKey::agent(WRITER).expect("a member's key");
+            let service =
+                WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default())
+                    .with_attention_ledger_host(AttentionLedgerHost::new(opt_in))
+                    .with_commit_origin(super::WorkGraphCommitOrigin::Member(member));
+            let gate = Utc::now() + Duration::hours(1);
+            let mut gated = create_req("observed ready");
+            gated.not_before = Some(gate);
+            let items = [
+                service.create(create_req("updated")).await.expect("create"),
+                service.create(create_req("claimed")).await.expect("create"),
+                service.create(gated).await.expect("create"),
+                service.create(create_req("closed")).await.expect("create"),
+            ];
+            Scene {
+                store,
+                service,
+                items,
+                gate,
+            }
+        }
+
+        /// The four entries, each on its own item, with what each answered.
+        async fn four_entries(scene: &Scene) -> [Result<WorkItem, crate::WorkGraphError>; 4] {
+            let [updated, claimed, observed, closed] = &scene.items;
+            [
+                scene
+                    .service
+                    .update(UpdateWorkItemRequest {
+                        id: updated.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: updated.revision,
+                        title: Some("updated once".to_string()),
+                        description: None,
+                        priority: None,
+                        completion_policy: None,
+                        labels: None,
+                        due_at: None,
+                        not_before: None,
+                        snoozed_until: None,
+                        external_refs: Vec::new(),
+                    })
+                    .await,
+                scene
+                    .service
+                    .claim(crate::ClaimWorkItemRequest {
+                        id: claimed.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: claimed.revision,
+                        owner: crate::types::WorkOwner {
+                            key: WorkOwnerKey::agent(WRITER).expect("a member's key"),
+                            display_name: None,
+                        },
+                        lease_seconds: Some(60),
+                        lease_expires_at: None,
+                    })
+                    .await,
+                scene
+                    .service
+                    .observe_readiness(ObserveReadinessRequest {
+                        id: observed.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: observed.revision,
+                        observed_at: scene.gate,
+                    })
+                    .await,
+                scene
+                    .service
+                    .close(crate::CloseWorkItemRequest {
+                        id: closed.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: closed.revision,
+                        status: crate::WorkStatus::Completed,
+                    })
+                    .await,
+            ]
+        }
+
+        // A host that did not opt in: every entry is the plain write.
+        let plain = scene(AttentionLedgerOptIn::default()).await;
+        let before = plain.store.plain_item_writes();
+        for (entry, answer) in ["update", "claim", "observe_readiness", "close"]
+            .into_iter()
+            .zip(four_entries(&plain).await)
+        {
+            assert!(
+                answer.is_ok(),
+                "not opted in: {entry} answers as the plain write does, got {answer:?}"
+            );
+        }
+        assert_eq!(
+            plain.store.marked_item_writes(),
+            Vec::<String>::new(),
+            "not opted in: no item write carries a mark"
+        );
+        assert_eq!(
+            plain.store.plain_item_writes() - before,
+            4,
+            "not opted in: each entry made its one plain item write"
+        );
+
+        // A host that opted in: every entry carries who makes the write.
+        let marked = scene(AttentionLedgerOptIn::OptedIn).await;
+        let before = marked.store.plain_item_writes();
+        for (entry, answer) in ["update", "claim", "observe_readiness", "close"]
+            .into_iter()
+            .zip(four_entries(&marked).await)
+        {
+            assert!(
+                matches!(&answer, Err(crate::WorkGraphError::CommitNotKnown { .. })),
+                "opted in: {entry} answers the failed commit call as the error that says the \
+                 outcome is not known, got {answer:?}"
+            );
+        }
+        let marks = marked.store.marked_item_writes();
+        assert_eq!(
+            marks.len(),
+            4,
+            "opted in: each entry went through the method that carries the mark: {marks:?}"
+        );
+        for mark in &marks {
+            assert!(
+                mark.contains(WRITER),
+                "opted in: the mark names the member the service writes for: {mark}"
+            );
+        }
+        assert_eq!(
+            marked.store.plain_item_writes() - before,
+            0,
+            "opted in: no entry fell back to a plain item write"
+        );
+        for item in &marked.items {
+            let stored = marked
+                .service
+                .get(None, None, item.id.clone())
+                .await
+                .expect("the item");
+            assert_eq!(
+                stored.revision, item.revision,
+                "opted in: nothing was written for the refused call"
+            );
+        }
+    }
+
     /// A BINDING WHOSE READ FAILS IS NOT NAMED. A caller bound to the
     /// service writes, and the store answers that the mark could not be
     /// made for the caller's own binding. While the binding reads, the
@@ -6315,9 +7045,23 @@ mod tests {
         }
     }
 
+    /// A store over the memory store for rows of the service. It can refuse
+    /// the next refresh update as stale. It also says which of its
+    /// item-moving methods were called: the plain ones are counted and
+    /// forwarded, and each one that carries a mark is recorded with its
+    /// mark. A row can arm it to answer every write that carries a mark as
+    /// a commit call that failed, with nothing written.
     struct RefreshConflictStore {
         inner: Arc<dyn WorkGraphStore>,
         fail_updated_events: AtomicUsize,
+        /// Shared with the views made for a caller.
+        plain_item_writes: Arc<AtomicUsize>,
+        /// Shared with the views made for a caller.
+        marked_item_writes: Arc<std::sync::Mutex<Vec<String>>>,
+        /// Armed by a row: every item write that carries a mark is then
+        /// answered as a commit call that failed, with nothing written.
+        /// Shared with the views made for a caller.
+        marked_writes_fail_as_commits: Arc<AtomicBool>,
         /// How many times a caller of this store read a whole namespace of
         /// it: its item list, its edge list or its graph.
         namespace_reads: AtomicUsize,
@@ -6355,6 +7099,9 @@ mod tests {
                 // write an item with an audience.
                 inner: Arc::new(MemoryWorkGraphStore::opted_into_named_audiences()),
                 fail_updated_events: AtomicUsize::new(0),
+                plain_item_writes: Arc::new(AtomicUsize::new(0)),
+                marked_item_writes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                marked_writes_fail_as_commits: Arc::new(AtomicBool::new(false)),
                 namespace_reads: AtomicUsize::new(0),
                 attention_bounds: std::sync::Mutex::new(Vec::new()),
                 written_before_next_event_read: std::sync::Mutex::new(None),
@@ -6371,6 +7118,13 @@ mod tests {
             if let Ok(mut slot) = self.written_before_next_event_read.lock() {
                 *slot = Some((item, event));
             }
+        }
+
+        /// From now on every item write that carries a mark is answered as
+        /// a commit call that failed, with nothing written.
+        fn fail_marked_writes_as_commits(&self) {
+            self.marked_writes_fail_as_commits
+                .store(true, Ordering::SeqCst);
         }
 
         /// From now on every item write that carries a mark is answered as
@@ -6401,6 +7155,36 @@ mod tests {
 
         fn fail_next_refresh_update(&self) {
             self.fail_updated_events.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// How many item-moving calls came through the methods without a
+        /// mark.
+        fn plain_item_writes(&self) -> usize {
+            self.plain_item_writes.load(Ordering::SeqCst)
+        }
+
+        /// The marks of the item-moving calls that carried one, as their
+        /// debug text, in the order they came.
+        fn marked_item_writes(&self) -> Vec<String> {
+            self.marked_item_writes.lock().expect("marks").clone()
+        }
+
+        /// Records the mark of an item write that carries one, and gives
+        /// the failed commit call the write is answered with while the
+        /// store is armed for that.
+        fn marked(
+            &self,
+            written_by: &crate::store::AttentionItemWriteMark,
+        ) -> Option<crate::store::AttentionMarkedWriteError> {
+            self.marked_item_writes
+                .lock()
+                .expect("marks")
+                .push(format!("{written_by:?}"));
+            self.marked_writes_fail_as_commits
+                .load(Ordering::SeqCst)
+                .then(|| crate::store::AttentionMarkedWriteError::CommitNotKnown {
+                    detail: "the row's commit call failed".to_string(),
+                })
         }
 
         fn namespace_reads(&self) -> usize {
@@ -6482,6 +7266,7 @@ mod tests {
                     actual: expected_previous_revision.saturating_add(1),
                 });
             }
+            self.plain_item_writes.fetch_add(1, Ordering::SeqCst);
             self.inner
                 .update_item_cas(item, expected_previous_revision, event)
                 .await
@@ -6494,6 +7279,7 @@ mod tests {
             request: crate::ClaimWorkItemRequest,
             observed_at: DateTime<Utc>,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
+            self.plain_item_writes.fetch_add(1, Ordering::SeqCst);
             self.inner
                 .claim_item_atomically(realm_id, namespace, request, observed_at)
                 .await
@@ -6505,6 +7291,7 @@ mod tests {
             namespace: &WorkNamespace,
             request: ObserveReadinessRequest,
         ) -> Result<Option<WorkItem>, crate::WorkGraphError> {
+            self.plain_item_writes.fetch_add(1, Ordering::SeqCst);
             self.inner
                 .observe_readiness_atomically(realm_id, namespace, request)
                 .await
@@ -6536,6 +7323,7 @@ mod tests {
             item_event: WorkGraphEvent,
             attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
         ) -> Result<WorkItem, crate::WorkGraphError> {
+            self.plain_item_writes.fetch_add(1, Ordering::SeqCst);
             let written = self
                 .inner
                 .update_item_and_attention_cas(
@@ -6606,6 +7394,21 @@ mod tests {
         ) -> Result<(WorkItem, WorkAttentionBinding), crate::WorkGraphError> {
             self.inner
                 .insert_goal(item, item_event, attention, attention_event)
+                .await
+        }
+
+        /// Forwarded with the creator: the trait's default would drop
+        /// it and make every binding "not stated".
+        async fn insert_goal_created_by(
+            &self,
+            item: WorkItem,
+            item_event: WorkGraphEvent,
+            attention: WorkAttentionBinding,
+            attention_event: WorkGraphEvent,
+            creator: crate::AttentionBindingCreator,
+        ) -> Result<(WorkItem, WorkAttentionBinding), crate::WorkGraphError> {
+            self.inner
+                .insert_goal_created_by(item, item_event, attention, attention_event, creator)
                 .await
         }
 
@@ -6711,17 +7514,21 @@ mod tests {
             Some(self)
         }
 
-        // The five item writes that carry a mark: answered as a mark that
-        // could not be made while the store is armed, and as the trait
-        // answers them otherwise (the write without the mark).
+        // The five item writes that carry a mark: each is recorded with its
+        // mark; answered as a commit call that failed or as a mark that
+        // could not be made while the store is armed for one of them, and
+        // as the trait answers them otherwise (the write without the mark).
 
         async fn update_item_cas_written_by(
             &self,
             item: WorkItem,
             expected_previous_revision: u64,
             event: WorkGraphEvent,
-            _written_by: crate::store::AttentionItemWriteMark,
+            written_by: crate::store::AttentionItemWriteMark,
         ) -> Result<WorkItem, crate::store::AttentionMarkedWriteError> {
+            if let Some(failed_commit) = self.marked(&written_by) {
+                return Err(failed_commit);
+            }
             if let Some(not_made) = self.mark_not_made() {
                 return Err(not_made);
             }
@@ -6736,11 +7543,14 @@ mod tests {
             expected_previous_revision: u64,
             event: WorkGraphEvent,
             targets: crate::targets::WorkItemTargetsUpdate,
-            _written_by: crate::store::AttentionItemWriteMark,
+            written_by: crate::store::AttentionItemWriteMark,
         ) -> Result<
             (WorkItem, crate::targets::WorkItemTargets),
             crate::store::AttentionMarkedWriteError,
         > {
+            if let Some(failed_commit) = self.marked(&written_by) {
+                return Err(failed_commit);
+            }
             if let Some(not_made) = self.mark_not_made() {
                 return Err(not_made);
             }
@@ -6755,8 +7565,11 @@ mod tests {
             namespace: &WorkNamespace,
             request: crate::ClaimWorkItemRequest,
             observed_at: DateTime<Utc>,
-            _written_by: crate::store::AttentionItemWriteMark,
+            written_by: crate::store::AttentionItemWriteMark,
         ) -> Result<Option<WorkItem>, crate::store::AttentionMarkedWriteError> {
+            if let Some(failed_commit) = self.marked(&written_by) {
+                return Err(failed_commit);
+            }
             if let Some(not_made) = self.mark_not_made() {
                 return Err(not_made);
             }
@@ -6770,8 +7583,11 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
             request: ObserveReadinessRequest,
-            _written_by: crate::store::AttentionItemWriteMark,
+            written_by: crate::store::AttentionItemWriteMark,
         ) -> Result<Option<WorkItem>, crate::store::AttentionMarkedWriteError> {
+            if let Some(failed_commit) = self.marked(&written_by) {
+                return Err(failed_commit);
+            }
             if let Some(not_made) = self.mark_not_made() {
                 return Err(not_made);
             }
@@ -6786,8 +7602,11 @@ mod tests {
             expected_previous_revision: u64,
             item_event: WorkGraphEvent,
             attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
-            _written_by: crate::store::AttentionItemWriteMark,
+            written_by: crate::store::AttentionItemWriteMark,
         ) -> Result<WorkItem, crate::store::AttentionMarkedWriteError> {
+            if let Some(failed_commit) = self.marked(&written_by) {
+                return Err(failed_commit);
+            }
             if let Some(not_made) = self.mark_not_made() {
                 return Err(not_made);
             }
@@ -6816,6 +7635,9 @@ mod tests {
             Arc::new(Self {
                 inner,
                 fail_updated_events: AtomicUsize::new(0),
+                plain_item_writes: Arc::clone(&self.plain_item_writes),
+                marked_item_writes: Arc::clone(&self.marked_item_writes),
+                marked_writes_fail_as_commits: Arc::clone(&self.marked_writes_fail_as_commits),
                 namespace_reads: AtomicUsize::new(0),
                 attention_bounds: std::sync::Mutex::new(Vec::new()),
                 written_before_next_event_read: std::sync::Mutex::new(None),
@@ -6963,6 +7785,12 @@ mod tests {
     impl WorkGraphStore for WritesAmongReads {
         fn kind(&self) -> WorkGraphStoreKind {
             WorkGraphStoreKind::Custom
+        }
+
+        // The wrapped store is told what the host states of the ledger: a
+        // store that wraps another forwards it.
+        fn attention_ledger_host_stated(&self, statement: &crate::AttentionLedgerHostStart) {
+            self.inner.attention_ledger_host_stated(statement);
         }
 
         fn keeps_audiences(&self) -> bool {

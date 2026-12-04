@@ -103489,6 +103489,12 @@ async fn test_retire_records_kickoff_cancelled_before_runtime_teardown() {
         .spawn(ProfileName::from("lead"), member.clone(), None)
         .await
         .expect("spawn autonomous lead");
+    let original_runtime_id = handle
+        .get_member(&member)
+        .await
+        .expect("roster read")
+        .expect("original member")
+        .agent_runtime_id;
     tokio::time::timeout(
         Duration::from_secs(30),
         turns_entered.wait_for(|entered| *entered > entered_before),
@@ -103526,7 +103532,7 @@ async fn test_retire_records_kickoff_cancelled_before_runtime_teardown() {
     // The kickoff waiter delivers the teardown's runtime terminal.
     handle
         .debug_inject_kickoff_outcome(
-            member.clone(),
+            original_runtime_id,
             Ok(meerkat_runtime::CompletionOutcome::RuntimeTerminated {
                 reason: "retired".to_string(),
                 error: meerkat_core::TurnErrorMetadata::runtime_apply_failure("retired"),
@@ -103596,6 +103602,12 @@ async fn test_late_kickoff_outcome_after_retire_is_benign() {
         .spawn(ProfileName::from("lead"), member.clone(), None)
         .await
         .expect("spawn autonomous lead");
+    let original_runtime_id = handle
+        .get_member(&member)
+        .await
+        .expect("roster read")
+        .expect("original member")
+        .agent_runtime_id;
 
     let dsl_member = crate::machines::mob_machine::AgentIdentity::from_domain(&member);
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -103623,7 +103635,7 @@ async fn test_late_kickoff_outcome_after_retire_is_benign() {
     // as a typed benign late arrival: no error, no kickoff resurrection.
     handle
         .debug_inject_kickoff_outcome(
-            member.clone(),
+            original_runtime_id,
             Ok(meerkat_runtime::CompletionOutcome::CompletedWithoutResult),
         )
         .await
@@ -103665,6 +103677,12 @@ async fn test_late_kickoff_failure_outcome_after_retire_is_benign() {
         .spawn(ProfileName::from("lead"), member.clone(), None)
         .await
         .expect("spawn autonomous lead");
+    let original_runtime_id = handle
+        .get_member(&member)
+        .await
+        .expect("roster read")
+        .expect("original member")
+        .agent_runtime_id;
 
     let dsl_member = crate::machines::mob_machine::AgentIdentity::from_domain(&member);
     tokio::time::timeout(ACTOR_DEADLOCK_BOUND, held.wait_for(|entries| *entries >= 1))
@@ -103691,7 +103709,7 @@ async fn test_late_kickoff_failure_outcome_after_retire_is_benign() {
     // quiesce they must be benign no-ops too (row 13).
     handle
         .debug_inject_kickoff_outcome(
-            member.clone(),
+            original_runtime_id,
             Ok(meerkat_runtime::CompletionOutcome::RuntimeTerminated {
                 reason: "runtime retired during teardown".to_string(),
                 error: meerkat_core::TurnErrorMetadata::runtime_apply_failure(
@@ -108143,6 +108161,17 @@ async fn turn_driven_placed_spawn_with_initial_message_retains_no_activation_cle
     assert_eq!(
         census.retained_cleanups, 0,
         "no activation cleanup is retained to block graph-scoped controls"
+    );
+    let rows = controlling
+        .storage_events
+        .replay_all()
+        .await
+        .expect("read the controller journal");
+    assert!(
+        !rows.iter().any(|row| matches!(&row.kind,
+            MobEventKind::MemberKickoffUpdated { member, .. } if member.as_str() == "td-cleanup"
+        )),
+        "the first turn is delivered by the member host, not owed locally"
     );
     assert_eq!(member.admitted_delivery_count(), 1);
     member.shutdown();

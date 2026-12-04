@@ -367,6 +367,11 @@ impl<'de> Deserialize<'de> for MemberRef {
 // members.
 const CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION: u32 = 9;
 
+/// A reader that predates first-turn admission must refuse this membership
+/// row rather than replay the saved prompt as a direct input.
+#[cfg(not(target_arch = "wasm32"))]
+const INITIAL_TURN_MEMBERSHIP_VERSION: u32 = 11;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_format_error(message: impl Into<String>) -> serde_json::Error {
     serde_json::Error::io(IoError::new(IoErrorKind::InvalidData, message.into()))
@@ -1205,6 +1210,22 @@ pub struct AttributedEvent {
     pub envelope: EventEnvelope<AgentEvent>,
 }
 
+/// How the incarnation admits its recorded first message. Older records
+/// contain a direct input; only a spawned initial turn uses member dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RecordedKickoffPrompt {
+    Direct(meerkat_core::types::ContentInput),
+    InitialTurn(meerkat_core::types::ContentInput),
+}
+
+impl RecordedKickoffPrompt {
+    pub(crate) fn content(&self) -> &meerkat_core::types::ContentInput {
+        match self {
+            Self::Direct(prompt) | Self::InitialTurn(prompt) => prompt,
+        }
+    }
+}
+
 /// Public identity-native member spawn payload.
 ///
 /// The bridge/session carrier and exact generation-scoped peer endpoint are
@@ -1322,7 +1343,7 @@ pub struct MemberSpawnedEvent {
     /// internal event codec, like `bridge_member_ref`; journals written
     /// before it decode it as absent.
     #[serde(skip, default)]
-    pub(crate) kickoff_prompt: Option<meerkat_core::types::ContentInput>,
+    pub(crate) kickoff_prompt: Option<RecordedKickoffPrompt>,
     /// Whether this row seats a fresh member whose session does not exist
     /// yet: a dormant seat creates nothing, and the member's first wake
     /// creates its session through the spawn provision path, with the host's
@@ -1614,12 +1635,22 @@ impl MemberSpawnedEvent {
         mut self,
         kickoff_prompt: Option<meerkat_core::types::ContentInput>,
     ) -> Self {
-        self.kickoff_prompt = kickoff_prompt;
+        self.kickoff_prompt = kickoff_prompt.map(RecordedKickoffPrompt::Direct);
         self
     }
 
     pub(crate) fn kickoff_prompt(&self) -> Option<&meerkat_core::types::ContentInput> {
-        self.kickoff_prompt.as_ref()
+        self.kickoff_prompt
+            .as_ref()
+            .map(RecordedKickoffPrompt::content)
+    }
+
+    pub(crate) fn with_initial_turn_prompt(
+        mut self,
+        prompt: meerkat_core::types::ContentInput,
+    ) -> Self {
+        self.kickoff_prompt = Some(RecordedKickoffPrompt::InitialTurn(prompt));
+        self
     }
 
     pub(crate) fn with_bridge_member_ref(mut self, bridge_member_ref: Option<MemberRef>) -> Self {
@@ -2450,6 +2481,17 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
             "kickoff_prompt".to_string(),
             serde_json::to_value(kickoff_prompt)?,
         );
+        if matches!(
+            member_spawned.kickoff_prompt,
+            Some(RecordedKickoffPrompt::InitialTurn(_))
+        ) {
+            if member_spawned.runtime_mode != MobRuntimeMode::TurnDriven {
+                return Err(stored_mob_event_format_error(
+                    "an initial-turn kickoff requires a turn-driven member",
+                ));
+            }
+            kind.insert("kickoff_as_initial_turn".to_string(), Value::Bool(true));
+        }
     }
     if let Some(recovered) = event.kind.member_session_binding_recovered()
         && let Some(bridge_session_id) = recovered.bridge_session_id()
@@ -2671,7 +2713,14 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
 /// and every other kind at [`CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION`].
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_schema_version(kind: &MobEventKind) -> u32 {
-    if kind.journals_operator_instructions() {
+    if kind.member_spawned().is_some_and(|member| {
+        matches!(
+            member.kickoff_prompt,
+            Some(RecordedKickoffPrompt::InitialTurn(_))
+        )
+    }) {
+        INITIAL_TURN_MEMBERSHIP_VERSION
+    } else if kind.journals_operator_instructions() {
         meerkat_core::OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION
     } else {
         CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION
@@ -2820,13 +2869,26 @@ pub(crate) fn decode_stored_journal_row(
                 "stored mob event missing schema_version; pre-0.6 mob event history is unsupported",
             )
         })?;
-    let expected_schema_version = stored_mob_event_schema_version_for_type(
-        encoded_object
-            .get("event")
-            .and_then(|event| event.get("kind"))
-            .and_then(|kind| kind.get("type"))
-            .and_then(Value::as_str),
-    );
+    let kind = encoded_object
+        .get("event")
+        .and_then(|event| event.get("kind"));
+    let tag = kind
+        .and_then(|kind| kind.get("type"))
+        .and_then(Value::as_str);
+    let initial_turn = match kind.and_then(|kind| kind.get("kickoff_as_initial_turn")) {
+        None => false,
+        Some(Value::Bool(true)) if tag == Some("member_spawned") => true,
+        Some(_) => {
+            return Err(stored_mob_event_format_error(
+                "invalid initial-turn membership marker",
+            ));
+        }
+    };
+    let expected_schema_version = if initial_turn {
+        INITIAL_TURN_MEMBERSHIP_VERSION
+    } else {
+        stored_mob_event_schema_version_for_type(tag)
+    };
     if schema_version != u64::from(expected_schema_version) {
         return Err(stored_mob_event_format_error(format!(
             "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
@@ -2905,6 +2967,9 @@ pub(crate) fn decode_stored_journal_row(
         })
         .map(serde_json::from_value)
         .transpose()?;
+    if let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut) {
+        kind.remove("kickoff_as_initial_turn");
+    }
     let spawned_kickoff_prompt = value
         .get_mut("kind")
         .and_then(Value::as_object_mut)
@@ -3249,10 +3314,22 @@ pub(crate) fn decode_stored_journal_row(
     {
         member_spawned.direct_member_fence = Some(direct_member_fence);
     }
-    if let Some(kickoff_prompt) = spawned_kickoff_prompt
-        && let Some(member_spawned) = event.kind.member_spawned_mut()
-    {
-        member_spawned.kickoff_prompt = Some(kickoff_prompt);
+    if let Some(member_spawned) = event.kind.member_spawned_mut() {
+        member_spawned.kickoff_prompt = if initial_turn {
+            if member_spawned.runtime_mode != MobRuntimeMode::TurnDriven {
+                return Err(stored_mob_event_format_error(
+                    "an initial-turn kickoff requires a turn-driven member",
+                ));
+            }
+            let prompt = spawned_kickoff_prompt.ok_or_else(|| {
+                stored_mob_event_format_error(
+                    "initial-turn membership is missing its first message",
+                )
+            })?;
+            Some(RecordedKickoffPrompt::InitialTurn(prompt))
+        } else {
+            spawned_kickoff_prompt.map(RecordedKickoffPrompt::Direct)
+        };
     }
     if let Some(bridge_session_id) = recovered_bridge_session_id
         && let Some(recovered) = event.kind.member_session_binding_recovered_mut()
@@ -4081,7 +4158,7 @@ mod tests {
         let sid = SessionId::from_uuid(Uuid::nil());
         let identity = AgentIdentity::from("rotated");
         let prompt = meerkat_core::types::ContentInput::from("start the owed work");
-        let event = MobEvent {
+        let mut event = MobEvent {
             cursor: 1,
             timestamp: Utc::now(),
             mob_id: MobId::from("test-mob"),
@@ -4098,6 +4175,11 @@ mod tests {
             ),
         };
 
+        event
+            .kind
+            .member_spawned_mut()
+            .expect("member row")
+            .runtime_mode = MobRuntimeMode::TurnDriven;
         let public = serde_json::to_value(&event).expect("public event payload");
         assert!(
             public["kind"].get("kickoff_prompt").is_none(),
@@ -4113,6 +4195,63 @@ mod tests {
             }
             other => panic!("expected MemberSpawned, got {other:?}"),
         }
+
+        assert!(
+            stored["event"]["kind"]
+                .get("kickoff_as_initial_turn")
+                .is_none()
+        );
+        let direct = decode_stored_mob_event(&encoded).expect("decode a record without the marker");
+        assert!(
+            matches!(direct.kind.member_spawned().and_then(|member| member.kickoff_prompt.as_ref()),
+            Some(RecordedKickoffPrompt::Direct(content)) if content == &prompt)
+        );
+
+        let mut initial_turn = event.clone();
+        let spawned = initial_turn.kind.member_spawned_mut().expect("member row");
+        spawned.kickoff_prompt = Some(RecordedKickoffPrompt::InitialTurn(prompt.clone()));
+        let hidden = serde_json::to_value(&initial_turn).expect("public event");
+        assert_eq!(
+            hidden, public,
+            "the admission mode is private journal material"
+        );
+        let bytes = encode_stored_mob_event(&initial_turn).expect("encode spawned initial turn");
+        let image: serde_json::Value = serde_json::from_slice(&bytes).expect("stored event");
+        assert_eq!(image["event"]["kind"]["kickoff_as_initial_turn"], true);
+        assert_eq!(
+            image["event"]["kind"]["kickoff_prompt"],
+            stored["event"]["kind"]["kickoff_prompt"]
+        );
+        let decoded = decode_stored_mob_event(&bytes).expect("restore admission mode");
+        assert!(matches!(
+            decoded.kind.member_spawned().and_then(|member| member.kickoff_prompt.as_ref()),
+            Some(RecordedKickoffPrompt::InitialTurn(content)) if content == &prompt
+        ));
+
+        assert_eq!(image["schema_version"], INITIAL_TURN_MEMBERSHIP_VERSION);
+        let invalid = |v: &serde_json::Value| {
+            let bytes = serde_json::to_vec(v).expect("encode fixture");
+            assert!(decode_stored_journal_row(&bytes).is_err());
+        };
+        let mut no_prompt = image.clone();
+        no_prompt["event"]["kind"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kickoff_prompt");
+        invalid(&no_prompt);
+        let mut wrong_mode = image.clone();
+        wrong_mode["event"]["kind"]["runtime_mode"] =
+            serde_json::to_value(MobRuntimeMode::AutonomousHost).unwrap();
+        invalid(&wrong_mode);
+        let mut wrong_version = image.clone();
+        wrong_version["schema_version"] = CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION.into();
+        invalid(&wrong_version);
+        let mut no_marker = image.clone();
+        no_marker["event"]["kind"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kickoff_as_initial_turn");
+        invalid(&no_marker);
 
         // A journal written before the field decodes it as absent.
         let removed = stored

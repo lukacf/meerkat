@@ -17058,6 +17058,11 @@ pub(crate) async fn send_console_human_on_mob(
     if let Some(mark) = attribution.operator_notice {
         spec = spec.with_operator_notice(mark);
     }
+    // A console schedule's fire says that no person waits on it, as on the
+    // identity runtime's lane.
+    if attribution.waiter == crate::console_aggregator::ConsoleSendWaiter::NoOne {
+        spec = spec.as_scheduled_send();
+    }
     let options = if skill_references.is_empty() {
         meerkat_mob::MemberTurnOptions::new()
     } else {

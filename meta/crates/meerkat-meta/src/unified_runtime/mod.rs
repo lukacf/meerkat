@@ -9715,6 +9715,118 @@ mod tests {
         second.shutdown().await;
     }
 
+    /// The trusted host's binder of the row below: it keeps the input each
+    /// bind is handed and refuses, so nothing is submitted.
+    #[derive(Default)]
+    struct InputKeepingRefusingBinder {
+        handed: std::sync::Mutex<Vec<meerkat_runtime::Input>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::identity_first::GovernedInputBinder for InputKeepingRefusingBinder {
+        async fn try_bind(
+            &self,
+            _context: &crate::identity_first::GovernedBindContext,
+            input: meerkat_runtime::Input,
+        ) -> Result<
+            crate::identity_first::BoundGovernedInput,
+            crate::identity_first::GovernedBindError,
+        > {
+            self.handed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(input);
+            Err(crate::identity_first::GovernedBindRefusal::denied(BIND_REFUSED).into())
+        }
+
+        fn retain_unresolved(
+            &self,
+            _settlement: Box<dyn crate::identity_first::GovernedSettlement>,
+            _detail: &str,
+        ) {
+        }
+    }
+
+    /// A governed Console send hands the host's binder a prompt a person
+    /// waits on: a prompt of the operator origin whose own turn metadata
+    /// says nothing of host work. That is what the runtime reads where it
+    /// decides whether a turn may end by declaring no action: a turn that
+    /// starts with such a prompt answers it in prose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_governed_console_send_hands_its_binder_a_prompt_a_person_waits_on() {
+        use crate::identity_first::{GovernedInputError, IdentityRuntimeError};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (runtime, identity_runtime) = boot_pinnable(
+            "governed-console-send-prompt",
+            &temp.path().join("mob.sqlite3"),
+            &temp.path().join("state"),
+        )
+        .await;
+        let identity =
+            crate::identity_first::AgentIdentity::parse(RESTART_MEMBER).expect("identity");
+        let accepted = crate::console_aggregator::ConsoleInteractionAccepted {
+            interaction_id: "7f0f6c0e-4c55-4b62-9f4d-2a1f0e6f9b01".to_string(),
+            identity: RESTART_MEMBER.to_string(),
+            conversation_id: None,
+            session_id: None,
+            input_frame_id: "frame-governed-console-send".to_string(),
+            cursor: crate::console_aggregator::ConsoleCursor::from_seq(1),
+            status: crate::console_aggregator::ConsoleFrameStatus::Accepted,
+        };
+
+        let binder = Arc::new(InputKeepingRefusingBinder::default());
+        let sent = identity_runtime
+            .send_console_human_input_tracked(
+                &identity,
+                None,
+                &meerkat_core::ContentInput::Text("a governed chat message".to_string()),
+                meerkat_core::types::HandlingMode::Queue,
+                &[],
+                &accepted,
+                &crate::console_aggregator::ConsoleHumanAttribution::default(),
+                Some(binder.clone()),
+            )
+            .await;
+        assert!(
+            matches!(
+                &sent,
+                Err(IdentityRuntimeError::GovernedInput(GovernedInputError::Refused(refusal)))
+                    if refusal.detail == BIND_REFUSED
+            ),
+            "the send reaches the host's bind: {sent:?}"
+        );
+
+        let handed = binder
+            .handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(handed.len(), 1, "one bind, one input: {handed:?}");
+        let meerkat_runtime::Input::Prompt(prompt) = &handed[0] else {
+            panic!("the governed Console send is a prompt: {handed:?}");
+        };
+        assert_eq!(
+            prompt.header.source,
+            meerkat_runtime::InputOrigin::Operator,
+            "the prompt is of the operator origin"
+        );
+        let says_host_work = prompt
+            .turn_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_tool_overlay.as_ref())
+            .and_then(|overlay| {
+                overlay
+                    .dispatch_context
+                    .get(meerkat_core::service::OPERATOR_PROMPT_IS_HOST_WORK_CONTEXT_KEY)
+            });
+        assert_eq!(
+            says_host_work, None,
+            "the prompt does not say it is host work: a person waits on it"
+        );
+        runtime.shutdown().await;
+    }
+
     /// A host's own controller read of a fresh seat, through a mob session
     /// bridge it holds, wakes the member first, as a bridge that wraps this
     /// one without forwarding `wake_for_governed_input` reads it: the read

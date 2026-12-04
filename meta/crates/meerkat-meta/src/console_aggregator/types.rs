@@ -669,7 +669,46 @@ impl ConsoleSender {
                 .clone()
                 .and_then(meerkat_mob::SenderLabel::new),
             operator_notice: None,
+            waiter: ConsoleSendWaiter::APerson,
         }
+    }
+}
+
+/// Who waits on the turn a console send starts.
+///
+/// A send through the Console's door is a person's: they wait for the
+/// agent's answer. A console schedule's fire is sent through that same door
+/// as the schedule's sender, and nobody waits on it. It is read from the
+/// send's typed origin kind alone, and only the host's own schedule door
+/// writes the scheduler's kind: a client's send that names it is refused
+/// before anything is recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ConsoleSendWaiter {
+    /// A person waits for the turn's answer.
+    #[default]
+    APerson,
+    /// The send is a schedule's fire: no one waits.
+    NoOne,
+}
+
+impl ConsoleSendWaiter {
+    /// Who waits on a send of the typed origin kind `kind`.
+    pub(crate) const fn of_origin_kind(kind: Option<ConsoleTurnOrigin>) -> Self {
+        match kind {
+            Some(ConsoleTurnOrigin::Scheduler) => Self::NoOne,
+            _ => Self::APerson,
+        }
+    }
+
+    /// Who waits on the send a stored `user_input` frame recorded, by the
+    /// origin kind the frame holds. A frame with no kind, or with one this
+    /// build cannot read, is a person's.
+    pub(crate) fn of_frame_payload(payload: &Value) -> Self {
+        Self::of_origin_kind(
+            payload
+                .get("origin_kind")
+                .and_then(|kind| serde_json::from_value(kind.clone()).ok()),
+        )
     }
 }
 
@@ -677,12 +716,14 @@ impl ConsoleSender {
 /// it: the requester the run works for and the sender label its model reads
 /// before the message. Both are absent for every send that names no person.
 /// It also carries the operator's urgent notice mark, for a send made with
-/// one ([`crate::operator_notice`]).
+/// one ([`crate::operator_notice`]), and who waits on the send's turn
+/// ([`ConsoleSendWaiter`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleHumanAttribution {
     pub(crate) requester: Option<meerkat_core::PrincipalRef>,
     pub(crate) sender_label: Option<meerkat_mob::SenderLabel>,
     pub(crate) operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    pub(crate) waiter: ConsoleSendWaiter,
 }
 
 impl ConsoleHumanAttribution {
@@ -692,9 +733,9 @@ impl ConsoleHumanAttribution {
     }
 
     /// What a send's stored `user_input` frame recorded for its dispatch:
-    /// its sender's attribution and its notice mark, so a dispatch made
-    /// from the frame (the member lane's, and every redispatch) carries
-    /// what the send was accepted with.
+    /// its sender's attribution, its notice mark and who waits on it, so a
+    /// dispatch made from the frame (the member lane's, and every
+    /// redispatch) carries what the send was accepted with.
     ///
     /// # Errors
     /// The refusal's message, for a frame whose recorded notice this build
@@ -702,6 +743,7 @@ impl ConsoleHumanAttribution {
     pub(crate) fn of_frame_payload(payload: &Value) -> Result<Self, String> {
         let mut attribution = Self::of_sender(ConsoleSender::of_frame_payload(payload).as_ref());
         attribution.operator_notice = crate::operator_notice::mark_of_frame_payload(payload)?;
+        attribution.waiter = ConsoleSendWaiter::of_frame_payload(payload);
         Ok(attribution)
     }
 }

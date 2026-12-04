@@ -2653,6 +2653,19 @@ struct InternalBridgeWork<'a> {
     /// schedule host. Present only on the admission-only lane of a delivery
     /// that holds a delivery identity.
     wake_context: Option<&'a meerkat_core::lifecycle::TurnRequestContext>,
+    /// Who waits on the explicit human lane's turn. A person on every
+    /// other lane's delivery too: only a console schedule's fire, which
+    /// rides the explicit human lane, is waited on by no one.
+    waiter: HostHumanWaiter,
+}
+
+/// Who waits on the turn a delivery on the local host-human lane starts: a
+/// person, or no one for a console schedule's fire, which is sent through
+/// that lane as its sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostHumanWaiter {
+    APerson,
+    NoOne,
 }
 
 /// The operation name of [`SessionBridge::deliver_admitted_with_wake_context`]
@@ -2848,6 +2861,13 @@ async fn submit_internal_bridge_work(
     // So does the operator's urgent notice mark.
     if let Some(mark) = work.operator_notice {
         spec = spec.with_operator_notice(mark);
+    }
+    // A console schedule's fire says that no person waits on it: the
+    // member's turn then keeps the declaration that it takes no action. It
+    // is said of host human input alone: other work keeps the declaration
+    // without it.
+    if work.waiter == HostHumanWaiter::NoOne {
+        spec = spec.as_scheduled_send();
     }
     // So does its request-only context: the member's runtime input carries
     // it into every model request of the turn and never stores it.
@@ -6555,6 +6575,22 @@ pub trait SessionBridge: Send + Sync {
                 "this session bridge carries no urgent notice to a member".to_string(),
             ),
         ))
+    }
+
+    /// [`Self::deliver_host_human_input`] for a console schedule's fire: a
+    /// send through the host-human seam that no person waits on, so the
+    /// member's turn may end by declaring that it takes no action. The
+    /// default delivers `delivery` as [`Self::deliver_host_human_input`]
+    /// does: a bridge that cannot say so to the member's admission still
+    /// delivers the fire, as a send a person waits on, and never loses it.
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.deliver_host_human_input(runtime_id, expected_session, delivery)
+            .await
     }
 
     /// Capture the native delivery scope of the member bound to
@@ -11539,6 +11575,7 @@ impl SessionBridge for MobSessionBridge {
                 ReceiptOutput::Terminal,
                 None,
                 None,
+                HostHumanWaiter::APerson,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11558,6 +11595,7 @@ impl SessionBridge for MobSessionBridge {
             ReceiptOutput::Terminal,
             None,
             None,
+            HostHumanWaiter::APerson,
         )
         .await
         .map_err(BridgeError::from)
@@ -11580,6 +11618,7 @@ impl SessionBridge for MobSessionBridge {
                 ReceiptOutput::Terminal,
                 None,
                 Some(&wake_context),
+                HostHumanWaiter::APerson,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11717,6 +11756,29 @@ impl SessionBridge for MobSessionBridge {
                 ReceiptOutput::Terminal,
                 None,
                 None,
+                HostHumanWaiter::APerson,
+            )
+            .await
+            .map_err(BridgeError::from)?;
+        receipt.wait().await.map_err(BridgeError::from)
+    }
+
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        let (_, receipt) = self
+            .deliver_admitted_inner(
+                runtime_id,
+                delivery,
+                BridgeSubmitMode::AdmissionOnly,
+                Some(expected_session),
+                ReceiptOutput::Terminal,
+                None,
+                None,
+                HostHumanWaiter::NoOne,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11739,6 +11801,7 @@ impl SessionBridge for MobSessionBridge {
                 ReceiptOutput::Terminal,
                 Some(mark),
                 None,
+                HostHumanWaiter::APerson,
             )
             .await
             .map_err(BridgeError::from)?;
@@ -11771,6 +11834,7 @@ impl SessionBridge for MobSessionBridge {
             ReceiptOutput::Terminal,
             None,
             None,
+            HostHumanWaiter::APerson,
         )
         .await
         .map(|(_, receipt)| receipt)
@@ -11910,6 +11974,7 @@ impl SessionBridge for MobSessionBridge {
             ReceiptOutput::TurnOutput,
             None,
             None,
+            HostHumanWaiter::APerson,
         )
         .await
         .map(|(_, receipt)| receipt)
@@ -12263,7 +12328,17 @@ impl MobSessionBridge {
         output: ReceiptOutput,
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
+        waiter: HostHumanWaiter,
     ) -> Result<(meerkat_mob::WorkDeliveryReceipt, BridgeTurnReceipt), BridgeAdmissionError> {
+        // A send no one waits on is a console schedule's fire, which rides
+        // the local host-human lane alone. On any other work the statement
+        // changes nothing, so a delivery that makes it there is refused
+        // here, before anything is submitted.
+        if waiter == HostHumanWaiter::NoOne && host_human_session.is_none() {
+            return Err(BridgeAdmissionError::InvalidInput(
+                "a scheduled send is carried only on the local host-human lane".to_string(),
+            ));
+        }
         // The operator's urgent notice rides the local host-human lane
         // alone, and never steers.
         if operator_notice.is_some() && host_human_session.is_none() {
@@ -12383,6 +12458,7 @@ impl MobSessionBridge {
                 sender_label,
                 operator_notice,
                 wake_context,
+                waiter,
             },
             handling_mode,
             &deadline,
@@ -12899,6 +12975,17 @@ impl SessionBridge for super::PublicSessionBridge {
     ) -> Result<meerkat_core::SessionId, BridgeError> {
         self.bridge
             .deliver_host_human_operator_notice(runtime_id, expected_session, delivery, mark)
+            .await
+    }
+
+    async fn deliver_host_human_scheduled_send(
+        &self,
+        runtime_id: &AgentRuntimeId,
+        expected_session: &meerkat_core::SessionId,
+        delivery: BridgeDelivery,
+    ) -> Result<meerkat_core::SessionId, BridgeError> {
+        self.bridge
+            .deliver_host_human_scheduled_send(runtime_id, expected_session, delivery)
             .await
     }
 

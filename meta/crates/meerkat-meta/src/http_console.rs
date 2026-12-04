@@ -8210,6 +8210,11 @@ async fn console_send_identity_first_governed(
     // frame recorded instead (below).
     let mut attribution =
         crate::console_aggregator::ConsoleHumanAttribution::of_sender(governance.sender.as_ref());
+    // Who waits on the send's turn, by its typed origin kind: a schedule's
+    // fire comes through this path as its sender, and no one waits on it.
+    // The frame the send makes records the same kind for a redispatch.
+    attribution.waiter =
+        crate::console_aggregator::ConsoleSendWaiter::of_origin_kind(request.origin_kind);
     // A governed send is admitted by the host's binder, which the mark
     // cannot ride: refused before anything is reserved, never delivered as
     // ordinary work.
@@ -8417,6 +8422,10 @@ async fn console_send_identity_first_governed(
                         crate::console_aggregator::ConsoleSender::of_frame_payload(&frame.payload)
                             .as_ref(),
                     );
+                    attribution.waiter =
+                        crate::console_aggregator::ConsoleSendWaiter::of_frame_payload(
+                            &frame.payload,
+                        );
                     (accepted, Some(claim), true)
                 }
                 NativeSendObservation::Absent | NativeSendObservation::Unknown { .. } => {

@@ -121,7 +121,6 @@ pub(crate) use thread::{
     ConsoleSendThread, ConsoleThreadAudience, ConsoleThreadReference, KeptReplyServing,
     PrivateReplyAppend, RecordedThread,
 };
-pub(crate) use types::ConsoleHumanAttribution;
 pub use types::{
     AppendDisposition, AppendOutcome, ConsoleActorKind, ConsoleCursor, ConsoleDeltaCompaction,
     ConsoleDeltaKind, ConsoleFrame, ConsoleFrameLineageLink, ConsoleFrameMemberProvenance,
@@ -132,6 +131,7 @@ pub use types::{
     ConsoleTimelineWindowQuery, ConsoleTurnOrigin, ConsoleVisibility, IdentityFirstReservation,
     NewConsoleFrame,
 };
+pub(crate) use types::{ConsoleHumanAttribution, ConsoleSendWaiter};
 
 // The admission evidence reader, for the send-evidence test seam.
 #[cfg(test)]

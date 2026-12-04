@@ -553,6 +553,10 @@ struct ConsoleHumanSend<'a> {
     /// admission (only on the local host-human lane; every other lane
     /// refuses the send).
     operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+    /// Who waits on the send's turn: a person, or no one for a schedule's
+    /// fire (only on the local host-human lane; every other lane delivers
+    /// the content as it does without it).
+    waiter: crate::console_aggregator::ConsoleSendWaiter,
 }
 
 enum DeliveryPreparation<'a> {
@@ -13086,6 +13090,7 @@ impl IdentityRuntime {
                             requester: attribution.requester.as_ref(),
                             sender_label: attribution.sender_label.as_ref(),
                             operator_notice: attribution.operator_notice,
+                            waiter: attribution.waiter,
                         }),
                         expected_spec_digest: None,
                         sender: None,
@@ -13596,12 +13601,23 @@ impl IdentityRuntime {
                             delivery.sender_label = console_human
                                 .as_ref()
                                 .and_then(|human| human.sender_label.cloned());
+                            // A schedule's fire is no one's to wait on: its
+                            // own bridge door says so to the member's
+                            // admission. A notice is a person's, always.
+                            let no_one_waits = console_human.as_ref().is_some_and(|human| {
+                                human.waiter == crate::console_aggregator::ConsoleSendWaiter::NoOne
+                            });
                             match operator_notice {
                                 Some(mark) => {
                                     bridge
                                         .deliver_host_human_operator_notice(
                                             rid, session, delivery, mark,
                                         )
+                                        .await
+                                }
+                                None if no_one_waits => {
+                                    bridge
+                                        .deliver_host_human_scheduled_send(rid, session, delivery)
                                         .await
                                 }
                                 None => {

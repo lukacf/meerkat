@@ -205,7 +205,8 @@ const MIGRATION_TRACE_TARGET: &str = "meta::workgraph_realm_migration";
 /// reads the goal and its binding, not the item's links).
 ///
 /// A binding of an item confidential to a named audience is left where it
-/// is: the migration reads as a reader of no audience, so it does not list
+/// is: the migration reads through its own copy of `service`, as a reader
+/// of no audience whatever grant `service` states, so it does not list
 /// that binding, does not count or name it in the report, and completes.
 /// Moving it would re-create its goal in the mob's realm, and a goal is
 /// created with no audience, so every reader of that realm would be given
@@ -218,6 +219,9 @@ pub async fn migrate_member_bindings_to_mob_realms(
     service: &WorkGraphService,
     mode: WorkGraphRealmMigrationMode,
 ) -> WorkGraphRealmMigrationReport {
+    let service = &service
+        .clone()
+        .with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience());
     let realm_id = service.default_realm_id().to_string();
     let mut report = WorkGraphRealmMigrationReport::empty(mode, &realm_id);
     if mode == WorkGraphRealmMigrationMode::Off {
@@ -612,7 +616,9 @@ mod tests {
     /// confidential one it counts nothing, names nothing in its report and
     /// writes nothing: its goal stays in the parent realm with its audience
     /// and its binding as they were, and no goal of it appears in the
-    /// child's realm, where it would have none.
+    /// child's realm, where it would have none. The migration is handed a
+    /// value that reads as the host, and reads as a reader of no audience
+    /// all the same: the grant it reads under is its own.
     #[tokio::test]
     async fn migration_leaves_a_binding_of_an_item_with_an_audience_where_it_is() {
         let memory = MemoryWorkGraphStore::new();
@@ -664,8 +670,7 @@ mod tests {
         .expect("the item, moved into the audience");
 
         let applied =
-            migrate_member_bindings_to_mob_realms(&parent, WorkGraphRealmMigrationMode::Apply)
-                .await;
+            migrate_member_bindings_to_mob_realms(&host, WorkGraphRealmMigrationMode::Apply).await;
         assert_eq!(applied.outcome, WorkGraphRealmMigrationOutcome::Completed);
         assert_eq!(
             applied.scanned_bindings, 1,

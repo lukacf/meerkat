@@ -173,6 +173,24 @@ impl WorkGraphAudienceGrant {
         self.assignable.contains(audience)
     }
 
+    /// Checklist-wide facts require every audience unless the store keeps
+    /// none. An unknown capability leaves the decision unknown for a limited
+    /// reader. A reader of every audience need not consult the store.
+    pub(crate) fn reads_checklist_waits(
+        &self,
+        keeping: impl FnOnce() -> crate::WorkGraphAudienceKeeping,
+    ) -> Option<bool> {
+        use crate::WorkGraphAudienceKeeping::{Kept, NotKept, NotKnown};
+        if self.reads_every_audience() {
+            return Some(true);
+        }
+        match keeping() {
+            Kept => Some(false),
+            NotKept => Some(true),
+            NotKnown => None,
+        }
+    }
+
     /// Whether no audience hides anything from this reader.
     pub(crate) fn reads_every_audience(&self) -> bool {
         matches!(self.reach, WorkAudienceReach::Every)

@@ -349,6 +349,23 @@ pub enum WorkWaitWakeReason {
     /// The waited item itself closed before the wait's condition was met:
     /// a wait for evidence, or a wait on a checklist for either condition.
     ItemClosedFirst,
+    /// The wait ended, and its recipient is not given the item as the item
+    /// stands: the wake says that the wait ended and nothing of the item.
+    /// No wait's machine holds this reason. A host's read of the wakes a
+    /// store owes ([`crate::WorkWaitHost::owed_wakes`]) puts it in the
+    /// place of the machine's cause for such a recipient.
+    ItemNotReadable,
+    /// The recipient is not given the wait's full details, or the host could
+    /// not decide if it may give them. This does not imply the parent item
+    /// is unreadable. Like `ItemNotReadable`, this is not a stored cause.
+    DetailsNotReadable,
+}
+
+impl WorkWaitWakeReason {
+    /// Whether this reason replaces the stored cause for this recipient.
+    pub fn withholds_cause(self) -> bool {
+        matches!(self, Self::ItemNotReadable | Self::DetailsNotReadable)
+    }
 }
 
 impl From<crate::machines::work_wait_lifecycle::WorkWaitWakeCause> for WorkWaitWakeReason {

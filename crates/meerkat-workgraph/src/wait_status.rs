@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{GoalAttentionTarget, WorkItemId, WorkNamespace};
 use crate::wait::{
-    WorkWait, WorkWaitCondition, WorkWaitId, WorkWaitOn, WorkWaitStatus, WorkWaitWakeReason,
-    WorkWaitWakeRecipientKind, WorkWaitWakeState,
+    WorkWait, WorkWaitCondition, WorkWaitId, WorkWaitOn, WorkWaitStatus, WorkWaitWakeRecipientKind,
+    WorkWaitWakeState,
 };
 
 /// How many waits a status read answers when its request names no limit.
@@ -58,12 +58,16 @@ pub enum WorkWaitEndedBy {
     DeadlinePassed,
 }
 
-impl From<WorkWaitWakeReason> for WorkWaitEndedBy {
-    fn from(reason: WorkWaitWakeReason) -> Self {
-        match reason {
-            WorkWaitWakeReason::ConditionMet => Self::ConditionMet,
-            WorkWaitWakeReason::ItemClosedFirst => Self::ItemClosedFirst,
-            WorkWaitWakeReason::DeadlinePassed => Self::DeadlinePassed,
+// From the machine's cause, not from a wake's reason: a wake's reason can
+// also be the one a host's read gives a recipient that is not given the
+// item, which is no way a wait ends.
+impl From<crate::machines::work_wait_lifecycle::WorkWaitWakeCause> for WorkWaitEndedBy {
+    fn from(cause: crate::machines::work_wait_lifecycle::WorkWaitWakeCause) -> Self {
+        use crate::machines::work_wait_lifecycle::WorkWaitWakeCause;
+        match cause {
+            WorkWaitWakeCause::ConditionMet => Self::ConditionMet,
+            WorkWaitWakeCause::ItemClosedFirst => Self::ItemClosedFirst,
+            WorkWaitWakeCause::DeadlinePassed => Self::DeadlinePassed,
         }
     }
 }
@@ -134,10 +138,9 @@ impl WorkWaitStatusRow {
             ended_by: match (wait.until, wait.on) {
                 (WorkWaitCondition::Closed, WorkWaitOn::Item) => None,
                 (WorkWaitCondition::Evidence, _)
-                | (WorkWaitCondition::Closed, WorkWaitOn::Checklist) => wait
-                    .machine_state
-                    .waiter_wake
-                    .map(|cause| WorkWaitEndedBy::from(WorkWaitWakeReason::from(cause))),
+                | (WorkWaitCondition::Closed, WorkWaitOn::Checklist) => {
+                    wait.machine_state.waiter_wake.map(WorkWaitEndedBy::from)
+                }
             },
         }
     }

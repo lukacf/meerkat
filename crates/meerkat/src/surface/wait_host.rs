@@ -935,8 +935,12 @@ impl WorkGraphWaitHost {
     /// and hosts. Nothing is lent to the store yet: the timer enters its
     /// slot when the schedule host starts. A store that keeps no timer slot
     /// can hold no armed wait, and no wait host is composed for it.
+    /// `recipients` is the host's WorkGraph service value by which the
+    /// recipient of a wake is judged ([`WorkWaitHost::judging_recipients_as`]);
+    /// without one every recipient belongs to no audience.
     pub(super) fn compose(
         store: Arc<dyn WorkGraphStore>,
+        recipients: Option<&meerkat_workgraph::WorkGraphService>,
         schedule_service: ScheduleService,
         session_host: Arc<dyn SurfaceScheduleSessionHost>,
         mob_host: Arc<dyn SurfaceScheduleMobHost>,
@@ -956,7 +960,10 @@ impl WorkGraphWaitHost {
             armed: timers_known.clone(),
         });
         Some(Arc::new(Self {
-            waits: WorkWaitHost::new(store),
+            waits: match recipients {
+                Some(host) => WorkWaitHost::new(store).judging_recipients_as(host),
+                None => WorkWaitHost::new(store),
+            },
             slot,
             timer,
             notice,
@@ -3008,6 +3015,15 @@ fn wake_not_written(error: &ScheduleDomainError) -> WakeOutcome {
 /// is the words it had.
 fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     let wake = &owed.wake;
+    // Both reduced forms omit the cause. The item itself can be readable
+    // even when checklist facts are not, so make no claim about item access.
+    if wake.reason.withholds_cause() {
+        let whose = match wake.recipient.kind() {
+            WorkWaitWakeRecipientKind::Owner => "A",
+            _ => "Your",
+        };
+        return format!("{whose} wait on work item {} ended.", wake.item_id);
+    }
     let ended = match (wake.reason, owed.until, owed.on) {
         (WorkWaitWakeReason::ConditionMet, WorkWaitCondition::Closed, WorkWaitOn::Item) => {
             "the item closed"
@@ -3087,8 +3103,11 @@ fn wake_action(owed: &WorkWaitOwedWake) -> ScheduledSessionAction {
 /// prompt of content only (the identity lanes take no system prompt, no
 /// skill and no additional instruction). The wake's typed facts therefore
 /// ride in the prompt, as its last line: the wake's words, then the same
-/// line a session's wake carries as its request-only context. It is the
-/// same binding for every delivery of the same wake.
+/// line a session's wake carries as its request-only context. Two deliveries
+/// of the same wake get the same binding while the judgment of its
+/// recipient is the same; where the item's audience or the recipient's
+/// membership changed between them, the later one is bound from the wake as
+/// it is judged then. The delivery's identity is the wake key either way.
 fn member_wake_binding(
     mob_id: &str,
     agent_identity: &str,
@@ -3350,7 +3369,7 @@ mod wake_prompt_rows {
     };
     use serde_json::json;
 
-    use super::{READ_THE_ITEM, wake_prompt};
+    use super::{READ_THE_ITEM, wake_prompt, work_wait_wake_turn_context};
 
     struct Rows {
         store: Arc<dyn WorkGraphStore>,
@@ -3530,6 +3549,231 @@ mod wake_prompt_rows {
                 )),
             )
         );
+    }
+
+    /// A recipient that is not given the wake's item is told that the wait
+    /// ended and nothing of the item, whatever the wait was for and however
+    /// it ended: no word of a close, of evidence, of a checklist or of a
+    /// deadline, and no advice to read an item it cannot read. Its facts
+    /// line carries the reason `item_not_readable` and no time of the
+    /// wait's end. The three waits here end in three ways (the item's
+    /// close, the close before any evidence, the deadline of a wait on a
+    /// checklist) and every one of their wakes reads the same.
+    #[tokio::test]
+    async fn the_wake_of_a_recipient_not_given_its_item_says_only_that_the_wait_ended() {
+        use meerkat_workgraph::{WorkAudience, WorkGraphAudienceGrant};
+
+        let store = MemoryWorkGraphStore::new();
+        store
+            .opt_into_named_audiences()
+            .await
+            .expect("the host's opt-in");
+        let store: Arc<dyn WorkGraphStore> = Arc::new(store);
+        let finance = WorkAudience::new("finance").expect("an audience name");
+        let rows = Rows {
+            service: WorkGraphService::with_scope(
+                Arc::clone(&store),
+                "prompt-realm",
+                WorkNamespace::default(),
+            )
+            .with_audience_grant(WorkGraphAudienceGrant::host().assigning([finance.clone()])),
+            store,
+        };
+
+        let closed = rows.held_item("report that closed, then hidden").await;
+        let for_the_close = rows.wait(&closed, "closed", None).await;
+        let unsourced = rows.held_item("report closed with no source").await;
+        let for_evidence = rows.wait(&unsourced, "evidence", None).await;
+        let (list, _entry) = rows.held_checklist("list that ran late").await;
+        let on_the_checklist = rows.wait(&list, "closed", Some("checklist")).await;
+        for item in [&closed, &unsourced, &list] {
+            let current = rows.current(item).await;
+            rows.service
+                .set_audience(
+                    None,
+                    None,
+                    current.id,
+                    current.revision,
+                    Some(finance.clone()),
+                )
+                .await
+                .expect("the item, moved into the audience");
+        }
+        rows.close(&closed).await;
+        rows.close(&unsourced).await;
+        rows.time_out(&on_the_checklist).await;
+
+        // No membership source: every recipient belongs to no audience, and
+        // each of the three items is now confidential to one.
+        let reduced =
+            |item: &WorkItem, whose: &str| format!("{whose} wait on work item {} ended.", item.id);
+        assert_eq!(
+            rows.prompts(&for_the_close).await,
+            (reduced(&closed, "Your"), None)
+        );
+        assert_eq!(
+            rows.prompts(&for_evidence).await,
+            (reduced(&unsourced, "Your"), None)
+        );
+        assert_eq!(
+            rows.prompts(&on_the_checklist).await,
+            (reduced(&list, "Your"), Some(reduced(&list, "A")))
+        );
+
+        let page = WorkWaitHost::new(Arc::clone(&rows.store))
+            .owed_wakes(None, 64)
+            .await
+            .expect("the wakes the store owes");
+        assert_eq!(page.wakes.len(), 4, "{:?}", page.wakes);
+        for owed in &page.wakes {
+            let line = work_wait_wake_turn_context(owed).expect("the facts line");
+            let facts: serde_json::Value = serde_json::from_str(
+                line.as_str()
+                    .strip_prefix("Work wait wake: ")
+                    .expect("the facts line's label"),
+            )
+            .expect("the facts");
+            assert_eq!(facts["reason"], json!("item_not_readable"), "{facts}");
+            let mut members: Vec<&str> = facts
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            members.sort_unstable();
+            assert_eq!(
+                members,
+                [
+                    "deadline_at",
+                    "item_id",
+                    "namespace",
+                    "realm_id",
+                    "reason",
+                    "recipient",
+                    "wait_id"
+                ],
+                "the facts of a recipient that is not given the item: {facts}"
+            );
+        }
+    }
+
+    /// A reader may see the parent without being given checklist-wide facts.
+    /// Swapping the two grants changes the projection, not the owed wakes.
+    #[tokio::test]
+    async fn checklist_wake_details_require_the_recipients_full_view() {
+        use meerkat_workgraph::{
+            WorkAudience, WorkGraphAudienceGrant, WorkGraphAudienceMembership, WorkGraphError,
+            WorkOwnerKey, WorkWaitWakeReason,
+        };
+
+        struct FullViewFor(&'static str);
+        #[async_trait::async_trait]
+        impl WorkGraphAudienceMembership for FullViewFor {
+            async fn grant_for(
+                &self,
+                who: &WorkOwnerKey,
+            ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+                Ok(if *who == WorkOwnerKey::label(self.0)? {
+                    WorkGraphAudienceGrant::host()
+                } else {
+                    WorkGraphAudienceGrant::outside_every_audience()
+                })
+            }
+        }
+
+        let mut rows = Rows::new();
+        rows.store
+            .opt_into_named_audiences()
+            .await
+            .expect("enable audiences");
+        let public = rows.service.clone();
+        let audience = WorkAudience::new("finance").expect("valid audience");
+        rows.service = rows
+            .service
+            .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+        let (parent, child) = rows.held_checklist("weekly review").await;
+        let child = rows.current(&child).await;
+        rows.service
+            .set_audience(None, None, child.id.clone(), child.revision, Some(audience))
+            .await
+            .expect("restrict only the child");
+        public
+            .get(None, None, parent.id.clone())
+            .await
+            .expect("parent is visible");
+        assert!(matches!(
+            public.get(None, None, child.id).await,
+            Err(WorkGraphError::NotFound { .. })
+        ));
+        let wait = rows.wait(&parent, "closed", Some("checklist")).await;
+        rows.time_out(&wait).await;
+
+        let stored_wakes = || async {
+            rows.store
+                .get_wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+                .await
+                .expect("read wait")
+                .expect("stored wait")
+                .undelivered_wakes()
+        };
+        let original = stored_wakes().await;
+        assert_eq!(original.len(), 2);
+        assert!(
+            original
+                .iter()
+                .all(|w| w.reason == WorkWaitWakeReason::DeadlinePassed)
+        );
+        for (full_reader, full_kind) in [
+            ("owning-worker", WorkWaitWakeRecipientKind::Owner),
+            ("waiting-worker", WorkWaitWakeRecipientKind::Waiter),
+        ] {
+            let recipients = public
+                .clone()
+                .with_audience_membership(Arc::new(FullViewFor(full_reader)));
+            let page = WorkWaitHost::new(Arc::clone(&rows.store))
+                .judging_recipients_as(&recipients)
+                .owed_wakes(None, 64)
+                .await
+                .expect("project wakes");
+            assert_eq!(page.wakes.len(), original.len());
+            for before in &original {
+                let owed = page
+                    .wakes
+                    .iter()
+                    .find(|owed| owed.wake.recipient == before.recipient)
+                    .expect("the same recipient is still owed a wake");
+                assert_eq!(owed.wake.wake_key, before.wake_key);
+                assert_eq!(owed.wake.wait_id, wait.wait_id);
+                let line = work_wait_wake_turn_context(owed).expect("turn context");
+                let facts: serde_json::Value = serde_json::from_str(
+                    line.as_str()
+                        .strip_prefix("Work wait wake: ")
+                        .expect("facts label"),
+                )
+                .expect("facts JSON");
+                let prompt = wake_prompt(owed);
+                if before.recipient.kind() == full_kind {
+                    assert_eq!(facts["reason"], json!("deadline_passed"));
+                    assert_eq!(facts["ended_at"], json!(owed.ended_at));
+                    assert!(
+                        prompt.contains("its deadline passed and the checklist is not complete")
+                    );
+                } else {
+                    assert_eq!(facts["reason"], json!("details_not_readable"));
+                    assert!(facts.get("ended_at").is_none());
+                    let whose = if before.recipient.kind() == WorkWaitWakeRecipientKind::Owner {
+                        "A"
+                    } else {
+                        "Your"
+                    };
+                    assert_eq!(
+                        prompt,
+                        format!("{whose} wait on work item {} ended.", parent.id)
+                    );
+                }
+            }
+        }
+        assert_eq!(stored_wakes().await, original);
     }
 
     /// A wait for evidence on an item says which of its three endings came:

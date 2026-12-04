@@ -476,10 +476,37 @@ binding names an item the reader is given. What that answer says of the
 ledger itself (that the store has none, its version, its epoch) is the same
 for every reader.
 
-One limit: a wait that was opened while its waiter was given the item stays
-open when the item is later given an audience that hides it from the waiter.
-When it ends, the host delivers its wake (the wait's id, the item's id and
-the reason) to the waiter: the delivery does not ask the waiter's membership.
+A wait that was opened while its waiter was given the item stays open when
+the item is later given an audience that hides it from the waiter, and it
+still ends as its record says. What changes is what its wake tells. When a
+host reads the wakes a store owes (`WorkWaitHost::owed_wakes`), each
+recipient, the waiter and at a timeout the item's owner, is judged as a
+reader of the item as the item stands at that read, by the audiences the host
+gives it then: a session as its own tool calls are bound, an owner key as a
+bound caller. If the recipient is not given the item, the wake reason is
+`item_not_readable`. For a checklist wait, reading the parent item alone is
+not enough: on a store that keeps audiences, checklist facts require a
+reader of every audience, just as they do on a wait status read. A recipient
+that can read the parent but not checklist facts gets `details_not_readable`.
+A store that cannot decide visibility also gives `details_not_readable`.
+
+In either reduced form the prompt names the item ID and says the wait ended.
+It gives no item contents or details of what ended the wait. The facts retain
+the recipient kind and deadline but omit the original cause and the end
+timestamp. An owner receives a wake only on timeout, so an owner wake implies
+the condition was unmet at the deadline. A waiter notified before the
+deadline knows its condition was met or the item closed first, no later than
+receipt; delivery may be delayed. A recipient whose membership cannot be
+read is judged as belonging to no audience. The reason is decided at each read and stored
+nowhere, so a wake that is read again after the item's audience or the
+recipient's membership changed is judged again. A host that installs a
+membership source hands its service value to its wait host
+(`WorkWaitHost::judging_recipients_as`, or
+`SharedScheduleTargetAdapter::with_workgraph_waits_judged_by` on the schedule
+host); a wait host without one judges every recipient as belonging to no
+audience. A store that keeps no audiences hands every wake whole and asks
+nobody; a store that could not say whether it keeps them hands every wake
+reduced.
 
 ## Events And Durable Facts
 

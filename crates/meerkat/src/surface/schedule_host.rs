@@ -277,14 +277,20 @@ struct WorkWaitWakeFacts<'a> {
     reason: meerkat_workgraph::WorkWaitWakeReason,
     recipient: meerkat_workgraph::WorkWaitWakeRecipientKind,
     deadline_at: chrono::DateTime<chrono::Utc>,
-    ended_at: chrono::DateTime<chrono::Utc>,
+    /// When the wait ended. Omitted whenever the cause is withheld, including
+    /// a checklist wait whose recipient may read the parent but not its entries' facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The request-only context of the turn a WorkGraph wait's wake wakes: one
 /// line, the label and one JSON object of the wake's typed facts, written
-/// from the store's own record of the wait. It is the same text for every
-/// delivery of the same wake. The facts are for the model to read; nothing
-/// reads them back.
+/// from the store's own record of the wait and the judgment of the wake's
+/// recipient at the read that owes it. Two deliveries of the same wake carry
+/// the same text while that judgment is the same; a wake read again after
+/// the item's audience or the recipient's membership changed carries the
+/// facts as they are judged then. The facts are for the model to read;
+/// nothing reads them back.
 #[cfg(not(target_arch = "wasm32"))]
 fn work_wait_wake_turn_context(
     owed: &meerkat_workgraph::WorkWaitOwedWake,
@@ -297,7 +303,7 @@ fn work_wait_wake_turn_context(
         reason: owed.wake.reason,
         recipient: owed.wake.recipient.kind(),
         deadline_at: owed.deadline_at,
-        ended_at: owed.ended_at,
+        ended_at: (!owed.wake.reason.withholds_cause()).then_some(owed.ended_at),
     })
     .map_err(|error| {
         ScheduleDomainError::Internal(format!(
@@ -1835,9 +1841,57 @@ impl SharedScheduleTargetAdapter {
     #[doc(hidden)]
     #[must_use]
     pub fn with_workgraph_waits_observed_by(
+        self,
+        store: Arc<dyn meerkat_workgraph::WorkGraphStore>,
+        clock: WorkGraphWaitClock,
+    ) -> Self {
+        self.compose_workgraph_waits(store, clock, None)
+    }
+
+    /// [`Self::with_workgraph_waits`] for a host that gives its callers
+    /// named audiences: the waits of `host`'s store, with the recipient of
+    /// every wake judged by the audiences `host` gives it.
+    ///
+    /// `host` is the host's own WorkGraph service value, the one that holds
+    /// its membership source
+    /// ([`meerkat_workgraph::WorkGraphService::with_audience_membership`])
+    /// and its session resolver. A wake's recipient is bound on a copy of
+    /// it as the recipient's own tool calls are, and a recipient that is
+    /// not given the wake's item or the facts of its checklist is told
+    /// that the wait on that item ID ended, without the stored cause or end
+    /// timestamp. With [`Self::with_workgraph_waits`]
+    /// every recipient is judged as belonging to no audience: the right
+    /// answer for a host that installs no membership source, and too
+    /// little for one that does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_workgraph_waits_judged_by(
+        self,
+        host: &meerkat_workgraph::WorkGraphService,
+    ) -> Self {
+        self.with_workgraph_waits_judged_by_observed_by(host, Arc::new(chrono::Utc::now))
+    }
+
+    /// [`Self::with_workgraph_waits_judged_by`] with the time source the
+    /// wait host's passes observe the waits at; for a test, as
+    /// [`Self::with_workgraph_waits_observed_by`] is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_workgraph_waits_judged_by_observed_by(
+        self,
+        host: &meerkat_workgraph::WorkGraphService,
+        clock: WorkGraphWaitClock,
+    ) -> Self {
+        self.compose_workgraph_waits(Arc::clone(host.store()), clock, Some(host))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compose_workgraph_waits(
         mut self,
         store: Arc<dyn meerkat_workgraph::WorkGraphStore>,
         clock: WorkGraphWaitClock,
+        recipients: Option<&meerkat_workgraph::WorkGraphService>,
     ) -> Self {
         // Both runnables are the host's own: a caller's schedule on the
         // wait runnable would be read as a wait's deadline, and a timer or
@@ -1864,6 +1918,7 @@ impl SharedScheduleTargetAdapter {
         };
         self.workgraph_waits = wait_host::WorkGraphWaitHost::compose(
             store,
+            recipients,
             self.schedule_service.clone(),
             Arc::clone(&self.session_host),
             Arc::clone(&self.mob_host),

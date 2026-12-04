@@ -514,6 +514,80 @@ impl WakePromptDelivery {
     }
 }
 
+/// What a mob host answers a wake it was asked to deliver to an identity it
+/// owns, outside any fired occurrence
+/// ([`SurfaceScheduleMobHost::deliver_identity_wake`]).
+///
+/// Build a value through [`Self::admitted`], [`Self::ended`],
+/// [`Self::never_delivered_here`], [`Self::delivery_failed`] and
+/// [`Self::refused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdentityWakeDelivery {
+    /// The wake was delivered under the wake's key: now, or by an earlier
+    /// delivery under the same key that this one found.
+    Admitted(ScheduleAdmissionOutcome),
+    /// The identity's life has ended, by a typed fact its mob holds. The
+    /// wake can never be delivered.
+    Ended { detail: String },
+    /// This host does not deliver the wake to this identity, by a typed
+    /// fact it holds about the identity as it stands (the identity is
+    /// archived, the mob holds nothing for the name). Nothing says the
+    /// identity ended, and the fact may change. An identity that takes no
+    /// delivery right now is not this case: that is an error of the
+    /// delivery, and the wake is asked for again.
+    NeverDeliveredHere { detail: String },
+    /// The delivery under the wake's key ended as failed, by the record the
+    /// mob holds of it. Every later ask under the key is answered from that
+    /// record, so asking again changes nothing.
+    DeliveryFailed { detail: String },
+    /// The host will not deliver the wake, by a fact that no later ask
+    /// changes: a host that judges a delivery to a name by its schedule and
+    /// holds nothing that will ever let it decide this one. It is not the
+    /// deferral of a wake the host cannot decide right now: that is an
+    /// error of the delivery, and the wake is asked for again.
+    Refused { detail: String },
+}
+
+impl IdentityWakeDelivery {
+    /// The wake was delivered, with what its admission answered.
+    pub fn admitted(outcome: ScheduleAdmissionOutcome) -> Self {
+        Self::Admitted(outcome)
+    }
+
+    /// The identity's life has ended; `detail` says how, in the mob's
+    /// words.
+    pub fn ended(detail: impl Into<String>) -> Self {
+        Self::Ended {
+            detail: detail.into(),
+        }
+    }
+
+    /// This host does not deliver the wake to this identity; `detail` says
+    /// why, in the host's words.
+    pub fn never_delivered_here(detail: impl Into<String>) -> Self {
+        Self::NeverDeliveredHere {
+            detail: detail.into(),
+        }
+    }
+
+    /// The delivery under the wake's key ended as failed, by the mob's own
+    /// record of it; `detail` is what that record says.
+    pub fn delivery_failed(detail: impl Into<String>) -> Self {
+        Self::DeliveryFailed {
+            detail: detail.into(),
+        }
+    }
+
+    /// The host will not deliver the wake and no later ask changes that;
+    /// `detail` says why, in the host's words.
+    pub fn refused(detail: impl Into<String>) -> Self {
+        Self::Refused {
+            detail: detail.into(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait SurfaceScheduleSessionHost: Send + Sync {
     async fn probe_session_target(
@@ -784,6 +858,39 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     async fn identity_holding(&self, binding: &IdentityTargetBinding) -> MobIdentityHolding {
         let _ = binding;
         MobIdentityHolding::CannotSay
+    }
+
+    /// Deliver a wake the host itself writes, outside any fired occurrence
+    /// (the telling of a schedule's expiry to the member it targets), to
+    /// the identity `binding` names, under `identity.idempotency_key`,
+    /// before returning. The wake's words are the prompt of the binding's
+    /// action. It is the delivery [`Self::deliver_identity_target`] makes,
+    /// without an occurrence: the same lane reaches the member's current
+    /// session, and an exact replay under the key finds the first delivery
+    /// and makes no second.
+    ///
+    /// `schedule_id` is the schedule the wake is about. A host that judges
+    /// a fired occurrence by its schedule before it delivers to a name
+    /// judges this wake by the same schedule: the id is the typed fact it
+    /// reads, never the delivery key.
+    ///
+    /// `None` says this host does not own the identity: the caller resolves
+    /// it ([`Self::resolve_identity_target`], then the session host) and
+    /// wakes the session it resolves to. An identity that takes no delivery
+    /// right now is an error
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`]): the wake is asked
+    /// for again under its key.
+    ///
+    /// The default owns no identity. A host that wraps another forwards
+    /// this method, or the wrapped host never sees the wake.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat_schedule::ScheduleId,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<IdentityWakeDelivery>, ScheduleDomainError> {
+        let _ = (schedule_id, identity, binding);
+        Ok(None)
     }
 
     /// Deliver `occurrence` to the mob-owned target it names, with its wake
@@ -1068,6 +1175,16 @@ const SCHEDULE_EXPIRED_PROMPT: &str =
 /// holds no maker.
 const SCHEDULE_TARGET_EXPIRED_PROMPT: &str = "A schedule that targets this session expired and names no successor. Its facts are in this turn's context.";
 
+/// What the default wake says to an identity an expired schedule targets
+/// (a mob member, or another agent the hosts resolve), where the wake is
+/// delivered to the session the identity resolves to. Like the session's
+/// wake it names nobody as the schedule's maker.
+const SCHEDULE_AGENT_TARGET_EXPIRED_PROMPT: &str = "A schedule that targets this agent expired and names no successor. Its facts are in this turn's context.";
+
+/// The same where a mob host delivers the wake itself: the expired
+/// schedule's facts follow as the last line of the wake's words.
+const SCHEDULE_AGENT_TARGET_EXPIRED_WORDS: &str = "A schedule that targets this agent expired and names no successor. Its facts are on the next line.";
+
 /// The typed facts of one expired schedule, as the woken turn reads them.
 #[derive(Serialize)]
 struct ScheduleExpiredFacts<'a> {
@@ -1106,25 +1223,32 @@ impl meerkat_schedule::ScheduleExpiryHost for ExpiryFallbackWake {
 }
 
 /// The telling of an expiry where the host configured nothing: a wake for
-/// the session the expired schedule targets, delivered through the
-/// adapter's session host under the same key a configured telling uses.
+/// the target of the expired schedule, under the same key a configured
+/// telling uses.
 ///
-/// Only a target the schedule's own record names as a session is told, and
-/// only where the session host does not state that the session has ended
+/// A target the schedule's own record names as a session is woken through
+/// the adapter's session host, where that host does not state that the
+/// session has ended
 /// ([`SurfaceScheduleSessionHost::wake_session_standing`], asked before
-/// any wake). A target that has ended, and a target that names no session
-/// this host can wake (a session each occurrence makes for itself, a mob
-/// or an identity target, a host runnable), have nobody to tell: the
-/// expiry stays recorded with nobody told.
+/// any wake). A mob member the schedule targets, and an identity, are woken
+/// through the adapter's mob host
+/// ([`SurfaceScheduleMobHost::deliver_identity_wake`]), which reaches the
+/// member's current session as a scheduled prompt for the member does; an
+/// identity no mob host owns is woken as the session it resolves to. A
+/// target that has ended, and a target that names nobody to wake (a session
+/// each occurrence makes for itself, a flow, a helper a fire spawns, a host
+/// runnable), have nobody to tell: the expiry stays recorded with nobody
+/// told.
 ///
 /// The telling is never a way around the schedule mandate gate
 /// ([`ScheduleMandateGate`]): a host that would not fire the schedule
 /// starts no turn for its expiry. The gate is asked first, before anything
 /// of the target, and its refusal is the host's statement that it cannot
-/// tell. So is the session host's typed statement that it never delivers a
-/// wake to the target.
+/// tell. So is a host's typed statement that it never delivers a wake to
+/// the target.
 struct TargetExpiryWake {
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
+    mob_host: Arc<dyn SurfaceScheduleMobHost>,
     schedule_service: ScheduleService,
     /// The agent the adapter's session host binds onto its scheduled
     /// sessions, as the adapter's builders tell it; `None` for a session
@@ -1154,28 +1278,17 @@ impl TargetExpiryWake {
         }
         .refuses_stored(schedule)
     }
-}
 
-#[async_trait]
-impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
-    async fn schedule_expired(
+    /// Tell the session `session_id` of the expiry, with `prompt` as the
+    /// wake's words. The session host's typed standing of the session is
+    /// asked before any wake.
+    async fn tell_session(
         &self,
         schedule: &meerkat_schedule::Schedule,
+        session_id: &SessionId,
+        prompt: &str,
     ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
         use meerkat_schedule::ScheduleExpiryNotTold;
-        if let Some(refusal) = self.mandate_refusal(schedule) {
-            return Err(ScheduleExpiryNotTold::host_cannot_tell(refusal));
-        }
-        let TargetBinding::Session(binding) = &schedule.target else {
-            return Err(ScheduleExpiryNotTold::nobody_to_tell(
-                "the schedule's target is not a session",
-            ));
-        };
-        let Some(session_id) = binding.resolved_session_id() else {
-            return Err(ScheduleExpiryNotTold::nobody_to_tell(
-                "the schedule's target names no session to wake",
-            ));
-        };
         match self.session_host.wake_session_standing(session_id).await {
             Ok(WakeSessionStanding::Ended { detail }) => {
                 return Err(ScheduleExpiryNotTold::nobody_to_tell(format!(
@@ -1192,13 +1305,195 @@ impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
                 )));
             }
         }
-        deliver_expiry_wake(
-            self.session_host.as_ref(),
-            session_id,
-            schedule,
-            SCHEDULE_TARGET_EXPIRED_PROMPT,
-        )
-        .await
+        deliver_expiry_wake(self.session_host.as_ref(), session_id, schedule, prompt).await
+    }
+
+    /// Tell the identity `identity` (a mob member's, or another the hosts
+    /// of this composition resolve) of the expiry.
+    ///
+    /// The mob host is asked first. One that states it holds no mob of the
+    /// identity is not asked to deliver. One that owns the identity
+    /// delivers the wake itself, with the expiry's facts as the last line
+    /// of the wake's words: its lanes take a prompt and no request-only
+    /// context of the host's. An identity no mob host owns is told as the
+    /// session it resolves to.
+    async fn tell_identity(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+        identity: &str,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        let wake = ExpiryWake::of(schedule)?;
+        let binding = IdentityTargetBinding::resumable(
+            identity,
+            ScheduledSessionAction::Prompt {
+                prompt: ContentInput::Text(format!(
+                    "{SCHEDULE_AGENT_TARGET_EXPIRED_WORDS}\n{}",
+                    wake.facts_line
+                )),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        );
+        if self.mob_host.identity_holding(&binding).await == MobIdentityHolding::NotHeldHere {
+            return Err(ScheduleExpiryNotTold::host_cannot_tell(
+                "this host holds no mob of the schedule's target",
+            ));
+        }
+        match self
+            .mob_host
+            .deliver_identity_wake(&schedule.schedule_id, &wake.identity, &binding)
+            .await
+        {
+            Ok(Some(IdentityWakeDelivery::Admitted(_))) => Ok(()),
+            Ok(Some(IdentityWakeDelivery::Ended { detail })) => {
+                Err(ScheduleExpiryNotTold::nobody_to_tell(format!(
+                    "the schedule's target has ended: {detail}"
+                )))
+            }
+            // A delivery's answer that this host does not deliver the wake
+            // here stays owed and is asked again: another host of the same
+            // store may deliver it. Only the refusal of the wake as one the
+            // host does not deliver at all ends the telling.
+            Ok(Some(IdentityWakeDelivery::NeverDeliveredHere { detail })) => {
+                Err(ScheduleExpiryNotTold::new(detail))
+            }
+            // The mob host will not deliver the wake, by a fact no later
+            // ask changes: the telling ends with nobody told and is not
+            // asked for again.
+            Ok(Some(IdentityWakeDelivery::Refused { detail })) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            // The mob's record of the delivery under the wake's key says
+            // failed: every later ask is answered from that record, so the
+            // telling ends with nobody told and is not asked for again.
+            Ok(Some(IdentityWakeDelivery::DeliveryFailed { detail })) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(format!(
+                    "the wake's delivery to the schedule's target ended as failed: {detail}"
+                )))
+            }
+            Err(ScheduleDomainError::InvalidSchedule(detail)) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            Ok(None) => self.tell_resolved_identity(schedule, &binding).await,
+            Err(error) => Err(ScheduleExpiryNotTold::new(error.to_string())),
+        }
+    }
+
+    /// Tell an identity no mob host of this composition owns: it is told as
+    /// the session it resolves to, by the mob host first and then by the
+    /// session host, as a fired occurrence for it is delivered.
+    async fn tell_resolved_identity(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+        binding: &IdentityTargetBinding,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        let resolved = match self.mob_host.resolve_identity_target(binding).await {
+            Ok(None) => self.session_host.resolve_identity_target(binding).await,
+            answered => answered,
+        };
+        match resolved {
+            Ok(Some(session_id)) => {
+                self.tell_session(schedule, &session_id, SCHEDULE_AGENT_TARGET_EXPIRED_PROMPT)
+                    .await
+            }
+            Ok(None) => Err(ScheduleExpiryNotTold::host_cannot_tell(
+                "no host of this composition holds the schedule's target",
+            )),
+            Err(ScheduleDomainError::InvalidSchedule(detail)) => {
+                Err(ScheduleExpiryNotTold::host_cannot_tell(detail))
+            }
+            Err(error) => Err(ScheduleExpiryNotTold::new(format!(
+                "the schedule's target could not be resolved: {error}"
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl meerkat_schedule::ScheduleExpiryHost for TargetExpiryWake {
+    async fn schedule_expired(
+        &self,
+        schedule: &meerkat_schedule::Schedule,
+    ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
+        use meerkat_schedule::ScheduleExpiryNotTold;
+        if let Some(refusal) = self.mandate_refusal(schedule) {
+            return Err(ScheduleExpiryNotTold::host_cannot_tell(refusal));
+        }
+        match &schedule.target {
+            TargetBinding::Session(binding) => {
+                let Some(session_id) = binding.resolved_session_id() else {
+                    return Err(ScheduleExpiryNotTold::nobody_to_tell(
+                        "the schedule's target names no session to wake",
+                    ));
+                };
+                self.tell_session(schedule, session_id, SCHEDULE_TARGET_EXPIRED_PROMPT)
+                    .await
+            }
+            TargetBinding::Identity(binding) => {
+                self.tell_identity(schedule, binding.identity()).await
+            }
+            TargetBinding::Mob(binding) => match binding.as_ref() {
+                MobTargetBinding::Member {
+                    mob_id, member_id, ..
+                } => {
+                    let identity = mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: String::new(),
+                        member: member_id.clone(),
+                    });
+                    self.tell_identity(schedule, &identity).await
+                }
+                _ => Err(ScheduleExpiryNotTold::nobody_to_tell(
+                    "the schedule's mob target names no member to tell",
+                )),
+            },
+            TargetBinding::HostRunnable(_) => Err(ScheduleExpiryNotTold::nobody_to_tell(
+                "the schedule's target is a host runnable",
+            )),
+        }
+    }
+}
+
+/// The parts every wake of one schedule's expiry shares: the identity it
+/// is delivered under, a key of the schedule and its revision, and the
+/// line of the expired schedule's typed facts.
+struct ExpiryWake {
+    identity: ScheduleDeliveryIdentity,
+    facts_line: String,
+}
+
+impl ExpiryWake {
+    fn of(
+        schedule: &meerkat_schedule::Schedule,
+    ) -> Result<Self, meerkat_schedule::ScheduleExpiryNotTold> {
+        let not_told = |detail: String| meerkat_schedule::ScheduleExpiryNotTold::new(detail);
+        let Some(ended) = schedule.ended() else {
+            return Err(not_told("the schedule has not ended".to_string()));
+        };
+        let facts = serde_json::to_string(&ScheduleExpiredFacts {
+            schedule_id: &schedule.schedule_id,
+            schedule_revision: schedule.revision,
+            name: schedule.config.name.as_deref(),
+            expires_at_utc: schedule.expires_at_utc(),
+            expired_at_utc: ended.at_utc,
+        })
+        .map_err(|error| not_told(format!("the expiry's facts could not be written: {error}")))?;
+        let wake_key = format!(
+            "schedule-expired:{}:{}",
+            schedule.schedule_id, schedule.revision.0
+        );
+        Ok(Self {
+            identity: ScheduleDeliveryIdentity {
+                correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, wake_key.as_bytes())
+                    .to_string(),
+                idempotency_key: wake_key,
+            },
+            facts_line: format!("{SCHEDULE_EXPIRED_TURN_CONTEXT_LABEL}{facts}"),
+        })
     }
 }
 
@@ -1214,30 +1509,12 @@ async fn deliver_expiry_wake(
     prompt: &str,
 ) -> Result<(), meerkat_schedule::ScheduleExpiryNotTold> {
     let not_told = |detail: String| meerkat_schedule::ScheduleExpiryNotTold::new(detail);
-    let Some(ended) = schedule.ended() else {
-        return Err(not_told("the schedule has not ended".to_string()));
-    };
-    let facts = serde_json::to_string(&ScheduleExpiredFacts {
-        schedule_id: &schedule.schedule_id,
-        schedule_revision: schedule.revision,
-        name: schedule.config.name.as_deref(),
-        expires_at_utc: schedule.expires_at_utc(),
-        expired_at_utc: ended.at_utc,
-    })
-    .map_err(|error| not_told(format!("the expiry's facts could not be written: {error}")))?;
-    let context = meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(format!(
-        "{SCHEDULE_EXPIRED_TURN_CONTEXT_LABEL}{facts}"
-    ))
-    .map_err(|error| not_told(error.to_string()))?;
-    let wake_key = format!(
-        "schedule-expired:{}:{}",
-        schedule.schedule_id, schedule.revision.0
-    );
-    let identity = ScheduleDeliveryIdentity {
-        correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, wake_key.as_bytes())
-            .to_string(),
-        idempotency_key: wake_key,
-    };
+    let ExpiryWake {
+        identity,
+        facts_line,
+    } = ExpiryWake::of(schedule)?;
+    let context = meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(facts_line)
+        .map_err(|error| not_told(error.to_string()))?;
     let dispatch = ScheduledPromptDispatch {
         prompt: ContentInput::Text(prompt.to_string()),
         transient_turn_context: Some(context),
@@ -1480,6 +1757,7 @@ impl SharedScheduleTargetAdapter {
         // place: the service asks this one only while none is attached.
         let default_expiry_wake = Arc::new(TargetExpiryWake {
             session_host: Arc::clone(&session_host),
+            mob_host: Arc::clone(&mob_host),
             schedule_service: schedule_service.clone(),
             session_agent_binding: std::sync::Mutex::new(None),
         });
@@ -4851,6 +5129,8 @@ pub fn schedule_runtime_correlation_id(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    mod expiry_member_rows;
 
     #[tokio::test]
     async fn unpolled_schedule_host_shutdown_stops_blocked_supervisor() {
@@ -9784,17 +10064,13 @@ mod tests {
         ))
     }
 
-    /// Whether the store still asks for a visit after a driver over
-    /// `adapter` made the visits that are due: the driver's tick is the
-    /// visit that settles a refill time, where a direct refill settles
-    /// none.
-    async fn a_visit_is_still_asked_after_the_drivers_ticks(
+    fn expiry_telling_driver(
         service: &ScheduleService,
         store: &Arc<dyn ScheduleStore>,
         adapter: SharedScheduleTargetAdapter,
-    ) -> bool {
+    ) -> ScheduleDriver {
         let adapter = Arc::new(adapter);
-        let driver = ScheduleDriver::new(
+        ScheduleDriver::new(
             service.clone(),
             Arc::clone(store),
             Arc::clone(&adapter) as Arc<dyn ScheduleTargetProbe>,
@@ -9804,7 +10080,17 @@ mod tests {
                 claim_limit: 8,
                 lease_duration: ChronoDuration::seconds(30),
             },
-        );
+        )
+    }
+
+    /// Only a driver visit can settle the deadline under which the store
+    /// offered the schedule; an explicit refill has no such deadline.
+    async fn a_visit_is_still_asked_after_the_drivers_ticks(
+        service: &ScheduleService,
+        store: &Arc<dyn ScheduleStore>,
+        adapter: SharedScheduleTargetAdapter,
+    ) -> bool {
+        let driver = expiry_telling_driver(service, store, adapter);
         for _tick in 0..3 {
             driver.tick_once().await.expect("the tick runs");
         }

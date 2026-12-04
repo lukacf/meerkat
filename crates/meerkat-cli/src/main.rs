@@ -19111,6 +19111,27 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
             .await
     }
 
+    /// A wake outside a fired occurrence goes to the mob host: it owns the
+    /// member's lane, and the trait's default would own no identity.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
+        let state = get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+        meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+            .deliver_identity_wake(schedule_id, identity, binding)
+            .await
+    }
+
     /// The wake goes to the mob host with the occurrence: a host that
     /// carries a member's wake is handed it here, where the trait's
     /// default would make this wrapper's own released deliveries.

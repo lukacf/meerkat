@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use meerkat::surface::{
-    ScheduleAdmissionOutcome, ScheduledWake, SurfaceScheduleMobHost,
+    IdentityWakeDelivery, ScheduleAdmissionOutcome, ScheduledWake, SurfaceScheduleMobHost,
     async_completion_dispatch_with_admission_outcome,
     immediate_completed_dispatch_with_admission_outcome, immediate_delivery_failure,
     parse_mob_member_schedule_identity,
@@ -1538,6 +1538,182 @@ impl MobMcpScheduleHost {
             ),
         )))
     }
+
+    /// Deliver a wake the host writes outside any fired occurrence to the
+    /// member `binding` names, under `schedule_identity`: the delivery
+    /// [`Self::deliver_identity_target_with_wake`] makes for a fired
+    /// occurrence, carried through to its end before it answers. The mob's
+    /// durable record of the delivery is begun under the wake's key, the
+    /// prompt is sent to the member, and the record's terminal is
+    /// committed; a wake delivered again under the key is answered from
+    /// that record and sends nothing twice.
+    ///
+    /// `None` for an identity that is no mob member's. A member whose life
+    /// ended is answered as ended, by the mob's own standing of it, read
+    /// before anything is recorded. An archived identity and a name the mob
+    /// holds nothing for are answered as never delivered here: nothing says
+    /// they ended, and nothing changes that while the mob stays as it is. A
+    /// member that takes no delivery right now is the deferral.
+    async fn deliver_identity_wake_now(
+        &self,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<IdentityWakeDelivery>, ScheduleDomainError> {
+        let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
+            return Ok(None);
+        };
+        let mob_id = MobId::from(identity.mob_id.as_str());
+        let member = AgentIdentity::from(identity.member.as_str());
+        let standing = self
+            .runtime
+            .member_delivery_standing(&mob_id, &member)
+            .await;
+        let ScheduledSessionAction::Prompt {
+            prompt,
+            system_prompt,
+            render_metadata,
+            skill_refs,
+            additional_instructions,
+        } = binding.action()
+        else {
+            return Err(ScheduleDomainError::InvalidSchedule(
+                "a wake of a mob member is a prompt".to_string(),
+            ));
+        };
+        if system_prompt.is_some() || !skill_refs.is_empty() || !additional_instructions.is_empty()
+        {
+            return Err(ScheduleDomainError::InvalidSchedule(
+                "a wake of a mob member takes no session-only prompt overrides".to_string(),
+            ));
+        }
+        // As for a fired occurrence: a delivery the mob holds a record of
+        // goes on and is answered from that record; only one with no record
+        // is held to the member's standing, before anything is recorded.
+        let recorded = !matches!(
+            self.runtime
+                .load_external_delivery(&mob_id, &schedule_identity.idempotency_key)
+                .await,
+            Ok(None) | Err(MobError::MobNotFound(_))
+        );
+        if !recorded {
+            match standing {
+                MemberDeliveryStanding::Begin | MemberDeliveryStanding::NotThisHosts => {}
+                MemberDeliveryStanding::IdentityEnded { detail } => {
+                    return Ok(Some(IdentityWakeDelivery::ended(detail)));
+                }
+                MemberDeliveryStanding::NotNow { detail } => {
+                    return Err(ScheduleDomainError::DeliveryRepairDeferred { detail });
+                }
+                MemberDeliveryStanding::Archived { .. } => {
+                    return Ok(Some(IdentityWakeDelivery::never_delivered_here(format!(
+                        "identity {member} of mob {mob_id} is archived and takes no prompt until it is unarchived"
+                    ))));
+                }
+                MemberDeliveryStanding::NoRecord { detail } => {
+                    return Ok(Some(IdentityWakeDelivery::never_delivered_here(format!(
+                        "{detail}, and nothing says its life ended"
+                    ))));
+                }
+            }
+        }
+        let (delivery_identity, delivery_intent) = mob_delivery_intent(
+            mob_id.clone(),
+            schedule_identity,
+            MobExternalDeliveryTargetKind::MemberSend,
+            binding
+                .stable_key()
+                .map_err(ScheduleDomainError::InvalidSchedule)?,
+        )?;
+        let (admission_outcome, repair_state) = match self
+            .runtime
+            .begin_external_delivery(&delivery_intent)
+            .await
+            .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!(
+                    "durable mob external-delivery Begin is unavailable before target effect: {error}"
+                ),
+            })?
+        {
+            MobExternalDeliveryBeginOutcome::Begun => {
+                (ScheduleAdmissionOutcome::Accepted, None)
+            }
+            MobExternalDeliveryBeginOutcome::ExistingBegun { repair }
+                if self
+                    .runtime
+                    .supports_external_delivery_redrive(
+                        MobExternalDeliveryTargetKind::MemberSend,
+                    ) =>
+            {
+                (
+                    ScheduleAdmissionOutcome::Deduplicated,
+                    Some(repair),
+                )
+            }
+            // A begun delivery with no terminal that may not be carried out
+            // again ends as refused, as a fired occurrence's does.
+            MobExternalDeliveryBeginOutcome::ExistingBegun { repair } => {
+                let durable = commit_external_delivery_terminal_with_repair(
+                    Arc::clone(&self.runtime),
+                    &delivery_intent,
+                    repair_refused_external_delivery_terminal(
+                        MobExternalDeliveryTargetKind::MemberSend,
+                    ),
+                    Some(repair),
+                )
+                .await?;
+                return Ok(Some(identity_wake_answer_for_terminal(
+                    durable,
+                    ScheduleAdmissionOutcome::Deduplicated,
+                )));
+            }
+            MobExternalDeliveryBeginOutcome::ExistingRealizing { .. } => {
+                return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "member wake unexpectedly crossed the Flow realization fence"
+                        .to_string(),
+                });
+            }
+            MobExternalDeliveryBeginOutcome::ExistingTerminal(terminal) => {
+                return Ok(Some(identity_wake_answer_for_terminal(
+                    terminal,
+                    ScheduleAdmissionOutcome::Deduplicated,
+                )));
+            }
+        };
+        wait_external_delivery_repair_deadline(repair_state).await?;
+        let sent = self
+            .runtime
+            .member_send(
+                &mob_id,
+                member,
+                prompt.clone(),
+                render_metadata.clone(),
+                delivery_identity,
+            )
+            .await;
+        let terminal = match sent {
+            Ok(()) => DeliveryTerminal::completed(None),
+            Err(error) => {
+                defer_external_delivery_after_target_error(
+                    Arc::clone(&self.runtime),
+                    &delivery_intent,
+                    repair_state,
+                    error,
+                )
+                .await?
+            }
+        };
+        let durable = commit_external_delivery_terminal_with_repair(
+            Arc::clone(&self.runtime),
+            &delivery_intent,
+            external_terminal_from_delivery_terminal(&terminal),
+            repair_state,
+        )
+        .await?;
+        Ok(Some(identity_wake_answer_for_terminal(
+            durable,
+            admission_outcome,
+        )))
+    }
 }
 
 #[async_trait]
@@ -1588,6 +1764,21 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             }
             _ => Ok(None),
         }
+    }
+
+    /// A wake outside a fired occurrence for a member this host's mobs
+    /// hold: delivered as a scheduled prompt for the member's identity is,
+    /// and answered once the delivery's record holds its terminal. This
+    /// host judges no delivery by its schedule, so the schedule's id is
+    /// not read here.
+    async fn deliver_identity_wake(
+        &self,
+        _schedule_id: &meerkat::ScheduleId,
+        schedule_identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<IdentityWakeDelivery>, ScheduleDomainError> {
+        self.deliver_identity_wake_now(schedule_identity, binding)
+            .await
     }
 
     async fn probe_mob_target(
@@ -1876,12 +2067,6 @@ fn repair_refused_external_delivery_dispatch(
     target_kind: MobExternalDeliveryTargetKind,
     repair: MobExternalDeliveryRepairState,
 ) -> DeliveryDispatch {
-    let terminal = MobExternalDeliveryTerminal::failed_with_class(
-        MobFailureClass::RuntimeRejected,
-        format!(
-            "repair_refused: durable external-delivery Begin for {target_kind:?} has no terminal, and this target contract does not authorize same-ID re-execution"
-        ),
-    );
     external_delivery_terminal_commit_dispatch(
         occurrence,
         schedule_identity,
@@ -1889,8 +2074,43 @@ fn repair_refused_external_delivery_dispatch(
         runtime,
         intent,
         Some(repair),
-        terminal,
+        repair_refused_external_delivery_terminal(target_kind),
     )
+}
+
+/// The terminal of a begun delivery that has none and that its target
+/// contract does not allow to be carried out again under the same key.
+fn repair_refused_external_delivery_terminal(
+    target_kind: MobExternalDeliveryTargetKind,
+) -> MobExternalDeliveryTerminal {
+    MobExternalDeliveryTerminal::failed_with_class(
+        MobFailureClass::RuntimeRejected,
+        format!(
+            "repair_refused: durable external-delivery Begin for {target_kind:?} has no terminal, and this target contract does not authorize same-ID re-execution"
+        ),
+    )
+}
+
+/// What the durable terminal of a member's wake outside a fired occurrence
+/// answers: completed is the delivery, a terminal that found no target is
+/// the member's end, and any other failed terminal is the delivery's
+/// recorded failure. That last answer is not the one of a wake this host
+/// does not deliver to the identity as it stands: the record is under the
+/// wake's key, so every later ask is answered from it.
+fn identity_wake_answer_for_terminal(
+    terminal: MobExternalDeliveryTerminal,
+    admission_outcome: ScheduleAdmissionOutcome,
+) -> IdentityWakeDelivery {
+    match terminal {
+        MobExternalDeliveryTerminal::Completed => IdentityWakeDelivery::admitted(admission_outcome),
+        MobExternalDeliveryTerminal::Failed {
+            failure_class,
+            detail,
+        } => match delivery_failure_reason_for_class(failure_class) {
+            DeliveryFailureReason::TargetMissing => IdentityWakeDelivery::ended(detail),
+            _ => IdentityWakeDelivery::delivery_failed(detail),
+        },
+    }
 }
 
 async fn defer_external_delivery_after_target_error(
@@ -2271,6 +2491,8 @@ mod tests {
     use meerkat_core::tool_scope::ToolFilter;
     use meerkat_mob::{InMemoryMobEventStore, MobEventStore, MobStoreError};
 
+    mod identity_wake_rows;
+
     #[derive(Debug)]
     struct RecordingMobRuntime {
         members: Mutex<BTreeSet<String>>,
@@ -2296,6 +2518,9 @@ mod tests {
         terminal_commit_calls: Mutex<u32>,
         repair_schedule_calls: Mutex<u32>,
         zero_repair_delay: Mutex<bool>,
+        /// The standing every member's delivery is answered with before it
+        /// is begun, where a row sets one.
+        member_delivery_standing: Mutex<Option<MemberDeliveryStanding>>,
     }
 
     impl Default for RecordingMobRuntime {
@@ -2321,6 +2546,7 @@ mod tests {
                 terminal_commit_calls: Mutex::new(0),
                 repair_schedule_calls: Mutex::new(0),
                 zero_repair_delay: Mutex::new(false),
+                member_delivery_standing: Mutex::new(None),
             }
         }
     }
@@ -2422,6 +2648,20 @@ mod tests {
                 target_kind,
                 MobExternalDeliveryTargetKind::MemberSend | MobExternalDeliveryTargetKind::Flow
             )
+        }
+
+        /// The standing a row set for every member, where it set one; the
+        /// trait's own answer otherwise.
+        async fn member_delivery_standing(
+            &self,
+            _mob_id: &MobId,
+            _identity: &AgentIdentity,
+        ) -> MemberDeliveryStanding {
+            self.member_delivery_standing
+                .lock()
+                .expect("member delivery standing lock")
+                .clone()
+                .unwrap_or(MemberDeliveryStanding::Begin)
         }
 
         async fn member_exists(

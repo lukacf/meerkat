@@ -798,6 +798,20 @@ impl SurfaceScheduleMobHost for RpcScheduleMobHost {
             .await
     }
 
+    /// A wake outside a fired occurrence goes to the current mob host: it
+    /// owns the member's lane, and the trait's default would own no
+    /// identity.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, ScheduleDomainError> {
+        let host = self.current()?;
+        host.deliver_identity_wake(schedule_id, identity, binding)
+            .await
+    }
+
     /// The wake goes to the current mob host with the occurrence: a host
     /// that carries a member's wake is handed it here, where the trait's
     /// default would make this wrapper's own released deliveries.

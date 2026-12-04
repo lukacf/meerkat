@@ -4,10 +4,10 @@ description: "Choose the CLI, application components or SDK for your environment
 icon: "circle-info"
 ---
 
-Connect 0.9.16 was built and released with Meerkat Core 0.9.16 and Meta 0.9.16, all three from one source commit. The `native-host` extra of its `meerkat-toolkit` wheel requires `meerkat-meta==0.9.16`. Download archives, SDKs and checksums from the [release page](https://github.com/lukacf/meerkat/releases/tag/connect-v0.9.16).
+Choose a published tag in [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v). Use that tag's archives, SDKs and checksums together. At the selected tag, the root `Cargo.toml` gives the Core release (`workspace.package.version`). The Python wheel specifies the Meta version required by its `native-host` extra. Connect 0.9.16 shipped with Core and Meta 0.9.16 from one source commit.
 
 <Note>
-The commands on this page and in the quickstart select released 0.9.16 artifacts.
+The platform measurements and limitations below are for the published 0.9.16 artifacts. Check the notes of your selected release before applying them to another version.
 Connect 0.9.16 does not support in-place updates that change an application's
 tool policy, definition, instructions or runtime; Forge's Stage refuses them,
 so keep the existing installation and state. This limit is read from the

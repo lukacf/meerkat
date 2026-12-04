@@ -85,11 +85,11 @@ impl MemberSessionObservation<'_> {
             .read_member_binding_journal_from(handle.mob_id(), self.anchor.cursor)
             .await?;
         if !session_continued(&self.anchor, &read.events, handle.mob_id(), &self.scope)
-            || !handle
+            || handle
                 .events
                 .creation_record()
                 .await?
-                .is_some_and(|record| record.incarnation == handle.incarnation())
+                .is_none_or(|record| record.incarnation != handle.incarnation())
         {
             return Ok(None);
         }
@@ -1680,11 +1680,11 @@ impl MobHandle {
         let scope = self.capture_member_delivery_scope(member).await?;
         if scope.generation() != binding.generation()
             || scope.session_id() != session
-            || !self
+            || self
                 .events
                 .creation_record()
                 .await?
-                .is_some_and(|record| record.incarnation == self.incarnation())
+                .is_none_or(|record| record.incarnation != self.incarnation())
         {
             return Ok(None);
         }

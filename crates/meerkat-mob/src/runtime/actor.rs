@@ -23056,18 +23056,6 @@ impl MobActor {
         0
     }
 
-    /// What is in flight, for a close and for an observation alike: the
-    /// actor's own busy counts and, only when those are idle, the members'
-    /// native accepted work. One computation, so an observation reads what
-    /// a close is decided on.
-    async fn admission_in_flight(&self, deferred_commands: &VecDeque<RoutedMobCommand>) -> MobBusy {
-        let mut busy = self.admission_busy(deferred_commands);
-        if busy.is_idle() {
-            busy.runs = self.native_accepted_work().await;
-        }
-        busy
-    }
-
     /// Decide one close on the serialized admission path. Mob-admitted work
     /// only enters through this actor, so nothing is admitted between the
     /// native observation and the decision; owner acquisition and the close
@@ -23097,7 +23085,11 @@ impl MobActor {
         request: super::admission_close::CloseRequest,
         deferred_commands: &VecDeque<RoutedMobCommand>,
     ) -> super::admission_close::CloseDecision {
-        let busy = self.admission_in_flight(deferred_commands).await;
+        let mut busy = self.admission_busy(deferred_commands);
+        // A close already prevented by actor work need not wait on a member.
+        if busy.is_idle() {
+            busy.runs = self.native_accepted_work().await;
+        }
         let ownership = Arc::clone(&self.ownership);
         let work_guards = self.work_guards.clone();
         let counts_guards = matches!(
@@ -23123,7 +23115,7 @@ impl MobActor {
 
     /// Observe, on the serialized admission path, the facts a close is
     /// decided on, and decide nothing: the actor's own busy counts, the
-    /// members' native accepted work when those are idle, the foreground
+    /// members' native accepted work when no run is counted, the foreground
     /// leases and why admission is closed when it is. Nothing is closed,
     /// and no owner is taken.
     ///
@@ -23147,7 +23139,13 @@ impl MobActor {
         deferred_commands: &VecDeque<RoutedMobCommand>,
         command_rx: &mpsc::Receiver<RoutedMobCommand>,
     ) -> super::admission_close::MobIdleObservation {
-        let busy = self.admission_in_flight(deferred_commands).await;
+        let mut busy = self.admission_busy(deferred_commands);
+        // An unresolved kickoff can be both a roster transition and a member
+        // session with an admitted turn. Read the latter from its owner; a
+        // roster transition alone is not proof of a run.
+        if busy.runs == 0 {
+            busy.runs = self.native_accepted_work().await;
+        }
         let machine_held = self.dsl_authority.state().held_work_for_idle_observation();
         let phase = self.state();
         let (closed, leases) = self.ownership.closed_and_leases();

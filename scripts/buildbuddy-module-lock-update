@@ -68,19 +68,21 @@ if [[ ! -f "${live_lock}" ]]; then
   exit 1
 fi
 
-snapshots="$(mktemp -d "${TMPDIR:-/tmp}/meerkat-module-lock-update.XXXXXX")"
-trap 'rm -rf "${snapshots}"' EXIT
-
-cp "${live_lock}" "${snapshots}/live.before"
+# A shell string cannot hold NUL and command substitution strips final
+# newlines. Base64 preserves every input byte in the in-memory snapshots;
+# only the encoder's own final newline is stripped. Compare in the shell
+# so neither lock's contents are passed as process arguments.
+live_before="$(base64 < "${live_lock}")"
 
 "${bb_bin}" mod deps --lockfile_mode=update
 
-cp "${live_lock}" "${snapshots}/live.pass1"
-cp "${module_lock}" "${snapshots}/module.pass1"
+live_pass1="$(base64 < "${live_lock}")"
+module_pass1="$(base64 < "${module_lock}")"
 
 "${bb_bin}" mod deps --lockfile_mode=update >/dev/null
 
-if ! cmp -s "${live_lock}" "${snapshots}/live.pass1"; then
+live_pass2="$(base64 < "${live_lock}")"
+if [ "${live_pass2}" != "${live_pass1}" ]; then
   echo "buildbuddy-module-lock-update: the second pass rewrote ${live_lock}." >&2
   echo "  A complete Cargo lockfile must come back unchanged: the Bazel-only crate set's" >&2
   echo "  resolution is not stable. Both files are left as the second pass wrote them;" >&2
@@ -89,10 +91,11 @@ if ! cmp -s "${live_lock}" "${snapshots}/live.pass1"; then
 fi
 
 completed_in_first_pass=1
-if cmp -s "${snapshots}/live.before" "${snapshots}/live.pass1"; then
+if [ "${live_before}" = "${live_pass1}" ]; then
   completed_in_first_pass=0
   # The dedicated lockfile was complete: one pass has to be final.
-  if ! cmp -s "${module_lock}" "${snapshots}/module.pass1"; then
+  module_pass2="$(base64 < "${module_lock}")"
+  if [ "${module_pass2}" != "${module_pass1}" ]; then
     echo "buildbuddy-module-lock-update: ${live_lock} was complete, yet the second pass" >&2
     echo "  changed ${module_lock}. One pass must be final there: the crate extension's" >&2
     echo "  output is not stable. Both files are left as the second pass wrote them;" >&2

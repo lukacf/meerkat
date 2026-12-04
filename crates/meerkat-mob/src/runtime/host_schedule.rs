@@ -194,6 +194,20 @@ impl SurfaceScheduleMobHost for HostObservationScheduleMobHost {
         Ok(None)
     }
 
+    /// The member host resolves a resident identity to its actor-published
+    /// session; it does not admit a separate mob wake. The wrapped host's
+    /// `None` leaves that resolution to this adapter before the session host.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, ScheduleDomainError> {
+        self.unsupported_mob_host
+            .deliver_identity_wake(schedule_id, identity, binding)
+            .await
+    }
+
     /// A redelivery takes the ordinary delivery's route: the resolution
     /// above binds the exact session, and the session host's existing-only
     /// admission answers from that session's earlier input. The trait

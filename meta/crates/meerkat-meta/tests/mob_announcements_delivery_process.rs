@@ -3049,14 +3049,36 @@ fn assert_rows_kept_byte_for_byte(
     );
 }
 
-/// How a candidate boot ends.
+/// How the fixture exits a gateway before reopening the same store.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CandidateEnd {
-    /// Its graceful shutdown, which keeps every member's work exactly as
-    /// the store holds it.
+enum GatewayExit {
     Shutdown,
-    /// A kill: nothing is unregistered and nothing is written at exit.
     Kill,
+}
+
+impl GatewayExit {
+    fn reap(self, mut gateway: Gateway) {
+        if self == Self::Shutdown {
+            gateway.shutdown_and_reap();
+        }
+        // Drop kills and waits for this child if it has not already exited.
+    }
+}
+
+/// The preceding authoritative shutdown stopped the mob. The candidate
+/// reports the listed identity as deferred, not as broken or bootstrapped.
+fn assert_stopped_candidate_bootstrap(bootstrap: &Value) {
+    assert_eq!(bootstrap["complete"], json!(true), "{bootstrap}");
+    assert_eq!(bootstrap["ready"], json!(true), "{bootstrap}");
+    assert_eq!(bootstrap["timed_out"], json!(false), "{bootstrap}");
+    assert_eq!(bootstrap["counts"]["broken"], json!(0), "{bootstrap}");
+    assert_eq!(bootstrap["counts"]["deferred"], json!(1), "{bootstrap}");
+    assert_eq!(bootstrap["identities"], json!({}), "{bootstrap}");
+    assert_eq!(
+        bootstrap["deferred"],
+        json!([{ "identity": IDENTITY, "reason": "mob_stopped" }]),
+        "{bootstrap}"
+    );
 }
 
 /// A candidate launch over a store that holds a member's open run and an
@@ -3075,17 +3097,17 @@ enum CandidateEnd {
 /// queued one, once each, and nothing the candidate refused.
 #[test]
 fn a_candidate_launch_runs_no_stored_member_work_and_the_authoritative_launch_runs_it_once() {
-    held_work_across_a_candidate("held-work", CandidateEnd::Shutdown);
+    held_work_across_a_candidate("held-work", GatewayExit::Shutdown);
 }
 
 /// The same with the candidate killed instead of shut down: the
 /// authoritative launch that follows still runs the stored work once each.
 #[test]
 fn a_killed_candidate_leaves_the_stored_member_work_to_the_authoritative_launch() {
-    held_work_across_a_candidate("killed-held-work", CandidateEnd::Kill);
+    held_work_across_a_candidate("killed-held-work", GatewayExit::Kill);
 }
 
-fn held_work_across_a_candidate(label: &str, end: CandidateEnd) {
+fn held_work_across_a_candidate(label: &str, end: GatewayExit) {
     let state = tempfile::tempdir().expect("state dir");
     let config_dir = tempfile::tempdir().expect("config dir");
     let log = Arc::new(Mutex::new(ModelLog::default()));
@@ -3116,39 +3138,22 @@ fn held_work_across_a_candidate(label: &str, end: CandidateEnd) {
         (1, 0)
     );
     let rows_before = stored_input_rows(state.path());
+    let journal = mob_journal_kinds(state.path());
 
     // Boot 2, a candidate over the same state: it admits no member input,
     // and it runs nothing.
     let mut params = init_params(state.path(), &host_config, "eager_materialize", 0);
     params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
     let mut candidate = boot_with_params(&format!("{label}-2"), None, vec![roster_spec()], params);
-    // Its bootstrap completes with no broken identity although its edges are
-    // a census and its member's runs are held, and the held member reads
-    // active, which the Console reports as ready.
+    // A stopped mob's roster is not weighed, but the member still has its
+    // stored status. Neither fact authorizes the candidate to run its turn.
     let bootstrap = candidate.call(
         "meta/wait_identity_bootstrap",
         json!({ "timeout_ms": 60_000 }),
     );
     let status = candidate.call("meta/status_identity", json!({ "identity": IDENTITY }));
-    assert_eq!(
-        (
-            bootstrap["complete"].clone(),
-            bootstrap["ready"].clone(),
-            bootstrap["timed_out"].clone(),
-            bootstrap["counts"]["broken"].clone(),
-            bootstrap.get("deferred").cloned(),
-            status["state"].clone(),
-        ),
-        (
-            json!(true),
-            json!(true),
-            json!(false),
-            json!(0),
-            None,
-            json!("active")
-        ),
-        "the candidate's bootstrap: {bootstrap}\nits member: {status}"
-    );
+    assert_stopped_candidate_bootstrap(&bootstrap);
+    assert_eq!(status["state"], json!("active"), "{status}");
     for method in MEMBER_INPUT_METHODS {
         let refused = candidate.request(
             method,
@@ -3209,14 +3214,9 @@ fn held_work_across_a_candidate(label: &str, end: CandidateEnd) {
         );
     }
     assert_candidate_runs_nothing(&mut candidate, &log);
-    if end == CandidateEnd::Shutdown {
-        candidate.shutdown_and_reap();
-        drop(candidate);
-        assert_rows_kept_byte_for_byte(&rows_before, &stored_input_rows(state.path()));
-    } else {
-        // Drop kills the gateway process.
-        drop(candidate);
-    }
+    end.reap(candidate);
+    assert_rows_kept_byte_for_byte(&rows_before, &stored_input_rows(state.path()));
+    assert_eq!(mob_journal_kinds(state.path()), journal);
 
     // Boot 3, authoritative: the held turn's input runs again, then the queued
     // input runs.
@@ -3293,8 +3293,9 @@ fn a_candidate_launch_defers_a_new_identity_and_a_role_move_to_the_authoritative
         json!("active"),
         "{bootstrap}"
     );
-    first.shutdown_and_reap();
-    drop(first);
+    // Keep the mob running in storage so the candidate can weigh the roster.
+    GatewayExit::Kill.reap(first);
+    let journal = mob_journal_kinds(state.path());
 
     // Boot 2, a candidate of the next version over the same state.
     let mut candidate = boot_with_params(
@@ -3348,6 +3349,8 @@ fn a_candidate_launch_defers_a_new_identity_and_a_role_move_to_the_authoritative
     );
     candidate.shutdown_and_reap();
     drop(candidate);
+
+    assert_eq!(mob_journal_kinds(state.path()), journal);
 
     // Boot 3, authoritative, with the same roster: it creates the lead and
     // moves the specialist.
@@ -3415,11 +3418,6 @@ fn mob_journal_kinds(state: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The record of a stopped mob's lift: the one event a candidate adds to
-/// the shared mob store when the authoritative launch's graceful shutdown
-/// left the mob stopped, as that launch's own next start would.
-const MOB_LIFT_MARKER: &str = "placed_completion_lifecycle_quiesce_ended";
-
 /// A candidate launch in eager_materialize over a store with a member and
 /// two dormant identities, which a roster pass retired when its roster no
 /// longer listed them, their sessions kept by Core (a retire of the
@@ -3432,11 +3430,9 @@ const MOB_LIFT_MARKER: &str = "placed_completion_lifecycle_quiesce_ended";
 /// fresh_session. The recorder ran a turn before the roster dropped it, so
 /// its session is born: its seat would bind a member to that stored
 /// session, which Core journals in the shared mob store, so it is deferred
-/// as resume_member. The candidate's bootstrap completes with no broken
-/// identity, and the one event it adds to the mob journal is the lift of
-/// the mob the authoritative launch's graceful shutdown left stopped: it
-/// seats no member and stops nothing. The authoritative launch that follows
-/// seats both dormant identities again.
+/// as resume_member. The preceding gateway exits without stopping the mob.
+/// The candidate's bootstrap leaves the journal unchanged, with no broken
+/// identity. The next authoritative launch seats both dormant identities.
 #[test]
 fn a_candidate_launch_defers_a_dormant_identity_instead_of_resuming_it() {
     let state = tempfile::tempdir().expect("state dir");
@@ -3514,8 +3510,8 @@ fn a_candidate_launch_defers_a_dormant_identity_instead_of_resuming_it() {
         (json!(true), json!("active"), true, true),
         "the roster pass retired the identities it no longer lists: {bootstrap}"
     );
-    dropping.shutdown_and_reap();
-    drop(dropping);
+    // The running-mob census distinguishes a fresh session from a resume.
+    GatewayExit::Kill.reap(dropping);
     let journal = mob_journal_kinds(state.path());
 
     // Boot 2, a candidate over the same state.
@@ -3577,12 +3573,7 @@ fn a_candidate_launch_defers_a_dormant_identity_instead_of_resuming_it() {
     );
     candidate.shutdown_and_reap();
     drop(candidate);
-    let after = mob_journal_kinds(state.path());
-    let added = after.get(journal.len()..).unwrap_or_default();
-    assert!(
-        after.starts_with(&journal) && added.len() == 1 && added[0] == MOB_LIFT_MARKER,
-        "the candidate journals exactly one event, the lift of the stopped mob: {added:?}"
-    );
+    assert_eq!(mob_journal_kinds(state.path()), journal);
 
     // Boot 3, authoritative: it seats both dormant identities again.
     let mut third = boot_with(
@@ -3674,15 +3665,21 @@ fn a_candidate_launch_holds_a_child_mob_members_kept_turn() {
     third.shutdown_and_reap();
 }
 
-/// A candidate launch retires no member. Its roster no longer lists the
-/// announcer, whose turn the authoritative launch kept open across its
-/// shutdown: the candidate boots the stored roster, logs in its roster
-/// census that the authoritative launch's roster pass would retire the
-/// announcer, and refuses an explicit retire, respawn or reset typed. The
-/// announcer's work is intact: the authoritative launch that follows, with
-/// the announcer listed again, resumes its turn once.
+/// On a running mob the candidate names the omitted member it would retire,
+/// without retiring it or touching its held work.
 #[test]
 fn a_candidate_launch_retires_no_member_its_roster_drops() {
+    dropped_member_across_a_candidate(GatewayExit::Kill);
+}
+
+/// After graceful authoritative shutdown the candidate does not even weigh
+/// the omitted member. Its next authoritative launch still resumes the work.
+#[test]
+fn a_candidate_launch_leaves_an_unlisted_member_of_a_stopped_mob_alone() {
+    dropped_member_across_a_candidate(GatewayExit::Shutdown);
+}
+
+fn dropped_member_across_a_candidate(predecessor: GatewayExit) {
     let state = tempfile::tempdir().expect("state dir");
     let config_dir = tempfile::tempdir().expect("config dir");
     let log = Arc::new(Mutex::new(ModelLog::default()));
@@ -3691,8 +3688,7 @@ fn a_candidate_launch_retires_no_member_its_roster_drops() {
     std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
     let both = || vec![roster_spec(), announcer_roster_spec()];
 
-    // Boot 1, authoritative: the announcer's turn is held open, and the
-    // graceful shutdown keeps it.
+    // Boot 1, authoritative: the announcer has a durable, open turn.
     let mut first = boot_with(
         "dropped-member-1",
         state.path(),
@@ -3709,9 +3705,9 @@ fn a_candidate_launch_retires_no_member_its_roster_drops() {
     wait_until("the held turn to reach the model", SETTLE_TIMEOUT, || {
         log.lock().unwrap().held
     });
-    first.shutdown_and_reap();
-    drop(first);
+    predecessor.reap(first);
     assert_eq!(turns_on(&log, HOLD_MARKER), 1);
+    let journal = mob_journal_kinds(state.path());
 
     // Boot 2, a candidate whose roster drops the announcer.
     let mut params = init_params(
@@ -3722,16 +3718,31 @@ fn a_candidate_launch_retires_no_member_its_roster_drops() {
     );
     params["runtime_options"]["mob_composition"] = json!({ "authority": "candidate" });
     let mut candidate = boot_with_params("dropped-member-2", None, vec![roster_spec()], params);
-    candidate.wait_for_stderr("candidate launch roster census", SETTLE_TIMEOUT);
-    assert!(
-        candidate.stderr_has_line(&[
+    if predecessor == GatewayExit::Shutdown {
+        let bootstrap = candidate.call(
+            "meta/wait_identity_bootstrap",
+            json!({ "timeout_ms": 60_000 }),
+        );
+        assert_stopped_candidate_bootstrap(&bootstrap);
+        candidate.wait_for_stderr("these identities are deferred", SETTLE_TIMEOUT);
+        assert!(candidate.stderr_has_line(&[
             "candidate launch roster census",
-            "would_retire=1",
-            ANNOUNCER
-        ]),
-        "the census names the member the roster pass would retire\n{}",
-        candidate.stderr_tail()
-    );
+            "deferred=1",
+            &format!("{IDENTITY} (mob_stopped)"),
+        ]));
+        assert!(!candidate.stderr_has_line(&["candidate launch roster census", ANNOUNCER]));
+    } else {
+        candidate.wait_for_stderr("the authoritative launch would retire", SETTLE_TIMEOUT);
+        assert!(
+            candidate.stderr_has_line(&[
+                "candidate launch roster census",
+                "would_retire=1",
+                ANNOUNCER
+            ]),
+            "the census names the member the roster pass would retire\n{}",
+            candidate.stderr_tail()
+        );
+    }
     for method in ["meta/retire", "meta/respawn", "meta/reset"] {
         let refused = candidate.request(method, json!({ "identity": IDENTITY }), RPC_TIMEOUT);
         assert_eq!(
@@ -3748,6 +3759,8 @@ fn a_candidate_launch_retires_no_member_its_roster_drops() {
     assert_candidate_runs_nothing(&mut candidate, &log);
     candidate.shutdown_and_reap();
     drop(candidate);
+
+    assert_eq!(mob_journal_kinds(state.path()), journal);
 
     // Boot 3, authoritative, listing the announcer again: its kept turn
     // resumes, once.

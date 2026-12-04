@@ -350,15 +350,15 @@ elif case in ("completing:1", "out-of-step:1"):
 elif case == "out-of-step:2":
     # A second pass that does not record the written file.
     pass
-elif case == "unstable-module:1":
-    record("first answer")
-elif case == "unstable-module:2":
-    record("second answer")
-elif case == "unstable-live:1":
-    LIVE.write_text("first resolution\n")
-    record()
-elif case == "unstable-live:2":
-    LIVE.write_text("second resolution\n")
+elif case in ("unstable-module:1", "unstable-module:2"):
+    record("same answer")
+    if number == 2:
+        # Equal parsed JSON is not byte equality.
+        with MODULE.open("ab") as out:
+            out.write(b"\n")
+elif case in ("unstable-live:1", "unstable-live:2"):
+    # Reading either file through plain shell substitution loses this change.
+    LIVE.write_bytes(b"resolution" + b"\n" * number)
     record()
 elif case == "failing:1":
     print("stub bb: evaluation failed", file=sys.stderr)

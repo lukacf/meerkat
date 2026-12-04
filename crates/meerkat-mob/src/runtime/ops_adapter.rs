@@ -667,9 +667,8 @@ impl MobOpsAdapter {
             bindings
                 .awaiting_owner
                 .iter()
-                .filter_map(|(child, waiting)| {
-                    (&waiting.owner == owner_session_id).then(|| child.clone())
-                }),
+                .filter(|(_, waiting)| &waiting.owner == owner_session_id)
+                .map(|(child, _)| child.clone()),
         );
         sessions.sort();
         sessions

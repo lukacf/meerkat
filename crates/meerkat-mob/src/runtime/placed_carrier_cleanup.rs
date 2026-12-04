@@ -17,6 +17,8 @@ use crate::MobId;
 use crate::error::MobError;
 use crate::machines::mob_machine::{HostId, MobMachineAuthority, PlacedRetirementQuiesce};
 use crate::store::{MobPlacedSpawnCarrierRecord, PlacedSpawnCarrierPhase};
+#[cfg(target_arch = "wasm32")]
+use crate::tokio;
 use meerkat_core::comms::TrustedPeerDescriptor;
 use std::sync::Arc;
 

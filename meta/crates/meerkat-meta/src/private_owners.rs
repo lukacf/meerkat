@@ -696,6 +696,14 @@ pub(crate) enum HolderThen {
     NoEndedPrivateMember,
 }
 
+/// The journal's answer for a closed interval. An unread journal may still
+/// acquire the facts; an indeterminate handover in a read journal is final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldersBetween {
+    NotReadYet,
+    Said(HolderThen),
+}
+
 /// Whether `at_ms` is the moment a member private to one person was seated
 /// after a member private to another person, among `seatings` (each with
 /// its time and the person its member is private to, oldest first).
@@ -971,6 +979,67 @@ impl NameHolders {
         } else {
             HolderThen::NoEndedPrivateMember
         }
+    }
+
+    /// Fold the point answers over the whole closed interval. A point's
+    /// holder can change only at a seating or on the millisecond after it:
+    /// the handover instant itself has the journal's usual tie rules. A
+    /// retirement changes a seating's fate, not which seating held a point.
+    fn holders_in_interval(&self, first: u64, last: u64) -> HolderThen {
+        use HolderThen::{EndedPrivateMember, NoEndedPrivateMember, NotKnown};
+        if first > last {
+            return NotKnown;
+        }
+        let mut owners = Vec::new();
+        let mut private = Vec::new();
+        let mut fates = Vec::new();
+        let mut continuing = None;
+        for (index, row) in self.0.iter().enumerate() {
+            let Some((owner, _)) = self.seated(index) else {
+                continue;
+            };
+            // A rebuild for the same person with no intervening end has
+            // the same fate. Follow each such chain once, not once per seat.
+            let fate = match (owner, continuing) {
+                (None, _) => NoEndedPrivateMember,
+                (Some(now), Some((previous, fate))) if now == previous => fate,
+                (Some(_), _) => self.holder_since(index),
+            };
+            continuing = owner
+                .filter(|_| self.ended(index).is_none())
+                .map(|o| (o, fate));
+            owners.push((row.at_ms, owner.map(str::to_owned)));
+            private.push((row.at_ms, owner.is_some()));
+            fates.push(fate);
+        }
+        let answer_at = |at: u64| {
+            // Only the preceding seating and those at this exact instant
+            // participate in either point rule. The fates still come from
+            // the complete journal, including ends after the interval.
+            let start = owners.partition_point(|(t, _)| *t < at).saturating_sub(1);
+            let end = owners.partition_point(|(t, _)| *t <= at);
+            if handed_over_at(&owners[start..end], at) {
+                NotKnown
+            } else {
+                holding_seating(&private[start..end], at)
+                    .map_or(NoEndedPrivateMember, |i| fates[start + i])
+            }
+        };
+        let mut answer = answer_at(first);
+        for (t, _) in owners
+            .iter()
+            .skip_while(|(t, _)| *t < first)
+            .take_while(|(t, _)| *t <= last)
+        {
+            for at in std::iter::once(*t).chain(t.checked_add(1).filter(|after| *after <= last)) {
+                match answer_at(at) {
+                    EndedPrivateMember => return EndedPrivateMember,
+                    NotKnown if answer == NoEndedPrivateMember => answer = NotKnown,
+                    _ => {}
+                }
+            }
+        }
+        answer
     }
 
     /// Whether the member that held the name at `at_ms` is private to a
@@ -5268,6 +5337,36 @@ impl PrivateOwners {
         })
     }
 
+    /// Decide who held one name from `first` through `last` from one read
+    /// of its journal rows. Do not turn a first read or reload crossing
+    /// that snapshot into a final answer about the name.
+    pub(crate) fn holders_between(
+        &self,
+        mob_id: &str,
+        name: &str,
+        first: u64,
+        last: u64,
+    ) -> HoldersBetween {
+        let first_reads = self.inner.first_reads.0.subscribe();
+        let mob_reads = self.inner.mob_reads.0.subscribe();
+        if !self.reads_who_held_names_in(mob_id) {
+            return HoldersBetween::NotReadYet;
+        }
+        let answer = self.with_holders(mob_id, name, |holders| match holders {
+            _ if first > last => HolderThen::NotKnown,
+            Some(holders) => holders.holders_in_interval(first, last),
+            None => HolderThen::NoEndedPrivateMember,
+        });
+        if !matches!(first_reads.has_changed(), Ok(false))
+            || !matches!(mob_reads.has_changed(), Ok(false))
+            || !self.reads_who_held_names_in(mob_id)
+        {
+            HoldersBetween::NotReadYet
+        } else {
+            HoldersBetween::Said(answer)
+        }
+    }
+
     /// Whether the record knows a member private to a person that has
     /// ended.
     pub(crate) fn knows_an_ended_private_member(&self) -> bool {
@@ -5570,6 +5669,105 @@ mod tests {
             crate::access::PRIVATE_TO_LABEL.to_string(),
             OWNER.to_string(),
         )])
+    }
+
+    fn interval_seat(owner: Option<&str>) -> HolderStep {
+        HolderStep::Seated {
+            owner: owner.map(str::to_owned),
+            ephemeral: true,
+            seated_as: SeatedAs::default(),
+        }
+    }
+
+    fn interval_record(rows: impl IntoIterator<Item = (u64, HolderStep)>) -> PrivateOwners {
+        let owners = PrivateOwners::default();
+        for (cursor, (at_ms, step)) in rows.into_iter().enumerate() {
+            owners.note_journal_step(&MemberJournalStep {
+                mob_id: "m".into(),
+                member: "worker".into(),
+                cursor: u64::try_from(cursor + 1).unwrap(),
+                at_ms,
+                step,
+            });
+        }
+        owners
+    }
+
+    #[test]
+    fn expiry_interval_finds_a_private_member_missed_by_both_endpoints() {
+        use HolderThen::{EndedPrivateMember, NoEndedPrivateMember};
+        let record = interval_record([
+            (10, interval_seat(None)),
+            (20, interval_seat(Some("one"))),
+            (30, HolderStep::Retired),
+            (40, interval_seat(None)),
+        ]);
+        assert_eq!(record.holder_then("m", "worker", 15), NoEndedPrivateMember);
+        assert_eq!(record.holder_then("m", "worker", 50), NoEndedPrivateMember);
+        assert_eq!(
+            record.holders_between("m", "worker", 15, 50),
+            HoldersBetween::Said(EndedPrivateMember)
+        );
+        assert_eq!(
+            record.holders_between("m", "worker", 41, 50),
+            HoldersBetween::Said(NoEndedPrivateMember)
+        );
+    }
+
+    #[test]
+    fn expiry_interval_preserves_the_point_rule_and_an_ended_members_reseatings() {
+        use HolderThen::{EndedPrivateMember, NotKnown};
+        let record = interval_record([
+            (10, interval_seat(Some("one"))),
+            (20, interval_seat(Some("two"))),
+            (30, interval_seat(Some("two"))),
+            (40, HolderStep::Removed),
+        ]);
+        assert_eq!(
+            record.holders_between("m", "worker", 20, 20),
+            HoldersBetween::Said(NotKnown)
+        );
+        assert_eq!(
+            record.holders_between("m", "worker", 15, 21),
+            HoldersBetween::Said(EndedPrivateMember)
+        );
+        for first in 8..=42 {
+            for last in first..=42 {
+                let expected = (first..=last)
+                    .map(|at| record.holder_then("m", "worker", at))
+                    .fold(HolderThen::NoEndedPrivateMember, |old, point| {
+                        match (old, point) {
+                            (EndedPrivateMember, _) | (_, EndedPrivateMember) => EndedPrivateMember,
+                            (NotKnown, _) | (_, NotKnown) => NotKnown,
+                            _ => HolderThen::NoEndedPrivateMember,
+                        }
+                    });
+                assert_eq!(
+                    record.holders_between("m", "worker", first, last),
+                    HoldersBetween::Said(expected),
+                    "{first}..={last}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_interval_distinguishes_an_owed_read_from_a_read_empty_journal() {
+        let record = PrivateOwners::default();
+        let owed = record.owe_a_first_read_in_tests();
+        assert_eq!(
+            record.holders_between("m", "worker", 1, 3),
+            HoldersBetween::NotReadYet
+        );
+        drop(owed);
+        assert_eq!(
+            record.holders_between("m", "worker", 1, 3),
+            HoldersBetween::Said(HolderThen::NoEndedPrivateMember)
+        );
+        assert_eq!(
+            record.holders_between("m", "worker", 3, 1),
+            HoldersBetween::Said(HolderThen::NotKnown)
+        );
     }
 
     /// A creation record names its creating member exactly when one

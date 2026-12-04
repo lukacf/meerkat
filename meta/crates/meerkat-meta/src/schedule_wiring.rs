@@ -2616,14 +2616,14 @@ impl EndedHolderFires {
                 FireAttempt::Fire,
                 schedules,
                 schedule_id,
-                occurrence_id,
+                Some(occurrence_id),
                 mob_id,
                 member,
             )
             .await
         {
             FireRead::Deliver => "deliver",
-            FireRead::Kept(_) => "kept",
+            FireRead::Kept(_) | FireRead::Refused(_) => "kept",
             FireRead::Ended(_) => "ended",
         }
     }
@@ -2636,16 +2636,27 @@ impl EndedHolderFires {
     /// with the schedule, the occurrence, the mob, the member and the
     /// reason; a schedule made for an ended private member is deleted here.
     /// Nothing of what a schedule sends is read or logged.
+    ///
+    /// A wake outside a fired occurrence ([`FireAttempt::ExpiryWake`]) has
+    /// no occurrence and is read over every member that held the name from
+    /// the schedule's creation to its last write (below). Its schedule is
+    /// not deleted here: the wake is asked for from inside the schedule's
+    /// own visit, which still writes the schedule's refill deadline after
+    /// the answer, and a delete in between would make that write a refused
+    /// one, a refill fault of the tick. The end's follower deletes the
+    /// schedules it is shown for an ended private member
+    /// ([`EndedPrivateMemberSchedules`]); a schedule no follower saw stays
+    /// stored after this answer, expired, and fires nothing.
     async fn read(
         &self,
         attempt: FireAttempt,
         schedules: &ScheduleService,
         schedule_id: &meerkat::ScheduleId,
-        occurrence_id: &meerkat::OccurrenceId,
+        occurrence_id: Option<&meerkat::OccurrenceId>,
         mob_id: &str,
         member: &str,
     ) -> FireRead {
-        use crate::private_owners::HolderThen;
+        use crate::private_owners::{HolderThen, HoldersBetween};
         let fires = self.fires_of(mob_id).await;
         // A fire addressed to a member of a mob the host does not have is
         // not read here and goes on as before.
@@ -2656,7 +2667,7 @@ impl EndedHolderFires {
             tracing::warn!(
                 mob_id = %mob_id,
                 schedule_id = %schedule_id,
-                occurrence_id = %occurrence_id,
+                occurrence_id = occurrence_id.map(tracing::field::display),
                 target_member = %member,
                 attempt = attempt.as_str(),
                 why,
@@ -2669,6 +2680,29 @@ impl EndedHolderFires {
                 attempt.kept()
             ))
         };
+        // A cause that does not pass: nothing the record will read later
+        // says more. A fire so kept ends when its claim lapses. A wake has
+        // no claim, so for a wake such a cause is an answer of its own: the
+        // wake is not delivered and is not to be asked for again.
+        let lasting = |why: &str| {
+            if attempt != FireAttempt::ExpiryWake {
+                return kept(why);
+            }
+            tracing::warn!(
+                mob_id = %mob_id,
+                schedule_id = %schedule_id,
+                target_member = %member,
+                attempt = attempt.as_str(),
+                why,
+                "the wake that tells a member addressed by name that its schedule expired is \
+                 not delivered and will not be asked for again: who held the name cannot be \
+                 said, now or later"
+            );
+            FireRead::Refused(format!(
+                "the wake that tells of the schedule's expiry is not delivered to a member \
+                 addressed by name (member {member}): {why}"
+            ))
+        };
         if fires == FiresOfMob::NotServedNow {
             return kept("the host has the mob and could not serve it for this attempt");
         }
@@ -2678,9 +2712,10 @@ impl EndedHolderFires {
         if !owners.reads_who_held_names_in(mob_id) {
             return kept("the record of who held the name has not read the mob's journal yet");
         }
-        // The journal is read and holds no ended private member: no
-        // schedule is one's, and no schedule is read.
-        if !owners.knows_an_ended_private_member() {
+        // Ordinary fires can skip reading the schedule when no ended private
+        // member is known. An expiry uses the journal's answer for its whole
+        // interval, including whether that journal has been read.
+        if attempt != FireAttempt::ExpiryWake && !owners.knows_an_ended_private_member() {
             return FireRead::Deliver;
         }
         let schedule = match schedules.get(schedule_id).await {
@@ -2698,8 +2733,37 @@ impl EndedHolderFires {
             u64::try_from(schedule.config.created_at_utc.timestamp_millis()),
             u64::try_from(schedule.config.updated_at_utc.timestamp_millis()),
         ) else {
-            return kept("the schedule's times cannot be read against the journal");
+            return lasting("the schedule's times cannot be read against the journal");
         };
+        // A wake is about a schedule that has ended, and the end's own
+        // record set the schedule's time of last change: that moment is not
+        // a holder's doing, and the time a holder last changed the schedule
+        // is not kept. So the record is asked about every member that held
+        // the name from the schedule's creation to that record. An ended
+        // private member among them ends the wake for this schedule, also
+        // where it never touched the schedule: the read fails closed for
+        // the one schedule. Nothing is deleted here (see above).
+        if attempt == FireAttempt::ExpiryWake {
+            return match owners.holders_between(mob_id, member, made_ms, changed_ms.max(made_ms)) {
+                // One answer says both whether the record has read the mob
+                // and what it says of the interval: a record that owes a
+                // read passes, and is never taken for a journal that cannot
+                // say.
+                HoldersBetween::NotReadYet => {
+                    kept("the record of who held the name has not read the mob's journal yet")
+                }
+                HoldersBetween::Said(HolderThen::NoEndedPrivateMember) => FireRead::Deliver,
+                HoldersBetween::Said(HolderThen::NotKnown) => lasting(
+                    "the record cannot say what became of a member that held the name between \
+                     the schedule's creation and its end",
+                ),
+                HoldersBetween::Said(HolderThen::EndedPrivateMember) => FireRead::Ended(format!(
+                    "a member private to a person held this schedule's target name and has \
+                     ended; {} (member {member})",
+                    attempt.ended()
+                )),
+            };
+        }
         let made = owners.holder_then(mob_id, member, made_ms);
         let changed = owners.holder_then(mob_id, member, changed_ms);
         if made != HolderThen::EndedPrivateMember && changed != HolderThen::EndedPrivateMember {
@@ -2737,9 +2801,9 @@ impl EndedHolderFires {
     }
 }
 
-/// Which attempt at an occurrence [`EndedHolderFires::read`] judges. The
-/// sentence an occurrence's record carries says what that attempt did not
-/// do, and no more.
+/// Which attempt at an occurrence [`EndedHolderFires::read`] judges, or the
+/// wake outside an occurrence it judges the same way. The sentence an
+/// answer carries says what that attempt did not do, and no more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FireAttempt {
     /// The occurrence's fire: nothing of it was delivered before.
@@ -2750,6 +2814,11 @@ enum FireAttempt {
     /// A redelivery of a kind this build does not know: what an earlier
     /// attempt did is not said.
     OtherRedelivery,
+    /// No fire: the wake that tells the member a schedule targets by name
+    /// that the schedule expired
+    /// ([`SurfaceScheduleMobHost::deliver_identity_wake`]). It has no
+    /// occurrence, and its words name the schedule.
+    ExpiryWake,
 }
 
 impl FireAttempt {
@@ -2771,6 +2840,7 @@ impl FireAttempt {
             Self::Fire => "fire",
             Self::AdmittedRedelivery => "admitted_redelivery",
             Self::OtherRedelivery => "other_redelivery",
+            Self::ExpiryWake => "expiry_wake",
         }
     }
 
@@ -2785,6 +2855,10 @@ impl FireAttempt {
             Self::OtherRedelivery => {
                 "nothing is delivered to a member addressed by name by this attempt"
             }
+            Self::ExpiryWake => {
+                "the wake that tells a member addressed by name that its schedule expired is \
+                 not delivered now"
+            }
         }
     }
 
@@ -2798,6 +2872,9 @@ impl FireAttempt {
                  its name"
             }
             Self::OtherRedelivery => "nothing is delivered to its name by this attempt",
+            Self::ExpiryWake => {
+                "the wake that tells of the schedule's expiry is not delivered to its name"
+            }
         }
     }
 }
@@ -2831,6 +2908,11 @@ enum FireRead {
     /// schedule was asked to be deleted. With the sentence the occurrence's
     /// record carries.
     Ended(String),
+    /// A wake only ([`FireAttempt::ExpiryWake`]): the record cannot say who
+    /// held the name and nothing it will read later says more. The wake is
+    /// not delivered and is not to be asked for again. A fire is never
+    /// answered so: it is kept, and ends when its claim lapses.
+    Refused(String),
 }
 
 /// A schedule mob host behind [`EndedHolderFires`].
@@ -2867,14 +2949,16 @@ impl EndedHolderGuardedMobHost {
                 attempt,
                 &self.schedules,
                 &occurrence.schedule_id,
-                &occurrence.occurrence_id,
+                Some(&occurrence.occurrence_id),
                 mob_id,
                 member,
             )
             .await
         {
             FireRead::Deliver => None,
-            FireRead::Kept(detail) => {
+            // The read answers no fire as refused; were it to, the fire
+            // is kept, as where the record cannot say.
+            FireRead::Kept(detail) | FireRead::Refused(detail) => {
                 Some(Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
                     detail,
                 }))
@@ -2940,14 +3024,14 @@ impl ScheduleRunnableHost for EndedHolderGuardedRunnables {
                     FireAttempt::Fire,
                     &self.schedules,
                     &invocation.schedule_id,
-                    &invocation.occurrence_id,
+                    Some(&invocation.occurrence_id),
                     mob_id.as_str(),
                     &send.identity,
                 )
                 .await
             {
                 FireRead::Deliver => {}
-                FireRead::Kept(detail) | FireRead::Ended(detail) => {
+                FireRead::Kept(detail) | FireRead::Ended(detail) | FireRead::Refused(detail) => {
                     return Err(HostRunnableError::Failed { detail });
                 }
             }
@@ -3090,6 +3174,57 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         binding: &meerkat::IdentityTargetBinding,
     ) -> meerkat::surface::MobIdentityHolding {
         self.inner.identity_holding(binding).await
+    }
+
+    /// A wake outside a fired occurrence is addressed to a member by name
+    /// as a fire is, and its words name the schedule it is about. It is
+    /// read as a fire is, by that schedule, before the wrapped host is
+    /// asked ([`FireAttempt::ExpiryWake`]): a wake the record lets through
+    /// reaches the wrapped host; one the record cannot decide yet is
+    /// deferred, so it is asked for again; one the record will never be
+    /// able to decide is refused for good, so it is not asked for again;
+    /// one whose schedule was made for a member
+    /// private to a person that has ended is answered as ended, and the
+    /// wrapped host is asked for nothing.
+    ///
+    /// The caller resolves an identity to a session itself only where this
+    /// answer says that no mob host owns it
+    /// ([`Self::resolve_identity_target`], handed on unread), so this read
+    /// stands before that route as well.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
+        let (mob_id, member) = self.fires.named_by_identity(binding);
+        match self
+            .fires
+            .read(
+                FireAttempt::ExpiryWake,
+                &self.schedules,
+                schedule_id,
+                None,
+                &mob_id,
+                &member,
+            )
+            .await
+        {
+            FireRead::Deliver => {
+                self.inner
+                    .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                    .await
+            }
+            FireRead::Kept(detail) => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
+            FireRead::Ended(detail) => {
+                Ok(Some(meerkat::surface::IdentityWakeDelivery::ended(detail)))
+            }
+            FireRead::Refused(detail) => Ok(Some(meerkat::surface::IdentityWakeDelivery::refused(
+                detail,
+            ))),
+        }
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
@@ -4444,6 +4579,27 @@ impl InternalDeliveryScheduleMobHost {
         content: &meerkat_core::ContentInput,
         wake: Option<&meerkat::surface::ScheduledWake<'_>>,
     ) -> Option<Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        let delivered = self
+            .deliver_on_internal_lane(delivery_identity, mob_id, member_id, content, wake)
+            .await?;
+        Some(delivered.map(|delivery| delivery.into_dispatch(occurrence, delivery_identity)))
+    }
+
+    /// The delivery the internal lane makes for a member of this mob, with
+    /// no occurrence in it: what a fire's dispatch is built from
+    /// ([`Self::deliver_internal_member_wake`]), and what a wake outside a
+    /// fired occurrence is answered from
+    /// ([`SurfaceScheduleMobHost::deliver_identity_wake`]). `None` when the
+    /// delivery is not this host's to make here; `Err` only for a retryable
+    /// refusal (`DeliveryRepairDeferred`).
+    async fn deliver_on_internal_lane(
+        &self,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        mob_id: &str,
+        member_id: &str,
+        content: &meerkat_core::ContentInput,
+        wake: Option<&meerkat::surface::ScheduledWake<'_>>,
+    ) -> Option<Result<LaneDelivery, meerkat::ScheduleDomainError>> {
         let lane = self.lane_of(mob_id)?;
         // Binding member ids arrive in ROSTER space (the authoring rewrite
         // stores `entry.agent_identity`, and meerkat's delivery-time identity
@@ -4480,13 +4636,7 @@ impl InternalDeliveryScheduleMobHost {
                         }
                         _ => meerkat::DeliveryFailureReason::RuntimeRejected,
                     };
-                    return Some(Ok(immediate_delivery_failure(
-                        occurrence,
-                        detail,
-                        reason,
-                        Some(delivery_identity.correlation_id.clone()),
-                        None,
-                    )));
+                    return Some(Ok(LaneDelivery::failed(detail, reason)));
                 }
             },
             None => None,
@@ -4571,19 +4721,13 @@ impl InternalDeliveryScheduleMobHost {
                     )
                     .await
                 {
-                    Ok(Some(_)) => Ok(immediate_completed_dispatch(
-                        occurrence,
-                        Some(delivery_identity.correlation_id.clone()),
-                    )),
-                    Ok(None) => Ok(immediate_delivery_failure(
-                        occurrence,
+                    Ok(Some(_)) => Ok(LaneDelivery::delivered(None)),
+                    Ok(None) => Ok(LaneDelivery::failed(
                         format!(
                             "identity schedule delivery has no bound session bridge \
                              (member {member_id})"
                         ),
                         meerkat::DeliveryFailureReason::RuntimeRejected,
-                        Some(delivery_identity.correlation_id.clone()),
-                        None,
                     )),
                     // Refusals are mapped by type: a retryable one leaves the
                     // occurrence reclaimable, a final one ends it typed.
@@ -4597,22 +4741,15 @@ impl InternalDeliveryScheduleMobHost {
                             IdentityFireRefusal::Retry => {
                                 Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
                             }
-                            IdentityFireRefusal::Final(reason) => Ok(immediate_delivery_failure(
-                                occurrence,
-                                detail,
-                                reason,
-                                Some(delivery_identity.correlation_id.clone()),
-                                None,
-                            )),
-                            IdentityFireRefusal::Rejected => Ok(immediate_delivery_failure(
-                                occurrence,
+                            IdentityFireRefusal::Final(reason) => {
+                                Ok(LaneDelivery::failed(detail, reason))
+                            }
+                            IdentityFireRefusal::Rejected => Ok(LaneDelivery::failed(
                                 format!(
                                     "identity schedule delivery failed (member {member_id}): \
                                      {error}"
                                 ),
                                 meerkat::DeliveryFailureReason::RuntimeRejected,
-                                Some(delivery_identity.correlation_id.clone()),
-                                None,
                             )),
                         }
                     }
@@ -4620,14 +4757,11 @@ impl InternalDeliveryScheduleMobHost {
             );
         }
         if crate::member_comms_id::is_reserved_generated_alias(&member_alias) {
-            return Some(Ok(immediate_delivery_failure(
-                occurrence,
+            return Some(Ok(LaneDelivery::failed(
                 format!(
                     "generated member alias requires current identity authority: {member_alias}"
                 ),
                 meerkat::DeliveryFailureReason::RuntimeRejected,
-                Some(delivery_identity.correlation_id.clone()),
-                None,
             )));
         }
         let member = crate::member_comms_id::mob_member_id(&member_alias);
@@ -4635,12 +4769,9 @@ impl InternalDeliveryScheduleMobHost {
             Ok(Some(entry)) => entry,
             Ok(None) => return None,
             Err(error) => {
-                return Some(Ok(immediate_delivery_failure(
-                    occurrence,
+                return Some(Ok(LaneDelivery::failed(
                     format!("member lookup failed (member {member_id}): {error}"),
                     meerkat::DeliveryFailureReason::RuntimeRejected,
-                    Some(delivery_identity.correlation_id.clone()),
-                    None,
                 )));
             }
         };
@@ -4657,15 +4788,12 @@ impl InternalDeliveryScheduleMobHost {
         ) {
             Ok(identity) => identity,
             Err(error) => {
-                return Some(Ok(immediate_delivery_failure(
-                    occurrence,
+                return Some(Ok(LaneDelivery::failed(
                     format!(
                         "schedule delivery identity rejected upstream validation \
                          (member {member_id}): {error}"
                     ),
                     meerkat::DeliveryFailureReason::RuntimeRejected,
-                    Some(delivery_identity.correlation_id.clone()),
-                    None,
                 )));
             }
         };
@@ -4708,25 +4836,90 @@ impl InternalDeliveryScheduleMobHost {
             }
         };
         match submitted {
-            Ok(receipt) => {
+            // The lower admission identity is kept for the schedule receipt.
+            // This is both useful diagnostics and a durable-carrier proof:
+            // a replay of one occurrence must expose the same derived work
+            // reference instead of minting a second unit of work.
+            Ok(receipt) => Some(Ok(LaneDelivery::delivered(Some(format!(
+                "work_ref={}",
+                receipt.work_ref
+            ))))),
+            Err(error) => Some(Ok(LaneDelivery::failed(
+                format!("internal schedule delivery failed (member {member_id}): {error}"),
+                meerkat::DeliveryFailureReason::RuntimeRejected,
+            ))),
+        }
+    }
+}
+
+/// What the internal lane made of one delivery to a member, with no
+/// occurrence in it.
+enum LaneDelivery {
+    /// The lane took the delivery. `detail` is what the schedule receipt of
+    /// a fire keeps of it (the work reference of the internal work lane).
+    Delivered { detail: Option<String> },
+    /// The delivery ended as a failure of this class.
+    Failed {
+        detail: String,
+        reason: meerkat::DeliveryFailureReason,
+    },
+}
+
+impl LaneDelivery {
+    fn delivered(detail: Option<String>) -> Self {
+        Self::Delivered { detail }
+    }
+
+    fn failed(detail: String, reason: meerkat::DeliveryFailureReason) -> Self {
+        Self::Failed { detail, reason }
+    }
+
+    /// The dispatch of the fired occurrence this delivery was made for.
+    fn into_dispatch(
+        self,
+        occurrence: &meerkat::Occurrence,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+    ) -> meerkat::DeliveryDispatch {
+        match self {
+            Self::Delivered { detail } => {
                 let mut dispatch = immediate_completed_dispatch(
                     occurrence,
                     Some(delivery_identity.correlation_id.clone()),
                 );
-                // Retain the lower admission identity in the schedule receipt.
-                // This is both useful diagnostics and a durable-carrier proof:
-                // a replay of one occurrence must expose the same derived work
-                // reference instead of minting a second unit of work.
-                dispatch.receipt.detail = Some(format!("work_ref={}", receipt.work_ref));
-                Some(Ok(dispatch))
+                if detail.is_some() {
+                    dispatch.receipt.detail = detail;
+                }
+                dispatch
             }
-            Err(error) => Some(Ok(immediate_delivery_failure(
+            Self::Failed { detail, reason } => immediate_delivery_failure(
                 occurrence,
-                format!("internal schedule delivery failed (member {member_id}): {error}"),
-                meerkat::DeliveryFailureReason::RuntimeRejected,
+                detail,
+                reason,
                 Some(delivery_identity.correlation_id.clone()),
                 None,
-            ))),
+            ),
+        }
+    }
+
+    /// A missing or unresumable target cannot take a wake here. Neither is
+    /// a record that the member ended. Other lane failures leave delivery
+    /// pending; only an authority with a terminal record may settle the wake.
+    fn into_identity_wake(
+        self,
+    ) -> Result<meerkat::surface::IdentityWakeDelivery, meerkat::ScheduleDomainError> {
+        use meerkat::DeliveryFailureReason::{TargetMaterializationFailed, TargetMissing};
+        use meerkat::surface::{IdentityWakeDelivery, ScheduleAdmissionOutcome};
+        match self {
+            Self::Delivered { .. } => Ok(IdentityWakeDelivery::admitted(
+                ScheduleAdmissionOutcome::Accepted,
+            )),
+            Self::Failed {
+                detail,
+                reason: TargetMissing | TargetMaterializationFailed,
+            } => Ok(IdentityWakeDelivery::never_delivered_here(detail)),
+            Self::Failed { detail, .. } => {
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            }
         }
     }
 }
@@ -4792,6 +4985,36 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         }
         self.inner
             .deliver_identity_target(occurrence, delivery_identity, binding)
+            .await
+    }
+
+    /// A wake outside a fired occurrence for a member of this mob takes the
+    /// internal lane, as a fire for the member does; every other wake goes
+    /// to the wrapped host. The lane judges no delivery by its schedule:
+    /// the schedule's id is handed on with the wake and not read here.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
+        if let Some(fire) = lane_fire_of_identity_target(binding)
+            && let Some(delivered) = self
+                .deliver_on_internal_lane(
+                    delivery_identity,
+                    &fire.mob_id,
+                    &fire.member_id,
+                    fire.content,
+                    None,
+                )
+                .await
+        {
+            return delivered
+                .and_then(LaneDelivery::into_identity_wake)
+                .map(Some);
+        }
+        self.inner
+            .deliver_identity_wake(schedule_id, delivery_identity, binding)
             .await
     }
 
@@ -5009,18 +5232,28 @@ impl HostMobsInternalDelivery {
     /// mob beside its launch mob. The launch mob's own lane is held by the
     /// host that wraps this one, so the default mob has none here.
     async fn host_of(&self, mob_id: &str) -> Option<InternalDeliveryScheduleMobHost> {
+        self.try_host_of(mob_id).await.ok().flatten()
+    }
+
+    /// Expiry may delegate to another route only for a mob known not to be
+    /// served here. Preserve an unavailable resolver's refusal for that caller.
+    async fn try_host_of(
+        &self,
+        mob_id: &str,
+    ) -> Result<Option<InternalDeliveryScheduleMobHost>, crate::unified_runtime::MobResolveError>
+    {
         let named = meerkat_mob::MobId::from(mob_id);
-        let resolved = self.mobs.resolve(Some(&named)).await.ok()?;
+        let resolved = self.mobs.resolve(Some(&named)).await?;
         if resolved.is_default() {
-            return None;
+            return Ok(None);
         }
-        Some(InternalDeliveryScheduleMobHost {
+        Ok(Some(InternalDeliveryScheduleMobHost {
             inner: Arc::clone(&self.inner),
             lane: MobInternalLane {
                 handle: resolved.mob_handle(),
                 identity_runtime: resolved.identity_runtime_ref(),
             },
-        })
+        }))
     }
 
     /// Whether the session question about the mob `mob_id` is the wrapped
@@ -5116,6 +5349,37 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
         }
         self.inner
             .deliver_identity_target(occurrence, delivery_identity, binding)
+            .await
+    }
+
+    /// The same routing for a wake outside a fired occurrence: a wake for a
+    /// member of another mob the host serves goes to that mob's lane, and
+    /// every other wake to the wrapped host, each with the schedule's id.
+    async fn deliver_identity_wake(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        delivery_identity: &meerkat::ScheduleDeliveryIdentity,
+        binding: &meerkat::IdentityTargetBinding,
+    ) -> Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError> {
+        use crate::unified_runtime::MobResolveError;
+        if let Some(fire) = lane_fire_of_identity_target(binding) {
+            match self.try_host_of(&fire.mob_id).await {
+                Ok(Some(host)) => {
+                    return host
+                        .deliver_identity_wake(schedule_id, delivery_identity, binding)
+                        .await;
+                }
+                Ok(None) | Err(MobResolveError::NotHosted { .. }) => {}
+                Err(MobResolveError::Unavailable { .. }) => {
+                    return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                        detail: "schedule expiry deferred: the target mob could not be served"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        self.inner
+            .deliver_identity_wake(schedule_id, delivery_identity, binding)
             .await
     }
 
@@ -5989,6 +6253,42 @@ mod tests {
     use meerkat_schedule::CurrentSessionScheduleToolDispatcher;
     use serde_json::json;
     use serde_json::value::RawValue;
+
+    #[test]
+    fn expiry_lane_reports_accepted_work_without_an_occurrence() {
+        use meerkat::surface::{IdentityWakeDelivery, ScheduleAdmissionOutcome};
+        let answer = LaneDelivery::delivered(Some("work_ref=example".to_string()));
+        assert_eq!(
+            answer.into_identity_wake().unwrap(),
+            IdentityWakeDelivery::admitted(ScheduleAdmissionOutcome::Accepted),
+        );
+    }
+
+    #[test]
+    fn expiry_lane_does_not_settle_a_missing_or_unresumable_member_as_ended() {
+        use meerkat::DeliveryFailureReason::{TargetMaterializationFailed, TargetMissing};
+        use meerkat::surface::IdentityWakeDelivery;
+        for reason in [TargetMissing, TargetMaterializationFailed] {
+            let answer = LaneDelivery::failed("member unavailable".to_string(), reason);
+            assert_eq!(
+                answer.into_identity_wake().unwrap(),
+                IdentityWakeDelivery::never_delivered_here("member unavailable"),
+            );
+        }
+    }
+
+    #[test]
+    fn expiry_lane_defers_a_runtime_failure_without_a_terminal_record() {
+        let answer = LaneDelivery::failed(
+            "submit unavailable".to_string(),
+            meerkat::DeliveryFailureReason::RuntimeRejected,
+        );
+        assert!(matches!(
+            answer.into_identity_wake(),
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+                if detail == "submit unavailable"
+        ));
+    }
 
     #[test]
     fn attach_schedule_tools_populates_the_builder_slot_and_opens_the_store() {
@@ -8042,17 +8342,17 @@ external_addressable = true
         runtime.shutdown().await;
     }
 
-    /// A schedule fire addressed to an identity created at runtime (a created
-    /// entry of Core's mob, its record its row in the mob's identity store)
-    /// that this runtime has not registered goes through the identity's
-    /// door, over the production `MobSessionBridge`: the door registers the
-    /// identity from its row, and the fire reaches its member.
-    ///
-    /// RED before Meta served created identities: the fire ended
-    /// `TargetMissing` at the internal door, and nothing reached the member.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_schedule_fire_to_an_identity_created_at_runtime_is_delivered_through_its_door() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CreatedMemberHost {
+        runtime: crate::UnifiedRuntime,
+        host: InternalDeliveryScheduleMobHost,
+        llm_calls: Arc<std::sync::atomic::AtomicUsize>,
+        _temp_dir: tempfile::TempDir,
+    }
+
+    /// An activated mob with a store-created member and a production session bridge.
+    /// A caller may deliver to the member without planning any occurrence.
+    async fn created_member_host(mob_id: &str) -> CreatedMemberHost {
+        use std::sync::atomic::AtomicUsize;
 
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let temp_dir = tempfile::tempdir().expect("temp dir");
@@ -8062,10 +8362,10 @@ external_addressable = true
             Config::default(),
             4,
         ));
-        let definition = meerkat_mob::MobDefinition::from_toml(
+        let definition = meerkat_mob::MobDefinition::from_toml(&format!(
             r#"
 [mob]
-id = "schedule-created"
+id = "{mob_id}"
 
 [profiles.general]
 model = "gpt-5.5"
@@ -8073,8 +8373,8 @@ external_addressable = true
 
 [profiles.general.tools]
 comms = true
-"#,
-        )
+"#
+        ))
         .expect("schedule test mob definition");
         let mob_spec = crate::mob_handle_runtime::MobBootstrapSpec::new(
             definition,
@@ -8093,7 +8393,7 @@ comms = true
             crate::MetaConfig {
                 modules: vec![],
                 discovery: crate::DiscoverySpec {
-                    namespace: "schedule-created".to_string(),
+                    namespace: mob_id.to_string(),
                     modules: vec![],
                 },
                 pre_spawn: vec![],
@@ -8146,7 +8446,6 @@ comms = true
             ),
             "Core seats the created identity's member"
         );
-        let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
 
         // This runtime has run no roster pass and registered nothing.
         let identity_runtime = Arc::new(crate::identity_first::IdentityRuntime::new(
@@ -8156,7 +8455,7 @@ comms = true
                         .expect("identity store"),
                 ),
                 lease_provider: Arc::new(crate::identity_first::LocalLeaseProvider::new()),
-                runtime_instance_id: "schedule-created".to_string(),
+                runtime_instance_id: mob_id.to_string(),
                 has_runtime_store: true,
                 durability_policy: crate::identity_first::DurabilityPolicy::SyncWriteThrough,
                 bridge: Some(Arc::new(crate::identity_first::MobSessionBridge::new(
@@ -8166,6 +8465,38 @@ comms = true
             },
         ));
 
+        let host = InternalDeliveryScheduleMobHost {
+            inner: Arc::new(NoopScheduleMobHost::new("unused fallback")),
+            lane: MobInternalLane {
+                handle: runtime.mob_handle(),
+                identity_runtime: Some(identity_runtime),
+            },
+        };
+        CreatedMemberHost {
+            runtime,
+            host,
+            llm_calls,
+            _temp_dir: temp_dir,
+        }
+    }
+
+    /// A schedule fire addressed to an identity created at runtime (a created
+    /// entry of Core's mob, its record its row in the mob's identity store)
+    /// that this runtime has not registered goes through the identity's
+    /// door, over the production `MobSessionBridge`: the door registers the
+    /// identity from its row, and the fire reaches its member.
+    ///
+    /// RED before Meta served created identities: the fire ended
+    /// `TargetMissing` at the internal door, and nothing reached the member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_fire_to_an_identity_created_at_runtime_is_delivered_through_its_door() {
+        let CreatedMemberHost {
+            runtime,
+            host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host("schedule-created").await;
+        let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
         let schedule = Schedule::new(CreateScheduleRequest {
             name: Some("identity-created".to_string()),
             description: None,
@@ -8198,13 +8529,6 @@ comms = true
             chrono::Utc::now(),
         )
         .expect("occurrence");
-        let host = InternalDeliveryScheduleMobHost {
-            inner: Arc::new(NoopScheduleMobHost::new("unused fallback")),
-            lane: MobInternalLane {
-                handle: runtime.mob_handle(),
-                identity_runtime: Some(identity_runtime.clone()),
-            },
-        };
         let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
         let content = meerkat_core::ContentInput::Text("deliver".to_string());
 
@@ -8227,7 +8551,10 @@ comms = true
             terminal.detail
         );
         assert!(
-            identity_runtime
+            host.lane
+                .identity_runtime
+                .as_ref()
+                .expect("identity runtime")
                 .contains(
                     &crate::identity_first::AgentIdentity::parse("sched-keeper").expect("identity")
                 )
@@ -8243,6 +8570,98 @@ comms = true
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expiry_lane_replays_one_native_input_for_a_created_member() {
+        use meerkat::surface::{IdentityWakeDelivery, ScheduleAdmissionOutcome};
+        use meerkat_mob::{BoundedResultSpec, DeliveryTerminalResolution, DeliveryTerminalWait};
+
+        let mob_id = "schedule-created-expiry";
+        let CreatedMemberHost {
+            runtime,
+            host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host(mob_id).await;
+        let member = meerkat_mob::AgentIdentity::from("sched-keeper");
+        let binding = meerkat::IdentityTargetBinding::resumable(
+            meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                mob_id: mob_id.to_string(),
+                role: String::new(),
+                member: member.to_string(),
+            }),
+            ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("the schedule expired".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        );
+        let schedule_id = meerkat::ScheduleId::new();
+        let key = format!("schedule-expired:{schedule_id}:2");
+        let identity = meerkat::ScheduleDeliveryIdentity {
+            correlation_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+                .to_string(),
+            idempotency_key: key,
+        };
+        let native_identity = meerkat_mob::MobDeliveryIdentity::new(
+            identity.idempotency_key.clone(),
+            identity.correlation_id.clone(),
+        )
+        .expect("valid expiry delivery identity");
+        let result_spec = BoundedResultSpec::new("turn_output", 1024).expect("bounded result");
+        let deliver_and_observe = || async {
+            assert_eq!(
+                host.deliver_identity_wake(&schedule_id, &identity, &binding)
+                    .await
+                    .expect("expiry wake is not deferred"),
+                Some(IdentityWakeDelivery::admitted(
+                    ScheduleAdmissionOutcome::Accepted
+                )),
+                "the member's own host admits the wake, without a fallback",
+            );
+            let report = host
+                .lane
+                .handle
+                .wait_bounded_work_for_identity_with_delivery_identity(
+                    &member,
+                    &native_identity,
+                    &result_spec,
+                    meerkat_core::time_compat::Instant::now() + Duration::from_secs(30),
+                )
+                .await
+                .expect("read the member's input by the supplied expiry key");
+            let DeliveryTerminalWait::Terminal(record) = report.work() else {
+                panic!("the keyed expiry input did not complete: {report:?}");
+            };
+            assert!(
+                matches!(
+                    record.resolution(),
+                    DeliveryTerminalResolution::Receipt {
+                        runtime_run_id: Some(_),
+                        result: Ok(_),
+                        ..
+                    }
+                ),
+                "the member ran the expiry input: {record:?}"
+            );
+            record.input_id().clone()
+        };
+        let first = deliver_and_observe().await;
+        let calls_after_first = llm_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            deliver_and_observe().await,
+            first,
+            "a replay finds the original input"
+        );
+        runtime.shutdown().await;
+        assert_eq!(
+            llm_calls.load(Ordering::SeqCst),
+            calls_after_first,
+            "replaying the completed expiry wake must not start another turn"
+        );
     }
 
     /// A schedule fire's internal door over a real Core mob `mob_id`: the

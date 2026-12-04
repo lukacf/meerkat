@@ -458,8 +458,8 @@ pub use runtime::{
 pub use runtime::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,
     MemberBindingHistory, MemberBindingHistoryReadError, MemberBindingState, MemberDeliveryScope,
-    MemberIdentityManagement, ScopeIncarnation, ScopedRecoveryUnresolved, ScopedWorkRecovery,
-    ScopedWorkState, WorkAdmissionStage,
+    MemberIdentityManagement, MemberSessionObservation, ScopeIncarnation, ScopedRecoveryUnresolved,
+    ScopedWorkRecovery, ScopedWorkState, WorkAdmissionStage,
 };
 pub use runtime::{
     DormantSeatOutcome, MemberRestorePolicy, MobBootSetBasis, MobBootSetUnobservedCause,

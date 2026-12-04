@@ -542,8 +542,8 @@ pub use delegation::{
 pub use delivery_scope::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,
     MemberBindingHistory, MemberBindingHistoryReadError, MemberBindingState, MemberDeliveryScope,
-    MemberIdentityManagement, ScopeIncarnation, ScopedRecoveryUnresolved, ScopedWorkRecovery,
-    ScopedWorkState,
+    MemberIdentityManagement, MemberSessionObservation, ScopeIncarnation, ScopedRecoveryUnresolved,
+    ScopedWorkRecovery, ScopedWorkState,
 };
 #[cfg(all(feature = "runtime-adapter", any(test, feature = "test-support")))]
 #[doc(hidden)]

@@ -477,7 +477,16 @@ sends are unchanged. A gateway that understands only strings and block lists
 refuses the tagged object before delivery; it does not retry it as plain text.
 A custom identity bridge that cannot return Core's native recipient receipt
 also refuses a tagged send before delivery. It can still deliver ordinary
-content, but the host does not guess a generation for an event.
+content. When the host observes Core admitting that send, the notice goes to
+the generation on Core's receipt. If the bridge returns only a session, the
+host sends the source-only notice when the journal shows that the addressed
+generation alone held that session throughout the send. An unreadable history
+or a change of holder means no notice. The host does not repeat the message
+to get a notice. If the bridge fails to return a session after a witnessed
+admission, the host reports that the input was admitted. Without a receipt
+or a session answer, it reports that admission is unknown. Neither error
+says how the turn ended or triggers another send. Neither clears or replaces
+an earlier `last_delivery_error`.
 
 A member that is no durable identity takes an image through these two doors
 only when its model does, as for `meta/send_message`: `meta/cross_mob/send`

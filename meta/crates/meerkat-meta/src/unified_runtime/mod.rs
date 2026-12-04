@@ -7845,6 +7845,197 @@ mod tests {
         (mob_runtime, session_id)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_plain_send_reports_once_for_its_uninterrupted_session() {
+        use crate::cross_mob_source::{CrossMobSource, REPORT_RECEIVED_EVENT, ReceivingReport};
+        use crate::identity_first::core_test_bridge::{CoreReadsBridge, bind_live};
+        use crate::identity_first::{BridgeDelivery, BridgeError};
+        use meerkat_core::types::HandlingMode;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let directory = tempfile::tempdir().expect("temporary mob directory");
+        let (mob, session) = mob_with_idle_worker("legacy-source-event", &directory).await;
+        let handle = mob.handle();
+        let scope = handle
+            .capture_member_delivery_scope(&AgentIdentity::from(IDLE_WORKER))
+            .await
+            .expect("native worker scope");
+        let identity = crate::identity_first::AgentIdentity::parse(IDLE_WORKER).expect("identity");
+        let generation = scope.generation().get();
+        for (alias_generation, reported, expect_notice, addressed) in [
+            (generation, session.clone(), true, false),
+            (generation, session.clone(), true, true),
+            (generation, meerkat_core::SessionId::new(), false, true),
+            (generation + 1, session.clone(), false, false),
+        ] {
+            let bridge = CoreReadsBridge::with_deliveries();
+            let target = bind_live(
+                &bridge.core,
+                &identity,
+                &ProfileName::from("worker"),
+                alias_generation,
+                Some(reported.clone()),
+            )
+            .expect("legacy worker binding");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let events = HostMemberEvents(tx);
+            let source = CrossMobSource::Mob;
+            let plain = ReceivingReport::new(Some(&events), &handle, source, None);
+            let delivery = BridgeDelivery::new(
+                meerkat_core::ContentInput::Text("ordinary message".into()),
+                HandlingMode::Queue,
+            );
+            let answer = if addressed {
+                plain
+                    .deliver_to_member(&bridge, &identity, &target, delivery.clone())
+                    .await
+                    .expect("addressed legacy session answer")
+            } else {
+                plain
+                    .deliver(&bridge, &target, delivery.clone())
+                    .await
+                    .expect("bridge session answer")
+            };
+            assert_eq!(answer, reported);
+            assert_eq!(bridge.delivered(), [target.clone()]);
+            if expect_notice {
+                let event = rx
+                    .try_recv()
+                    .expect("ordinary legacy send publishes its source");
+                assert_eq!(event.event_type, REPORT_RECEIVED_EVENT);
+                assert_eq!(event.mob_id, *handle.mob_id());
+                assert_eq!(event.mob_incarnation, handle.incarnation());
+                assert_eq!(event.runtime_id, *scope.runtime_id());
+                assert_eq!(event.payload, source.event_payload());
+            }
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            let report = serde_json::from_value(serde_json::json!({"status":"blocked"}))
+                .expect("sender report");
+            let tagged = ReceivingReport::new(Some(&events), &handle, source, Some(report));
+            assert!(matches!(
+                tagged.deliver(&bridge, &target, delivery).await,
+                Err(BridgeError::Unsupported {
+                    operation: crate::identity_first::bridge::RECIPIENT_RECEIPT_DELIVERY
+                })
+            ));
+            assert_eq!(bridge.delivered(), [target]);
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+        handle.shutdown().await.expect("shut down mob");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_plain_forwarder_error_after_admission_never_reloads_or_resends() {
+        use crate::cross_mob_source::{CrossMobSource, REPORT_RECEIVED_EVENT, ReceivingReport};
+        use crate::identity_first::core_test_bridge::{CoreReadsBridge, register_live};
+        use crate::identity_first::{
+            DurabilityPolicy, IdentityRuntime, IdentityRuntimeConfig, IdentityRuntimeError,
+            LocalContinuityStore, LocalLeaseProvider,
+        };
+
+        let directory = tempfile::tempdir().expect("temporary mob directory");
+        let (mob, session) = mob_with_idle_worker("forwarded-source-event", &directory).await;
+        let handle = mob.handle();
+        let scope = handle
+            .capture_member_delivery_scope(&AgentIdentity::from(IDLE_WORKER))
+            .await
+            .expect("native worker scope");
+        let identity =
+            crate::identity_first::AgentIdentity::parse(IDLE_WORKER).expect("worker identity");
+        for (clone_target, expected_fate) in [(false, "was admitted"), (true, "admission unknown")]
+        {
+            let bridge = Arc::new(CoreReadsBridge::failing_forwarder(
+                handle.observer(),
+                clone_target,
+            ));
+            let runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store: Arc::new(
+                    LocalContinuityStore::in_memory().expect("temporary continuity store"),
+                ),
+                lease_provider: Arc::new(LocalLeaseProvider::new()),
+                runtime_instance_id: "forwarded-source-event".into(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(bridge.clone()),
+                default_timeout: None,
+            }));
+            let alias = register_live(
+                &runtime,
+                &bridge.core,
+                super::held_identity_test_support::member(&identity),
+                scope.generation().get(),
+                session.clone(),
+            )
+            .await
+            .expect("registered live identity");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let events = HostMemberEvents(tx);
+            let source = CrossMobSource::Mob;
+            // Record an actual earlier refusal at this identity door. The plain
+            // call below is not known to have succeeded, so it must not clear it.
+            let report = serde_json::from_value(serde_json::json!({"status":"blocked"}))
+                .expect("sender report");
+            let tagged = ReceivingReport::new(Some(&events), &handle, source, Some(report));
+            let refused = runtime
+                .send_through_identity_door(
+                    &identity,
+                    alias.as_str(),
+                    &meerkat_core::ContentInput::Text("tagged message".into()),
+                    Some(tagged),
+                )
+                .await
+                .expect_err("tagged send requires a recipient receipt");
+            let previous = runtime
+                .member_health(&identity)
+                .await
+                .expect("health after refusal")
+                .last_delivery_error
+                .expect("tagged refusal recorded");
+            assert_eq!(previous.detail, refused.to_string());
+            assert!(bridge.delivered().is_empty());
+            let plain = ReceivingReport::new(Some(&events), &handle, source, None);
+            let err = runtime
+                .send_through_identity_door(
+                    &identity,
+                    alias.as_str(),
+                    &meerkat_core::ContentInput::Text("ordinary message".into()),
+                    Some(plain),
+                )
+                .await
+                .expect_err("wrapper has no session answer");
+            assert!(
+                matches!(err, IdentityRuntimeError::Internal(ref detail) if detail.contains(expected_fate) && detail.contains("turn outcome unknown; do not resend")),
+                "{err}"
+            );
+            assert_eq!(bridge.delivered(), [alias]);
+            let health = runtime
+                .member_health(&identity)
+                .await
+                .expect("member health");
+            assert!(health.last_reload.is_none());
+            assert_eq!(
+                health.last_delivery_error,
+                Some(previous),
+                "no successful delivery or new classified failure"
+            );
+            if !clone_target {
+                let event = rx
+                    .try_recv()
+                    .expect("event for the witnessed native admission");
+                assert_eq!(event.event_type, REPORT_RECEIVED_EVENT);
+                assert_eq!(event.mob_id, *handle.mob_id());
+                assert_eq!(event.mob_incarnation, handle.incarnation());
+                assert_eq!(event.runtime_id, *scope.runtime_id());
+                assert_eq!(event.payload, source.event_payload());
+            }
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        handle.shutdown().await.expect("shut down mob");
+    }
+
     /// Run one worker turn and return meerkat's own events for it, observed
     /// on a test-owned subscription opened before the send.
     async fn run_worker_turn(

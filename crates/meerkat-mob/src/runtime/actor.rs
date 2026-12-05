@@ -23115,9 +23115,14 @@ impl MobActor {
 
     /// Observe, on the serialized admission path, the facts a close is
     /// decided on, and decide nothing: the actor's own busy counts, the
-    /// members' native accepted work when no run is counted, the foreground
-    /// leases and why admission is closed when it is. Nothing is closed,
-    /// and no owner is taken.
+    /// members' native accepted work when no run is counted and nothing is
+    /// parked ahead of admission, the foreground leases and why admission is
+    /// closed when it is. Nothing is closed, and no owner is taken.
+    ///
+    /// A delivery held before its admission is already counted (parked
+    /// admission), and its member's session may be held by that very write:
+    /// the observation then does not ask the members, and answers at once
+    /// with the counts it has.
     ///
     /// On a running mob with admission open, whose released counts are idle
     /// and whose machine holds nothing, the observation also runs the idle
@@ -23142,8 +23147,11 @@ impl MobActor {
         let mut busy = self.admission_busy(deferred_commands);
         // An unresolved kickoff can be both a roster transition and a member
         // session with an admitted turn. Read the latter from its owner; a
-        // roster transition alone is not proof of a run.
-        if busy.runs == 0 {
+        // roster transition alone is not proof of a run. A delivery held
+        // before its admission is already counted as parked, and its
+        // member's session may be held by that very write: asking the
+        // member would wait behind it, so the observation does not ask.
+        if busy.runs == 0 && busy.parked_admission == 0 {
             busy.runs = self.native_accepted_work().await;
         }
         let machine_held = self.dsl_authority.state().held_work_for_idle_observation();

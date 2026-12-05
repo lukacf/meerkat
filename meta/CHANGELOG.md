@@ -51,50 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   incomplete: a write by a named operator owes the bound member one
   turn, and a write nobody is named for owes none. No wire change: no
   answer and no stored item carries the origin.
-- `rpc_gateway`: idle pursuit of WorkGraph work, as a launch opt-in. A launch
-  that states `runtime_options.workgraph_pursuit: true` starts a turn of a
-  member of its own mob when work that the member's attention is bound to is
-  written: a committed write to the item or to the binding, through the
-  gateway's `meta/workgraph/*` methods or through the `workgraph_*` tools of
-  a member that does not pursue that work. The member is told by the
-  attention notice; no prompt is sent. The default is off, and a launch that does not state the key, or
-  states it `false`, behaves as before.
-  - Pursued are the active bindings in the `pursue` mode whose target is a
-    member of the launch's own mob. `pursue` is the mode of a goal created
-    without a `mode`, so a goal made with the defaults is pursued once the
-    key is on. A binding in any other mode is left as it is, and so is a mob
-    hosted beside the launch's own.
-  - A member's own write to work it pursues starts no turn. Time by itself
-    starts none, and neither does work the store already held when the
-    launch started: the next committed write of its item is the first one
-    weighed.
-  - An accepted launch can still wake nobody: a pursued binding whose target
-    is a member key that no member of the launch's mob holds gets no turn.
-    The write commits and the gateway logs a warning for the hand-over it
-    could not make; nothing is kept of it.
-  - Two limits. A peer's message that waits in a member's queue beside a
-    pursuit's turn is answered in that turn, which is offered the tools of
-    the binding's mode only: the member answers its peer without its other
-    tools. And a member that is hosted on another host, or that has no
-    session, takes no pursuit turn: the write commits and the hand-over is
-    refused and logged, as for a key no member holds.
-  - The key needs the WorkGraph, a state directory and a mob id that forms a
-    WorkGraph realm. With `workgraph: false`, without `persistent_state`, or
-    for a mob id that forms none, a launch that states `true` fails
-    initialization, and so does a value that is not a boolean. A launch that
-    states `true` and whose WorkGraph store does not open fails
-    initialization too, after its state directory has been made.
-  - A candidate launch (`mob_composition.authority = "candidate"`) composes
-    no pursuit, whatever the key says: the key is validated there as on any
-    launch, and nothing is attached.
-  - A gateway from before this key refuses a launch that names it at all
-    (`unsupported runtime_options fields: workgraph_pursuit`), whatever the
-    value, so name it only to opt in.
-  - No new RPC method or permission, and no new stored type. A turn that
-    was handed over and still waits is stored, though, as a continuation
-    that a 0.9.19 gateway refuses when it starts: read the warning in
-    Upgrade notes before going back to 0.9.19. `meta_gateway` and a Rust host that
-    embeds Meta compose no pursuit from this key.
+- `rpc_gateway`: do not send `runtime_options.workgraph_pursuit` in `meta/init`.
+  Both boolean values are refused. The host opts in to the attention ledger
+  through its configuration, and the launch composes pursuit as described below.
 - `meta_gateway`: the launch composes the WorkGraph pursuit for its launch
   mob, as `rpc_gateway` does. At the launch's start it asks once, after the
   WorkGraph's start steps, what attention turn each member of the launch mob
@@ -1191,12 +1150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pair absent. Older readers accept an absent target, but older
   writers can drop it when rewriting an item.
 - Warning, idle pursuit and going back to a 0.9.19 gateway: do not go back
-  to 0.9.19 on a state directory on which
-  `runtime_options.workgraph_pursuit` is on while pursuit work is pending
-  or running. If you did, go forward again. A turn that was handed to a
+  to 0.9.19 on a state directory with pending or running pursuit work. If you did, go forward again. A turn that was handed to a
   member and is not ended stays in the state directory as a stored
   continuation, and the recovery of 0.9.19 refuses a continuation of this
-  kind. A state directory on which the key was never on is not affected.
+  kind. This warning concerns stored pursuit continuations.
   What was observed, point by point:
   - The process starts, the mob does not start normally. A 0.9.19 gateway
     on such a state directory starts and answers `meta/init` without an
@@ -1214,7 +1171,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     a prompt (observed once, on a directory the gateway left at a kill
     after its turn had ended).
   - Going forward again. This release's gateway, started again on that
-    state directory with the key on, reported no broken agent, and a
+    state directory with pursuit enabled, reported no broken agent, and a
     waiting continuation whose work had not changed took its one turn.
   - Work that changed in between. A waiting continuation whose item was
     revised, or whose binding was paused, while the 0.9.19 gateway held the

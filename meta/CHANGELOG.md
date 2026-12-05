@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.20] - 2026-12-05
+
 ### Breaking
 
 - Behaviour only (wire; not measured by the Rust semver gate): WorkGraph targets in the identity form. `meta/workgraph/goal/create`, `meta/workgraph/attention/reassign` and the Console's `meta/workgraph/attention/break_glass_reassign` refuse a target `{kind: "identity", identity}` whose `identity` begins with `mk--`, the marker of an encoded member id: JSON-RPC `-32602`, message `Invalid params: target.identity may not use the reserved encoded roster-id namespace`, no `data`. The refused request writes nothing to the work graph. Through 0.9.19 such a string was taken as it was written. The identity form takes an identity's name; see Upgrade notes for what each form of a target names.

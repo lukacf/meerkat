@@ -80,6 +80,9 @@ const OWNED_WORKER: &str = "child-worker";
 const OWN_TOOLS_TURN: &str = "USE-YOUR-OWN-MOB-TOOLS";
 /// The marker of a turn the model holds open until the row opens the gate.
 const HELD_TURN: &str = "HOLD-THIS-TURN-FOR-THE-STANDING-ROW";
+/// The task a row gives `fork_off`. The forked member's own turn is the one
+/// whose input holds it.
+const FORKED_TASK: &str = "DO-THE-TASK-YOU-WERE-FORKED-FOR";
 /// Bounds a failure only; a passing row never waits for it.
 const SETTLE_BOUND: Duration = Duration::from_mins(3);
 
@@ -211,7 +214,9 @@ type OwnToolsCall = (String, &'static str, Value);
 /// whose id the transcript does not hold yet, and it records every tool
 /// result a transcript holds. A request whose transcript holds
 /// [`HELD_TURN`] waits at the gate before it answers. Every other request
-/// answers at once.
+/// answers at once, and so does a forked member's: its transcript is its
+/// forker's committed one, which holds the forker's turn but not the call
+/// that forked it, and the queued calls are the forker's to make.
 #[derive(Clone, Default)]
 struct RowModel {
     script: Arc<Mutex<Vec<OwnToolsCall>>>,
@@ -262,8 +267,16 @@ impl meerkat_client::LlmClient for RowModel {
                 }
             }
         }
+        // A forked member's request: one of its inputs holds the task it was
+        // forked for. Its forker's transcript holds that task only in the
+        // arguments of a call.
+        let forked = request.messages.iter().any(|message| {
+            matches!(message, Message::User(input)
+                if serde_json::to_string(&input.content)
+                    .is_ok_and(|content| content.contains(FORKED_TASK)))
+        });
         let held = transcript.contains(HELD_TURN);
-        let call = if transcript.contains(OWN_TOOLS_TURN) {
+        let call = if transcript.contains(OWN_TOOLS_TURN) && !forked {
             self.script
                 .lock()
                 .unwrap()
@@ -1169,7 +1182,7 @@ async fn an_agents_own_mob_tools_seat_no_member_under_a_reserved_id() {
             "max_run_secs": 20,
         })
     };
-    let fork_off = |member: &str| json!({ "member_id": member, "task": "say ok" });
+    let fork_off = |member: &str| json!({ "member_id": member, "task": FORKED_TASK });
 
     // The control: a plain id is seated by `mob_spawn_member` in each mob
     // and taken by `delegate`.
@@ -1283,7 +1296,9 @@ async fn an_agents_own_mob_tools_seat_no_member_under_a_reserved_id() {
     }
 
     // The control for `fork_off`, last: a plain id is seated in the launch's
-    // mob, and runs in the background from then on.
+    // mob, once, and runs in the background from then on. The answer read
+    // here is the one to the planner's own call: the forked member, whose
+    // transcript is the planner's, makes no call of its own.
     let forked = own_tools_turn(
         &runtime,
         &model,
@@ -1293,9 +1308,15 @@ async fn an_agents_own_mob_tools_seat_no_member_under_a_reserved_id() {
     )
     .await;
     assert!(
-        !forked[0].0,
+        !forked[0].0 && forked[0].1.contains(r#""agent_identity":"plain-fork""#),
         "fork_off seats a plain member id: {}",
         forked[0].1
+    );
+    let after_fork = roster_ids_of(&runtime, &mob_id).await;
+    assert_eq!(
+        after_fork.iter().filter(|id| *id == "plain-fork").count(),
+        1,
+        "the launch's roster holds the forked member once: {after_fork:?}"
     );
     let _ = runtime.shutdown().await;
 }

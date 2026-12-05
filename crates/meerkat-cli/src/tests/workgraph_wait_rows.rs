@@ -839,7 +839,11 @@ async fn the_schedule_tools_of_a_run_do_not_list_a_waits_timer_and_the_wait_read
         .expect("the realm's persistence opens");
     // The service a run's schedule tools stand on, as the run makes it.
     let run_service = persistence.schedule_service();
-    let workgraph = scoped_workgraph_service(&scope, &persistence);
+    let workgraph = scoped_workgraph_service(
+        &scope,
+        &persistence,
+        &meerkat_core::WorkGraphAttentionHostKeys::default(),
+    );
     let _surface = the_persistent_surface_over(&scope, manifest, persistence).await;
 
     let waiter = SessionId::new();

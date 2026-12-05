@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.20] - 2026-12-05
+
 ### Breaking
 
 - **GPT Live:** If the provider cannot confirm whether it received a context update and the caller has already started closing the channel, the host finishes the close without retrying the update or registering a replacement channel. On a channel that is still open, the host can register a replacement; the provider connection requires a new WebRTC offer from the client. In `meerkat-machine-kernels`, `generated::meerkat::TransitionId` gains three variants: `ResolveLiveContextAppendAmbiguousRevokedIdle`, `ResolveLiveContextAppendAmbiguousRevokedAttached` and `ResolveLiveContextAppendAmbiguousRevokedRunning`. Rust callers that match this enum exhaustively need to handle these variants. No existing variant moves, and no wire or stored format changes.
@@ -1992,6 +1994,8 @@ them.
 
 - `meerkat-mob`: when a local, runtime-backed turn-driven member is spawned with a first message, its membership and that message are recorded together. If the process ends before the first turn is admitted, the next start submits the recorded message. If the runtime already admitted the turn, recovery uses that input rather than submitting a second one. A successful spawn still answers at admission, without waiting for the turn to finish. A spawn without a first message records no kickoff, and a placed member's first turn still goes to its host.
 
+  That first message is now the member's kickoff, so its wired peers are told of it, as an autonomous member's peers are: a peer wired to the member when its first turn is admitted receives the lifecycle notice `mob.kickoff_starting`, and `mob.kickoff_started` when the turn ends (`mob.kickoff_failed` or `mob.kickoff_cancelled` if it does not complete). Before, a turn-driven member's first message sent its peers nothing. A kickoff notice is shown to the receiving agent and wakes it, whatever the peer's runtime mode, so each notice costs the peer a model turn (one provider request per notice in the Web SDK's mob comms row): a member spawned with a first message while it has k wired peers adds up to 2k peer turns, and N members wired to each other by a role rule and spawned one after another with first messages add up to N(N-1). A member spawned without a first message, or wired after its first turn has ended, sends none.
+
   On upgrade, callers that resend the first message as ordinary work after losing a spawn reply should stop doing so for spawns made by this version. That send is a separate turn and can run in addition to the recovered first turn. This does not restore messages that an older version never recorded.
 
 - `meerkat-mob`: a spawn records the kickoff it owes with the member's row. A local spawn of an autonomous member wrote its `MemberSpawned` row at its admission and the pending row of its kickoff later, in its activation, after a step that runs off the mob's actor. A process that ended between the two left the member in the journal with no kickoff: the next start seated it, nothing woke it, and its first prompt never ran.
@@ -2124,6 +2128,10 @@ them.
     creates while the ledger's tables are in the file gets no record: the
     next opted-in start closes that binding, and an operator's
     reconciliation opens it.
+
+### Known limitations
+
+- **Cold resume cost of a compacted session:** A cold resume of a compacted session verifies the content digest of each retained rewrite's replacement once. A replacement holds the summary row and every row the compaction kept after it. The digest work of a resume therefore grows with the number of retained rewrites times the rows each one kept, not with the live transcript alone.
 
 ## [0.9.19] - 2026-11-26
 
@@ -57332,7 +57340,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.19...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.20...HEAD
+[0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/lukacf/meerkat/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/lukacf/meerkat/compare/v0.9.16...v0.9.17

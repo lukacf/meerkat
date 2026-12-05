@@ -2090,7 +2090,9 @@ fn update_in_words(update: &Update) -> String {
 }
 
 /// The explicit resume records a member Dormant by an input of its own,
-/// declared last, with the fields of the member authorization: the resume
+/// declared after every input declared before it (the kernel's `Input` and
+/// `InputKind` follow the list's order, so no earlier input's position may
+/// move), with the fields of the member authorization: the resume
 /// attempt, the member and the binding the resume names for it. The input
 /// has four arms, two in a running and two in a stopped mob. The recording
 /// arm of each phase requires what the member authorization's answer for a
@@ -2120,12 +2122,21 @@ fn the_explicit_resume_records_a_marked_live_member_it_found_without_a_session_d
                 .collect()
         })
         .unwrap_or_default();
-    let declared_last = machine
+    let declared: Vec<String> = machine
         .inputs
         .variants
-        .last()
+        .iter()
         .map(|variant| quoted_names(&variant.name).join(""))
-        .unwrap_or_default();
+        .collect();
+    let position = |name: &str| {
+        declared
+            .iter()
+            .position(|input| input == name)
+            .unwrap_or_else(|| panic!("MobMachine declares no input {name}"))
+    };
+    // The last input 0.9.19 published.
+    let published_last = position("AuthorizeExternalPeerReciprocalTrustRemoval");
+    let record_position = position(RECORD_DORMANT);
     let mut arms: Vec<(&str, String, String)> = machine
         .transitions
         .iter()
@@ -2140,9 +2151,11 @@ fn the_explicit_resume_records_a_marked_live_member_it_found_without_a_session_d
         .collect();
     arms.sort_unstable();
     println!(
-        "THE RECORD OF A MEMBER FOUND WITHOUT A SESSION | fields {} | the last input declared: \
-         {declared_last} | arms {}",
+        "THE RECORD OF A MEMBER FOUND WITHOUT A SESSION | fields {} | declared at position \
+         {record_position} of {}, after {} | arms {}",
         fields.join(", "),
+        declared.len(),
+        declared[record_position.saturating_sub(1)],
         arms.iter()
             .map(|(name, from, to)| format!("{name} from={from} to={to}"))
             .collect::<Vec<_>>()
@@ -2153,7 +2166,34 @@ fn the_explicit_resume_records_a_marked_live_member_it_found_without_a_session_d
         ["attempt", "agent_identity", "binding"],
         "the input holds the fields of the member authorization"
     );
-    assert_eq!(declared_last, RECORD_DORMANT, "the input is declared last");
+    assert_eq!(
+        published_last, 259,
+        "no input stands among the inputs 0.9.19 published"
+    );
+    // The record was appended as the ninth input after the last one 0.9.19
+    // published, directly after the release of a member's operation owner.
+    // Later inputs may follow it, but may not displace it or an input
+    // declared before it.
+    for (offset, name) in [
+        "ResolvePeerWakeAdmission",
+        "BeginMemberReleaseClose",
+        "ResolveMemberReleaseClosed",
+        "EndMemberReleaseClose",
+        "ClearOwnerArchiveCleanup",
+        "MarkMemberOperationOwnerEnded",
+        "UnmarkMemberOperationOwnerEnded",
+        "ReleaseMemberOperationOwner",
+        RECORD_DORMANT,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            position(name),
+            published_last + 1 + offset,
+            "{name} keeps the position it was appended at"
+        );
+    }
     let arm = |suffix: &str, phase: &str| {
         (
             format!("{RECORD_DORMANT}{suffix}"),

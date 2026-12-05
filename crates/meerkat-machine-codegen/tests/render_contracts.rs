@@ -2912,14 +2912,22 @@ fn occurrence_claim_release_arms_follow_every_published_variant() {
     // The last TransitionId variant 0.9.14 published.
     let published_last = index("UnprovenLateNotAdmittedFromDispatching");
     assert_eq!(published_last, 214);
-    assert_eq!(
-        variants[published_last + 1..].to_vec(),
-        vec![
-            "ReleaseClaimBeforeDispatchFromClaimed".to_string(),
-            "ReleaseClaimBeforeDispatchAfterSupersession".to_string(),
-        ],
-        "the claim release's arms directly follow the last variant 0.9.14 published"
-    );
+    // 0.9.19 published the two claim-release arms at 215 and 216. Later
+    // transitions may follow them, but may not displace them or each other.
+    for (offset, name) in [
+        "ReleaseClaimBeforeDispatchFromClaimed",
+        "ReleaseClaimBeforeDispatchAfterSupersession",
+        "SupersedeByLaterDueFromPending",
+        "PlanStandsForFromPending",
+        "RecordReplacedDueTimesFromClaimed",
+        "ConditionMetFromClaimed",
+        "ConditionNotMetSkipsFromClaimed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(index(name), published_last + 1 + offset, "{name}");
+    }
 }
 
 /// MeerkatMachine's retired `TransitionId` variants: published names whose

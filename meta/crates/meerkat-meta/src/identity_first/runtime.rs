@@ -13433,7 +13433,9 @@ impl IdentityRuntime {
         // completion lane must NOT - silently taking the ingress path would
         // return success for a turn that was never awaited, which is the exact
         // false-success this API exists to remove.
-        if source.as_ref().is_some_and(|report| report.tagged())
+        if source
+            .as_ref()
+            .is_some_and(crate::cross_mob_source::ReceivingReport::tagged)
             && (self.bridge.is_none() || runtime_id.is_none())
         {
             return Err(self.ingress_error(

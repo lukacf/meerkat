@@ -282,7 +282,7 @@ impl ForwardedPlainReceipt {
         FORWARDED_PLAIN
             .try_with(|call| {
                 let original = &call.delivery;
-                (std::ptr::eq(&call.target, target)
+                (std::ptr::eq(&raw const call.target, target)
                     && &call.mob_id == handle.mob_id()
                     && call.incarnation == handle.incarnation()
                     && original.content == delivery.content
@@ -546,7 +546,7 @@ impl ReceivingReport {
                             if crate::member_comms_id::public_runtime_alias(&recipient)
                                 == target.as_str() =>
                         {
-                            self.publish(recipient)
+                            self.publish(recipient);
                         }
                         Ok(_) => {}
                         Err(_) => tracing::debug!("legacy receipt could not verify the member"),

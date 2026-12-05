@@ -2596,12 +2596,15 @@ jobs:
   # console_customization_fixtures target, built here first with the
   # acceptance fixture example's own tests through the root wrapper (the
   # npm script's cargo test then finds both fresh).
+  # Cold after a release version bump the job was cancelled at the old 60
+  # minutes (push run 47526839788; its second attempt, warm, took 4 minutes),
+  # so it gets the 90 minutes of the Rust lanes.
   console-fixtures:
     name: console-fixtures
     needs: changes
     if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write

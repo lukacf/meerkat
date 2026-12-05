@@ -1244,10 +1244,14 @@ jobs:
     # second attempt) and 109m 35s on a push (run 45267846643). Its first
     # six executions on a pull request, in four runs, were that one result
     # and five cut at 90 minutes, two of them in the row's last targets.
-    # That row gets 150 minutes on every event: an estimate from eight job
-    # logs and those two results, not a guarantee. The limit selects the
+    # Cold, after a release version bump, the old 150 minutes cut it on
+    # main push 47526839753: its dependencies took 26 minutes and the Meta
+    # library 47, and the library test target and the test targets had not
+    # finished 78 minutes later, so about 175-230 minutes.
+    # That row gets 300 minutes on every event: an estimate from those job
+    # logs and results, not a guarantee. The limit selects the
     # row by the swap step's condition.
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_matrix) }}
@@ -1313,13 +1317,13 @@ jobs:
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -1464,7 +1468,7 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 150 || (github.event_name == 'pull_request' && 90 || 120) }}
+    timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.shard_rest_matrix) }}
@@ -1506,13 +1510,13 @@ jobs:
       # gives every Clippy row of a push all targets. For example meta+2 in
       # the whole-workspace plan, meta when only meerkat-meta changed, and
       # meta+1 when meerkat-meta changed together with meta-extension-state.
-      # Such a row's bound is 150 minutes (the job's limit above).
+      # Such a row's bound is 300 minutes (the job's limit above).
       # Kind B: a pull request's downstream row that names meerkat-meta,
       # because the planner gives a downstream row all targets. For example
       # downstream meta+1 (meerkat-meta and meta-store-conformance), planned
       # when a pull request changes meerkat-mob-mcp,
       # meerkat-store-conformance or mcp-test-server and no Meta crate. Such
-      # a row's bound is 150 minutes too.
+      # a row's bound is 300 minutes too.
       # Not selected: a pull request's own Meta row, which lints only the
       # library and binaries (for example meta, or meta+1 when meerkat-meta
       # and meta-store-conformance changed). It has no library test target
@@ -2680,9 +2684,15 @@ jobs:
     # meerkat-connect after 50 minutes (native-host), and meerkat-connect's
     # test build alone took 42-44 minutes with every dependency cached (the
     # second attempt of 42321043843: 47m40s and 52m49s for the rows' steps),
-    # so about 100-105 minutes cold. The hung-test kill of the ci-pr nextest
-    # profile bounds the test run; this cap bounds the build.
-    timeout-minutes: 150
+    # so about 100-105 minutes cold, which gave the rows 150 minutes. After
+    # the next version bump, on main push 47526839753, the connect[console]
+    # row was cancelled at those 150: it reached meerkat-meta after 26
+    # minutes, toolkit-mobkit after 68 and meerkat-connect after 95, and
+    # meerkat-connect's test build was still compiling 55 minutes later, with
+    # the tests still to run. The rows get 300 minutes, twice the old cap.
+    # The hung-test kill of the ci-pr nextest profile bounds the test run;
+    # this cap bounds the build.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_shard_matrix) }}
@@ -2967,7 +2977,7 @@ jobs:
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_rest_count != '0' }}
     # The runner variable of the rows that build meerkat-meta (see main-unit).
     runs-on: ${{ contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 150
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.main_unit_rest_shard_matrix) }}
@@ -3638,9 +3648,12 @@ jobs:
     # 39186529346 and on release-branch dispatches. Cold after a change to
     # meerkat-core it took 41m23s on dispatch 39211283488, and on main push
     # 39213218053 its eight commands took 44m29s, so the 45-minute cap
-    # cancelled it after the last one finished. 60 minutes is about a third
-    # above that.
-    timeout-minutes: 60
+    # cancelled it after the last one finished. That gave the rows 60
+    # minutes. Cold after a release version bump, on main push 47526839753,
+    # the rkat+5 matrix row was cancelled at those 60: seven of its eight
+    # commands took 51m27s and the eighth was 8 minutes in. The rows get 120
+    # minutes, twice the old cap.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_matrix) }}
@@ -3713,7 +3726,7 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.feature_check_rest_matrix) }}
@@ -3979,9 +3992,11 @@ jobs:
     # dispatch builds the wasm cold after a change below the runtime: 22m15s
     # on dispatch 39211283488 and 22m23s on main push 39213218053 (wasm build
     # 19m21s), and 29m07s and 30m24s on main pushes 42497143053 and
-    # 42463179911 (wasm build 25m54s and 27m13s), so they get 50 minutes,
-    # about 65% above those.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 50 }}
+    # 42463179911 (wasm build 25m54s and 27m13s), which gave them 50 minutes.
+    # Cold after a release version bump, on main push 47526839753, the wasm
+    # build alone had run 49 minutes when those 50 cancelled the job. A push
+    # or a dispatch gets 100 minutes, twice the old cap.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 100 }}
     env:
       RUSTC_WRAPPER: sccache
       # The suites need a working runtime, not a size-optimized one: skip

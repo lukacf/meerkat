@@ -33,7 +33,7 @@ const MODEL: &str = "scripted-no-action";
 /// How long a row waits for a live run to reach a state it is waiting for.
 /// The wait ends as soon as the state is reached; the bound only stops a
 /// row whose run never gets there.
-const LIVE_RUN_WAIT: Duration = Duration::from_secs(300);
+const LIVE_RUN_WAIT: Duration = Duration::from_mins(5);
 
 fn rkat_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_rkat") {

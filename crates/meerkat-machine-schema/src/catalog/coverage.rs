@@ -620,6 +620,17 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ClassifyRecoveredOperationRecordToldFromRecordDiscardIdle",
                     ]),
                 ),
+                machine_anchor(
+                    "meerkat_live_context_append_ambiguous_after_close",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs",
+                    "the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel",
+                    CoverageClaims::none().transitions(&[
+                        "ResolveLiveContextAppendAmbiguousRevokedIdle",
+                        "ResolveLiveContextAppendAmbiguousRevokedAttached",
+                        "ResolveLiveContextAppendAmbiguousRevokedRunning",
+                    ]),
+                ),
             ],
             &[
                 scenario(

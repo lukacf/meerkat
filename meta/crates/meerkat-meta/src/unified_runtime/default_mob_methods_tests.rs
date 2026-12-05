@@ -156,6 +156,7 @@ pub(crate) const DEFAULT_MOB_METHODS: &[&str] = &[
     "wire_cross_mob",
     "wire_local",
     "withdraw_bootstrap_completion",
+    "workgraph_attention_ledger_start",
     "workgraph_fact_hub",
     "workgraph_realm_migration",
     "workgraph_service",

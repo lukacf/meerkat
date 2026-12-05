@@ -96,6 +96,7 @@ pub mod claim_token;
 pub mod continuation;
 pub mod control_policy;
 pub mod coordination;
+mod council_restriction;
 pub mod definition;
 pub mod error;
 pub mod event;

@@ -290,6 +290,16 @@ pub async fn build_agent_config(
     // drop it.
     let role_profile = current_role_profile(definition, profile_name, realm_profile_store).await?;
 
+    // A council source restriction is read from the role's inline profile
+    // in the definition and from nowhere else: a build refuses one that
+    // sits anywhere else, so it is never held where no council reads it.
+    crate::council_restriction::refuse_outside_role_definition(
+        definition,
+        profile_name,
+        profile,
+        role_profile.as_ref(),
+    )?;
+
     if !profile.tools.comms {
         return Err(MobError::WiringError(format!(
             "profile '{profile_name}' has tools.comms=false; mob meerkats require comms=true. \
@@ -539,13 +549,15 @@ pub async fn build_agent_config(
         enabled_families: enabled_tool_families(&profile.tools),
         read_only: profile.tools.read_only || author.is_some_and(|tools| tools.read_only),
         deny: {
+            // The tool names of the two deny lists. A council source
+            // restriction is no tool name: no vocabulary holds it and no
+            // gate matches it, the council tool reads it at each call.
             let mut deny = meerkat_core::ToolNameSet::new();
-            for name in profile
-                .tools
-                .deny
-                .iter()
-                .chain(author.into_iter().flat_map(|tools| tools.deny.iter()))
-            {
+            for name in crate::council_restriction::tool_names(&profile.tools).chain(
+                author
+                    .into_iter()
+                    .flat_map(crate::council_restriction::tool_names),
+            ) {
                 deny.insert(meerkat_core::ToolName::new(name.clone()));
             }
             deny
@@ -2238,6 +2250,117 @@ mod tests {
             .iter()
             .map(|name| name.as_str().to_string())
             .collect()
+    }
+
+    /// The refusal of a build of role `lead` that runs on `profile` against
+    /// `def`.
+    async fn build_refusal_for(def: &MobDefinition, profile: &Profile) -> String {
+        match build_agent_config(BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
+            profile,
+            definition: def,
+            realm_profile_store: None,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: None,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        })
+        .await
+        {
+            Ok(_) => panic!("the build is refused"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// `def` with role `lead` holding a council source restriction beside a
+    /// tool name, and that profile.
+    fn definition_with_council_source_restriction() -> (MobDefinition, Profile) {
+        let (mut def, _) = definition_with_added_deny();
+        let lead = def
+            .profiles
+            .get_mut(&ProfileName::from("lead"))
+            .and_then(|binding| binding.as_inline_mut())
+            .expect("lead profile is inline");
+        lead.tools.deny = vec![
+            "spawn_member".to_string(),
+            "council outside syn-a syn-b".to_string(),
+        ];
+        let lead = lead.clone();
+        (def, lead)
+    }
+
+    /// A council source restriction is no tool name: a build of its role
+    /// hands the factory the tool names of the deny list only, so no
+    /// vocabulary is asked for the entry and no gate is told of it. It
+    /// builds on the role's own profile and on a member's recorded profile
+    /// that holds no copy of it.
+    #[tokio::test]
+    async fn a_council_source_restriction_is_no_denied_tool_name() {
+        let (def, lead) = definition_with_council_source_restriction();
+        let restriction = restriction_for(&def, &lead, None)
+            .await
+            .expect("the tool name declares a restriction");
+        assert_eq!(
+            denied(&restriction),
+            BTreeSet::from(["spawn_member".to_string()])
+        );
+
+        let record = crate::council_restriction::member_record_of(&lead);
+        assert_eq!(record.tools.deny, ["spawn_member"]);
+        assert_eq!(
+            denied(
+                &restriction_for(&def, &record, None)
+                    .await
+                    .expect("restriction")
+            ),
+            BTreeSet::from(["spawn_member".to_string()])
+        );
+
+        let (mut only, mut lead) = definition_with_council_source_restriction();
+        lead.tools.deny = vec!["council outside syn-a".to_string()];
+        only.profiles.insert(
+            ProfileName::from("lead"),
+            crate::ProfileBinding::Inline(Box::new(lead.clone())),
+        );
+        assert_eq!(
+            restriction_for(&only, &lead, None).await,
+            None,
+            "a deny list that holds the restriction alone denies no tool"
+        );
+    }
+
+    /// A restriction is read from the role's inline profile in the
+    /// definition and from nowhere else: a build on a profile that holds one
+    /// the role does not declare is refused, never built with an entry no
+    /// council reads.
+    #[tokio::test]
+    async fn a_build_refuses_a_council_source_restriction_the_role_does_not_declare() {
+        let (def, lead) = definition_with_council_source_restriction();
+        let mut other = lead.clone();
+        other.tools.deny = vec!["council outside syn-c".to_string()];
+        let refusal = build_refusal_for(&def, &other).await;
+        assert!(
+            refusal.contains("the profile a member of role 'lead' is built on")
+                && refusal.contains("council source restriction")
+                && refusal.contains("inline profile of a mob definition"),
+            "{refusal}"
+        );
+
+        let (plain, _) = definition_with_added_deny();
+        let refusal = build_refusal_for(&plain, &lead).await;
+        assert!(
+            refusal.contains("council source restriction"),
+            "a role that declares none refuses a recorded copy: {refusal}"
+        );
     }
 
     /// #0.8.52 deny-on-resume: a build running on a spawn-time snapshot of

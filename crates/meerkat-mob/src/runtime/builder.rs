@@ -4228,6 +4228,10 @@ fn repaired_placed_spawn_event(
     .with_seat_session(Some(committed.member_session_id.clone()));
     spawned.runtime_mode = domain_runtime_mode_from_portable(record.spec.profile.runtime_mode);
     spawned.labels = record.spec.overlay.labels.clone().unwrap_or_default();
+    // No council source restriction can sit in this profile: it is read back
+    // from the carrier's portable profile, whose deny list was handed out of
+    // the definition when it was compiled (the plain `council` deny in the
+    // restriction's place), so no `member_record_of` is needed here.
     spawned.effective_profile_override = record.rehydrated_effective_profile_override()?;
     spawned.effective_model_override = record.rehydrated_effective_model_override();
     spawned.continuity_intent =
@@ -15093,7 +15097,12 @@ async fn restore_resumed_member_body(
         overlay: restore_overlay.clone(),
         overlay_origin: restore_overlay_origin,
         dispatch_admission: restore_spec.tool_dispatch_admission.is_some(),
-        profile_override: restore_spec.override_profile.clone(),
+        // The roster entry keeps no copy of a council source restriction,
+        // whoever supplied the profile (see `member_record_of`).
+        profile_override: restore_spec
+            .override_profile
+            .as_ref()
+            .map(crate::council_restriction::member_record_of),
         model_override: restore_spec.model_override.clone(),
     };
     let seated = SeatedMemberRestore {

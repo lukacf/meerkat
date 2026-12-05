@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.20
+
 ### Added
 
 - Alerts: `MobHandle.gating_alerts()` lists the open alerts agents raised

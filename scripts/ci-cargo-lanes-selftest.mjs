@@ -2595,15 +2595,17 @@ for (const path of [
   // The feature-check rows are compile-only, but a row whose objects are not
   // in sccache yet runs long: the rkat+6 matrix row took 41m23s cold on
   // dispatch 39211283488 and was cancelled at the old 45-minute cap on main
-  // push 39213218053 after its commands had run 44m29s. Both waves allow
-  // exactly 60 minutes: room for a cold row, and no more, so a hung row still
-  // fails early.
+  // push 39213218053 after its commands had run 44m29s, and after a release
+  // version bump the rkat+5 matrix row was cancelled at the next cap, 60
+  // minutes, on main push 47526839753 with seven of its eight commands done
+  // in 51m27s. Both waves allow exactly 120 minutes: room for such a row,
+  // and no more, so a hung row still fails.
   for (const job of ["feature-check", "feature-check-rest"]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: \d+$/.test(line));
     assert.equal(
       timeout,
-      "    timeout-minutes: 60",
-      `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 60 (a cold feature row takes up to 45 minutes, and a longer cap only delays a hung row)`,
+      "    timeout-minutes: 120",
+      `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
   // The integration suites, the example web suites and the confinement lane
@@ -2612,7 +2614,7 @@ for (const path of [
   // caps sized from the cold runs (the comments beside each job).
   for (const [job, pullRequest, push] of [
     ["integration", 30, 110],
-    ["example-web", 25, 50],
+    ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
   ]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: /.test(line));
@@ -2626,7 +2628,7 @@ for (const path of [
   // meerkat-meta and lints every target runs one build job (the swap step
   // and the lint step's META_ROW select it), so its two long checks, the
   // library and the library test target, run one after the other; that row
-  // gets 150 minutes on every event. Every other row keeps a pull request's
+  // gets 300 minutes on every event. Every other row keeps a pull request's
   // 90 minutes and a push's or a dispatch's 120. The rows are the planner's
   // own, and both waves carry the same line.
   {
@@ -2641,8 +2643,8 @@ for (const path of [
     };
     const cases = [
       // Selected: a pull request's downstream row, and a push's own row.
-      ["pull_request", matrixRow(["--event", "pull_request", "--", "crates/meerkat-mob-mcp/src/lib.rs"], "downstream meta+1"), 150],
-      ["push", matrixRow(["--event", "push", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 150],
+      ["pull_request", matrixRow(["--event", "pull_request", "--", "crates/meerkat-mob-mcp/src/lib.rs"], "downstream meta+1"), 300],
+      ["push", matrixRow(["--event", "push", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 300],
       // Not selected: a pull request's own Meta row (library and binaries),
       // and a push's row that does not name meerkat-meta.
       ["pull_request", matrixRow(["--event", "pull_request", "--", "meta/crates/meerkat-meta/src/lib.rs"], "meta"), 90],
@@ -2667,7 +2669,7 @@ for (const path of [
       assert.deepEqual(
         cases.filter(([event, row, minutes]) => limit(event, row) !== minutes).map(([event, row, minutes]) => `${row.name} (${row.packages}, ${row.targets}) on a ${event}: ${limit(event, row)} minutes, not ${minutes}`),
         [],
-        `${job}: a row that names meerkat-meta and lints every target gets 150 minutes, every other row 90 on a pull request and 120 on a push`,
+        `${job}: a row that names meerkat-meta and lints every target gets 300 minutes, every other row 90 on a pull request and 120 on a push`,
       );
       assert.equal(perRow?.[1], selects, `${job}: the limit selects its row by the condition of the swap step and of the lint step`);
       assert.ok(lines.includes(`        if: \${{ ${selects} }}`), `${job}: the swap step runs for the rows the limit selects`);

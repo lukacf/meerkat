@@ -131,7 +131,8 @@ async function overlap() {
     assert.equal(results.length, 1, "foreign tool has its real runtime result");
     assert.equal(results[0].payload.is_error, false);
     const resultText = results[0].payload.content.filter(block => block.type === "text").map(block => block.text).join("");
-    assert(Array.isArray(JSON.parse(resultText).items));
+    // To an agent the ready set is one short row for each item, as `rows`.
+    assert(Array.isArray(JSON.parse(resultText).rows));
     // A timeline read: the log keeps each run's first text delta row and its
     // complete row, which carries the exact text.
     assertCompactedText(foreignFrames, foreignSource, "foreign text");

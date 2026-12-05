@@ -64,7 +64,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     proc_macro_deps = all_crate_deps(
@@ -105,7 +105,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     proc_macro_deps = all_crate_deps(
@@ -150,7 +150,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
     tags = [
@@ -211,7 +211,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "attention_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -271,7 +271,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "commit_notice",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -332,7 +332,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "finish_by_caller_results",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -393,7 +393,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "finish_by_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -453,7 +453,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "keyed_finish_by_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -513,7 +513,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "named_audiences",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -573,7 +573,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "recent_evidence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -634,7 +634,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_checklist",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -694,7 +694,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_checklist_audiences",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -754,7 +754,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_deadline",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -815,7 +815,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_entitlement",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -876,7 +876,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_evidence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -937,7 +937,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_forms",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -997,7 +997,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_host",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1057,7 +1057,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_status",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1117,7 +1117,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_sum_never_falls",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },
@@ -1180,7 +1180,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_PKG_VERSION": "0.9.20",
         "CARGO_BIN_NAME": "wait_two_facts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
     },

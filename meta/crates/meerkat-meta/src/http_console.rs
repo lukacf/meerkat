@@ -3194,14 +3194,21 @@ pub(crate) fn members_shown_by_the_roster_record(
         })
         .collect();
     rows.sort_by(|(_, one), (_, other)| one.member.as_str().cmp(other.member.as_str()));
-    // A member's Console identity, by its name on the roster.
-    let identity_of: BTreeMap<&str, &str> = rows
+    // A member's Console identity, by its name on the roster. The record is
+    // judged the same for a loaded mob and for one that is not, so the
+    // resolver is asked with no Core read: a row is named by its label,
+    // else by its name.
+    let identity_of: BTreeMap<&str, std::borrow::Cow<'_, str>> = rows
         .iter()
         .map(|(alias, row)| {
             (
                 alias.as_str(),
-                crate::member_comms_id::durable_identity_label(&row.labels)
-                    .unwrap_or(alias.as_str()),
+                crate::member_comms_id::resolve_member_identity(
+                    &None::<&meerkat_mob::MobHandle>,
+                    &row.member,
+                    &row.labels,
+                )
+                .unwrap_or(std::borrow::Cow::Borrowed(alias.as_str())),
             )
         })
         .collect();
@@ -3236,7 +3243,7 @@ pub(crate) fn members_shown_by_the_roster_record(
         let alias = crate::member_comms_id::runtime_alias_str(name.as_str());
         identity_of
             .get(&*alias)
-            .map(|identity| (*identity).to_string())
+            .map(|identity| (**identity).to_string())
     };
     let (judged, members): (Vec<&meerkat_mob::AgentIdentity>, Vec<RosterRecordMember>) = rows
         .iter()
@@ -3280,7 +3287,7 @@ pub(crate) fn members_shown_by_the_roster_record(
                 )
                 .filter(|named| {
                     !identity_of.iter().any(|(alias, identity)| {
-                        *alias == named.as_str() || *identity == named.as_str()
+                        *alias == named.as_str() || **identity == *named.as_str()
                     })
                 }),
                 SeatedBy::Nobody | SeatedBy::NotTold => None,

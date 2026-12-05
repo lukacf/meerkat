@@ -2872,9 +2872,11 @@ async fn a_member_that_holds_its_name_in_a_mob_the_fire_loads_gets_its_fire_besi
 /// its launch mob, a fire addressed to a member of that mob is not
 /// delivered and its schedule is kept: the occurrence stays short of a
 /// terminal phase. Once the record has read the mob, a fire made for the
-/// member is delivered. The kept fire is delivered to no one: its
-/// occurrence ends misfired when its claim lapses, past the default misfire
-/// window, and its schedule is not deleted.
+/// member is delivered. The kept fire is a deferred delivery, which the
+/// schedule driver asks again under the same claim while the occurrence's
+/// misfire window is open, and each ask is read anew: once the record has
+/// read the mob inside that window, the kept fire is delivered to the
+/// member that holds its name, and its schedule is not deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fire_for_a_member_of_a_mob_of_the_host_is_kept_while_the_records_read_of_the_mob_is_owed()
  {
@@ -2936,8 +2938,9 @@ async fn a_fire_for_a_member_of_a_mob_of_the_host_is_kept_while_the_records_read
         "the member holds the word scheduled once the mob was read"
     );
 
-    // The kept fire is not delivered later: its claim lapses (a minute)
-    // past the default misfire window, and its occurrence ends misfired.
+    // The kept fire is asked again under its claim while its misfire window
+    // (30 s by default) is open, and the read landed inside it: the ask
+    // that follows reads the record anew and the fire is delivered.
     let ended = rig
         .first_occurrence(&schedule, Duration::from_secs(100))
         .await;
@@ -2947,8 +2950,8 @@ async fn a_fire_for_a_member_of_a_mob_of_the_host_is_kept_while_the_records_read
     );
     assert_eq!(
         ended.as_deref(),
-        Some("Misfired"),
-        "the kept fire ends misfired when its claim lapses past the misfire window"
+        Some("Completed"),
+        "the kept fire is delivered once the record has read the mob inside its misfire window"
     );
     assert_ne!(
         rig.phase(&schedule).await,
@@ -2956,10 +2959,10 @@ async fn a_fire_for_a_member_of_a_mob_of_the_host_is_kept_while_the_records_read
         "the kept schedule is not deleted"
     );
     assert!(
-        !transcript(&rig.sessions, &desk_session)
+        transcript_showing(&rig.sessions, &desk_session, WORD)
             .await
             .contains(WORD),
-        "the kept fire is delivered to no one"
+        "the member that holds its name holds the kept word"
     );
     rig.stop().await;
 }

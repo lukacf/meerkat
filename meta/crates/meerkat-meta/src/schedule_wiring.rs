@@ -2463,10 +2463,14 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 ///   schedule's stored row cannot be read, or the name passed from a
 ///   private member to another person's member with no end of the first
 ///   in the journal): the fire is not delivered and nothing
-///   is deleted. The schedule stays as it is. The occurrence stays short
-///   of a terminal phase until its claim lapses, a minute later, and under
-///   the default misfire policy (a 30 s window) it then ends misfired:
-///   this fire is delivered to no one, a recurring schedule's next fire
+///   is deleted. The schedule stays as it is. The fire is answered as a
+///   deferred delivery, so the occurrence stays short of a terminal phase
+///   and the schedule driver asks again under the same claim while the
+///   occurrence's misfire window is open (30 s under the default policy);
+///   each ask is read here anew, so a fire the record can judge by then is
+///   delivered or ended as above. A fire the record still cannot judge
+///   when the window closes ends misfired once its claim lapses: it is
+///   delivered to no one, a recurring schedule's next fire
 ///   is read anew, and a one-time schedule does not fire again. An
 ///   operator sees it as a warning that names the schedule, the occurrence,
 ///   the mob and the member with the reason (never what the schedule
@@ -2927,8 +2931,10 @@ impl EndedHolderGuardedMobHost {
     /// `occurrence`, addressed to the member `member` of the mob `mob_id`
     /// by name, is answered with instead of its delivery, when nothing is
     /// delivered ([`EndedHolderFires`]); `None` lets it through. An attempt
-    /// that is kept is answered as a deferred delivery. A kept fire's
-    /// occurrence ends when its claim lapses, misfired under the default
+    /// that is kept is answered as a deferred delivery. A kept fire is
+    /// asked again under its claim while the occurrence's misfire window is
+    /// open, and each ask is read here anew; one still kept when the window
+    /// closes ends when its claim lapses, misfired under the default
     /// misfire policy. A kept redelivery of an admitted fire is claimed
     /// again for as long as the occurrence's own lifecycle admits a
     /// reclaim (inside the misfire window, and a bounded number of attempts
@@ -12930,14 +12936,32 @@ schedule = true
                 .unwrap_or_else(|error| panic!("{arm}: the schedule is created: {error}"));
             let schedule_id = schedule.schedule_id.to_string();
 
-            let by_the_named =
-                read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+            // The fixture's schedule host plans the new schedule at a tick
+            // of its own, which moves the schedule's planning facts (its
+            // next occurrence's ordinal, its planning cursor). The two
+            // members' reads are compared where no such write landed
+            // between them: the named member reads the same schedule before
+            // and after the other member's read.
+            let mut settled = None;
+            for _ in 0..5 {
+                let before =
+                    read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+                let other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
+                let after =
+                    read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+                if before == after {
+                    settled = Some((before, other));
+                    break;
+                }
+            }
+            let (by_the_named, by_the_other) = settled.unwrap_or_else(|| {
+                panic!("{arm}: the schedule kept changing between the two members' reads")
+            });
             assert_eq!(
                 by_the_named["read_at_wake"], wake_reads,
                 "{arm}: the member the target names reads the list: {by_the_named}"
             );
 
-            let by_the_other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
             assert!(
                 by_the_other.get("read_at_wake").is_none(),
                 "{arm}: another member that is shown the schedule reads no read_at_wake member: \

@@ -7897,7 +7897,7 @@ mod tests {
                     .expect("bridge session answer")
             };
             assert_eq!(answer, reported);
-            assert_eq!(bridge.delivered(), [target.clone()]);
+            assert_eq!(bridge.delivered(), std::slice::from_ref(&target));
             if expect_notice {
                 let event = rx
                     .try_recv()

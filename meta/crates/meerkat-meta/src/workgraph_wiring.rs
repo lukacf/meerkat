@@ -5014,6 +5014,19 @@ comms = true
                 .await
         }
 
+        async fn insert_goal_recreated(
+            &self,
+            item: meerkat::WorkItem,
+            item_event: meerkat::WorkGraphEvent,
+            attention: meerkat::WorkAttentionBinding,
+            attention_event: meerkat::WorkGraphEvent,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkAttentionBinding), meerkat::WorkGraphError>
+        {
+            self.inner
+                .insert_goal_recreated(item, item_event, attention, attention_event)
+                .await
+        }
+
         async fn get_attention(
             &self,
             realm_id: &str,

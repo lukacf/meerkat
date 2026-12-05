@@ -2127,6 +2127,10 @@ them.
     next opted-in start closes that binding, and an operator's
     reconciliation opens it.
 
+### Known limitations
+
+- **Cold resume cost of a compacted session:** A cold resume of a compacted session verifies the content digest of each retained rewrite's replacement once. A replacement holds the summary row and every row the compaction kept after it. The digest work of a resume therefore grows with the number of retained rewrites times the rows each one kept, not with the live transcript alone.
+
 ## [0.9.19] - 2026-11-26
 
 ### Breaking

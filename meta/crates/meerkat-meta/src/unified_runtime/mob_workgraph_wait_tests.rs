@@ -1792,7 +1792,7 @@ async fn metas_audience_hides_a_carrier_of_a_waits_wake_from_the_default_mobs_me
     for schedule in [&carrier, &beside] {
         let receipt = json!({
             "schedule_id": schedule.schedule_id.to_string(),
-            "revision": serde_json::to_value(&schedule.revision).expect("a revision"),
+            "revision": serde_json::to_value(schedule.revision).expect("a revision"),
             "changed": { "kind": "created" },
             "target": serde_json::to_value(&schedule.target).expect("a target"),
         });

@@ -13635,7 +13635,32 @@ impl IdentityRuntime {
                             delivery.injected_context = injected_context.clone();
                             delivery.interaction_id =
                                 bridge_interaction_id.map(ToString::to_string);
-                            report.deliver(bridge.as_ref(), rid, delivery).await
+                            use crate::cross_mob_source::ReceivingError;
+                            match report
+                                .deliver_to_member(bridge.as_ref(), identity, rid, delivery)
+                                .await
+                            {
+                                Ok(session) => Ok(session),
+                                Err(ReceivingError::Bridge(BridgeError::CompletionFailed(
+                                    detail,
+                                ))) => {
+                                    let error = IdentityRuntimeError::CompletionFailed {
+                                        identity: identity.clone(),
+                                        detail,
+                                    };
+                                    self.record_delivery_error(identity, &error).await;
+                                    return Err(error);
+                                }
+                                Err(ReceivingError::Bridge(error)) => Err(error),
+                                Err(ReceivingError::MissingSession(evidence)) => {
+                                    // This is neither a classified failure nor a successful
+                                    // delivery. Leave the last recorded failure intact.
+                                    return Err(IdentityRuntimeError::Internal(format!(
+                                        "cross-mob input for '{identity}' {}; turn outcome unknown; do not resend",
+                                        evidence.detail()
+                                    )));
+                                }
+                            }
                         } else {
                             // External delivery keeps its established wire semantics.
                             // It is not a claim of local canonical human authorship.

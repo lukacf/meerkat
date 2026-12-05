@@ -32,6 +32,19 @@ if [ -f "$SENTINEL" ] && [ "$(cat "$SENTINEL")" = "$VERSION" ]; then
   exit 0
 fi
 
+# Standalone Meta versions its own module. In the monorepo the module is
+# the workspace's, and this hook must neither bump nor stage it.
+module_files=("$ROOT/MODULE.bazel")
+if [[ ! -f "$ROOT/MODULE.bazel" ]]; then
+    top="$(git -C "$ROOT" rev-parse --show-toplevel)"
+    tracked="$(git -C "$ROOT" ls-files -- MODULE.bazel)"
+    if [[ "$ROOT" != "$top/meta" || ! -f "$top/MODULE.bazel" || -n "$tracked" ]]; then
+        echo "release-hook: expected Meta's MODULE.bazel; refusing to stage the release" >&2
+        exit 1
+    fi
+    module_files=()
+fi
+
 echo "release-hook: bumping SDK versions to $VERSION"
 BUMP_REPORT="$("$ROOT/scripts/bump-sdk-versions.sh" "$VERSION")"
 printf '%s\n' "$BUMP_REPORT"
@@ -50,7 +63,7 @@ git add \
   "$ROOT/sdk/python/pyproject.toml" \
   "$ROOT/sdk/typescript/package.json" \
   "$ROOT/sdk/typescript/package-lock.json" \
-  "$ROOT/MODULE.bazel" \
+  "${module_files[@]}" \
   "$ROOT/docs/quickstart.mdx" \
   "$ROOT/docs/sdks/rust.mdx"
 # Meta Forge's Guide version and development Meta SDK pin, which

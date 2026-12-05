@@ -11563,10 +11563,15 @@ impl SessionBridge for MobSessionBridge {
         runtime_id: &AgentRuntimeId,
         delivery: BridgeDelivery,
     ) -> Result<meerkat_core::types::SessionId, BridgeError> {
-        // Admission-only: no turn is in flight, so the receipt's completion is
-        // an immediate Ok and propagating the resolution result here drops
-        // nothing. Identical to the pre-receipt behaviour.
-        let (_, receipt) = self
+        // The released method returns only the session. If a receiving
+        // host called it through an older forwarding bridge, preserve the
+        // actual admission before resolving that result.
+        let forwarded = crate::cross_mob_source::ForwardedPlainReceipt::for_call(
+            &self.handle,
+            runtime_id,
+            &delivery,
+        );
+        let (admitted, receipt) = self
             .deliver_admitted_inner(
                 runtime_id,
                 delivery,
@@ -11579,6 +11584,9 @@ impl SessionBridge for MobSessionBridge {
             )
             .await
             .map_err(BridgeError::from)?;
+        if let Some(forwarded) = forwarded {
+            forwarded.record(&admitted);
+        }
         receipt.wait().await.map_err(BridgeError::from)
     }
 

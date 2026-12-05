@@ -54,6 +54,99 @@ use meerkat_runtime::{InputLifecycleState, InputTerminalOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A live member that alone held its session at the start of an observation.
+/// Closing the observation checks the intervening journal, not just another
+/// roster snapshot. It can identify the member of a successful session-only
+/// operation; it is not an admission receipt, a grant, or authority to retry.
+#[must_use]
+#[non_exhaustive]
+pub struct MemberSessionObservation<'a> {
+    handle: &'a MobHandle,
+    scope: MemberDeliveryScope,
+    anchor: Box<MobEvent>,
+}
+
+impl MemberSessionObservation<'_> {
+    /// Which generation alone held `reported_session` for the whole interval,
+    /// if it can be proved. The caller supplies the session returned by the
+    /// operation, never a requested session. A change, even one reversed by
+    /// the end, cannot address an event to a replacement. A read failure is
+    /// distinct from an observed change; neither is a reason to send again.
+    pub async fn finish(
+        self,
+        reported_session: &SessionId,
+    ) -> Result<Option<AgentRuntimeId>, MobError> {
+        if self.scope.session_id() != reported_session {
+            return Ok(None);
+        }
+        let handle = self.handle;
+        let store = handle.listed_binding_store()?;
+        let read = store
+            .read_member_binding_journal_from(handle.mob_id(), self.anchor.cursor)
+            .await?;
+        if !session_continued(&self.anchor, &read.events, handle.mob_id(), &self.scope)
+            || handle
+                .events
+                .creation_record()
+                .await?
+                .is_none_or(|record| record.incarnation != handle.incarnation())
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.scope.runtime_id))
+    }
+}
+
+/// Read inclusively from the opening anchor. A replaced journal may reuse
+/// its cursor; only the same event starts this interval.
+fn session_continued(
+    anchor: &MobEvent,
+    events: &[MobEvent],
+    mob: &MobId,
+    scope: &MemberDeliveryScope,
+) -> bool {
+    events.split_first().is_some_and(|(first, tail)| {
+        same_journal_event(first, anchor)
+            && tail
+                .iter()
+                .filter(|row| &row.mob_id == mob)
+                .all(|row| binding_continues(&row.kind, scope))
+    })
+}
+
+/// The fold's structural rows are retention anchors. Check only rows that
+/// could change this member or admit another holder of this session. A new
+/// kind of binding anchor is inconclusive until it has an explicit rule.
+fn binding_continues(row: &MobEventKind, scope: &MemberDeliveryScope) -> bool {
+    if !JournalFold::folds(row) {
+        return true;
+    }
+    let member = scope.agent_identity();
+    let session = scope.session_id();
+    match row {
+        MobEventKind::MemberSpawned(seat) => {
+            &seat.agent_identity != member
+                && seat
+                    .bridge_member_ref()
+                    .and_then(MemberRef::bridge_session_id)
+                    != Some(session)
+        }
+        MobEventKind::MemberReset { agent_identity, .. } => agent_identity != member,
+        MobEventKind::MemberRetired {
+            agent_identity,
+            generation,
+            ..
+        } => agent_identity != member || *generation != scope.generation(),
+        MobEventKind::MemberSessionBindingRecovered(row) if &row.agent_identity == member => {
+            &row.agent_runtime_id == scope.runtime_id() && row.bridge_session_id() == Some(session)
+        }
+        MobEventKind::MemberSessionBindingRecovered(row) => {
+            row.bridge_session_id() != Some(session)
+        }
+        _ => false,
+    }
+}
+
 /// The serialized form version a [`MemberDeliveryScope`] is written with.
 /// Decoding any other version is a typed [`DeliveryScopeDecodeError`], so a
 /// future format change can never silently misread a persisted scope.
@@ -1289,6 +1382,16 @@ impl MemberBindingFoldCache {
         store: &dyn crate::store::MobIdentityMemberStore,
         mob_id: &MobId,
     ) -> Result<MemberBindingHistory, crate::store::MobStoreError> {
+        self.read_projected(store, mob_id, MemberBindingFold::resolve)
+            .await
+    }
+
+    async fn read_projected<T>(
+        &self,
+        store: &dyn crate::store::MobIdentityMemberStore,
+        mob_id: &MobId,
+        project: impl FnOnce(MemberBindingFold, BTreeMap<AgentIdentity, MemberIdentityManagement>) -> T,
+    ) -> Result<T, crate::store::MobStoreError> {
         let cached = self.cached();
         let crate::store::MemberBindingJournalRead {
             events,
@@ -1308,7 +1411,7 @@ impl MemberBindingFoldCache {
             }
         };
         self.keep(&next, rebuilt);
-        Ok(next.resolve(intent_rows))
+        Ok(project(next, intent_rows))
     }
 
     fn cached(&self) -> MemberBindingFold {
@@ -1541,6 +1644,57 @@ impl MemberBindingHistory {
 }
 
 impl MobHandle {
+    /// Begin an observation for a session-only operation on an addressed
+    /// member. Journal and live scope must agree, and no other live member
+    /// may hold that session. The observation owns no lease and has only
+    /// this handle's authority. It is not proof that any operation ran.
+    pub async fn observe_member_session(
+        &self,
+        member: &AgentIdentity,
+    ) -> Result<Option<MemberSessionObservation<'_>>, MobError> {
+        let store = self.listed_binding_store()?;
+        let (history, anchor) = self
+            .member_binding_fold
+            .read_projected(store, self.mob_id(), |mut fold, rows| {
+                let anchor = fold.last.take().map(Box::new);
+                (fold.resolve(rows), anchor)
+            })
+            .await?;
+        let Some(anchor) = anchor else {
+            return Ok(None);
+        };
+        let Some(binding) = history
+            .last_binding(member)
+            .filter(|binding| binding.is_live())
+        else {
+            return Ok(None);
+        };
+        let Some(session) = binding.session_id() else {
+            return Ok(None);
+        };
+        if history.last_bindings.values().any(|other| {
+            other.identity() != member && other.is_live() && other.session_id() == Some(session)
+        }) {
+            return Ok(None);
+        }
+        let scope = self.capture_member_delivery_scope(member).await?;
+        if scope.generation() != binding.generation()
+            || scope.session_id() != session
+            || self
+                .events
+                .creation_record()
+                .await?
+                .is_none_or(|record| record.incarnation != self.incarnation())
+        {
+            return Ok(None);
+        }
+        Ok(Some(MemberSessionObservation {
+            handle: self,
+            scope,
+            anchor,
+        }))
+    }
+
     /// This mob's member binding history: one fold of its durable member
     /// journal, read together with Core's identity intent rows in one store
     /// transaction. See [`MemberBindingHistory`] for what each read on it
@@ -1562,16 +1716,18 @@ impl MobHandle {
     /// [`crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable`].
     /// A failed read is an error, never an empty history.
     pub async fn member_binding_history(&self) -> Result<MemberBindingHistory, MobError> {
-        self.resolve_control_policy(super::scope_gate::control_now_ms())?
-            .require(crate::ControlScope::List)?;
-        let store = self
-            .identity_member
-            .as_ref()
-            .ok_or(crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable)?;
         Ok(self
             .member_binding_fold
-            .read(store.as_ref(), self.mob_id())
+            .read(self.listed_binding_store()?, self.mob_id())
             .await?)
+    }
+
+    fn listed_binding_store(&self) -> Result<&dyn crate::store::MobIdentityMemberStore, MobError> {
+        self.resolve_control_policy(super::scope_gate::control_now_ms())?
+            .require(crate::ControlScope::List)?;
+        self.identity_member.as_deref().ok_or_else(|| {
+            crate::store::MobStoreError::IdentityMemberAtomicPersistenceUnavailable.into()
+        })
     }
 
     /// [`MemberBindingHistory::binding_for_session`] over a fresh
@@ -2071,6 +2227,69 @@ mod tests {
         history
             .last_binding(identity)
             .and_then(|binding| binding.session_id().cloned())
+    }
+
+    #[test]
+    fn session_only_observation_rejects_an_intervening_holder_even_if_the_endpoints_match() {
+        let member = AgentIdentity::from("worker");
+        let other = AgentIdentity::from("other");
+        let session = SessionId::new();
+        let scope = MemberDeliveryScope {
+            mob_incarnation: ScopeIncarnation::Legacy,
+            runtime_id: AgentRuntimeId::initial(member.clone()),
+            fence_token: FenceToken::new(1),
+            session_id: session.clone(),
+        };
+        let away = SessionId::new();
+        let mut journal = Journal::new();
+        journal.push(spawned(&member, 0, Some(&session), false));
+        let anchor = journal.events[0].clone();
+        journal.push(spawned(&other, 2, Some(&away), false));
+        assert!(session_continued(
+            &anchor,
+            &journal.events,
+            &journal.mob_id,
+            &scope
+        ));
+        assert!(!session_continued(&anchor, &[], &journal.mob_id, &scope));
+        journal.events[0].kind = spawned(&other, 2, Some(&away), false);
+        assert_eq!(journal.events[0].cursor, anchor.cursor);
+        assert!(!session_continued(
+            &anchor,
+            &journal.events,
+            &journal.mob_id,
+            &scope
+        ));
+        for rows in [
+            vec![
+                MobEventKind::MobReset,
+                spawned(&member, 0, Some(&session), false),
+            ],
+            vec![
+                retired(&member, 0),
+                spawned(&member, 0, Some(&session), false),
+            ],
+            vec![
+                recovered(&member, 0, &away),
+                recovered(&member, 0, &session),
+            ],
+            vec![recovered(&other, 2, &session), recovered(&other, 2, &away)],
+            vec![
+                spawned(&other, 2, Some(&session), false),
+                retired(&other, 2),
+            ],
+            vec![member_reset(&member, 0, 1)],
+        ] {
+            assert!(!rows.iter().all(|row| binding_continues(row, &scope)));
+        }
+        for row in [
+            spawned(&other, 2, Some(&away), false),
+            retired(&other, 2),
+            recovered(&other, 2, &away),
+            recovered(&member, 0, &session),
+        ] {
+            assert!(binding_continues(&row, &scope));
+        }
     }
 
     // The history reads prune anchors only, so retention keeps every event

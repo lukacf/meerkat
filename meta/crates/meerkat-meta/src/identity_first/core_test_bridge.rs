@@ -534,6 +534,8 @@ pub(crate) struct CoreReadsBridge {
     /// Set by [`Self::with_deliveries`]: this bridge admits a delivery to a
     /// live member. Otherwise it refuses every delivery.
     delivers: bool,
+    /// A legacy forwarder that reports a reload error after its native send.
+    fail_after_forward: Option<(Box<super::bridge::MobSessionBridge>, bool)>,
     /// The incarnation each delivery this bridge admitted went to, in order.
     delivered: Mutex<Vec<AgentRuntimeId>>,
     /// Each delivery this bridge admitted, as Meta prepared it, in order.
@@ -620,6 +622,16 @@ impl CoreReadsBridge {
     pub(crate) fn with_deliveries() -> Self {
         Self {
             delivers: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn failing_forwarder(handle: meerkat_mob::MobHandle, clone_target: bool) -> Self {
+        Self {
+            fail_after_forward: Some((
+                Box::new(super::bridge::MobSessionBridge::new(handle)),
+                clone_target,
+            )),
             ..Self::default()
         }
     }
@@ -1102,6 +1114,20 @@ impl SessionBridge for CoreReadsBridge {
         runtime_id: &AgentRuntimeId,
         delivery: BridgeDelivery,
     ) -> Result<SessionId, BridgeError> {
+        if let Some((native, clone_target)) = &self.fail_after_forward {
+            let owned_target = (*clone_target).then(|| runtime_id.clone());
+            native
+                .deliver_admitted(owned_target.as_ref().unwrap_or(runtime_id), delivery)
+                .await?;
+            self.delivered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(runtime_id.clone());
+            return Err(BridgeError::ReloadRequired {
+                identity: meerkat_mob::AgentIdentity::from("worker"),
+                reason: "wrapper failed after forwarding".into(),
+            });
+        }
         if !self.delivers {
             return Err(BridgeError::Unsupported {
                 operation: "deliver_admitted",

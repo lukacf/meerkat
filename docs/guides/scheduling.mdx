@@ -784,9 +784,17 @@ says nothing about who made the schedule: the schedule's record holds no
 maker, so the target is told whether it made the schedule or another party
 did. A target that has ended is not told: the session host states that as a
 typed fact, asked before any wake, and the expiry then stays recorded with
-nobody told. A schedule whose target names no session to wake (a session each
-occurrence makes for itself, a mob or an identity target, a host runnable)
-also has nobody to tell.
+nobody told. A session created separately for each occurrence, a mob action
+that names no member, and a host runnable also have nobody to tell.
+
+For a member or identity target, the mob host can deliver the wake directly.
+The wake has its own delivery key for the expired schedule and revision; a
+retry uses that key again and does not create an occurrence. If the mob host
+says it does not own the delivery, the host may resolve the identity to a
+session instead. An unavailable hosted member is not evidence that the member
+has ended. Meta also checks who held the member name between creation and the
+schedule's last write. It waits for an unread journal and does not wake a new
+holder in place of an ended private member.
 
 A host's own choice wins over that default. A Rust host attaches a
 `ScheduleExpiryHost` (`ScheduleService::attach_expiry_host`), or names one of
@@ -803,7 +811,7 @@ server does not host, stays owed on this host and is asked again every thirty
 seconds, with no end while the hold stands, the other owner serves the
 session or the mob is not hosted there. A host that refuses the wake as one
 it does not deliver is not asked again.
-Six answers end a telling without making it: the host would not fire the
+For session targets, these answers end a telling without making it: the host would not fire the
 schedule (the default telling is never a way around the host's schedule
 mandate gate, which is asked before anything of the target); the session
 host's typed standing says the target has ended; the target names no session

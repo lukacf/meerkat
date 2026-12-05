@@ -12936,14 +12936,32 @@ schedule = true
                 .unwrap_or_else(|error| panic!("{arm}: the schedule is created: {error}"));
             let schedule_id = schedule.schedule_id.to_string();
 
-            let by_the_named =
-                read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+            // The fixture's schedule host plans the new schedule at a tick
+            // of its own, which moves the schedule's planning facts (its
+            // next occurrence's ordinal, its planning cursor). The two
+            // members' reads are compared where no such write landed
+            // between them: the named member reads the same schedule before
+            // and after the other member's read.
+            let mut settled = None;
+            for _ in 0..5 {
+                let before =
+                    read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+                let other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
+                let after =
+                    read_through_the_gate(&gate, &schedule_id, &fixture.member_session).await;
+                if before == after {
+                    settled = Some((before, other));
+                    break;
+                }
+            }
+            let (by_the_named, by_the_other) = settled.unwrap_or_else(|| {
+                panic!("{arm}: the schedule kept changing between the two members' reads")
+            });
             assert_eq!(
                 by_the_named["read_at_wake"], wake_reads,
                 "{arm}: the member the target names reads the list: {by_the_named}"
             );
 
-            let by_the_other = read_through_the_gate(&gate, &schedule_id, &other_session).await;
             assert!(
                 by_the_other.get("read_at_wake").is_none(),
                 "{arm}: another member that is shown the schedule reads no read_at_wake member: \

@@ -4,7 +4,7 @@ description: "Configuration reference for Meta: module definitions, runtime opti
 icon: "gear"
 ---
 
-*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [25fa9afdf7c3](https://github.com/lukacf/meerkat/commit/25fa9afdf7c3f4aee724d64bf861d08ad94fee1a) on 2026-12-04; Meta version 0.9.19 at that commit.*
 
 Meta is configured through Rust types passed at startup. This page documents every configuration surface.
 
@@ -140,6 +140,7 @@ The stock SDK gateway (`rpc_gateway`) consumes the `runtime_options` object of `
 | `native_realm` | Object `{realm_id, context_root, state_root, user_config_root}` | A realm a native host keeps, whose whole effective configuration every agent the gateway builds starts from, in place of `meerkat_config_path`: the two are refused together (`native_realm_config_conflict`). `realm_id` is the realm's id under `state_root`, the realms root it lives under; `user_config_root` is the home-like root whose `.rkat/config.toml` is the `global` realm's document; `context_root` is the native host's context root, which selects no document. Every field is required, each root is an absolute path, and no other field is accepted (`native_realm_invalid`). Read once at init with Meerkat's own native reader (`StorageLayout`, `FilesystemRealmConfigSource`, `EffectiveConfigReader`, the environment overrides, then `Config::validate`), copying and writing nothing. A realm the state root does not hold refuses init with `-32014` (`native_realm_unknown`), and so does one whose storage cannot be resolved (`native_realm_unreadable`); documents that cannot be read or do not validate refuse it with `-32602` (`native_realm_config_invalid`), as a bad `meerkat_config_path` file does. None falls back to the default configuration. Requires `member_auth_binding` (`member_auth_binding_required`). Refused at the top level of the init params. Python `.native_realm(realm_id, *, context_root, state_root, user_config_root)`, TypeScript `.nativeRealm({realmId, contextRoot, stateRoot, userConfigRoot})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
 | `member_auth_binding` | Object `{realm, binding, profile?, origin?}` | The configured auth binding every member the gateway builds uses, exactly, or its build is refused: Meerkat's `AuthBindingRef`. `origin`, when present, must be `"configured"` (`member_auth_binding_origin`); a malformed value is `member_auth_binding_invalid`. Checked at init against the members' configuration (the native realm's, or the `meerkat_config_path` file's): a binding it does not define is `member_auth_binding_unknown`, a definition profile whose model or provider the binding does not serve is `member_auth_binding_mismatch`, and an automatic `[spawn_policy]`, an enabled model fallback target that names another binding or none, image generation, or the agent memory engines are `member_auth_binding_uncarried`. A spawn that names another binding is refused, and so are an agent's `mob_create` of a child mob that would make provider calls off the binding, `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`. Every init refusal answers `-32602` before any agent factory is built and never falls back to a default binding. Refused at the top level of the init params. Python `.member_auth_binding(AuthBindingRef(...))`, TypeScript `.memberAuthBinding({...})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
 | `workgraph` | Boolean or directory string | WorkGraph construction switch, default `true`. `false` disables the store, the member `workgraph_*` tools, the attention overlays and the `meta/workgraph/*` RPCs; a non-empty string is an explicit directory for the durable store (`workgraph.sqlite3` is created inside it); any other value fails initialization. Python `.workgraph(enabled)` and TypeScript `.workgraph(enabled)` take `true`, `false` or the directory string; an unused setter sends nothing and the gateway default applies. Store placement per launch mode, the auto-issued namespace grant and the memory-backed fallback are in [WorkGraph](#workgraph). |
+| `workgraph_pursuit` | Boolean | Idle pursuit of WorkGraph work, default `false`. `true` makes this launch start a turn of a member of its own mob when work that the member's attention is bound to in the `pursue` mode is written; see [Idle pursuit](#idle-pursuit). It needs the WorkGraph, a state directory and a mob id that forms a WorkGraph realm: with `workgraph: false`, without `persistent_state`, or for a mob id that forms none, a launch that states `true` fails initialization, and so does a value that is not a boolean; none of these has made the launch's state directory by then. A launch that states `true` and whose WorkGraph store does not open fails initialization too, and that one after its state directory has been made. With the WorkGraph on, a mob id that forms no WorkGraph realm is refused without the key as well: later, when the mob is created or resumed, after the state directory has been made. `false` asks for nothing and is the same as leaving the key out. A gateway from before this key refuses a launch that names it at all, with `unsupported runtime_options fields: workgraph_pursuit`, so name it only to opt in. |
 
 Unsupported nested fields fail initialization with `-32602` instead of being silently ignored.
 
@@ -1517,6 +1518,192 @@ launch that never mentions the key has one). The service backs the member
 from the workspace state dir (same degraded posture on open failure) and its
 default ephemeral launch is memory-backed.
 
+**The attention ledger is opt-in, by the host config.** A gateway reads
+`workgraph_attention_ledger_enabled` under `[tools]` in the Meerkat host
+config it starts from (`meerkat_config_path`, or the documents of a
+`native_realm`), a boolean, off by default. The gateway reads the key from
+the file itself: it is not part of the configuration its agents are built
+from, so a library embedder that hands a builder a configuration in memory
+states nothing through it. A library runtime reads no configuration file:
+its embedder states the two keys through the runtime builder's
+`workgraph_attention_host_keys` (the value `meerkat::WorkGraphAttentionHostKeys`,
+which its `from_toml_str` reads from a document's text), for the durable
+store of its `persistent_state`, and `UnifiedRuntime::workgraph_attention_ledger_start`
+answers how its start left the ledger. A library runtime built without that
+statement is not opted in.
+With the key absent or `false` a launch opens and starts on its WorkGraph
+store as on 0.9.19 and the store file gains nothing. With it `true`, the
+gateway decides nothing from it itself: it puts the opt-in, and the place of
+the witness directory it names, on every WorkGraph service it keeps, and
+each runtime's start hands them to the store once, after the realm migration
+of member bindings and before any member takes a turn. The store answers
+what it keeps. The durable store the gateway opened (the state dir's
+`workgraph.sqlite3`, or the `workgraph: "<dir>"` store) keeps the ledger,
+and so does an injected store or a storage provider's store that is a
+SQLite WorkGraph store, with the witness placed for the state dir. One such
+store is one ledger with one witness: a second runtime with another state
+directory over the same store goes on with attention turns closed
+(`continuity_not_carried`): it starts no attention turn and records no
+start. A store
+that keeps no ledger (a memory-backed launch, any other injected or
+provider store) answers `not_taken`: nothing is made and no attention turn
+starts. Turning the key on for a store that
+already holds goals closes every one of them until an operator reconciles
+it. That, what an opted-in store does and what closed means are in
+Meerkat's
+[WorkGraph reference](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in).
+
+**The continuity witness directory.** A gateway reads
+`workgraph_attention_continuity_witness_dir` under `[tools]` in the same
+host config: an absolute path of an existing directory outside the state
+dir, with no default. The gateway keeps the ledger's continuity witness
+there, one file for the state dir (its name is derived from the
+installation's meerkat-level realm id, so it is the same at every start).
+Each runtime's start takes hold of the witness and runs the ledger's host
+start step before it creates or loads its mob, so a member that has a run
+to take up is revived only once the witness is held. One process holds the
+witness at a time. An opted-in gateway that names no directory, or whose
+directory is refused (not absolute, not there, in the state dir, held by
+another process), does not start: the launch fails with the reason before
+its mob is created or loaded, no member is revived and no ledger is made.
+The launch fails the same way when the witness refuses to be enrolled for
+a new ledger and when the store's ledger is of a version this release does
+not know. It also fails when the store's commit call for the ledger failed
+and it is not known whether it was written: for that one answer it is not
+claimed that no ledger was made, and the next launch reads what the store
+holds. A gateway whose ledger is closed (no witness enrolled for it, or
+a state dir put back from a copy) does start, with attention turns closed
+until the restore is declared. One witness directory serves one state dir.
+
+Which of these a start was is read from `meta/capabilities`, as
+`workgraph_attention_ledger_start`: an object tagged by `outcome`, set once
+at the mob's start and not changed after. `not_opted_in`: the host
+configuration does not set the key. `taken`: the witness is held and
+carries the ledger, and attention turns start. `taken_attention_turns_closed`
+with a `reason` (`continuity_not_carried`, `store_written_past_the_ledger`,
+`ledger_exists_closed` or `ledger_created_closed_over_earlier_rows`; a
+reason of the store that this gateway does not know reads
+`reason_not_known`, and is closed all the same): the gateway runs and nothing
+starts from the ledger until the restore is declared.
+`store_written_past_the_ledger` says that the witness carries the ledger and
+the store was written past it by a writer that knows no ledger, a 0.9.19
+build or a store object that holds no witness, such as a host that did not
+opt in (Meerkat's
+[WorkGraph reference](https://docs.rkat.ai/reference/workgraph-reference#attention-ledger-opt-in),
+"A store written past the ledger"). `not_taken`: the
+host opted in over a store that keeps no ledger (an ephemeral launch's
+memory store, or an injected or storage provider's store that is not a
+SQLite WorkGraph store); the host logs a warning at its start.
+`outcome_not_known`: the store answered the start with an outcome this
+gateway does not know; it is read as neither taken nor not taken. The member is `null` for a mob
+with no WorkGraph service and for a launch that ran no start steps (a
+candidate launch). A start that was refused reports nothing: the launch
+does not exist, and its `meta/init` error says why.
+
+**Declaring a restore.** After the state dir was put back from an older
+copy, and with no gateway running on it, run
+`meta_gateway storage-declare-restore --state-dir <dir> --witness-dir <dir> [--apply] [--json]`.
+It is a dry run unless `--apply` is given; a dry run declares nothing. It
+refuses a state dir a runtime is using, takes the state dir's maintenance
+fence, holds the witness in `--witness-dir`, raises the ledger's epoch and
+seats the witness on the ledger again. Nothing recorded before the
+declaration starts an attention turn after it until an operator reconciles
+the binding. Without `--witness-dir` the epoch is raised and no witness is
+seated. Exit codes: `0` declared or nothing to declare (no WorkGraph store,
+or a store with no ledger), `1` refused or not completed, `2` usage error.
+With `--json` the report names `state_dir`, `store`, `witness_dir`,
+`applied` and an `outcome` tagged by `kind`: `no_store`, `would_declare`,
+`no_ledger`, `declared` (with the new `epoch` and `witness`: `seated` or
+`not_given`), `refused` (with a `reason`; nothing was written to the store)
+or `incomplete` (with a `reason`; run it again). The verb is on
+`meta_gateway` and works on the state dir of either gateway.
+
+**Reconciling an attention record.** The ledger resolves some records only
+by an operator's act: a turn start whose outcome was never recorded (the
+record reads `started`), a binding that is older than the ledger or began
+beside such a start (`unresolved`), and, after a declared restore, every
+earlier record (evidence `not_carried`). `meta/workgraph/goal/status` shows
+them under `attention_weighing`, with the realm, the namespace, the
+binding's id and revision and the item's revision. With no gateway running
+on the state dir, run
+`meta_gateway storage-reconcile-attention --state-dir <dir> --realm <realm> --binding <binding id> --witness-dir <dir>`
+(add `--namespace <namespace>` when it is not `default`). That is a dry run:
+it writes nothing to the store, shows the record and the ledger's
+continuity as the store reads them and prints the `--apply` command for the
+record. `--apply` takes what you read and who you are (`--starts`,
+`--binding-revision`, `--item-revision`, `--principal`, `--reason`) and
+leaves the record baselined at the item's revision as it is then, with its
+start count kept. That is what the act asserts: nothing is owed for the
+work already there, so no attempt is started again for it, and a turn is
+owed from the item's next write. A reconciliation has no other result, and
+the store keeps the principal and the reason in a receipt, which the goal
+status read shows.
+
+`--binding` names one record, which you judge: a standing start too.
+`--all-awaiting` in its place names every record of the realm and namespace
+that awaits a reconciliation behind a boundary. After the host opted in on
+a store that already held goals, that is each binding that existed before
+(`unresolved`); after a declared restore it is every record of the earlier
+epoch, whatever it reads. The list is the ledger's own: the verb asks the
+store which records its machine would take and selects nothing itself. Its
+dry run lists each record with its start count, its binding's revision, its
+item's revision and why it awaits; with `--principal`, `--reason` and
+`--apply` it reconciles each by an act of its own, fenced by the values
+listed for that record, each with its own receipt. A record whose item
+moved since the list was read is refused, stays as it was and is reported,
+and the others go on. A record at `started` in the ledger's current epoch
+is never in this form. The run stops at the first record the continuity
+witness refuses, says how many it reconciled and which record it stopped
+at, and exits `1`; run it again once the witness answers.
+
+The order matters. The ledger takes a reconciliation, and gives its list,
+only through its continuity witness, so an `--apply` run and every
+`--all-awaiting` run name `--witness-dir` (the host's
+`workgraph_attention_continuity_witness_dir`) and hold the witness while
+they run, as a gateway does; without it the store answers
+`witness_not_held`. And it takes one only while the witness carries the
+ledger: after the state dir was put back from a copy, or when the ledger
+was made while the host held no witness, declare the restore first
+(`storage-declare-restore` above, with the witness directory), then
+reconcile. An `--all-awaiting` run on a ledger that is not carried is
+refused as a whole, `continuity_not_carried`, before any record. It is
+also refused as a whole, `announcement_outstanding`, while the witness
+holds a resolution it was told of and has not counted yet (a gateway
+stopped between the two): that ledger is not closed, and the list is given
+again after the gateway's next start or after the reconciliation of one
+record named with `--binding`. A store file whose ledger is of an earlier
+version is refused `earlier_ledger_version` by every form: the verb never
+migrates a store file. Start the gateway under this release once (its
+start migrates the ledger), stop it, then run the verb. The ledger also refuses a statement that differs from what the
+store holds, a record that needs no reconciliation and the same
+reconciliation a second time. A refusal writes nothing and is reported by
+its kind. One answer is not such a refusal: `commit_not_known` says that
+the store's commit call failed and whether the reconciliation was written
+is not known. Read the record again before doing anything else; the verb
+does not retry. The verb refuses a state dir a runtime is using, takes the state
+dir's maintenance fence and neither creates nor migrates the store file.
+`--json` prints the report as JSON (format
+`meerkat-meta.storage-reconcile-attention`, version 1). Exit codes: `0`
+shown or reconciled, `1` refused (the run, or any record of it), `2` usage
+error. The verb is on
+`meta_gateway` and works on the state dir of either gateway.
+
+While the gateway runs, the same act for one record is the console method
+`meta/workgraph/attention/reconcile` (`{binding_id, expected_revision,
+item_revision, starts, reason}`, the values `meta/workgraph/goal/status`
+shows). It is needed there because a record can come to await an operator
+with the gateway up: a binding that is reassigned while a turn is started
+leaves its replacement `unresolved`. The gateway's own store handle makes
+the act, so it goes through the witness the gateway holds, and the same
+guards apply: the ledger's machine compares the statement with what the
+store holds and has the one result. The method is an access admin's alone
+(a named admin, or a subject granted `access.admin` while enforcement is
+on): `workgraph.manage` is not enough, and a console with no access
+configuration refuses it to every caller, whose operator reconciles with
+the verb above. The receipt names the signed-in caller. It reconciles one
+named record per request; `--all-awaiting` has no online form. See the
+[RPC reference](/meta/api/rpc).
+
 **The namespace grant is issued by the gateway, not the host.** Meerkat
 refuses to build an agent that has WorkGraph tools and no host-issued
 `WorkGraphNamespaceGrant`. Whenever Meta installs the tools it takes the
@@ -1548,6 +1735,107 @@ wakes it owes and how an owed wake ends are Meerkat's, see
 [Waits](https://docs.rkat.ai/reference/workgraph-reference#waits); the two
 schedules a wait uses are under
 [Scheduling](/meta/concepts/scheduling#work-item-waits).
+### Idle pursuit
+
+A member whose attention is bound to a WorkGraph item takes a turn under that
+binding when something starts one: a prompt, a peer's message, a schedule. A
+write to the item starts nothing. That is the default, and a launch that does
+not state `runtime_options.workgraph_pursuit`, or states it `false`, runs so.
+
+A launch of `rpc_gateway` that states `runtime_options.workgraph_pursuit: true`
+pursues. From the moment the launch's mob exists, a committed write to an
+item or to an attention binding starts one turn of the member that a pursued
+binding of the written work names, under the binding's current projection.
+The member is told by the attention notice; nobody sends it a prompt.
+
+- **Which bindings are pursued.** The active bindings in the `pursue` mode
+  whose target is a member of the launch's own mob. `pursue` is the mode of a
+  goal created without a `mode`, so a goal made with the defaults is pursued.
+  A binding in any other mode, `observe` for one, is not: a write to its item
+  starts no turn, with the key `true` as without it. The gateway decides this
+  from the stored binding; nothing a member passes is read.
+- **Which writes start a turn.** Committed writes to an item or to an
+  attention binding, through the gateway's `meta/workgraph/*` methods or
+  through members' own `workgraph_*` tools. A refused write and a read
+  start nothing.
+- **A member's own write.** A write that a member makes through its own
+  tools to work it pursues starts no turn, for that member or for another
+  member that pursues the same item. A member that does not pursue the item
+  starts the turns of those that do.
+- **What does not start a turn.** Time by itself: the pursuit is started by
+  a committed write and keeps no clock. Work that the store already held
+  when the launch started: nothing is started for it at the start, and the
+  next committed write of its item is the first one weighed.
+- **An accepted launch can still wake nobody.** A pursued binding whose
+  target is a member key that no member of the launch's mob holds gets no
+  turn. The launch is accepted and serves, the write commits, and the
+  gateway logs a warning for the hand-over it could not make (`a WorkGraph
+  attention continuation was refused`). Nothing is kept of it, so that write
+  is not tried again; the next committed write is weighed anew. Look for
+  that warning, not for a refused launch.
+- **Across a restart.** A turn that was waiting behind a member's running
+  turn when the gateway process was killed is taken after the next start on
+  the same state directory, when that start states the key `true` as well.
+  A write that a member makes while that start loads the mob is weighed
+  once the mob is loaded. A committed write that no running pursuit weighed
+  (no process ran, or the process was killed first) is not weighed later.
+- **What a woken turn can do.** It is a turn under an attention binding, so
+  it is held to that binding's projection: after its own first write to the
+  bound item its further WorkGraph calls are refused as stale (Meerkat's
+  WorkGraph reference, "Goal Attention Bindings"). With pursuit on, a later
+  committed write by the host, or by another member that does not pursue
+  the item, starts the next turn.
+- **A peer's message beside a pursuit's turn.** A peer's message that
+  waits in the member's queue beside a pursuit's turn is answered in that
+  turn. The turn is offered the tools of the binding's mode only, so the
+  member answers its peer without its other tools. This is a limit of the
+  key as it is: the message is not lost, and it does not get a turn of
+  its own.
+- **Members that take no pursuit turn.** A member that is hosted on
+  another host, or that has no session, takes no pursuit turn. The write
+  commits; the hand-over is refused and logged with the same warning as
+  for a key no member holds.
+- **A candidate launch pursues nothing.** A launch that states
+  `mob_composition.authority = "candidate"` composes no pursuit, whatever
+  this key says. The key is read and validated there as on any launch and
+  the launch is accepted, but nothing is attached and no write starts a
+  turn there.
+- **Warning: going back to a 0.9.19 gateway.** Do not go back to 0.9.19
+  on a state directory on which this key is on while pursuit work is
+  pending or running. If you did, go forward again. A turn that was handed
+  over and is not ended stays in the state directory as a stored
+  continuation, and the recovery of 0.9.19 refuses a continuation of this
+  kind. What was observed, point by point:
+  - *The process starts, the mob does not start normally.* A 0.9.19
+    gateway on such a state directory starts and answers `meta/init`
+    without an error (it is started without the key, which it does not
+    know). But that mob does not start normally: one agent is reported
+    broken, in the `broken_members` of the init result and in a warning of
+    the gateway's log, no turn is started for the waiting work, and the
+    mob's other agents must not be relied on to serve.
+  - *When it arises.* It was observed after the gateway was killed while
+    a continuation was waiting. By the source, not by a run: an orderly
+    stop ends a continuation that is only queued; one whose turn is
+    running when the gateway stops may be left unfinished. Neither
+    orderly-stop case has been run. On a state directory in which no
+    continuation was left unfinished, a 0.9.19 gateway started its agent
+    and the agent took a prompt (observed once, on a directory the gateway
+    left at a kill after its turn had ended).
+  - *Going forward again.* This release's gateway, started again on that
+    state directory with the key on, reported no broken agent, and a
+    waiting continuation whose work had not changed took its one turn.
+  - *Work that changed in between.* A waiting continuation whose item was
+    revised, or whose binding was paused, while the 0.9.19 gateway held
+    the directory was not run on the return: it was refused three times
+    and ended abandoned.
+- **Scope.** The launch's own mob. A mob hosted beside it is not attached.
+  `meta_gateway` and a Rust host that embeds Meta compose no pursuit from
+  this key.
+
+The key adds no RPC method, no permission and no new stored type: it is
+read once, at initialization, and a restart without it pursues nothing. A
+turn that still waits is stored, though, as a continuation that a 0.9.19
+gateway refuses when it starts (see the warning above).
 
 ## Mob announcements
 

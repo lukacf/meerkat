@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [71b1352e2e68](https://github.com/lukacf/meerkat/commit/71b1352e2e68e4aa218b85800bb0508dd051f893) on 2026-12-03; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [25fa9afdf7c3](https://github.com/lukacf/meerkat/commit/25fa9afdf7c3f4aee724d64bf861d08ad94fee1a) on 2026-12-04; Meta version 0.9.19 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -328,8 +328,11 @@ neither has one whose storage provider has no WorkGraph: there is no item
 and no claim to check, and its durable workers continue unchecked.
 
 The check knows the worker by its member owner key
-(`agent:mob/<mob_id>/agent/<identity>`) and by its session (`session:<id>`);
-a claim under any other key belongs to another owner. Two limits apply. A
+(`agent:mob/<mob_id>/agent/<member_id>`) and by its session (`session:<id>`);
+a claim under any other key belongs to another owner. The key's last segment
+is the worker's member id in the mob: the identity's name where the name is a
+valid member id, and its encoded form where it is not (`team:helper` is
+`mk--team_chelper`; see the member id codec below). Two limits apply. A
 run that named no item, whose lapsed claim another worker took while it was
 down, holds no claim any more, so the check cannot see the move and the run
 continues; its later WorkGraph writes are revision-checked and conflict. And

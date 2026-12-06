@@ -1815,6 +1815,8 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessStandsOfferExpiredUnobserved is violated."' \
   'echo "Error: Invariant NotAuditWitnessStandsHolderLapsedUnobserved is violated."' \
   'echo "Error: Invariant NotAuditWitnessStandsItemEndedUnobserved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredLegacyGiven is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredTwoRenderings is violated."' \
   'echo "Error: Invariant NotAuditWitnessBornWithTheText is violated."' \
   'echo "Error: Invariant NotAuditWitnessGivenAtARunStart is violated."' \
   'echo "Error: Invariant NotAuditWitnessGivenAgainAfterAFold is violated."' \
@@ -1838,6 +1840,8 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessClosedOnAGovernedRoad is violated."' \
   'echo "Error: Invariant NotAuditWitnessFirstRunKeptOnAGovernedRoad is violated."' \
   'echo "Error: Invariant AuditGivenAtARunStartOnlyByAFreshResolvedRunStart is violated."' \
+  'echo "Error: Invariant AuditARunStartRecordsItsRendering is violated."' \
+  'echo "Error: Invariant AuditARecoveryKeepsItsRecords is violated."' \
   'echo "Error: Invariant AuditAFoldTouchesOnlyARunStartGiven is violated."' \
   'echo "Error: Invariant AuditANewTextIsDueOnTheOpenRoad is violated."' \
   'echo "Error: Invariant AuditAClosedRoadNeverDefers is violated."' \

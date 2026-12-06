@@ -7,11 +7,13 @@
 //! own beside the [`WorkItem`](crate::WorkItem): it adds no value to any
 //! existing WorkGraph vocabulary and no field to the item.
 //!
-//! This module holds types only. It has no store, no machine and no service;
-//! those arrive in later changes and build on the names here. Until the order
-//! service exists the module is crate-private and nothing in it is exported
-//! from the crate, so no release can publish a surface without behaviour, and
-//! its names and vocabularies are not yet frozen.
+//! This module holds types only. The service that acts on them is
+//! `order_service.rs` (what a host binds and what a caller may ask), their
+//! storage is `order_store.rs` (the one commit and the reads) and the rule
+//! of which input is legal in which state is `order_lifecycle.rs`. Every
+//! public item here is exported at the crate root. The names are those of
+//! an unreleased surface: until the first release that carries them, a
+//! vocabulary here may still change on purpose.
 //!
 //! # What the host binds, and what an agent can never supply
 //!
@@ -84,7 +86,10 @@ pub const WORK_ORDER_INPUT_DIGEST_DOMAIN: &str = "meerkat-workgraph.order-input.
 /// changes what is hashed gives its form another name and keeps this one:
 /// to classify a replay it computes the incoming request under the form the
 /// STORED digest names, so a digest recorded by one release still classifies
-/// a replay under the next.
+/// a replay under the next. What a form's name may be is stated where a
+/// stored digest is read, [`WorkOrderDigestForm::of_stored`]: a later form
+/// keeps to that limit, since this build reads a name outside it as
+/// malformed.
 pub const WORK_ORDER_INPUT_DIGEST_FORM: &str = "v1";
 
 /// A form of the order input digest that this build can compute.
@@ -116,10 +121,10 @@ impl WorkOrderDigestForm {
     ///
     /// A digest is three parts, `<form>:<hash name>:<digits>`, and the form's
     /// name is read first. A name, the form's and the hash's alike, is one to
-    /// 16 characters, each a lowercase letter or a digit: no hyphen and no
-    /// other character. Every later form keeps the three parts and that
-    /// limit, since this build reads a text outside them as malformed and
-    /// not as a form it does not know. This build writes
+    /// 16 characters, each an ASCII lowercase letter or an ASCII digit: no
+    /// hyphen and no other character. Every later form keeps the three parts
+    /// and that limit, since this build reads a text outside them as
+    /// malformed and not as a form it does not know. This build writes
     /// `<form>:sha256:<64 lowercase hexadecimal digits>`, and under a form it
     /// knows the text must be exactly that. A form this build does not know
     /// is [`WorkOrderError::DigestFormUnknown`], whatever its hash and its
@@ -491,6 +496,243 @@ impl WorkOrderDesignation {
     }
 }
 
+/// What the host answered when the commit of a new offer asked how the
+/// offer's acceptor stands under the host's declaration, in this load of the
+/// acceptor's mob.
+///
+/// As with [`WorkOrderPinFact`], the lookup is the host's: WorkGraph reads
+/// no declaration and knows neither what an apply is nor whether a mob is
+/// loaded. This is only the answer's shape. It has three answers a host
+/// gives from a read of its declaration, and a fourth for a read it could
+/// not make ([`WorkOfferApplyFact::NotKnown`]): "not applied" is a fact the
+/// host read, "not known" is the absence of one, and a host never answers
+/// the first in place of the second. It has no default and no absent form.
+/// Where a commit has no answer of a host about an apply (it asked no
+/// host, or it asked about an exchange, for which no apply is read), the
+/// order service puts [`WorkOfferApplyFact::NotApplied`] in the answer's
+/// place: that value is the service's own, and no answer of a host. It has
+/// no wire form and is stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkOfferApplyFact {
+    /// No declaration of this host names the acceptor. This is an answer
+    /// the host gives knowing its table; a host that cannot read its
+    /// declaration, or cannot tell, never gives it.
+    NotDeclared,
+    /// A declaration names the acceptor, and an operator's explicit apply
+    /// made in this load pinned this seat for it.
+    AppliedInThisLoad(WorkMemberSeat),
+    /// A declaration names the acceptor and no such apply stands: the host
+    /// read its record, and no apply made in this load reached a seat of
+    /// the acceptor. It is also the answer for an apply made in an earlier
+    /// load, and for an apply that ended without its answer.
+    NotApplied,
+    /// The host could not read what the answer stands on now. Nothing was
+    /// read, so nothing is said about the acceptor: the offer is answered
+    /// [`WorkOrderRefusal::AuthorityNotKnown`], writes nothing, and the
+    /// same offer, under the same key, can be made again.
+    NotKnown,
+}
+
+impl WorkOfferApplyFact {
+    /// The member check of a new offer: whether an offer may be made to a
+    /// mob member, from the seat the commit pinned for that member, the
+    /// offerer the commit pinned and the host's answer.
+    ///
+    /// It admits on an apply to exactly the pinned seat, and on
+    /// [`Self::NotDeclared`] only where the pinned offerer is no
+    /// counterpart: the acceptor of an offer made by the other side of an
+    /// exchange is a member a declaration names, so "not declared" cannot
+    /// be true of it. Every other answer the host read is refused
+    /// ([`WorkOrderRefusal::AuthorityNotLive`]), one value whatever
+    /// refused. An answer the host could not read ([`Self::NotKnown`])
+    /// decides nothing: it is refused
+    /// [`WorkOrderRefusal::AuthorityNotKnown`], whatever the pinned seat
+    /// and the offerer. It is asked only for an acceptor the commit pinned
+    /// as a mob
+    /// member, the one kind of party a declaration can name, and it is the
+    /// same for an offer made here and an offer of an exchange.
+    ///
+    /// This is a pure comparison of two values a commit holds with the
+    /// answer it was given. It proves nothing about whether the host tells
+    /// the truth about its declarations or about the load: the seat's two
+    /// numbers are equal across loads, so comparing seats tells a member
+    /// placed again in another seat and nothing more, and "in this load"
+    /// rests wholly on the host's answer. To admit here is this check's
+    /// verdict only: every other check of the offer still decides, and for
+    /// an offer of an exchange the exchange's own standing is a second
+    /// condition at the same commit.
+    pub fn admit_new_offer(
+        self,
+        pinned: WorkMemberSeat,
+        offerer: &WorkOrderParty,
+    ) -> Result<(), WorkOrderError> {
+        let eligible = match self {
+            Self::NotDeclared => offerer.is_local(),
+            Self::AppliedInThisLoad(applied) => applied == pinned,
+            Self::NotApplied => false,
+            // Nothing was read: this check decides nothing.
+            Self::NotKnown => return Err(WorkOrderRefusal::AuthorityNotKnown.into()),
+        };
+        if eligible {
+            Ok(())
+        } else {
+            Err(WorkOrderRefusal::AuthorityNotLive.into())
+        }
+    }
+}
+
+/// What the host answered when a commit asked whether one seat of a local
+/// mob member has ended.
+///
+/// An order pinned to a seat is ended for its holder only on a KNOWN
+/// answer that the seat is no more. "The host seats no such member now" is
+/// not that answer: a mob that is not loaded in this process, or is between
+/// a restart and its reload, seats nobody, and the seat still stands. So
+/// this answer has no default, like [`WorkOfferApplyFact`]: a host whose
+/// record does not say that the seat ended says "cannot tell", a host that
+/// could not read its record at this moment says "not known", and a commit
+/// that has no answer has [`WorkSeatEndFact::CannotTell`]. The two are not
+/// one answer: the first is what the host's record decides and no retry
+/// changes, the second only says to ask again. It has no wire form and is
+/// stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkSeatEndFact {
+    /// The seat stands: the member sits in it, or will again when its mob
+    /// is loaded.
+    Stands,
+    /// The seat has ended, for good: the member was placed again in a
+    /// later seat, was retired, or its mob was created again. A host gives
+    /// this answer only from its own record of that end, never from the
+    /// absence of a member.
+    Ended,
+    /// The host cannot tell: it read its record, and the record does not
+    /// say that this seat ended (the seat is not one it knows, or it keeps
+    /// no record of ends). Nothing is ended on this answer, and the input
+    /// is refused [`WorkOrderRefusal::AuthorityNotLive`].
+    CannotTell,
+    /// The host could not read its record now. For a host that composes
+    /// mobs: the mob is not loaded in this process, or a load is in
+    /// flight. For the host of one loaded mob: its roster is being changed
+    /// at this moment. Nothing was read, so nothing is ended and nothing
+    /// is said about the seat: the input is answered
+    /// [`WorkOrderRefusal::AuthorityNotKnown`], writes nothing, and the
+    /// same input, under the same key, can be made again.
+    NotKnown,
+}
+
+/// What the host answered when a commit asked which seat a local mob
+/// member holds now.
+///
+/// Three answers, and no default. "No seat" is a fact the host read: it
+/// seats no such member now, and an input that stands on that member's
+/// seat is refused [`WorkOrderRefusal::AuthorityNotLive`]. "Not known" is
+/// the absence of a fact: the host could not read what the answer stands
+/// on at this moment. A host never answers "no seat" in its place: the
+/// first refuses the input, the second only says to ask again. Like
+/// [`WorkSeatEndFact`], it has no wire form and is stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkMemberSeatFact {
+    /// The host seats the member now, in this seat.
+    Seated(WorkMemberSeat),
+    /// The host read its record, and it seats no such member now: a key
+    /// no member holds, a member that is gone, and whatever else the host
+    /// says has no seat to act from or to be offered work in.
+    NoSeat,
+    /// The host could not read what the answer stands on now. Nothing was
+    /// read, so nothing is said about the member: the input is answered
+    /// [`WorkOrderRefusal::AuthorityNotKnown`], writes nothing, and the
+    /// same input, under the same key, can be made again.
+    NotKnown,
+}
+
+impl WorkMemberSeatFact {
+    /// The seat the host answered, `None` for both other answers. Whether
+    /// the host read that there is no seat or could not read is this
+    /// answer's own to say, and this does not say it.
+    #[must_use]
+    pub const fn seat(self) -> Option<WorkMemberSeat> {
+        match self {
+            Self::Seated(seat) => Some(seat),
+            Self::NoSeat | Self::NotKnown => None,
+        }
+    }
+}
+
+/// A seat the host read, or its reading that the member has none. There is
+/// no conversion from a missing answer to "not known": a host says that
+/// by name.
+impl From<Option<WorkMemberSeat>> for WorkMemberSeatFact {
+    fn from(seat: Option<WorkMemberSeat>) -> Self {
+        seat.map_or(Self::NoSeat, Self::Seated)
+    }
+}
+
+impl WorkOrderDesignation {
+    /// The acceptor of a new offer as the commit pins it, or one refusal:
+    /// the pin and the member check of a new offer, folded once.
+    ///
+    /// For a key of the mob-member shape it gives the pinned party where
+    /// [`Self::pin`] gives one and
+    /// [`WorkOfferApplyFact::admit_new_offer`] admits it for that seat and
+    /// that offerer, exactly there and nowhere else. Everything else about
+    /// such an acceptor is one value
+    /// ([`WorkOrderRefusal::AuthorityNotLive`]): a member with no standing
+    /// seat, a name that is no member, an answer of the wrong kind, and
+    /// every refusal of the member check. The pin's own refusal for a
+    /// missing seat ([`WorkOrderRefusal::AcceptorNotSeated`]) is never
+    /// given here, so an offerer does not learn from the refusal whether a
+    /// seat stands or whether a declaration names the member. For a local
+    /// key that is no mob member's, and for the other side of an exchange,
+    /// it is the pin and nothing else: no declaration names such a party,
+    /// and the two other inputs are not read.
+    ///
+    /// One answer is no fact about the acceptor: an apply the host could
+    /// not read ([`WorkOfferApplyFact::NotKnown`]). For a key of the
+    /// mob-member shape it is answered
+    /// [`WorkOrderRefusal::AuthorityNotKnown`] before the seat is looked
+    /// at, so it is the same for every seat answer.
+    ///
+    /// This is a pure function of three values a commit holds. It admits
+    /// nothing that the pin followed by the member check does not admit,
+    /// and refuses nothing they admit. It proves nothing about the commit
+    /// that will ask it: not that both answers were asked of the host (a
+    /// caller holds a value for "no answer" on each side and can hand it in
+    /// unasked), not the order in which a host is asked, not what a door
+    /// answers, not that two refusals take the same time, and not whether
+    /// the host tells the truth. It reads no store, keeps nothing between
+    /// two calls and has no wire form.
+    pub fn pin_new_offer_acceptor(
+        &self,
+        seat: WorkOrderPinFact,
+        apply: WorkOfferApplyFact,
+        offerer: &WorkOrderParty,
+    ) -> Result<WorkOrderParty, WorkOrderError> {
+        let member = match self {
+            Self::Local { key } => key.as_mob_agent().is_some(),
+            Self::Counterpart { .. } => false,
+        };
+        if !member {
+            return self.pin(seat);
+        }
+        if apply == WorkOfferApplyFact::NotKnown {
+            return Err(WorkOrderRefusal::AuthorityNotKnown.into());
+        }
+        let Ok(party) = self.pin(seat) else {
+            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        };
+        let Some(pinned) = party.seat() else {
+            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        };
+        if apply.admit_new_offer(pinned, offerer).is_err() {
+            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        }
+        Ok(party)
+    }
+}
+
 /// One side of an order, as a record holds it.
 ///
 /// A local mob member is pinned to the seat the commit bound it in; a
@@ -635,6 +877,15 @@ impl WorkOrderParty {
         match self {
             Self::Local { seat, .. } => *seat,
             Self::Counterpart { .. } => None,
+        }
+    }
+
+    /// The generation of its exchange's declaration that a counterpart was
+    /// admitted under; `None` for an owner of this graph.
+    pub const fn exchange_generation(&self) -> Option<u64> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Counterpart { generation, .. } => Some(*generation),
         }
     }
 
@@ -832,6 +1083,47 @@ assert_not_impl!(WorkActor, serde::Serialize);
 #[cfg(feature = "schema")]
 assert_not_impl!(WorkActor, schemars::JsonSchema);
 
+// Neither has the host's mark of an observer of work orders: no request,
+// tool argument or stored context can produce one.
+assert_not_impl!(
+    crate::order_read::WorkOrderObservation,
+    serde::de::DeserializeOwned
+);
+assert_not_impl!(crate::order_read::WorkOrderObservation, serde::Serialize);
+#[cfg(feature = "schema")]
+assert_not_impl!(
+    crate::order_read::WorkOrderObservation,
+    schemars::JsonSchema
+);
+
+// The answer a new offer's member check decides by has no default and no
+// wire form: a commit that has no answer has `NotApplied`, and nothing
+// stored or sent can produce an answer.
+assert_not_impl!(WorkOfferApplyFact, Default);
+assert_not_impl!(WorkOfferApplyFact, serde::de::DeserializeOwned);
+assert_not_impl!(WorkOfferApplyFact, serde::Serialize);
+
+// A host's reading of the seat a half was sent from lives between one
+// answer and the hold of the same input, in one process: the number of a
+// stored reading comes from a sequence that starts again with the host's
+// process. None of the three types that carry the reading has a serialized
+// form, so that it cannot be written anywhere.
+assert_not_impl!(crate::order_service::WorkSendingSeatRead, serde::Serialize);
+assert_not_impl!(crate::order_service::WorkSendingSeat, serde::Serialize);
+assert_not_impl!(crate::order_service::WorkExchangeAnswer, serde::Serialize);
+
+// Nor has the answer an order is severed on: a commit that has no answer
+// has `CannotTell`, which ends nothing.
+assert_not_impl!(WorkSeatEndFact, Default);
+assert_not_impl!(WorkSeatEndFact, serde::de::DeserializeOwned);
+assert_not_impl!(WorkSeatEndFact, serde::Serialize);
+
+// Nor has the answer about a member's seat: a host that has no answer
+// says which of "no seat" and "not known" it means.
+assert_not_impl!(WorkMemberSeatFact, Default);
+assert_not_impl!(WorkMemberSeatFact, serde::de::DeserializeOwned);
+assert_not_impl!(WorkMemberSeatFact, serde::Serialize);
+
 /// What a record keeps of the actor that made a decision.
 ///
 /// Provenance only: it grants nothing, and no constructor turns it back into
@@ -912,7 +1204,10 @@ pub enum WorkOrderState {
     Accepted,
     /// The intended acceptor declined. Terminal.
     Declined,
-    /// The offerer withdrew before a decision. Terminal.
+    /// The offer was withdrawn before a decision: by its offerer, or,
+    /// where its acceptor is on the other side of an exchange, by that
+    /// side, honouring the offerer's request to take the offer back.
+    /// Terminal.
     Withdrawn,
     /// The offerer replaced it with a newer order before a decision.
     /// Terminal.
@@ -923,6 +1218,10 @@ pub enum WorkOrderState {
     Closed,
     /// The holder's hold on the subject ended without closure. Terminal.
     Lapsed,
+    /// The host cut this half of the order: the exchange that carried it
+    /// was withdrawn, a party's seat ended, or the exchange's protocol was
+    /// closed. No party decided it. Terminal.
+    Severed,
 }
 
 impl WorkOrderState {
@@ -937,6 +1236,7 @@ impl WorkOrderState {
             Self::Expired => "expired",
             Self::Closed => "closed",
             Self::Lapsed => "lapsed",
+            Self::Severed => "severed",
         }
     }
 
@@ -948,6 +1248,29 @@ impl WorkOrderState {
     /// No further input changes the order.
     pub const fn is_terminal(self) -> bool {
         !self.is_live()
+    }
+
+    /// The step that ends this state: the decision for an offered order,
+    /// the closure for an accepted one, none for a terminal one. An input
+    /// that can end either live state, a sever, takes the step its order's
+    /// state names here.
+    ///
+    /// The types know no side of an exchange. That a sever ends an offered
+    /// half on either side and an accepted half on the offering side only
+    /// is the rule of the commit that writes a sever, not of this function,
+    /// which answers for both live states.
+    pub const fn ending_step(self) -> Option<WorkOrderStep> {
+        match self {
+            Self::Offered => Some(WorkOrderStep::Decision),
+            Self::Accepted => Some(WorkOrderStep::Closure),
+            Self::Declined
+            | Self::Withdrawn
+            | Self::Superseded
+            | Self::Expired
+            | Self::Closed
+            | Self::Lapsed
+            | Self::Severed => None,
+        }
     }
 }
 
@@ -972,6 +1295,11 @@ pub enum WorkOrderStanding {
     /// Still stored as accepted, but the subject item was ended outside the
     /// order.
     ItemEndedUnobserved,
+    /// The stored record is one the order's lifecycle cannot classify:
+    /// nothing is said of how the order stands now. Such a record is never
+    /// read as `current`, and every input on it is answered as a fault of
+    /// the store.
+    NotClassified,
 }
 
 impl WorkOrderStanding {
@@ -982,6 +1310,54 @@ impl WorkOrderStanding {
             Self::OfferExpiredUnobserved => "offer_expired_unobserved",
             Self::HolderLapsedUnobserved => "holder_lapsed_unobserved",
             Self::ItemEndedUnobserved => "item_ended_unobserved",
+            Self::NotClassified => "not_classified",
+        }
+    }
+}
+
+/// Whether the other side of an exchange has an offer this graph sent it,
+/// as the host answers at the time of a read
+/// ([`WorkOrderHostFacts::sending_half_carried`](crate::WorkOrderHostFacts::sending_half_carried)).
+///
+/// An offer to the other side of an exchange is committed in the offerer's
+/// graph first, and the host then writes its receiving half in the other
+/// graph. Between the two the order is `offered` here while nobody on the
+/// other side can decide it yet. The offerer is told so on its read of the
+/// order ([`WorkOrderRead::carried`](crate::WorkOrderRead::carried)), as is
+/// an operator the host marked, on its one read of an order by its id.
+/// Nobody else is told.
+///
+/// Three answers, and no cause: why a half is not written yet is the
+/// host's and its operator's, and the answer is the same whatever stands
+/// on the other side. "Not known" is the absence of an answer, never
+/// "carried" in its place. It decides nothing: no input stands on it, it is
+/// held across no commit and it is stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkOrderCarried {
+    /// The host saw the receiving half of the offer written on the other
+    /// side.
+    Carried,
+    /// The offer is admitted in this graph and its receiving half is not
+    /// written on the other side yet. That is all the host says: it gives
+    /// no cause. The offerer does not make the same offer again; it reads
+    /// the order again later and, where the value stays, asks the operator
+    /// of the host. Where the host offers its operator a read of the
+    /// cause, the operator finds it there.
+    NotYet,
+    /// The host cannot tell now.
+    NotKnown,
+}
+
+impl WorkOrderCarried {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Carried => "carried",
+            Self::NotYet => "not_yet",
+            Self::NotKnown => "not_known",
         }
     }
 }
@@ -997,6 +1373,10 @@ pub enum WorkOrderLapseCause {
     HolderClaimEnded,
     /// The subject item reached a terminal status outside the order.
     ItemEndedOutsideOrder,
+    /// The holder's seat ended: the member that held the subject was
+    /// reset, respawned or retired. The commit that writes this cause is
+    /// not part of this module yet.
+    HolderSeatEnded,
 }
 
 impl WorkOrderLapseCause {
@@ -1005,11 +1385,85 @@ impl WorkOrderLapseCause {
         match self {
             Self::HolderClaimEnded => "holder_claim_ended",
             Self::ItemEndedOutsideOrder => "item_ended_outside_order",
+            Self::HolderSeatEnded => "holder_seat_ended",
         }
     }
 }
 
-/// One of the at most three keyed steps of an order's life.
+/// Why the host severed a half of an order.
+///
+/// A sever is the host's own act on one half. It records no decision of a
+/// party: neither side declined, withdrew or closed. This vocabulary is
+/// closed: a cause this build does not know was written by a later build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkOrderSeverCause {
+    /// The host withdrew the exchange that carried the order between two
+    /// mobs.
+    ExchangeWithdrawn,
+    /// The seat of a party the order was pinned to ended before the order
+    /// was decided, or the seat of its holder ended before the order was
+    /// closed.
+    PartySeatEnded,
+    /// The other side answered, verifiably, that it has closed the
+    /// exchange for the protocol this half was offered under.
+    ExchangeProtocolClosed,
+}
+
+impl WorkOrderSeverCause {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExchangeWithdrawn => "exchange_withdrawn",
+            Self::PartySeatEnded => "party_seat_ended",
+            Self::ExchangeProtocolClosed => "exchange_protocol_closed",
+        }
+    }
+}
+
+/// What a sever is committed for. The cause of a sever follows from this
+/// and is never stated by a caller.
+///
+/// This value has no wire form and is stored nowhere: it names the three
+/// ways a sever can come about, so that the commit takes the cause from
+/// [`Self::cause`] and from nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum WorkOrderSeverSource {
+    /// The host's withdrawal request ([`SeverWorkOrderRequest`]): this
+    /// host's own withdrawal of an exchange, or the other host's, carried
+    /// through that exchange. The request names an order and the host's
+    /// reference and has no place for a cause.
+    WithdrawalRequest,
+    /// A verified answer of the other side that it has closed the exchange
+    /// for the protocol a half was offered under. That answer is a value
+    /// only the cross-mob verification makes; it is not a type of this
+    /// module and no request carries it.
+    VerifiedClosureAnswer,
+    /// A commit observed that the seat of a party the order is pinned to
+    /// has ended. No request states this cause: the commit that observes
+    /// the ended seat records it, as an observed expiry is recorded. For
+    /// an accepted order it is observed by the commit of
+    /// [`WorkOrderInput::Sever`], on the host's answer held across it.
+    ObservedSeatEnd,
+}
+
+impl WorkOrderSeverSource {
+    /// The cause a sever committed for this records.
+    pub const fn cause(self) -> WorkOrderSeverCause {
+        match self {
+            Self::WithdrawalRequest => WorkOrderSeverCause::ExchangeWithdrawn,
+            Self::VerifiedClosureAnswer => WorkOrderSeverCause::ExchangeProtocolClosed,
+            Self::ObservedSeatEnd => WorkOrderSeverCause::PartySeatEnded,
+        }
+    }
+}
+
+/// One of the keyed steps of an order's life: at most three, and one more
+/// where the offerer asked to take an offer back from the other side of an
+/// exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1021,6 +1475,11 @@ pub enum WorkOrderStep {
     Decision,
     /// The closure of an accepted order.
     Closure,
+    /// The offerer's request to take a still-offered order back from the
+    /// other side of an exchange. It ends nothing: the order stays offered
+    /// until the other side decides, and that decision is the order's
+    /// [`Self::Decision`] as ever.
+    TakeBack,
 }
 
 impl WorkOrderStep {
@@ -1030,6 +1489,7 @@ impl WorkOrderStep {
             Self::Offer => "offer",
             Self::Decision => "decision",
             Self::Closure => "closure",
+            Self::TakeBack => "take_back",
         }
     }
 }
@@ -1046,7 +1506,9 @@ pub enum WorkOrderInputKind {
     Accept,
     /// The intended acceptor declines.
     Decline,
-    /// The offerer withdraws before a decision.
+    /// A withdrawal before a decision: the offerer's, or the other
+    /// side's of an offer its offerer asked to take back. The decision's
+    /// actor says who withdrew.
     Withdraw,
     /// The offerer replaces a still-offered order with a newer one.
     Supersede,
@@ -1060,6 +1522,18 @@ pub enum WorkOrderInputKind {
     /// A commit ended, or observed the end of, the holder's hold on the
     /// subject.
     Lapse,
+    /// This half of the order was cut. Two requests state it. The host's
+    /// own, for an exchange it withdraws, is [`SeverWorkOrderRequest`], made
+    /// by no party under a derived key. The other is a party's
+    /// ([`WorkOrderInput::Sever`]): the offerer, or an operator of the
+    /// host, ends an accepted order whose holder's seat has ended, under a
+    /// key of its own, and the decision names it.
+    Sever,
+    /// The offerer asked to take a still-offered order back from the other
+    /// side of an exchange. No request states it: it is what a commit
+    /// records for the offerer's [`WorkOrderInput::Withdraw`] of an order
+    /// the other side decides. The order stays offered.
+    TakeBack,
 }
 
 impl WorkOrderInputKind {
@@ -1075,17 +1549,25 @@ impl WorkOrderInputKind {
             Self::HandOver => "hand_over",
             Self::Expire => "expire",
             Self::Lapse => "lapse",
+            Self::Sever => "sever",
+            Self::TakeBack => "take_back",
         }
     }
 
-    /// The step this input takes.
-    pub const fn step(self) -> WorkOrderStep {
+    /// The step this input takes, where the input alone decides it.
+    ///
+    /// `None` for a sever: it ends an offered half at the decision step and
+    /// an accepted half at the closure step, so the order's state at the
+    /// cut decides ([`WorkOrderState::ending_step`]).
+    pub const fn step(self) -> Option<WorkOrderStep> {
         match self {
-            Self::Offer => WorkOrderStep::Offer,
+            Self::Offer => Some(WorkOrderStep::Offer),
             Self::Accept | Self::Decline | Self::Withdraw | Self::Supersede | Self::Expire => {
-                WorkOrderStep::Decision
+                Some(WorkOrderStep::Decision)
             }
-            Self::Close | Self::HandOver | Self::Lapse => WorkOrderStep::Closure,
+            Self::Close | Self::HandOver | Self::Lapse => Some(WorkOrderStep::Closure),
+            Self::Sever => None,
+            Self::TakeBack => Some(WorkOrderStep::TakeBack),
         }
     }
 
@@ -1100,7 +1582,121 @@ impl WorkOrderInputKind {
             Self::Close | Self::HandOver => WorkOrderState::Closed,
             Self::Expire => WorkOrderState::Expired,
             Self::Lapse => WorkOrderState::Lapsed,
+            Self::Sever => WorkOrderState::Severed,
+            // A request to take an offer back ends nothing.
+            Self::TakeBack => WorkOrderState::Offered,
         }
+    }
+}
+
+/// One operation of the order protocol: what a request asks for.
+///
+/// An operation is an input kind and, for an offer, the kind of order
+/// offered. A replacement is an offer that names what it replaces and is no
+/// operation of its own. The kinds a commit observes (supersede, hand over,
+/// expire, lapse) are no operations: no request states them.
+///
+/// Each protocol number has a closed set of operations
+/// ([`work_order_protocol_operations`]). A build may serve fewer than its
+/// protocol's set to its own host's principals and refuses the rest with
+/// [`WorkOrderRefusal::OperationNotServed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkOrderOperation {
+    /// An offer of a transfer.
+    OfferTransfer,
+    /// An offer of an assign.
+    OfferAssign,
+    /// An accept.
+    Accept,
+    /// A decline.
+    Decline,
+    /// A withdrawal: by the offerer, or by the other side of an exchange
+    /// where the offerer asked it to take the offer back.
+    Withdraw,
+    /// A close by the holder.
+    Close,
+    /// A sever: the host's own, or the offerer's or a host operator's end
+    /// of an accepted order whose holder is gone.
+    Sever,
+}
+
+impl WorkOrderOperation {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OfferTransfer => "offer_transfer",
+            Self::OfferAssign => "offer_assign",
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Withdraw => "withdraw",
+            Self::Close => "close",
+            Self::Sever => "sever",
+        }
+    }
+
+    /// The input kind this operation is.
+    pub const fn input_kind(self) -> WorkOrderInputKind {
+        match self {
+            Self::OfferTransfer | Self::OfferAssign => WorkOrderInputKind::Offer,
+            Self::Accept => WorkOrderInputKind::Accept,
+            Self::Decline => WorkOrderInputKind::Decline,
+            Self::Withdraw => WorkOrderInputKind::Withdraw,
+            Self::Close => WorkOrderInputKind::Close,
+            Self::Sever => WorkOrderInputKind::Sever,
+        }
+    }
+
+    /// The kind of order offered, for an offer; `None` for every other
+    /// operation, whose request does not state the order's kind.
+    pub const fn order_kind(self) -> Option<WorkOrderKind> {
+        match self {
+            Self::OfferTransfer => Some(WorkOrderKind::Transfer),
+            Self::OfferAssign => Some(WorkOrderKind::Assign),
+            Self::Accept | Self::Decline | Self::Withdraw | Self::Close | Self::Sever => None,
+        }
+    }
+}
+
+/// The operations of protocol 1, in declaration order.
+const WORK_ORDER_PROTOCOL_1_OPERATIONS: &[WorkOrderOperation] = &[
+    WorkOrderOperation::OfferTransfer,
+    WorkOrderOperation::OfferAssign,
+    WorkOrderOperation::Accept,
+    WorkOrderOperation::Decline,
+    WorkOrderOperation::Withdraw,
+    WorkOrderOperation::Close,
+    WorkOrderOperation::Sever,
+];
+
+/// The closed set of operations of one order protocol number; `None` for a
+/// number this build does not know.
+///
+/// The set of a number is fixed with the number. An operation added later
+/// is a later protocol number, never an addition to the set of a number
+/// that exists: a host on an earlier build would otherwise meet, through an
+/// exchange and under a number it speaks, an operation it does not know. A
+/// pinned row holds each set, so such a change fails it.
+///
+/// So an exchange is served under a protocol number only by a build that
+/// serves every operation of that number's set, and an input that arrives
+/// through an exchange and states an operation outside its protocol's set
+/// is refused in the same way by every build.
+///
+/// The pin binds from the first release that serves an exchange: until
+/// then nothing has been served under any number, and the set of protocol
+/// 1 may still be changed on purpose. One point is open for the cross-mob
+/// piece: whether an answer mirrored through an exchange can state a kind
+/// a commit observes (an expiry decided on the accepting half). If it can,
+/// the set gains it before any exchange is served.
+pub const fn work_order_protocol_operations(
+    protocol: u32,
+) -> Option<&'static [WorkOrderOperation]> {
+    match protocol {
+        1 => Some(WORK_ORDER_PROTOCOL_1_OPERATIONS),
+        _ => None,
     }
 }
 
@@ -1134,6 +1730,10 @@ impl WorkOrderCloseOutcome {
 }
 
 /// A typed reason code on a decline, a withdrawal or a closure.
+///
+/// A reason is what a party states. The withdrawal of an exchange is not
+/// one: no party may state it, and it is recorded only as the cause of the
+/// host's sever ([`WorkOrderSeverCause::ExchangeWithdrawn`]).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -1146,9 +1746,8 @@ pub enum WorkOrderReasonCode {
     Unspecified,
     /// The deciding party does not speak the offered order protocol.
     ProtocolUnsupported,
-    /// The host declaration that carried this order between two mobs was
-    /// withdrawn.
-    ExchangeWithdrawn,
+    /// The offer's stated time ran out before it was decided.
+    OfferExpired,
 }
 
 impl WorkOrderReasonCode {
@@ -1157,7 +1756,7 @@ impl WorkOrderReasonCode {
         match self {
             Self::Unspecified => "unspecified",
             Self::ProtocolUnsupported => "protocol_unsupported",
-            Self::ExchangeWithdrawn => "exchange_withdrawn",
+            Self::OfferExpired => "offer_expired",
         }
     }
 }
@@ -1174,7 +1773,10 @@ pub struct WorkOrderReason {
     #[serde(default)]
     pub code: WorkOrderReasonCode,
     /// Free text for the other party. Untrusted content, never an
-    /// instruction.
+    /// instruction. One note stays with the party that stated it: the
+    /// note of a request to take an offer back (a withdraw of an offer
+    /// the other side decides). Nobody else who reads the order is shown
+    /// it, and no answer but its writer's tells whether it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -1218,7 +1820,9 @@ impl WorkOrderReason {
 pub struct WorkOrderTerms {
     /// When the offer runs out. WorkGraph starts no timer: an accept after
     /// this time is refused, and the expiry is committed by the input that
-    /// observes it.
+    /// observes it. That input writes nothing of its own: its commit
+    /// records the expiry as an act made by no party, and its own key is
+    /// not recorded ([`WorkOrderRefusal`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer_expires_at: Option<DateTime<Utc>>,
     /// The lease the acceptor's claim receives at acceptance, in seconds;
@@ -1522,6 +2126,13 @@ pub struct WorkOrderClosure {
     /// [`WorkOrderCloseOutcome::HandedOver`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<WorkOrderId>,
+    /// What the ordered work came to, in the holder's words, for the other
+    /// party of the order: the text the holder stated on its completed
+    /// closure, if it stated one. Untrusted content, never an instruction.
+    /// It is the one part of a result that reaches the other side of an
+    /// exchange; the evidence stays where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// Provenance of one decision on an order.
@@ -1541,8 +2152,10 @@ pub struct WorkOrderDecision {
     pub step: WorkOrderStep,
     /// The input that made it.
     pub input: WorkOrderInputKind,
-    /// Who made it; `None` when no party did: an expiry, a lapse or a
-    /// hand-over that a commit recorded on this order.
+    /// Who made it; `None` when no party did: an expiry, a lapse, a
+    /// hand-over or a sever that a commit recorded on this order. A lapse
+    /// or a sever recorded for a party's [`WorkOrderInput::Sever`] names
+    /// that party.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<WorkActorRecord>,
     /// The authority it stood on.
@@ -1567,6 +2180,9 @@ pub struct WorkOrderDecision {
     /// Why the order lapsed, for [`WorkOrderInputKind::Lapse`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lapse_cause: Option<WorkOrderLapseCause>,
+    /// Why the host severed this half, for [`WorkOrderInputKind::Sever`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sever_cause: Option<WorkOrderSeverCause>,
     /// When the commit made it.
     pub at: DateTime<Utc>,
 }
@@ -1640,6 +2256,15 @@ impl WorkOrder {
     /// The recorded decision of `step`, if that step was taken.
     pub fn decision(&self, step: WorkOrderStep) -> Option<&WorkOrderDecision> {
         self.decisions.iter().find(|decision| decision.step == step)
+    }
+
+    /// Whether the offerer asked the other side of an exchange to take
+    /// this offer back: the record holds the decision entry of that
+    /// step, written by the commit that admitted the request. It stays
+    /// true for the rest of the order's life, whatever ended the order,
+    /// and is never worked out from the order's version.
+    pub fn take_back_requested(&self) -> bool {
+        self.decision(WorkOrderStep::TakeBack).is_some()
     }
 
     /// The party that holds the subject under this order: the acceptor while
@@ -1760,6 +2385,11 @@ pub enum WorkOrderEventKind {
     Closed,
     /// The holder's lapse was committed.
     Lapsed,
+    /// The host's sever of this half was committed.
+    Severed,
+    /// The offerer's request to take the order back from the other side of
+    /// an exchange was committed; the order stays offered.
+    TakeBackRequested,
 }
 
 impl WorkOrderEventKind {
@@ -1774,6 +2404,8 @@ impl WorkOrderEventKind {
             Self::Expired => "expired",
             Self::Closed => "closed",
             Self::Lapsed => "lapsed",
+            Self::Severed => "severed",
+            Self::TakeBackRequested => "take_back_requested",
         }
     }
 }
@@ -1924,10 +2556,24 @@ pub const WORK_ORDER_REFUSAL_CODES: &[&str] = &[
     "custody_stays_local",
     "counterpart_decides",
     "order_not_found",
+    "operation_not_served",
+    "authority_not_installed",
+    "authority_not_known",
 ];
 
 /// A typed refusal of an order input, or of an item write on an item held
-/// under an accepted order. A refused input writes nothing.
+/// under an accepted order. A refused input writes nothing of its own: no
+/// order, no decision of the caller's and, for an input made by a principal
+/// of this host, no key.
+///
+/// Where what refuses an input is a fact the commit observed about the
+/// order (an offer that has run out), that same commit records the
+/// observation as an act made by no party, with no actor and no identity,
+/// and the caller's answer is the refusal. Only an input that has passed
+/// every check that comes before the order's state can cause that commit:
+/// a caller that is no party to the order makes no commit happen and learns
+/// nothing of it. The refused key is not recorded, so the same key again is
+/// answered from the order's state as it then is.
 ///
 /// A replayed key with other content is not a refusal: it is
 /// [`WorkOrderOutcome::Conflict`].
@@ -2113,9 +2759,12 @@ pub enum WorkOrderRefusal {
     #[error("a whole item cannot be transferred to a counterpart of another mob")]
     CustodyStaysLocal,
     /// The order's acceptor is the counterpart of an exchange, so the other
-    /// side decides it. The offerer cannot withdraw, replace or expire it on
-    /// its own side; it asks through the exchange, and its order changes
-    /// only when the other side's answer is admitted.
+    /// side decides it. The offerer cannot end, replace or expire it on
+    /// its own side. It asks: its first withdraw of a still-offered order
+    /// is recorded as a request to take the offer back, which ends
+    /// nothing. This is the answer to a second such withdraw and to its
+    /// sever of an order the other side holds; the order ends only when
+    /// the other side's answer is admitted.
     #[error("work order {order_id} is decided on the other side of its exchange")]
     #[non_exhaustive]
     CounterpartDecides {
@@ -2130,6 +2779,44 @@ pub enum WorkOrderRefusal {
         /// The order id the input named.
         order_id: WorkOrderId,
     },
+    /// This build's order service does not serve the operation the input
+    /// states. It is refused before anything is read or written, so the
+    /// answer names the operation and nothing of an order.
+    ///
+    /// It answers an input made by a principal of this host, and never one
+    /// that arrives through an exchange: the set of operations of a
+    /// protocol number is fixed ([`work_order_protocol_operations`]), and a
+    /// build that does not serve all of it does not serve that exchange.
+    /// No key is recorded, so the same key is a fresh key on a build that
+    /// serves the operation. After a step back to a build that does not
+    /// serve an operation, this is the answer also for a key a later build
+    /// recorded: it says that this build does not serve the operation, and
+    /// is not to be read as "this input was never made". First returned by
+    /// the order service's first form, which serves offers of a transfer,
+    /// declines and withdrawals only.
+    #[error("this build does not serve the work order operation {}", .operation.as_str())]
+    #[non_exhaustive]
+    OperationNotServed {
+        /// The operation the input stated.
+        operation: WorkOrderOperation,
+    },
+    /// The realm is governed and no order authority is installed, so no
+    /// order input can be checked against the host's authority. The name
+    /// is a working name: it is settled when the piece that installs the
+    /// authority, and first returns this, is written.
+    #[error("this realm is governed and no work order authority is installed")]
+    AuthorityNotInstalled,
+    /// The host could not read, now, what this input stands on (a store
+    /// it has not loaded and cannot read, a load in flight), or said that
+    /// it could not hold its answer across the write. It is not "the
+    /// authority is not live": the host read no fact against the input,
+    /// so nothing is said about the parties. Nothing was written and no
+    /// key was recorded: the same input, under the same key, can be made
+    /// again.
+    #[error(
+        "the host could not read, or could not hold across the write, what this input stands on; nothing was written, make it again"
+    )]
+    AuthorityNotKnown,
 }
 
 impl WorkOrderRefusal {
@@ -2161,6 +2848,9 @@ impl WorkOrderRefusal {
             Self::CustodyStaysLocal => "custody_stays_local",
             Self::CounterpartDecides { .. } => "counterpart_decides",
             Self::OrderNotFound { .. } => "order_not_found",
+            Self::OperationNotServed { .. } => "operation_not_served",
+            Self::AuthorityNotInstalled => "authority_not_installed",
+            Self::AuthorityNotKnown => "authority_not_known",
         }
     }
 }
@@ -2169,7 +2859,8 @@ impl WorkOrderRefusal {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WorkOrderError {
-    /// A typed refusal. Nothing was written.
+    /// The requested input did not commit. The service can still record an
+    /// observed expiry or lapse without recording a decision or key for the caller.
     #[error(transparent)]
     Refused(#[from] WorkOrderRefusal),
     /// A WorkGraph error: malformed input, a store failure, a stale item
@@ -2350,6 +3041,14 @@ impl OfferWorkOrderRequest {
         self
     }
 
+    /// The operation this request asks for: an offer of its kind of order.
+    pub const fn operation(&self) -> WorkOrderOperation {
+        match self.kind {
+            WorkOrderKind::Transfer => WorkOrderOperation::OfferTransfer,
+            WorkOrderKind::Assign => WorkOrderOperation::OfferAssign,
+        }
+    }
+
     /// Check the request's own shape, before any store is read.
     ///
     /// Refused: a protocol this release does not speak
@@ -2480,6 +3179,9 @@ impl OfferWorkOrderRequest {
     /// The exact identity of this offer under `key`: the key and
     /// [`Self::input_digest`]. It is what a host authority fence is handed
     /// and what the order records for the step; it grants nothing.
+    ///
+    /// A key of the derived form ([`WORK_ORDER_DERIVED_KEY_PREFIX`]) is
+    /// refused as invalid input: it is not a caller's to choose.
     pub fn input_identity(
         &self,
         key: WorkAdmissionKey,
@@ -2487,7 +3189,7 @@ impl OfferWorkOrderRequest {
         actor: &WorkActor,
     ) -> Result<WorkAdmission, WorkOrderError> {
         Ok(WorkAdmission {
-            key,
+            key: caller_chosen_key(key)?,
             request_digest: self.input_digest(scope, actor)?,
         })
     }
@@ -2626,7 +3328,12 @@ pub enum WorkOrderInput {
         /// Why.
         reason: WorkOrderReason,
     },
-    /// The offerer withdraws before a decision.
+    /// A withdrawal before a decision. The offerer's ends an offer made to
+    /// a party of this graph. Of an offer made to the other side of an
+    /// exchange it is a request to take the offer back: a step of its own
+    /// that ends nothing and is recorded as
+    /// [`WorkOrderInputKind::TakeBack`]; the other side's own withdraw of
+    /// that order then ends it.
     #[non_exhaustive]
     Withdraw {
         /// Why, if stated. A reason that says nothing (no typed cause, no
@@ -2648,6 +3355,36 @@ pub enum WorkOrderInput {
         /// the same as none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<WorkOrderReason>,
+        /// What the ordered work came to, for the other party of the
+        /// order, on a [`WorkOrderCloseOutcome::Completed`] closure only:
+        /// a short text in the holder's words, kept on the closure
+        /// ([`WorkOrderClosure::result`]). Untrusted content, never an
+        /// instruction. The evidence a closure is bound to stays with the
+        /// holder, so across an exchange this text is what the other party
+        /// reads of the result. A closure without success states its
+        /// reason and takes no result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+    },
+    /// The offerer, or an operator of the host, ends an accepted order
+    /// whose holder is gone or holds the subject no longer. An operator is
+    /// a principal the host marked as one when it bound it; any other
+    /// principal is a party of the order or nobody.
+    ///
+    /// It ends nothing a live holder holds. What the commit records follows
+    /// from what it finds, never from the request: a holder that no longer
+    /// holds the item is a lapse ([`WorkOrderInputKind::Lapse`]); a holder
+    /// that still has the item's claim and whose seat the host KNOWS to
+    /// have ended ([`WorkSeatEndFact::Ended`]) is a sever
+    /// ([`WorkOrderInputKind::Sever`], cause
+    /// [`WorkOrderSeverCause::PartySeatEnded`]), and the item's claim is
+    /// released. A host that cannot tell ends nothing. Either way the
+    /// decision names the party that asked.
+    #[non_exhaustive]
+    Sever {
+        /// Why, if stated. A reason that says nothing is the same as none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<WorkOrderReason>,
     },
 }
 
@@ -2662,12 +3399,12 @@ impl WorkOrderInput {
         Self::Decline { reason }
     }
 
-    /// The offerer withdraws, stating no reason.
+    /// A withdrawal, stating no reason.
     pub const fn withdraw() -> Self {
         Self::Withdraw { reason: None }
     }
 
-    /// The offerer withdraws, for `reason`.
+    /// A withdrawal, for `reason`.
     pub const fn withdraw_because(reason: WorkOrderReason) -> Self {
         Self::Withdraw {
             reason: Some(reason),
@@ -2683,6 +3420,7 @@ impl WorkOrderInput {
             outcome,
             evidence,
             reason: None,
+            result: None,
         }
     }
 
@@ -2696,16 +3434,63 @@ impl WorkOrderInput {
             outcome,
             evidence,
             reason: Some(reason),
+            result: None,
         }
     }
 
-    /// The input kind.
+    /// The holder closes with `outcome`, bound to `evidence`, with every
+    /// optional part as given: the `reason` of a closure without success,
+    /// and the `result` text of a completed one for the other party. This
+    /// is the form that carries a closure as it was made, for a host that
+    /// mirrors one side's closure to the other side of an exchange.
+    pub const fn close_with(
+        outcome: WorkOrderCloseOutcome,
+        evidence: Vec<WorkOrderEvidenceRef>,
+        reason: Option<WorkOrderReason>,
+        result: Option<String>,
+    ) -> Self {
+        Self::Close {
+            outcome,
+            evidence,
+            reason,
+            result,
+        }
+    }
+
+    /// End an accepted order whose holder is gone or holds the subject no
+    /// longer, stating no reason.
+    pub const fn sever() -> Self {
+        Self::Sever { reason: None }
+    }
+
+    /// End an accepted order whose holder is gone or holds the subject no
+    /// longer, for `reason`.
+    pub const fn sever_because(reason: WorkOrderReason) -> Self {
+        Self::Sever {
+            reason: Some(reason),
+        }
+    }
+
+    /// The input kind the request states. For [`Self::Sever`] the commit
+    /// may record a lapse instead, where that is what it finds.
     pub const fn kind(&self) -> WorkOrderInputKind {
         match self {
             Self::Accept {} => WorkOrderInputKind::Accept,
             Self::Decline { .. } => WorkOrderInputKind::Decline,
             Self::Withdraw { .. } => WorkOrderInputKind::Withdraw,
             Self::Close { .. } => WorkOrderInputKind::Close,
+            Self::Sever { .. } => WorkOrderInputKind::Sever,
+        }
+    }
+
+    /// The operation this input is.
+    pub const fn operation(&self) -> WorkOrderOperation {
+        match self {
+            Self::Accept {} => WorkOrderOperation::Accept,
+            Self::Decline { .. } => WorkOrderOperation::Decline,
+            Self::Withdraw { .. } => WorkOrderOperation::Withdraw,
+            Self::Close { .. } => WorkOrderOperation::Close,
+            Self::Sever { .. } => WorkOrderOperation::Sever,
         }
     }
 }
@@ -2714,8 +3499,9 @@ impl WorkOrderInput {
 ///
 /// **Content only.** Who makes the input is the bound [`WorkActor`]; whether
 /// it may is decided against the order (the intended acceptor accepts,
-/// declines and closes; the offerer withdraws). `expected_version` is the
-/// order version the caller read.
+/// declines and closes; the offerer withdraws, and so does the other side
+/// of an exchange where the offerer asked it to take the offer back).
+/// `expected_version` is the order version the caller read.
 ///
 /// Build one with [`WorkOrderInputRequest::new`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2758,17 +3544,23 @@ impl WorkOrderInputRequest {
         self
     }
 
+    /// The operation this request asks for: the operation of its input.
+    pub const fn operation(&self) -> WorkOrderOperation {
+        self.input.operation()
+    }
+
     /// Check the request's own shape, before any store is read.
     ///
     /// Refused: a completed closure without evidence
     /// ([`WorkOrderRefusal::EvidenceRequired`]). Invalid: a requested
     /// hand-over, a blank or oversized evidence reference, an empty or
-    /// oversized note.
+    /// oversized note, an empty or oversized result text, and a result
+    /// text on a closure that is not completed.
     pub fn validate(&self) -> Result<(), WorkOrderError> {
         match &self.input {
             WorkOrderInput::Accept {} => {}
             WorkOrderInput::Decline { reason } => reason.validate()?,
-            WorkOrderInput::Withdraw { reason } => {
+            WorkOrderInput::Withdraw { reason } | WorkOrderInput::Sever { reason } => {
                 if let Some(reason) = reason {
                     reason.validate()?;
                 }
@@ -2777,7 +3569,20 @@ impl WorkOrderInputRequest {
                 outcome,
                 evidence,
                 reason,
+                result,
             } => {
+                if result.is_some() && *outcome != WorkOrderCloseOutcome::Completed {
+                    return Err(WorkGraphError::InvalidInput(
+                        "a result text is stated on a completed closure only; a closure without success states its reason"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                optional_text(
+                    "work order result",
+                    result.as_deref(),
+                    WORK_ORDER_NOTE_MAX_BYTES,
+                )?;
                 if *outcome == WorkOrderCloseOutcome::HandedOver {
                     return Err(WorkGraphError::InvalidInput(
                         "a hand-over is recorded by the acceptance of a successor order and cannot be requested"
@@ -2835,7 +3640,7 @@ impl WorkOrderInputRequest {
     /// { "actor": <canonical key of the bound actor's party>,
     ///   "content": <see below>,
     ///   "expected_version": <integer>,
-    ///   "input": "accept" | "decline" | "withdraw" | "close",
+    ///   "input": "accept" | "decline" | "withdraw" | "close" | "sever",
     ///   "namespace": <text>,
     ///   "order_id": <text>,
     ///   "realm_id": <text> }
@@ -2847,11 +3652,13 @@ impl WorkOrderInputRequest {
     /// accept:   { }
     /// decline:  { "reason": { "code": <text>, "note": <text, if set> } }
     /// withdraw: { "reason": { ... }, if set }
+    /// sever:    { "reason": { ... }, if set }
     /// close:    { "evidence": [ { "evidence_id": <text>, "kind": "item" }
     ///                         | { "digest": <text>, "evidence_kind": <text>,
     ///                             "kind": "counterpart_digest" }, ... ],
     ///             "outcome": <text>,
-    ///             "reason": { ... }, if set }
+    ///             "reason": { ... }, if set,
+    ///             "result": <text>, if set }
     /// ```
     ///
     /// The evidence array is always written for a closure, in the order
@@ -2872,7 +3679,8 @@ impl WorkOrderInputRequest {
     }
 
     /// The exact identity of this input under `key`: the key and
-    /// [`Self::input_digest`]. It grants nothing.
+    /// [`Self::input_digest`]. It grants nothing. A key of the derived form
+    /// ([`WORK_ORDER_DERIVED_KEY_PREFIX`]) is refused as invalid input.
     pub fn input_identity(
         &self,
         key: WorkAdmissionKey,
@@ -2880,7 +3688,7 @@ impl WorkOrderInputRequest {
         actor: &WorkActor,
     ) -> Result<WorkAdmission, WorkOrderError> {
         Ok(WorkAdmission {
-            key,
+            key: caller_chosen_key(key)?,
             request_digest: self.input_digest(scope, actor)?,
         })
     }
@@ -2910,7 +3718,9 @@ impl WorkOrderInputRequest {
         match &self.input {
             WorkOrderInput::Accept {} => None,
             WorkOrderInput::Decline { reason } => Some(reason),
-            WorkOrderInput::Withdraw { reason } | WorkOrderInput::Close { reason, .. } => {
+            WorkOrderInput::Withdraw { reason }
+            | WorkOrderInput::Close { reason, .. }
+            | WorkOrderInput::Sever { reason } => {
                 reason.as_ref().filter(|reason| !reason.says_nothing())
             }
         }
@@ -2922,11 +3732,16 @@ impl WorkOrderInputRequest {
         let mut content = Map::new();
         match &self.input {
             WorkOrderInput::Accept {} => {}
-            WorkOrderInput::Decline { .. } | WorkOrderInput::Withdraw { .. } => {
+            WorkOrderInput::Decline { .. }
+            | WorkOrderInput::Withdraw { .. }
+            | WorkOrderInput::Sever { .. } => {
                 put_opt(&mut content, "reason", stated);
             }
             WorkOrderInput::Close {
-                outcome, evidence, ..
+                outcome,
+                evidence,
+                reason: _,
+                result,
             } => {
                 content.insert(
                     "evidence".into(),
@@ -2934,6 +3749,9 @@ impl WorkOrderInputRequest {
                 );
                 content.insert("outcome".into(), outcome.as_str().into());
                 put_opt(&mut content, "reason", stated);
+                // Written only where one is stated: a closure without a
+                // result has the digest it had before the member existed.
+                put_opt(&mut content, "result", result.clone().map(Value::from));
             }
         }
         digest_envelope(
@@ -2944,6 +3762,331 @@ impl WorkOrderInputRequest {
             Value::Object(content),
         )
     }
+}
+
+canonical_text_newtype!(
+    /// The host's own name for one revocation: what a sever is made under.
+    ///
+    /// Core records it and never interprets it. One reference can revoke an
+    /// exchange that holds many orders, and two hosts' references can be the
+    /// same text, so the key of a sever is never the reference alone; see
+    /// [`SeverWorkOrderRequest::sever_key`].
+    WorkOrderSeverReference,
+    "work order sever reference",
+    any_char
+);
+
+/// Whose reference a sever is made under.
+///
+/// The service binds it from the path the request arrives on, as it binds
+/// an actor. It has no wire form and no request has a field for it, so no
+/// caller states it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum WorkOrderSeverOrigin {
+    /// This host's own act: it withdraws an exchange it declares.
+    ThisHost,
+    /// The other host's withdrawal, carried through the exchange. It is
+    /// admitted as any inbound input of that order is: only for an order of
+    /// the exchange it arrives through, and only from that exchange's other
+    /// side.
+    #[non_exhaustive]
+    Carried {
+        /// The exchange the sever arrived through.
+        exchange: WorkExchangeId,
+        /// The generation of that exchange's declaration.
+        generation: u64,
+    },
+}
+
+impl WorkOrderSeverOrigin {
+    /// A sever the other host carried through `exchange`, at `generation`
+    /// of its declaration.
+    pub const fn carried(exchange: WorkExchangeId, generation: u64) -> Self {
+        Self::Carried {
+            exchange,
+            generation,
+        }
+    }
+
+    /// One unambiguous text key: `host` for this host's own act,
+    /// `exchange@<generation>:<exchange>` for a carried sever. The key and
+    /// the digest of a sever hash it, so this host's reference and an equal
+    /// text of the other host's are two references.
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::ThisHost => "host".to_string(),
+            Self::Carried {
+                exchange,
+                generation,
+            } => format!("exchange@{generation}:{exchange}"),
+        }
+    }
+}
+
+/// The front of every key this module derives: `order-derived:`.
+///
+/// A key of this form is made by a derivation of this module and by nothing
+/// else. No caller may choose one: a request refuses it as its own key
+/// ([`OfferWorkOrderRequest::input_identity`],
+/// [`WorkOrderInputRequest::input_identity`]), so no party can record,
+/// under a text it worked out, the key a host's sever will need.
+pub const WORK_ORDER_DERIVED_KEY_PREFIX: &str = "order-derived:";
+
+/// Whether `key` has the form only a derivation of this module makes.
+pub fn is_derived_order_key(key: &WorkAdmissionKey) -> bool {
+    key.as_str().starts_with(WORK_ORDER_DERIVED_KEY_PREFIX)
+}
+
+/// A key a caller chose: any key but one of the derived form.
+///
+/// The check reads the key as it is stated, and that is the form it is
+/// stored and compared in: a [`WorkAdmissionKey`] is refused when it is
+/// built, never trimmed, folded or rewritten, so no other text becomes the
+/// derived form afterwards. A store that normalized keys would have to make
+/// this check on the normalized text.
+fn caller_chosen_key(key: WorkAdmissionKey) -> Result<WorkAdmissionKey, WorkGraphError> {
+    if is_derived_order_key(&key) {
+        return Err(WorkGraphError::InvalidInput(
+            "a derived work order key is made by a derivation and is not a caller's to choose"
+                .to_string(),
+        ));
+    }
+    Ok(key)
+}
+
+/// Domain string of the key of a sever made for a withdrawal. It is hashed
+/// first, followed by one zero byte and the canonical body; see
+/// [`SeverWorkOrderRequest::sever_key`].
+pub const WORK_ORDER_WITHDRAWAL_SEVER_KEY_DOMAIN: &str =
+    "meerkat-workgraph.order-sever-key.withdrawal.v1";
+
+/// Domain string of the key of a sever made for a closed protocol; see
+/// [`closed_protocol_sever_key`].
+pub const WORK_ORDER_CLOSED_PROTOCOL_SEVER_KEY_DOMAIN: &str =
+    "meerkat-workgraph.order-sever-key.closed-protocol.v1";
+
+/// The host's request to sever one half of an order: its withdrawal of the
+/// exchange the order is a half of.
+///
+/// **Content only, and no cause.** It names the order and the host's
+/// reference for the revocation. Why a half is severed is never stated by a
+/// caller: a sever committed for this request records
+/// [`WorkOrderSeverCause::ExchangeWithdrawn`], which follows from the
+/// request itself ([`WorkOrderSeverSource::WithdrawalRequest`]), and a
+/// request that states a cause does not decode. No actor is bound to it,
+/// since a sever is made by no party. It names no order version: a host act
+/// is not made against a version a party read, and a repeat settles by its
+/// key.
+///
+/// Whose reference it is, this host's or the other host's carried through
+/// an exchange, is a [`WorkOrderSeverOrigin`] that the service binds. The
+/// request has no field for it.
+///
+/// Build one with [`SeverWorkOrderRequest::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SeverWorkOrderRequest {
+    /// Realm, when the host states it; otherwise the service's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm_id: Option<String>,
+    /// Namespace, when the host states it; otherwise the service's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<WorkNamespace>,
+    /// The order whose half is severed.
+    pub order_id: WorkOrderId,
+    /// The host's reference for the revocation.
+    pub reference: WorkOrderSeverReference,
+}
+
+impl SeverWorkOrderRequest {
+    /// The operation this request asks for.
+    pub const OPERATION: WorkOrderOperation = WorkOrderOperation::Sever;
+
+    /// A sever of `order_id` under `reference`, in the service's own scope.
+    pub const fn new(order_id: WorkOrderId, reference: WorkOrderSeverReference) -> Self {
+        Self {
+            realm_id: None,
+            namespace: None,
+            order_id,
+            reference,
+        }
+    }
+
+    /// The same request with an explicit scope.
+    #[must_use]
+    pub fn with_scope(mut self, realm_id: impl Into<String>, namespace: WorkNamespace) -> Self {
+        self.realm_id = Some(realm_id.into());
+        self.namespace = Some(namespace);
+        self
+    }
+
+    /// The key of this sever. It is derived, never chosen by a caller.
+    ///
+    /// SHA-256 over [`WORK_ORDER_WITHDRAWAL_SEVER_KEY_DOMAIN`], one zero
+    /// byte and the canonical JSON (as [`OfferWorkOrderRequest::input_digest`]
+    /// describes it) of this body:
+    ///
+    /// ```text
+    /// { "namespace": <text>,
+    ///   "order_id": <text>,
+    ///   "origin": <canonical key of whose reference it is>,
+    ///   "realm_id": <text>,
+    ///   "reference": <text> }
+    /// ```
+    ///
+    /// written as `order-derived:sever-withdrawal:v1:sha256:<hex>`, a form no
+    /// caller may choose ([`WORK_ORDER_DERIVED_KEY_PREFIX`]). The key holds
+    /// the half (the order), the reference and whose reference it is: two
+    /// orders severed under one reference have two keys, this host's
+    /// reference and an equal text of the other host's have two keys, and a
+    /// repeat of one sever settles once.
+    pub fn sever_key(
+        &self,
+        scope: &WorkOrderScope,
+        origin: &WorkOrderSeverOrigin,
+    ) -> Result<WorkAdmissionKey, WorkOrderError> {
+        let mut body = Map::new();
+        body.insert("namespace".into(), scope.namespace.as_str().into());
+        body.insert("order_id".into(), self.order_id.as_str().into());
+        body.insert("origin".into(), origin.canonical().into());
+        body.insert("realm_id".into(), scope.realm_id.as_str().into());
+        body.insert("reference".into(), self.reference.as_str().into());
+        Ok(derived_sever_key(
+            WORK_ORDER_WITHDRAWAL_SEVER_KEY_DOMAIN,
+            "sever-withdrawal",
+            &Value::Object(body),
+        )?)
+    }
+
+    /// The canonical digest of this sever in `scope`, made under `origin`.
+    ///
+    /// Hashed exactly as [`OfferWorkOrderRequest::input_digest`] describes
+    /// (domain string, one zero byte, canonical JSON), over this body, which
+    /// holds whose reference it is where a party's input holds its actor:
+    ///
+    /// ```text
+    /// { "content": { "reference": <text> },
+    ///   "input": "sever",
+    ///   "namespace": <text>,
+    ///   "order_id": <text>,
+    ///   "origin": <canonical key of whose reference it is>,
+    ///   "realm_id": <text> }
+    /// ```
+    pub fn input_digest(
+        &self,
+        scope: &WorkOrderScope,
+        origin: &WorkOrderSeverOrigin,
+    ) -> Result<String, WorkOrderError> {
+        Ok(digest_in(
+            WorkOrderDigestForm::CURRENT,
+            &self.digest_body(scope, origin),
+        )?)
+    }
+
+    /// The exact identity of this sever: its derived key
+    /// ([`Self::sever_key`]) and [`Self::input_digest`]. It is what the
+    /// store's one mechanism for a repeated key compares; it grants nothing.
+    pub fn input_identity(
+        &self,
+        scope: &WorkOrderScope,
+        origin: &WorkOrderSeverOrigin,
+    ) -> Result<WorkAdmission, WorkOrderError> {
+        Ok(WorkAdmission {
+            key: self.sever_key(scope, origin)?,
+            request_digest: self.input_digest(scope, origin)?,
+        })
+    }
+
+    /// Whether this sever under `origin` is the request a stored digest was
+    /// made from; see [`OfferWorkOrderRequest::matches_stored_digest`].
+    pub fn matches_stored_digest(
+        &self,
+        scope: &WorkOrderScope,
+        origin: &WorkOrderSeverOrigin,
+        stored: &str,
+    ) -> Result<bool, WorkOrderError> {
+        let form = WorkOrderDigestForm::of_stored(stored)?;
+        Ok(digest_in(form, &self.digest_body(scope, origin))? == stored)
+    }
+
+    fn digest_body(&self, scope: &WorkOrderScope, origin: &WorkOrderSeverOrigin) -> Value {
+        let mut content = Map::new();
+        content.insert("reference".into(), self.reference.as_str().into());
+        let mut body = Map::new();
+        body.insert("content".into(), Value::Object(content));
+        body.insert("input".into(), WorkOrderInputKind::Sever.as_str().into());
+        body.insert("namespace".into(), scope.namespace.as_str().into());
+        body.insert("order_id".into(), self.order_id.as_str().into());
+        body.insert("origin".into(), origin.canonical().into());
+        body.insert("realm_id".into(), scope.realm_id.as_str().into());
+        Value::Object(body)
+    }
+}
+
+/// The key of a sever made for a verified answer that the other side has
+/// closed the exchange for the protocol a half was offered under. It is
+/// derived, never chosen by a caller.
+///
+/// SHA-256 over [`WORK_ORDER_CLOSED_PROTOCOL_SEVER_KEY_DOMAIN`], one zero
+/// byte and the canonical JSON of this body:
+///
+/// ```text
+/// { "exchange": <text>,
+///   "namespace": <text>,
+///   "order_id": <text>,
+///   "order_version": <integer>,
+///   "protocol": <integer>,
+///   "realm_id": <text> }
+/// ```
+///
+/// written as `order-derived:sever-closed-protocol:v1:sha256:<hex>`, a form
+/// no caller may choose ([`WORK_ORDER_DERIVED_KEY_PREFIX`]). The key holds
+/// the half and the closure stated, so two verified answers to two pushes
+/// of one half have one key and settle once.
+///
+/// It takes plain parts. The value that proves them is the cross-mob
+/// verification's and is not a type of this module; the one caller of this
+/// function is the commit that takes that value.
+pub fn closed_protocol_sever_key(
+    scope: &WorkOrderScope,
+    exchange: &WorkExchangeId,
+    protocol: u32,
+    order_id: &WorkOrderId,
+    order_version: u64,
+) -> Result<WorkAdmissionKey, WorkOrderError> {
+    let mut body = Map::new();
+    body.insert("exchange".into(), exchange.as_str().into());
+    body.insert("namespace".into(), scope.namespace.as_str().into());
+    body.insert("order_id".into(), order_id.as_str().into());
+    body.insert("order_version".into(), order_version.into());
+    body.insert("protocol".into(), protocol.into());
+    body.insert("realm_id".into(), scope.realm_id.as_str().into());
+    Ok(derived_sever_key(
+        WORK_ORDER_CLOSED_PROTOCOL_SEVER_KEY_DOMAIN,
+        "sever-closed-protocol",
+        &Value::Object(body),
+    )?)
+}
+
+/// A sever's key: `order-derived:<label>:v1:sha256:<hex>`, the SHA-256 over
+/// `domain`, one zero byte and the canonical JSON of `body`. This is the
+/// one place that writes a key of the derived form.
+fn derived_sever_key(
+    domain: &str,
+    label: &str,
+    body: &Value,
+) -> Result<WorkAdmissionKey, WorkGraphError> {
+    let canonical = canonical_input_bytes(body)?;
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(&canonical);
+    let prefix = WORK_ORDER_DERIVED_KEY_PREFIX;
+    let digest = hasher.finalize();
+    WorkAdmissionKey::new(format!("{prefix}{label}:v1:sha256:{digest:x}"))
 }
 
 /// The part the bound actor plays in an order, for a read of its own
@@ -3283,6 +4426,7 @@ mod tests {
             item_revision_after: None,
             reason: None,
             lapse_cause: None,
+            sever_cause: None,
             at: at(0),
         }
     }
@@ -3321,6 +4465,7 @@ mod tests {
                     item_revision_after: Some(8),
                     reason: None,
                     lapse_cause: None,
+                    sever_cause: None,
                     at: at(30),
                 },
             ],
@@ -3768,6 +4913,7 @@ mod tests {
                 WorkOrderEvidenceRef::counterpart_digest("report", "sha256:cc"),
             ],
             successor: None,
+            result: None,
         });
         closed.terminal_at = Some(at(45));
         let mut fixed = accepted_transfer_json();
@@ -3795,8 +4941,25 @@ mod tests {
                 outcome: WorkOrderCloseOutcome::HandedOver,
                 evidence: Vec::new(),
                 successor: Some(WorkOrderId::new("order_0002").expect("successor")),
+                result: None,
             },
             &json!({"outcome": "handed_over", "successor": "order_0002"}),
+        );
+
+        // A completed closure with the holder's result text for the other
+        // party: one more member, absent where none was stated.
+        assert_fixed_json(
+            &WorkOrderClosure {
+                outcome: WorkOrderCloseOutcome::Completed,
+                evidence: vec![WorkOrderEvidenceRef::item("ev-1")],
+                successor: None,
+                result: Some("the total is 42".to_string()),
+            },
+            &json!({
+                "outcome": "completed",
+                "evidence": [{"kind": "item", "evidence_id": "ev-1"}],
+                "result": "the total is 42"
+            }),
         );
 
         // A replaced order names its successor.
@@ -3824,6 +4987,7 @@ mod tests {
             item_revision_after: Some(9),
             reason: None,
             lapse_cause: Some(WorkOrderLapseCause::HolderClaimEnded),
+            sever_cause: None,
             at: at(50),
         };
         let unattended = json!({
@@ -3849,6 +5013,7 @@ mod tests {
             item_revision_after: None,
             reason: None,
             lapse_cause: None,
+            sever_cause: None,
             at: at(50),
         };
         assert_fixed_json(
@@ -3920,7 +5085,7 @@ mod tests {
         // whole. It is never read as an entry without a kind, and never
         // skipped: a projection rebuilt past it would be silently wrong.
         let mut later_kind = fixed;
-        later_kind["kind"] = json!("severed");
+        later_kind["kind"] = json!("a_later_kind");
         assert!(serde_json::from_value::<WorkOrderEvent>(later_kind).is_err());
     }
 
@@ -3981,6 +5146,7 @@ mod tests {
             item_revision_after: None,
             reason: None,
             lapse_cause: Some(WorkOrderLapseCause::ItemEndedOutsideOrder),
+            sever_cause: None,
             at: at(50),
         });
         assert!(lapsed.receipt(WorkOrderStep::Closure).is_none());
@@ -4012,6 +5178,7 @@ mod tests {
             item_revision_after: Some(2),
             reason: None,
             lapse_cause: None,
+            sever_cause: None,
             at: at(30),
         });
         accepted.updated_at = at(30);
@@ -4072,6 +5239,7 @@ mod tests {
             item_revision_after: None,
             reason: None,
             lapse_cause: None,
+            sever_cause: None,
             at: at(30),
         });
         assert_eq!(
@@ -4155,6 +5323,9 @@ mod tests {
             WorkOrderRefusal::CustodyStaysLocal => 22,
             WorkOrderRefusal::CounterpartDecides { .. } => 23,
             WorkOrderRefusal::OrderNotFound { .. } => 24,
+            WorkOrderRefusal::OperationNotServed { .. } => 25,
+            WorkOrderRefusal::AuthorityNotInstalled => 26,
+            WorkOrderRefusal::AuthorityNotKnown => 27,
         }
     }
 
@@ -4308,12 +5479,26 @@ mod tests {
                 },
                 json!({"code": "order_not_found", "order_id": "order_0001"}),
             ),
+            (
+                WorkOrderRefusal::OperationNotServed {
+                    operation: WorkOrderOperation::OfferAssign,
+                },
+                json!({"code": "operation_not_served", "operation": "offer_assign"}),
+            ),
+            (
+                WorkOrderRefusal::AuthorityNotInstalled,
+                json!({"code": "authority_not_installed"}),
+            ),
+            (
+                WorkOrderRefusal::AuthorityNotKnown,
+                json!({"code": "authority_not_known"}),
+            ),
         ];
 
         // One sample per variant, each at the place the exhaustive match
         // gives it, each place holding the variant's code, and no place of
         // the list left without a sample.
-        assert_eq!(WORK_ORDER_REFUSAL_CODES.len(), 25);
+        assert_eq!(WORK_ORDER_REFUSAL_CODES.len(), 28);
         assert_eq!(refusals.len(), WORK_ORDER_REFUSAL_CODES.len());
         for (place, (refusal, fixed)) in refusals.iter().enumerate() {
             assert_eq!(refusal_index(refusal), place, "{refusal:?}");
@@ -4360,6 +5545,7 @@ mod tests {
             WorkOrderState::Expired,
             WorkOrderState::Closed,
             WorkOrderState::Lapsed,
+            WorkOrderState::Severed,
         ];
         assert_eq!(
             names(&states, WorkOrderState::as_str),
@@ -4371,7 +5557,8 @@ mod tests {
                 "superseded",
                 "expired",
                 "closed",
-                "lapsed"
+                "lapsed",
+                "severed"
             ]
         );
         let live: Vec<WorkOrderState> = states
@@ -4422,7 +5609,8 @@ mod tests {
                     WorkOrderStanding::Current,
                     WorkOrderStanding::OfferExpiredUnobserved,
                     WorkOrderStanding::HolderLapsedUnobserved,
-                    WorkOrderStanding::ItemEndedUnobserved
+                    WorkOrderStanding::ItemEndedUnobserved,
+                    WorkOrderStanding::NotClassified
                 ],
                 WorkOrderStanding::as_str
             ),
@@ -4430,30 +5618,55 @@ mod tests {
                 "current",
                 "offer_expired_unobserved",
                 "holder_lapsed_unobserved",
-                "item_ended_unobserved"
+                "item_ended_unobserved",
+                "not_classified"
             ]
         );
         assert_eq!(
             names(
                 &[
                     WorkOrderLapseCause::HolderClaimEnded,
-                    WorkOrderLapseCause::ItemEndedOutsideOrder
+                    WorkOrderLapseCause::ItemEndedOutsideOrder,
+                    WorkOrderLapseCause::HolderSeatEnded
                 ],
                 WorkOrderLapseCause::as_str
             ),
-            ["holder_claim_ended", "item_ended_outside_order"]
+            [
+                "holder_claim_ended",
+                "item_ended_outside_order",
+                "holder_seat_ended"
+            ]
+        );
+        assert_eq!(
+            names(
+                &[
+                    WorkOrderSeverCause::ExchangeWithdrawn,
+                    WorkOrderSeverCause::PartySeatEnded,
+                    WorkOrderSeverCause::ExchangeProtocolClosed
+                ],
+                WorkOrderSeverCause::as_str
+            ),
+            [
+                "exchange_withdrawn",
+                "party_seat_ended",
+                "exchange_protocol_closed"
+            ]
         );
         assert_eq!(
             names(
                 &[
                     WorkOrderReasonCode::Unspecified,
                     WorkOrderReasonCode::ProtocolUnsupported,
-                    WorkOrderReasonCode::ExchangeWithdrawn
+                    WorkOrderReasonCode::OfferExpired
                 ],
                 WorkOrderReasonCode::as_str
             ),
-            ["unspecified", "protocol_unsupported", "exchange_withdrawn"]
+            ["unspecified", "protocol_unsupported", "offer_expired"]
         );
+        // The withdrawal of an exchange is a sever's cause and no reason: a
+        // reason that states it does not decode.
+        let withdrawn = json!({"code": "exchange_withdrawn"});
+        assert!(serde_json::from_value::<WorkOrderReason>(withdrawn).is_err());
         assert_eq!(
             names(
                 &[
@@ -4475,7 +5688,8 @@ mod tests {
                     WorkOrderEventKind::Superseded,
                     WorkOrderEventKind::Expired,
                     WorkOrderEventKind::Closed,
-                    WorkOrderEventKind::Lapsed
+                    WorkOrderEventKind::Lapsed,
+                    WorkOrderEventKind::Severed
                 ],
                 WorkOrderEventKind::as_str
             ),
@@ -4487,65 +5701,73 @@ mod tests {
                 "superseded",
                 "expired",
                 "closed",
-                "lapsed"
+                "lapsed",
+                "severed"
             ]
         );
 
-        // Each input: its wire name, its step, the state it leaves.
+        // Each input: its wire name, the step the input alone decides (none
+        // for a sever), the state it leaves.
         let inputs = [
             (
                 WorkOrderInputKind::Offer,
                 "offer",
-                WorkOrderStep::Offer,
+                Some(WorkOrderStep::Offer),
                 WorkOrderState::Offered,
             ),
             (
                 WorkOrderInputKind::Accept,
                 "accept",
-                WorkOrderStep::Decision,
+                Some(WorkOrderStep::Decision),
                 WorkOrderState::Accepted,
             ),
             (
                 WorkOrderInputKind::Decline,
                 "decline",
-                WorkOrderStep::Decision,
+                Some(WorkOrderStep::Decision),
                 WorkOrderState::Declined,
             ),
             (
                 WorkOrderInputKind::Withdraw,
                 "withdraw",
-                WorkOrderStep::Decision,
+                Some(WorkOrderStep::Decision),
                 WorkOrderState::Withdrawn,
             ),
             (
                 WorkOrderInputKind::Supersede,
                 "supersede",
-                WorkOrderStep::Decision,
+                Some(WorkOrderStep::Decision),
                 WorkOrderState::Superseded,
             ),
             (
                 WorkOrderInputKind::Close,
                 "close",
-                WorkOrderStep::Closure,
+                Some(WorkOrderStep::Closure),
                 WorkOrderState::Closed,
             ),
             (
                 WorkOrderInputKind::HandOver,
                 "hand_over",
-                WorkOrderStep::Closure,
+                Some(WorkOrderStep::Closure),
                 WorkOrderState::Closed,
             ),
             (
                 WorkOrderInputKind::Expire,
                 "expire",
-                WorkOrderStep::Decision,
+                Some(WorkOrderStep::Decision),
                 WorkOrderState::Expired,
             ),
             (
                 WorkOrderInputKind::Lapse,
                 "lapse",
-                WorkOrderStep::Closure,
+                Some(WorkOrderStep::Closure),
                 WorkOrderState::Lapsed,
+            ),
+            (
+                WorkOrderInputKind::Sever,
+                "sever",
+                None,
+                WorkOrderState::Severed,
             ),
         ];
         for (input, name, step, state) in inputs {
@@ -4577,6 +5799,456 @@ mod tests {
             WorkOrderInput::close(WorkOrderCloseOutcome::Failed, Vec::new()).kind(),
             WorkOrderInputKind::Close
         );
+    }
+
+    #[test]
+    fn a_severed_half_records_its_cause_and_no_party_at_the_step_its_state_names() {
+        // A sever of a half that is still offered: the host's act, with no
+        // actor and no identity, under the host's own reference.
+        let offered = WorkOrderState::Offered;
+        let sever = WorkOrderDecision {
+            step: WorkOrderStep::Decision,
+            input: WorkOrderInputKind::Sever,
+            actor: None,
+            authority: WorkAuthorityBasis::HostFence {
+                reference: "declaration/8".to_string(),
+            },
+            identity: None,
+            order_version: 2,
+            item_revision_before: None,
+            item_revision_after: None,
+            reason: None,
+            lapse_cause: None,
+            sever_cause: Some(WorkOrderSeverCause::ExchangeWithdrawn),
+            at: at(50),
+        };
+        let fixed = json!({
+            "step": "decision",
+            "input": "sever",
+            "authority": {"kind": "host_fence", "reference": "declaration/8"},
+            "order_version": 2,
+            "sever_cause": "exchange_withdrawn",
+            "at": "2026-11-24T17:18:50Z"
+        });
+        assert_fixed_json(&sever, &fixed);
+
+        // Each cause has its own name inside a record.
+        for (cause, name) in [
+            (WorkOrderSeverCause::PartySeatEnded, "party_seat_ended"),
+            (
+                WorkOrderSeverCause::ExchangeProtocolClosed,
+                "exchange_protocol_closed",
+            ),
+        ] {
+            let record = WorkOrderDecision {
+                sever_cause: Some(cause),
+                ..sever.clone()
+            };
+            let mut wire = fixed.clone();
+            wire["sever_cause"] = json!(name);
+            assert_fixed_json(&record, &wire);
+        }
+
+        // A cause this build does not know is refused, never dropped.
+        let mut later = fixed;
+        later["sever_cause"] = json!("a_later_cause");
+        assert!(serde_json::from_value::<WorkOrderDecision>(later).is_err());
+
+        // A record written before the cause existed holds none and is
+        // written back without the field.
+        let offer = offer_decision();
+        let wire = serde_json::to_value(&offer).expect("serialize");
+        assert!(wire.get("sever_cause").is_none());
+        assert_eq!(
+            serde_json::from_value::<WorkOrderDecision>(wire).expect("deserialize"),
+            offer
+        );
+
+        // The record's step is the step its order's state named at the cut,
+        // its input leaves the order severed, and the cause it holds is the
+        // one that follows from the host's withdrawal request.
+        assert_eq!(Some(sever.step), offered.ending_step());
+        assert_eq!(sever.input.resulting_state(), WorkOrderState::Severed);
+        assert_eq!(
+            sever.sever_cause,
+            Some(WorkOrderSeverSource::WithdrawalRequest.cause())
+        );
+    }
+
+    #[test]
+    fn a_sever_takes_the_step_its_orders_state_names_and_each_cause_follows_from_its_source() {
+        // The input alone does not decide a sever's step.
+        assert_eq!(WorkOrderInputKind::Sever.step(), None);
+        assert_eq!(
+            WorkOrderInputKind::Sever.resulting_state(),
+            WorkOrderState::Severed
+        );
+        // An offered half is cut at the decision step, an accepted one at
+        // the closure step; a terminal order has no step left.
+        assert_eq!(
+            WorkOrderState::Offered.ending_step(),
+            Some(WorkOrderStep::Decision)
+        );
+        assert_eq!(
+            WorkOrderState::Accepted.ending_step(),
+            Some(WorkOrderStep::Closure)
+        );
+        for terminal in [
+            WorkOrderState::Declined,
+            WorkOrderState::Withdrawn,
+            WorkOrderState::Superseded,
+            WorkOrderState::Expired,
+            WorkOrderState::Closed,
+            WorkOrderState::Lapsed,
+            WorkOrderState::Severed,
+        ] {
+            assert!(terminal.is_terminal(), "{terminal:?}");
+            assert!(!terminal.is_live(), "{terminal:?}");
+            assert_eq!(terminal.ending_step(), None, "{terminal:?}");
+        }
+        // Every other input's own step is the step that ends the state it
+        // is taken in.
+        for (input, from) in [
+            (WorkOrderInputKind::Accept, WorkOrderState::Offered),
+            (WorkOrderInputKind::Decline, WorkOrderState::Offered),
+            (WorkOrderInputKind::Withdraw, WorkOrderState::Offered),
+            (WorkOrderInputKind::Supersede, WorkOrderState::Offered),
+            (WorkOrderInputKind::Expire, WorkOrderState::Offered),
+            (WorkOrderInputKind::Close, WorkOrderState::Accepted),
+            (WorkOrderInputKind::HandOver, WorkOrderState::Accepted),
+            (WorkOrderInputKind::Lapse, WorkOrderState::Accepted),
+        ] {
+            assert_eq!(input.step(), from.ending_step(), "{input:?}");
+        }
+
+        // No caller states a cause: each of the three things a sever is
+        // committed for has its own, and the three are the whole vocabulary.
+        assert_eq!(
+            WorkOrderSeverSource::WithdrawalRequest.cause(),
+            WorkOrderSeverCause::ExchangeWithdrawn
+        );
+        assert_eq!(
+            WorkOrderSeverSource::VerifiedClosureAnswer.cause(),
+            WorkOrderSeverCause::ExchangeProtocolClosed
+        );
+        assert_eq!(
+            WorkOrderSeverSource::ObservedSeatEnd.cause(),
+            WorkOrderSeverCause::PartySeatEnded
+        );
+    }
+
+    #[test]
+    fn a_sever_request_names_an_order_and_a_reference_and_states_no_cause() {
+        fn replays(
+            request: &SeverWorkOrderRequest,
+            scope: &WorkOrderScope,
+            origin: &WorkOrderSeverOrigin,
+            stored: &str,
+        ) -> bool {
+            request
+                .matches_stored_digest(scope, origin, stored)
+                .expect("a digest this build reads")
+        }
+
+        let reference = |text: &str| WorkOrderSeverReference::new(text).expect("reference");
+        let request = SeverWorkOrderRequest::new(order_id(), reference("declaration/8"));
+        assert_fixed_json(
+            &request,
+            &json!({"order_id": "order_0001", "reference": "declaration/8"}),
+        );
+        let scoped = request
+            .clone()
+            .with_scope("mob.alpha", WorkNamespace::default());
+        assert_fixed_json(
+            &scoped,
+            &json!({
+                "realm_id": "mob.alpha",
+                "namespace": "default",
+                "order_id": "order_0001",
+                "reference": "declaration/8"
+            }),
+        );
+
+        // The request has no place for a cause, for whose reference it is,
+        // for a version or for an actor: none of them decodes.
+        for extra in [
+            json!({"sever_cause": "exchange_withdrawn"}),
+            json!({"cause": "exchange_protocol_closed"}),
+            json!({"origin": "host"}),
+            json!({"expected_version": 1}),
+            json!({"actor": lead_party_json()}),
+        ] {
+            let mut wire = json!({"order_id": "order_0001", "reference": "declaration/8"});
+            for (key, value) in extra.as_object().expect("object") {
+                wire[key.as_str()] = value.clone();
+            }
+            assert!(
+                serde_json::from_value::<SeverWorkOrderRequest>(wire).is_err(),
+                "{extra}"
+            );
+        }
+        // A reference is canonical text within the bound of every reference.
+        for bad in ["", " decl/8", "decl/8 ", "decl\n8"] {
+            assert!(WorkOrderSeverReference::new(bad).is_err(), "{bad:?}");
+            let wire = json!({"order_id": "order_0001", "reference": bad});
+            assert!(serde_json::from_value::<SeverWorkOrderRequest>(wire).is_err());
+        }
+        let longest = "x".repeat(WORK_ORDER_REF_MAX_BYTES);
+        assert!(WorkOrderSeverReference::new(longest).is_ok());
+        let too_long = "x".repeat(WORK_ORDER_REF_MAX_BYTES + 1);
+        assert!(WorkOrderSeverReference::new(too_long).is_err());
+
+        // Its digest is pinned to fixed bytes, and its identity is its
+        // derived key and that digest. The request's own optional scope is
+        // not hashed; the resolved scope is.
+        let host = WorkOrderSeverOrigin::ThisHost;
+        assert_eq!(
+            canonical_text_of(&request.digest_body(&scope(), &host)),
+            concat!(
+                r#"{"content":{"reference":"declaration/8"},"input":"sever","#,
+                r#""namespace":"default","order_id":"order_0001","#,
+                r#""origin":"host","realm_id":"mob.alpha"}"#
+            )
+        );
+        let digest = request.input_digest(&scope(), &host).expect("digest");
+        assert_eq!(digest, GOLDEN_SEVER_DIGEST);
+        let scoped_digest = scoped.input_digest(&scope(), &host).expect("digest");
+        assert_eq!(scoped_digest, digest);
+        let identity = request.input_identity(&scope(), &host).expect("id");
+        let key = request.sever_key(&scope(), &host).expect("key");
+        assert_eq!(identity.key, key);
+        assert_eq!(identity.request_digest, digest);
+
+        // A repeat is a replay; another reference, another order, another
+        // scope or another owner of the reference is other content.
+        assert!(replays(&request, &scope(), &host, &digest));
+        let renamed = SeverWorkOrderRequest::new(order_id(), reference("declaration/9"));
+        assert!(!replays(&renamed, &scope(), &host, &digest));
+        let second_order = WorkOrderId::new("order_0002").expect("order id");
+        let moved = SeverWorkOrderRequest::new(second_order, reference("declaration/8"));
+        assert!(!replays(&moved, &scope(), &host, &digest));
+        let other_scope = WorkOrderScope::new("mob.beta", WorkNamespace::default());
+        assert!(!replays(&request, &other_scope, &host, &digest));
+        let carried = WorkOrderSeverOrigin::carried(exchange(), 4);
+        assert!(!replays(&request, &scope(), &carried, &digest));
+        // A stored digest of a form this build does not know is an error,
+        // never "other content".
+        assert!(matches!(
+            request.matches_stored_digest(&scope(), &host, "v2:sha256:00"),
+            Err(WorkOrderError::DigestFormUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn a_severs_key_is_derived_from_the_half_and_what_it_is_made_under() {
+        fn withdrawal(
+            order: WorkOrderId,
+            text: &str,
+            scope: &WorkOrderScope,
+            origin: &WorkOrderSeverOrigin,
+        ) -> String {
+            let reference = WorkOrderSeverReference::new(text).expect("reference");
+            SeverWorkOrderRequest::new(order, reference)
+                .sever_key(scope, origin)
+                .expect("withdrawal key")
+                .as_str()
+                .to_string()
+        }
+        fn closed(
+            scope: &WorkOrderScope,
+            exchange: &WorkExchangeId,
+            protocol: u32,
+            order: &WorkOrderId,
+            version: u64,
+        ) -> String {
+            closed_protocol_sever_key(scope, exchange, protocol, order, version)
+                .expect("closed protocol key")
+                .as_str()
+                .to_string()
+        }
+
+        let second_order = || WorkOrderId::new("order_0002").expect("order id");
+        let host = WorkOrderSeverOrigin::ThisHost;
+        let carried = WorkOrderSeverOrigin::carried(exchange(), 4);
+
+        // Fixed values, computed outside this crate.
+        let own = withdrawal(order_id(), "declaration/8", &scope(), &host);
+        assert_eq!(own, GOLDEN_WITHDRAWAL_SEVER_KEY);
+        let theirs = withdrawal(order_id(), "declaration/8", &scope(), &carried);
+        assert_eq!(theirs, GOLDEN_CARRIED_SEVER_KEY);
+        let closure = closed(&scope(), &exchange(), 1, &order_id(), 1);
+        assert_eq!(closure, GOLDEN_CLOSED_PROTOCOL_SEVER_KEY);
+
+        // The same content gives the same key: a repeat settles once, and
+        // two verified answers to two pushes of one half give one key.
+        let own_again = withdrawal(order_id(), "declaration/8", &scope(), &host);
+        assert_eq!(own_again, own);
+        let closure_again = closed(&scope(), &exchange(), 1, &order_id(), 1);
+        assert_eq!(closure_again, closure);
+
+        // Every part of a withdrawal's key is in it. One reference revokes
+        // an exchange of many orders: each half has its own key. This
+        // host's reference and an equal text of the other host's are two
+        // references.
+        let other_realm = WorkOrderScope::new("mob.beta", WorkNamespace::default());
+        let elsewhere = WorkNamespace::new("other").expect("namespace");
+        let other_namespace = WorkOrderScope::new("mob.alpha", elsewhere);
+        let later = WorkOrderSeverOrigin::carried(exchange(), 5);
+        let other_exchange = WorkExchangeId::new("ops-to-design").expect("exchange id");
+        let other_pair = WorkOrderSeverOrigin::carried(other_exchange.clone(), 4);
+        let withdrawals = [
+            own.clone(),
+            theirs.clone(),
+            withdrawal(second_order(), "declaration/8", &scope(), &host),
+            withdrawal(order_id(), "declaration/9", &scope(), &host),
+            withdrawal(order_id(), "declaration/8", &other_realm, &host),
+            withdrawal(order_id(), "declaration/8", &other_namespace, &host),
+            withdrawal(order_id(), "declaration/8", &scope(), &later),
+            withdrawal(order_id(), "declaration/8", &scope(), &other_pair),
+        ];
+        // Every part of a closed protocol's key is in it.
+        let closures = [
+            closure.clone(),
+            closed(&other_realm, &exchange(), 1, &order_id(), 1),
+            closed(&scope(), &other_exchange, 1, &order_id(), 1),
+            closed(&scope(), &exchange(), 2, &order_id(), 1),
+            closed(&scope(), &exchange(), 1, &second_order(), 1),
+            closed(&scope(), &exchange(), 1, &order_id(), 2),
+        ];
+        // No two severs share a key, and the two derivations never give one
+        // key.
+        let mut keys = BTreeSet::new();
+        for key in withdrawals.iter().chain(closures.iter()) {
+            assert!(keys.insert(key.clone()), "{key} twice");
+        }
+        assert_eq!(keys.len(), 14);
+
+        // A derived key says what it was derived for, is a key the store's
+        // admission takes, and has the form only a derivation makes.
+        assert!(own.starts_with("order-derived:sever-withdrawal:v1:sha256:"));
+        assert!(theirs.starts_with("order-derived:sever-withdrawal:v1:sha256:"));
+        assert!(closure.starts_with("order-derived:sever-closed-protocol:v1:sha256:"));
+        for key in &keys {
+            let derived = WorkAdmissionKey::new(key.clone()).expect("an admission key");
+            assert!(is_derived_order_key(&derived), "{key}");
+        }
+
+        // No caller may choose a key of that form: a party's request refuses
+        // it as its own key, so no party can record first, under a text it
+        // worked out, the key a sever will need. Any other key is taken. A
+        // key is stored as it is stated: text that would have to be trimmed
+        // to become that form is no key at all, and another spelling of the
+        // prefix is another key.
+        assert!(WorkAdmissionKey::new(format!(" {own}")).is_err());
+        let respelled = WorkAdmissionKey::new("Order-Derived:x").expect("an admission key");
+        assert!(!is_derived_order_key(&respelled));
+        let derived = WorkAdmissionKey::new(own).expect("an admission key");
+        let chosen = WorkAdmissionKey::new("offer-key").expect("an admission key");
+        assert!(!is_derived_order_key(&chosen));
+        let offer = OfferWorkOrderRequest::transfer(reviewer_designation(), item_id(), 7);
+        let taken = offer.input_identity(chosen, &scope(), &lead_actor());
+        assert!(taken.is_ok());
+        let refused = offer.input_identity(derived.clone(), &scope(), &lead_actor());
+        assert!(is_invalid_input(refused.map(drop)));
+        let accept = WorkOrderInputRequest::new(order_id(), 1, WorkOrderInput::accept());
+        let refused = accept.input_identity(derived, &scope(), &reviewer_actor());
+        assert!(is_invalid_input(refused.map(drop)));
+        assert_eq!(WorkOrderSeverOrigin::ThisHost.canonical(), "host");
+        assert_eq!(carried.canonical(), "exchange@4:ops-to-research");
+    }
+
+    #[test]
+    fn each_protocol_number_has_a_closed_set_of_operations() {
+        // Protocol 1, by name and in order. An operation added later is a
+        // later protocol number: a change to this list is a change to a
+        // number that exists, and this row is what refuses it.
+        let protocol_1 = work_order_protocol_operations(1).expect("protocol 1");
+        let names: Vec<&str> = protocol_1
+            .iter()
+            .copied()
+            .map(WorkOrderOperation::as_str)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "offer_transfer",
+                "offer_assign",
+                "accept",
+                "decline",
+                "withdraw",
+                "close",
+                "sever"
+            ]
+        );
+        assert_eq!(
+            work_order_protocol_operations(WORK_ORDER_PROTOCOL),
+            Some(protocol_1)
+        );
+        // A number this build does not know has no set.
+        assert_eq!(work_order_protocol_operations(0), None);
+        assert_eq!(work_order_protocol_operations(2), None);
+        // No operation twice, and each has one wire name.
+        let unique: BTreeSet<WorkOrderOperation> = protocol_1.iter().copied().collect();
+        assert_eq!(unique.len(), protocol_1.len());
+        for operation in protocol_1 {
+            assert_fixed_json(operation, &json!(operation.as_str()));
+        }
+        assert!(serde_json::from_value::<WorkOrderOperation>(json!("expire")).is_err());
+
+        // An operation is an input kind and, for an offer, the order kind.
+        let parts: Vec<(WorkOrderInputKind, Option<WorkOrderKind>)> = protocol_1
+            .iter()
+            .map(|operation| (operation.input_kind(), operation.order_kind()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (WorkOrderInputKind::Offer, Some(WorkOrderKind::Transfer)),
+                (WorkOrderInputKind::Offer, Some(WorkOrderKind::Assign)),
+                (WorkOrderInputKind::Accept, None),
+                (WorkOrderInputKind::Decline, None),
+                (WorkOrderInputKind::Withdraw, None),
+                (WorkOrderInputKind::Close, None),
+                (WorkOrderInputKind::Sever, None)
+            ]
+        );
+        // What a commit observes is no operation: no request states it.
+        for observed in [
+            WorkOrderInputKind::Supersede,
+            WorkOrderInputKind::HandOver,
+            WorkOrderInputKind::Expire,
+            WorkOrderInputKind::Lapse,
+        ] {
+            assert!(
+                protocol_1
+                    .iter()
+                    .all(|operation| operation.input_kind() != observed),
+                "{observed:?}"
+            );
+        }
+
+        // Every request states an operation of the protocol it is made
+        // under.
+        let transfer = OfferWorkOrderRequest::transfer(reviewer_designation(), item_id(), 7);
+        let assign = OfferWorkOrderRequest::assign(
+            reviewer_designation(),
+            ProposedWorkItem::new("Review the draft"),
+        );
+        assert_eq!(transfer.operation(), WorkOrderOperation::OfferTransfer);
+        assert_eq!(assign.operation(), WorkOrderOperation::OfferAssign);
+        let stated = [
+            transfer.operation(),
+            assign.operation(),
+            WorkOrderInput::accept().operation(),
+            WorkOrderInput::decline(WorkOrderReason::default()).operation(),
+            WorkOrderInput::withdraw().operation(),
+            WorkOrderInput::close(WorkOrderCloseOutcome::Failed, Vec::new()).operation(),
+            SeverWorkOrderRequest::OPERATION,
+        ];
+        assert_eq!(stated.as_slice(), protocol_1);
+        // A request on an existing order states the operation of its input.
+        let accept = WorkOrderInputRequest::new(order_id(), 1, WorkOrderInput::accept());
+        assert_eq!(accept.operation(), WorkOrderOperation::Accept);
     }
 
     #[test]
@@ -4654,8 +6326,8 @@ mod tests {
                 order_id(),
                 1,
                 WorkOrderInput::withdraw_because(
-                    WorkOrderReason::new(WorkOrderReasonCode::ExchangeWithdrawn)
-                        .with_note("the pair was withdrawn"),
+                    WorkOrderReason::new(WorkOrderReasonCode::Unspecified)
+                        .with_note("the offer was made in error"),
                 ),
             ),
             &json!({
@@ -4663,10 +6335,18 @@ mod tests {
                 "expected_version": 1,
                 "input": {
                     "kind": "withdraw",
-                    "reason": {"code": "exchange_withdrawn", "note": "the pair was withdrawn"}
+                    "reason": {"code": "unspecified", "note": "the offer was made in error"}
                 }
             }),
         );
+        // No party states the withdrawal of an exchange: a request whose
+        // reason names it does not decode.
+        let stating_it = json!({
+            "order_id": "order_0001",
+            "expected_version": 1,
+            "input": {"kind": "withdraw", "reason": {"code": "exchange_withdrawn"}}
+        });
+        assert!(serde_json::from_value::<WorkOrderInputRequest>(stating_it).is_err());
 
         // A caller cannot smuggle in what the commit assigns or the host
         // binds: every such name is an unknown field and the request is
@@ -5191,6 +6871,17 @@ mod tests {
     const GOLDEN_ESCAPES_DIGEST: &str =
         "v1:sha256:542fc6f5709f08ebc9bd6ff904b1bdd7961969e6a4c85c736cec921f0eace6ae";
 
+    // The four fixed values below belong to the host's sever: the digest
+    // of its request and three derived keys. They were computed outside
+    // this crate in the same way, each over its own domain string, and
+    // the same rule holds for them.
+
+    const GOLDEN_SEVER_DIGEST: &str =
+        "v1:sha256:22c4d1969c56b9b5ad8b9fdf2b4d7eb2fee6f25c97b602b4ed74d6bdb85ded2e";
+    const GOLDEN_WITHDRAWAL_SEVER_KEY: &str = "order-derived:sever-withdrawal:v1:sha256:9e63e4bbe88bd0347fadbb8168637cded202df1dc7b8c1d7f4d2399278d897ce";
+    const GOLDEN_CARRIED_SEVER_KEY: &str = "order-derived:sever-withdrawal:v1:sha256:c5fbbb5d0c8e1b3e64e3dfebafd8188245f3e3c38ab102d8b4eecfbbd962c488";
+    const GOLDEN_CLOSED_PROTOCOL_SEVER_KEY: &str = "order-derived:sever-closed-protocol:v1:sha256:8946eca26afd9ab89c92b4b20923dd12986e96a0c83d26483be56d5a31770962";
+
     #[test]
     fn offer_input_digests_are_pinned_to_fixed_bytes() {
         let offer = golden_offer();
@@ -5587,9 +7278,7 @@ mod tests {
         expect_new(
             by_reviewer(&input(
                 1,
-                WorkOrderInput::decline(WorkOrderReason::new(
-                    WorkOrderReasonCode::ExchangeWithdrawn,
-                )),
+                WorkOrderInput::decline(WorkOrderReason::new(WorkOrderReasonCode::Unspecified)),
             )),
             "reason code",
         );
@@ -5692,7 +7381,7 @@ mod tests {
         // A reason that says something is hashed.
         assert_ne!(
             by_reviewer(WorkOrderInput::withdraw_because(WorkOrderReason::new(
-                WorkOrderReasonCode::ExchangeWithdrawn
+                WorkOrderReasonCode::ProtocolUnsupported
             ))),
             by_reviewer(WorkOrderInput::withdraw())
         );
@@ -5716,7 +7405,7 @@ mod tests {
             None
         );
         assert_eq!(stated(WorkOrderInput::accept()), None);
-        let said = WorkOrderReason::new(WorkOrderReasonCode::ExchangeWithdrawn);
+        let said = WorkOrderReason::new(WorkOrderReasonCode::ProtocolUnsupported);
         assert_eq!(
             stated(WorkOrderInput::withdraw_because(said.clone())),
             Some(said)
@@ -5803,7 +7492,7 @@ mod tests {
             );
         }
 
-        // A name is at most 16 lowercase letters and digits, the form's and
+        // A name is at most 16 ASCII lowercase letters and digits, the form's and
         // the hash's alike. At the limit a later form is still read as one.
         let at_limit = format!("{}:sha256:{hex}", "v".repeat(16));
         let result = matches(&accept, &at_limit);
@@ -5824,6 +7513,7 @@ mod tests {
         let long_form = format!("{}:sha256:{hex}", "v".repeat(17));
         let long_hash = format!("v2:{}:{hex}", "s".repeat(17));
         let hyphen_hash = format!("v2:sha3-256:{hex}");
+        let hyphen_form = format!("v-2:sha256:{hex}");
         for malformed in [
             no_form.as_str(),
             hex,
@@ -5838,6 +7528,7 @@ mod tests {
             long_form.as_str(),
             long_hash.as_str(),
             hyphen_hash.as_str(),
+            hyphen_form.as_str(),
         ] {
             let result = matches(&accept, malformed);
             assert!(
@@ -5963,5 +7654,388 @@ mod tests {
             assert!(!text.contains(absent), "{absent} was written: {text}");
         }
         assert!(text.contains(r#""terms":{}"#), "{text}");
+    }
+
+    // The six rows below are rows of the new offer's member check alone: a
+    // pure comparison of what a commit pinned with an answer a host gave.
+    // Every answer in them is a value built in the row. They are not the
+    // acceptance rows of the commit that will ask the check (refused before
+    // an apply in this load; eligible after an apply to the current seat;
+    // closed again after the next load): those need a host that gives the
+    // answer. They prove nothing about whether a host tells the truth about
+    // its declarations or about the load.
+
+    const NOT_LIVE: WorkOrderRefusal = WorkOrderRefusal::AuthorityNotLive;
+
+    /// The member check's verdict for a new offer to the reviewer in its
+    /// seat, made by `offerer`.
+    fn offer_check(fact: WorkOfferApplyFact, offerer: &WorkActor) -> Result<(), WorkOrderError> {
+        fact.admit_new_offer(reviewer_seat(), offerer.party())
+    }
+
+    #[test]
+    fn offer_check_refuses_a_declared_member_with_no_apply_in_this_load() {
+        // A declaration names the member and no apply stands in this load.
+        // An apply made in an earlier load is this same answer.
+        let refused = offer_check(WorkOfferApplyFact::NotApplied, &lead_actor());
+        assert_eq!(refusal_of(refused), NOT_LIVE);
+    }
+
+    #[test]
+    fn offer_check_admits_only_an_apply_to_exactly_the_pinned_seat() {
+        // The apply the host answers with pinned the seat this commit
+        // pinned. To admit is this check's verdict only, subject to every
+        // other check of the offer; for an offer of an exchange the
+        // exchange's own standing is a second condition at the same commit.
+        let applied = WorkOfferApplyFact::AppliedInThisLoad(reviewer_seat());
+        assert!(offer_check(applied, &lead_actor()).is_ok());
+        assert!(offer_check(applied, &counterpart_actor()).is_ok());
+        // The member placed again: an apply to another generation of the
+        // member, or to another incarnation of its mob, admits nothing.
+        let later_mob: MobIncarnationId = LATER_INCARNATION.parse().expect("later incarnation");
+        for other in [
+            WorkMemberSeat::new(incarnation(), 2),
+            WorkMemberSeat::new(later_mob, 1),
+        ] {
+            let fact = WorkOfferApplyFact::AppliedInThisLoad(other);
+            let refused = offer_check(fact, &lead_actor());
+            assert_eq!(refusal_of(refused), NOT_LIVE, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn offer_check_refuses_again_when_the_next_load_answers_not_applied() {
+        // After an admitting answer the answer of the next load is "not
+        // applied", and that refuses again: the check keeps nothing between
+        // two calls. The answer has no variant for an apply of another load:
+        // honestly given, that is "not applied". That a host gives it so is
+        // not shown by this row.
+        let applied = WorkOfferApplyFact::AppliedInThisLoad(reviewer_seat());
+        assert!(offer_check(applied, &lead_actor()).is_ok());
+        let refused = offer_check(WorkOfferApplyFact::NotApplied, &lead_actor());
+        assert_eq!(refusal_of(refused), NOT_LIVE);
+        assert!(offer_check(applied, &lead_actor()).is_ok());
+    }
+
+    #[test]
+    fn offer_check_admits_a_member_no_declaration_names() {
+        // "Not declared" is built here as a KNOWN answer: the host read its
+        // table and no declaration names the member. No missing and no
+        // unknown answer maps to it: the answer's type has no default, which
+        // is asserted at compile time beside the type, and a host that
+        // could not read answers "not known". It admits where the offerer the
+        // commit pinned is no counterpart, whatever the pinned seat.
+        let known = WorkOfferApplyFact::NotDeclared;
+        for seat in [reviewer_seat(), lead_seat()] {
+            let admitted = known.admit_new_offer(seat, lead_actor().party());
+            assert!(admitted.is_ok(), "{seat:?}");
+        }
+    }
+
+    #[test]
+    fn offer_check_refusal_is_the_one_authority_not_live() {
+        // Each refusing answer gives the same value, and through it the same
+        // wire form, as the pin's refusal of a counterpart that has no
+        // standing declaration.
+        let other_side = WorkOrderDesignation::counterpart(
+            exchange(),
+            WorkCounterpartPartyRef::new("ops").expect("party ref"),
+        );
+        let pinned = other_side.pin(WorkOrderPinFact::ExchangeGeneration(None));
+        let pin_refusal = refusal_of(pinned.map(|_| ()));
+        let pin_wire = serde_json::to_value(&pin_refusal).expect("refusal json");
+        let wire = json!({"code": "authority_not_live"});
+        assert_eq!(pin_wire, wire);
+        let other_seat = WorkMemberSeat::new(incarnation(), 2);
+        for (fact, offerer) in [
+            (WorkOfferApplyFact::NotApplied, lead_actor()),
+            (
+                WorkOfferApplyFact::AppliedInThisLoad(other_seat),
+                lead_actor(),
+            ),
+            (WorkOfferApplyFact::NotDeclared, counterpart_actor()),
+        ] {
+            let refusal = refusal_of(offer_check(fact, &offerer));
+            let refusal_wire = serde_json::to_value(&refusal).expect("refusal json");
+            assert_eq!(refusal, pin_refusal, "{fact:?}");
+            assert_eq!(refusal_wire, wire, "{fact:?}");
+        }
+    }
+
+    #[test]
+    fn offer_check_refuses_not_declared_for_an_offer_of_a_pair() {
+        // An offer of a pair is one whose pinned offerer is the other side
+        // of an exchange, and its acceptor is a member a declaration names:
+        // "not declared" cannot be true of it, so the check refuses it
+        // there. The same answer for an offerer of this graph admits.
+        let known = WorkOfferApplyFact::NotDeclared;
+        let refused = offer_check(known, &counterpart_actor());
+        assert_eq!(refusal_of(refused), NOT_LIVE);
+        assert!(offer_check(known, &lead_actor()).is_ok());
+    }
+
+    // The eight rows below are rows of the fold alone: the pin and the
+    // member check of a new offer, folded once into one pure function. Every
+    // answer in them is a value built in the row. They are not rows of the
+    // commit that will ask the fold, and they do not show that a commit asks
+    // a host both questions, in which order it asks, what a door answers, or
+    // that two refusals take the same time.
+
+    /// The four answers a host can give about a seat.
+    fn fold_seat_answers() -> [WorkOrderPinFact; 4] {
+        [
+            WorkOrderPinFact::LocalSeat(Some(reviewer_seat())),
+            WorkOrderPinFact::LocalSeat(None),
+            WorkOrderPinFact::ExchangeGeneration(Some(4)),
+            WorkOrderPinFact::ExchangeGeneration(None),
+        ]
+    }
+
+    /// The answers a host can give about an apply: none declared, an apply
+    /// to the reviewer's seat, an apply to another seat, none applied.
+    fn fold_apply_answers() -> [WorkOfferApplyFact; 4] {
+        [
+            WorkOfferApplyFact::NotDeclared,
+            WorkOfferApplyFact::AppliedInThisLoad(reviewer_seat()),
+            WorkOfferApplyFact::AppliedInThisLoad(lead_seat()),
+            WorkOfferApplyFact::NotApplied,
+        ]
+    }
+
+    /// The three kinds of acceptor a request can name: a mob member, an
+    /// owner that is no mob member, the other side of an exchange.
+    fn fold_designations() -> [WorkOrderDesignation; 3] {
+        [
+            reviewer_designation(),
+            WorkOrderDesignation::local(WorkOwnerKey::principal("user-17").expect("key")),
+            WorkOrderDesignation::counterpart(
+                exchange(),
+                WorkCounterpartPartyRef::new("ops").expect("party ref"),
+            ),
+        ]
+    }
+
+    /// The pin followed by the member check, with no fold: the party where
+    /// both give one.
+    fn pin_then_member_check(
+        acceptor: &WorkOrderDesignation,
+        seat: WorkOrderPinFact,
+        apply: WorkOfferApplyFact,
+        offerer: &WorkOrderParty,
+    ) -> Option<WorkOrderParty> {
+        let party = acceptor.pin(seat).ok()?;
+        let pinned = party.seat()?;
+        apply.admit_new_offer(pinned, offerer).ok()?;
+        Some(party)
+    }
+
+    #[test]
+    fn new_offer_acceptor_gets_one_refusal_for_every_fact_about_the_acceptor() {
+        // For a member's key every combination that is not admitted gives
+        // the one value, whatever refused: no seat, a wrong kind of answer,
+        // no apply, an apply to another seat, "not declared" for an offer of
+        // a pair. One value and one wire form.
+        let member = reviewer_designation();
+        let wire = json!({"code": "authority_not_live"});
+        let mut refused = 0;
+        for seat in fold_seat_answers() {
+            for apply in fold_apply_answers() {
+                for actor in [lead_actor(), counterpart_actor()] {
+                    let offerer = actor.party();
+                    let folded = member.pin_new_offer_acceptor(seat, apply, offerer);
+                    if folded.is_ok() {
+                        continue;
+                    }
+                    let refusal = refusal_of(folded.map(|_| ()));
+                    let refusal_wire = serde_json::to_value(&refusal).expect("refusal json");
+                    assert_eq!(refusal, NOT_LIVE, "{seat:?} {apply:?}");
+                    assert_eq!(refusal_wire, wire, "{seat:?} {apply:?}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(refused, 29);
+    }
+
+    #[test]
+    fn new_offer_acceptor_is_admitted_exactly_where_the_member_check_admits() {
+        // Over every combination of the inert inputs for a member's key the
+        // fold is compared with the pin followed by the member check: it
+        // gives a party exactly where both give one, and the same party.
+        let member = reviewer_designation();
+        let mut admitted = 0;
+        for seat in fold_seat_answers() {
+            for apply in fold_apply_answers() {
+                for actor in [lead_actor(), counterpart_actor()] {
+                    let offerer = actor.party();
+                    let folded = member.pin_new_offer_acceptor(seat, apply, offerer);
+                    let folded = folded.ok();
+                    let by_parts = pin_then_member_check(&member, seat, apply, offerer);
+                    assert_eq!(folded, by_parts, "{seat:?} {apply:?}");
+                    admitted += usize::from(folded.is_some());
+                }
+            }
+        }
+        // Three of the thirty-two: a seat that no declaration names for an
+        // offerer of this graph, and a seat with an apply to that very seat
+        // for either offerer.
+        assert_eq!(admitted, 3);
+    }
+
+    #[test]
+    fn new_offer_acceptor_is_never_answered_acceptor_not_seated() {
+        // Over every kind of acceptor and every combination of the inert
+        // inputs the fold never gives the pin's refusal for a missing seat.
+        let mut seen = 0;
+        for acceptor in fold_designations() {
+            for seat in fold_seat_answers() {
+                for apply in fold_apply_answers() {
+                    for actor in [lead_actor(), counterpart_actor()] {
+                        let offerer = actor.party();
+                        let folded = acceptor.pin_new_offer_acceptor(seat, apply, offerer);
+                        let not_seated = matches!(
+                            folded,
+                            Err(WorkOrderError::Refused(WorkOrderRefusal::AcceptorNotSeated))
+                        );
+                        assert!(!not_seated, "{seat:?} {apply:?}");
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, 96);
+    }
+
+    #[test]
+    fn new_offer_acceptor_of_a_pair_gets_the_same_one_refusal() {
+        // The offerer is the other side of an exchange and the member has no
+        // seat: the one value under each apply answer.
+        let member = reviewer_designation();
+        let other_side = counterpart_actor();
+        let no_seat = WorkOrderPinFact::LocalSeat(None);
+        for apply in fold_apply_answers() {
+            let offerer = other_side.party();
+            let folded = member.pin_new_offer_acceptor(no_seat, apply, offerer);
+            let refusal = refusal_of(folded.map(|_| ()));
+            assert_eq!(refusal, NOT_LIVE, "{apply:?}");
+        }
+    }
+
+    #[test]
+    fn new_offer_acceptor_that_is_no_mob_member_is_pinned_as_the_pin_pins_it() {
+        // An owner that is no mob member cannot be named by a declaration:
+        // the fold is the pin, whatever the apply answer and the offerer.
+        let person = WorkOrderDesignation::local(WorkOwnerKey::principal("user-17").expect("key"));
+        for seat in fold_seat_answers() {
+            let pinned = format!("{:?}", person.pin(seat));
+            for apply in fold_apply_answers() {
+                for actor in [lead_actor(), counterpart_actor()] {
+                    let offerer = actor.party();
+                    let folded = person.pin_new_offer_acceptor(seat, apply, offerer);
+                    assert_eq!(format!("{folded:?}"), pinned, "{seat:?} {apply:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_offer_acceptor_that_is_the_other_side_of_an_exchange_gets_the_pins_answer() {
+        // An offer to the other side of an exchange is the offering half of
+        // a pair: the fold is the pin, whatever the apply answer and the
+        // offerer.
+        let other_side = WorkOrderDesignation::counterpart(
+            exchange(),
+            WorkCounterpartPartyRef::new("ops").expect("party ref"),
+        );
+        for seat in fold_seat_answers() {
+            let pinned = format!("{:?}", other_side.pin(seat));
+            for apply in fold_apply_answers() {
+                for actor in [lead_actor(), counterpart_actor()] {
+                    let offerer = actor.party();
+                    let folded = other_side.pin_new_offer_acceptor(seat, apply, offerer);
+                    assert_eq!(format!("{folded:?}"), pinned, "{seat:?} {apply:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_offer_acceptor_with_both_answers_absent_is_the_first_forms_case() {
+        // A service that has no answer to give hands in no seat and "not
+        // applied": a member gets the one value and a principal is pinned.
+        let no_seat = WorkOrderPinFact::LocalSeat(None);
+        let absent = WorkOfferApplyFact::NotApplied;
+        let actor = lead_actor();
+        let offerer = actor.party();
+        let member = reviewer_designation();
+        let folded = member.pin_new_offer_acceptor(no_seat, absent, offerer);
+        let refusal = refusal_of(folded.map(|_| ()));
+        assert_eq!(refusal, NOT_LIVE);
+        let person = WorkOrderDesignation::local(WorkOwnerKey::principal("user-17").expect("key"));
+        let folded = person.pin_new_offer_acceptor(no_seat, absent, offerer);
+        let pinned = folded.expect("a principal is pinned");
+        assert_eq!(pinned.seat(), None);
+    }
+
+    #[test]
+    fn new_offer_acceptor_of_the_member_shape_gets_the_one_value_for_a_wrong_kind_of_answer() {
+        // An answer about an exchange for a member's key is a fault of the
+        // asking code. The pin calls it invalid input; the fold gives the one
+        // value, so that such a fault cannot make the answer differ by
+        // acceptor. The fault is the host's to record.
+        let member = reviewer_designation();
+        let actor = lead_actor();
+        let offerer = actor.party();
+        for seat in [
+            WorkOrderPinFact::ExchangeGeneration(Some(4)),
+            WorkOrderPinFact::ExchangeGeneration(None),
+        ] {
+            assert!(matches!(
+                member.pin(seat),
+                Err(WorkOrderError::Graph(WorkGraphError::InvalidInput(_)))
+            ));
+            for apply in fold_apply_answers() {
+                let folded = member.pin_new_offer_acceptor(seat, apply, offerer);
+                let refusal = refusal_of(folded.map(|_| ()));
+                assert_eq!(refusal, NOT_LIVE, "{seat:?} {apply:?}");
+            }
+        }
+    }
+
+    // The row below stands apart from the rows above: those are rows of
+    // the answers a host gives from a read of its declaration. "Not known"
+    // is the absence of one.
+
+    #[test]
+    fn an_apply_the_host_could_not_read_decides_nothing_and_is_ask_again() {
+        // The member check answers the refusal that says to ask again,
+        // whatever the pinned seat and the offerer. So does the fold for a
+        // member's key, under every answer about the seat, before the seat
+        // is looked at. An owner that is no mob member and the other side
+        // of an exchange are pinned as the pin pins them: no apply is read
+        // for them.
+        let not_known = WorkOfferApplyFact::NotKnown;
+        let ask_again = WorkOrderRefusal::AuthorityNotKnown;
+        let wire = json!({"code": "authority_not_known"});
+        let member = reviewer_designation();
+        for actor in [lead_actor(), counterpart_actor()] {
+            let offerer = actor.party();
+            for seat in [reviewer_seat(), lead_seat()] {
+                let refused = not_known.admit_new_offer(seat, offerer);
+                assert_eq!(refusal_of(refused), ask_again, "{seat:?}");
+            }
+            for seat in fold_seat_answers() {
+                let folded = member.pin_new_offer_acceptor(seat, not_known, offerer);
+                let refusal = refusal_of(folded.map(|_| ()));
+                let refusal_wire = serde_json::to_value(&refusal).expect("refusal json");
+                assert_eq!(refusal, ask_again, "{seat:?}");
+                assert_eq!(refusal_wire, wire, "{seat:?}");
+                for other in &fold_designations()[1..] {
+                    let pinned = format!("{:?}", other.pin(seat));
+                    let folded = other.pin_new_offer_acceptor(seat, not_known, offerer);
+                    assert_eq!(format!("{folded:?}"), pinned, "{seat:?}");
+                }
+            }
+        }
     }
 }

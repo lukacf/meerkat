@@ -2093,6 +2093,8 @@ function writeRootBuild(fastTestLabels, e2eSystemTestLabels, surfaceFeatureMatri
     `    ("cli_background_job_idle_keepalive", "cli-background-job-idle-keepalive"),`,
     `    ("durable_jobs_workgraph_feed", "durable-jobs-workgraph-feed"),`,
     `    ("durable_jobs_workgraph_recovery", "durable-jobs-workgraph-recovery"),`,
+    `    ("work_order_evidence_and_register", "work-order-evidence-and-register"),`,
+    `    ("instruction_edit_fresh_run", "instruction-edit-fresh-run"),`,
     `    ("mob_live_smoke", "mob-live-smoke"),`,
     `    ("mob_external_tcp_production_drain", "mob-external-tcp-production-drain"),`,
     `    ("rust_sdk_persist_resume", "rust-sdk-persist-resume"),`,
@@ -3013,9 +3015,9 @@ for (const pkg of localPackages.values()) {
     const rustfmtLib = "@@rules_rust++rust+rustfmt_nightly-2026-04-16__aarch64-apple-darwin_tools//:rustc_lib";
     const rustfmtLinux = "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin";
     const rustfmtLinuxLib = "@@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustc_lib";
-    // The canonical TLC lane runs as fifty parts, so each fits a CI job
+    // The canonical TLC lane runs as fifty-four parts, so each fits a CI job
     // limit and the machine-authority lane runs them in parallel: the
-    // machine-verify sweep plus adaptive witness, and forty-nine hand-written
+    // machine-verify sweep plus adaptive witness, and fifty-three hand-written
     // audit shards. `make machine-verify` runs all of them (`--part all`).
     // Each part reserves its share of a c3d-standard-30 executor, so the
     // BuildBuddy pool does not pack it with a heavy cargo-equivalent action,
@@ -3142,10 +3144,22 @@ for (const pkg of localPackages.values()) {
       ["machine_verify_audits_an_tlc_test", "audits-an", "8", "24GB",
         `"TLC_WORKERS": "8",
         "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
+      ["machine_verify_audits_ao_tlc_test", "audits-ao", "8", "24GB",
+        `"TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
+      ["machine_verify_audits_ap_tlc_test", "audits-ap", "8", "24GB",
+        `"TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
+      ["machine_verify_audits_aq_tlc_test", "audits-aq", "8", "24GB",
+        `"TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
       ["machine_verify_audits_as_tlc_test", "audits-as", "8", "24GB",
         `"TLC_WORKERS": "8",
         "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
       ["machine_verify_audits_at_tlc_test", "audits-at", "8", "24GB",
+        `"TLC_WORKERS": "8",
+        "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
+      ["machine_verify_audits_au_tlc_test", "audits-au", "8", "24GB",
         `"TLC_WORKERS": "8",
         "JAVA_TOOL_OPTIONS": "-Xmx16g",`],
       ["machine_verify_audits_av_tlc_test", "audits-av", "8", "24GB",

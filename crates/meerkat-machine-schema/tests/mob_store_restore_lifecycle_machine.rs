@@ -49,24 +49,49 @@ fn only_effect(transition: &Transition) -> Effect {
     effects[0].clone()
 }
 
+/// The next number of one increasing sequence of this test binary: what
+/// the hosted set hands a record with every input that makes it or begins
+/// something of it.
+fn next_begin() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A census pass lists the store's file.
+fn census() -> Input {
+    Input::Census {
+        begin: next_begin(),
+    }
+}
+
 /// A host's handle over a record whose mob, if it manages one, still runs.
 fn register() -> Input {
     Input::Register {
         holder_ended: false,
+        begin: next_begin(),
     }
 }
 
 /// A host's handle that says the mob the record manages has ended.
 fn register_over_ended() -> Input {
-    Input::Register { holder_ended: true }
+    Input::Register {
+        holder_ended: true,
+        begin: next_begin(),
+    }
 }
 
 fn request_load(trigger: LoadTrigger) -> Input {
-    Input::RequestLoad { trigger }
+    Input::RequestLoad {
+        trigger,
+        begin: next_begin(),
+    }
 }
 
 fn declare(vacant: bool) -> Input {
-    Input::Declare { vacant }
+    Input::Declare {
+        vacant,
+        begin: next_begin(),
+    }
 }
 
 fn resolve_load(outcome: Outcome, class: MobQuarantineClass) -> Input {
@@ -74,7 +99,10 @@ fn resolve_load(outcome: Outcome, class: MobQuarantineClass) -> Input {
 }
 
 fn request_retry(trigger: Trigger) -> Input {
-    Input::RequestRetry { trigger }
+    Input::RequestRetry {
+        trigger,
+        begin: next_begin(),
+    }
 }
 
 fn resolve_retry(outcome: Outcome, class: MobQuarantineClass) -> Input {
@@ -82,7 +110,10 @@ fn resolve_retry(outcome: Outcome, class: MobQuarantineClass) -> Input {
 }
 
 fn release_held(outcome: Outcome) -> Input {
-    Input::ReleaseHeld { outcome }
+    Input::ReleaseHeld {
+        outcome,
+        begin: next_begin(),
+    }
 }
 
 /// The actor's answer to an admitted unload, with the mob's stop not read.
@@ -99,7 +130,10 @@ fn read_stop(stopped: bool) -> Input {
 }
 
 fn request_create(launch: bool) -> Input {
-    Input::RequestCreate { launch }
+    Input::RequestCreate {
+        launch,
+        begin: next_begin(),
+    }
 }
 
 fn resolve_create(outcome: Create, in_memory: bool) -> Input {
@@ -150,7 +184,7 @@ fn authority_in_class(phase: Phase, class: MobQuarantineClass) -> Authority {
         return create_in_flight();
     }
     let mut authority = Authority::new();
-    apply(&mut authority, Input::Census);
+    apply(&mut authority, census());
     match phase {
         Phase::Dormant | Phase::Creating => {}
         Phase::Loading => {
@@ -241,10 +275,10 @@ fn a_census_lists_a_dormant_store_and_finds_a_quarantined_one_afresh() {
     assert_eq!(authority.state().lifecycle_phase, Phase::Dormant);
     assert_eq!(authority.state().attempts, 0);
     assert_eq!(authority.state().origin, Origin::Persisted);
-    let listed = apply(&mut authority, Input::Census);
+    let listed = apply(&mut authority, census());
     assert!(matches!(only_effect(&listed), Effect::StoreListed));
     assert_eq!(authority.state().lifecycle_phase, Phase::Dormant);
-    let again = apply(&mut authority, Input::Census);
+    let again = apply(&mut authority, census());
     assert!(
         matches!(only_effect(&again), Effect::StoreListed),
         "a later pass lists a dormant store again"
@@ -258,7 +292,7 @@ fn a_census_lists_a_dormant_store_and_finds_a_quarantined_one_afresh() {
         resolve_retry(Outcome::Failed, MobQuarantineClass::ResumeRefused),
     );
     assert_eq!(quarantined.state().attempts, 1);
-    let found = apply(&mut quarantined, Input::Census);
+    let found = apply(&mut quarantined, census());
     assert!(matches!(only_effect(&found), Effect::StoreListed));
     assert_eq!(quarantined.state().lifecycle_phase, Phase::Dormant);
     assert_eq!(
@@ -275,10 +309,10 @@ fn a_census_lists_a_dormant_store_and_finds_a_quarantined_one_afresh() {
             Phase::Held,
             Phase::Retrying,
         ],
-        || Input::Census,
+        census,
         Refusal::AlreadyHosted,
     );
-    assert_refused_unchanged(&[Phase::Gone], || Input::Census, Refusal::Gone);
+    assert_refused_unchanged(&[Phase::Gone], census, Refusal::Gone);
 }
 
 /// The records of the mobs the set itself runs: a store it loaded, and a
@@ -321,9 +355,18 @@ fn a_mob_built_outside_a_load_joins_the_set_as_managed() {
                 origin: Origin::HostHandle
             }
         ));
+        // The record cannot tell whether the host inserted the same mob
+        // again or another one, so the registration takes a number of its
+        // own; nothing else of the record moves.
+        assert!(
+            inserted.state().begin > before.begin,
+            "the registration in the place of the host's own handle raises the number"
+        );
+        let mut expected = before;
+        expected.begin = inserted.state().begin;
         assert_eq!(
             inserted.state(),
-            &before,
+            &expected,
             "the record stays the host's and managed"
         );
     }
@@ -795,7 +838,7 @@ fn a_destroyed_mob_is_gone_for_good() {
 #[test]
 fn every_input_in_every_phase_is_total_and_only_mutates_where_intended() {
     let inputs: [(&str, fn() -> Input); 25] = [
-        ("Census", || Input::Census),
+        ("Census", census),
         ("Declare", || declare(false)),
         ("EndLaunchWait", || Input::EndLaunchWait),
         ("Register", register),
@@ -1273,11 +1316,10 @@ fn the_schema_names_the_declared_stores_wait_for_its_launch() {
         .iter()
         .find(|variant| variant.name.as_str() == "RequestLoad")
         .is_some_and(|variant| variant.field_named("trigger").is_ok());
+    assert_eq!(schema.version, 8, "store-restore schema version");
     assert!(
-        missing.is_empty() && load_names_what_asks && schema.version == 7,
-        "the schema (version {}) does not name: {missing:?}; a load names what asks: \
-         {load_names_what_asks}",
-        schema.version
+        missing.is_empty() && load_names_what_asks,
+        "the schema does not name: {missing:?}; a load names what asks: {load_names_what_asks}"
     );
 }
 
@@ -1446,7 +1488,7 @@ fn a_record_that_stands_for_a_store_refuses_a_create() {
     // Listed by a census: the store is known and not loaded.
     let mut listed = Authority::new();
     assert!(matches!(
-        only_effect(&apply(&mut listed, Input::Census)),
+        only_effect(&apply(&mut listed, census())),
         Effect::StoreListed
     ));
     assert_eq!(listed.state().lifecycle_phase, Phase::Dormant);
@@ -1474,7 +1516,7 @@ fn a_record_that_stands_for_a_store_refuses_a_create() {
 #[test]
 fn nothing_else_moves_a_record_whose_create_is_in_flight() {
     let refusals: [(fn() -> Input, Refusal); 13] = [
-        (|| Input::Census, Refusal::AlreadyHosted),
+        (census, Refusal::AlreadyHosted),
         (register, Refusal::AlreadyHosted),
         (register_over_ended, Refusal::AlreadyHosted),
         (|| declare(false), Refusal::AlreadyHosted),
@@ -1686,5 +1728,256 @@ fn a_mob_that_is_not_loaded_keeps_its_stop_and_no_demand_loads_a_stopped_one() {
         &mut vacant,
         request_load(LoadTrigger::Demand),
         Refusal::NotDormant,
+    );
+}
+
+// ---------------------------------------------------------------------
+// The number of a record's latest begin
+// ---------------------------------------------------------------------
+
+/// A record a host's handle joined the set under: managed, and the host's.
+fn hosts_own_mob() -> Authority {
+    let mut record = authority_in(Phase::Dormant);
+    apply(&mut record, register());
+    assert_eq!(record.state().origin, Origin::HostHandle);
+    record
+}
+
+/// The same input as `input`, carrying the number `begin`.
+fn at_begin(input: Input, begin: u64) -> Input {
+    match input {
+        Input::Census { .. } => Input::Census { begin },
+        Input::Declare { vacant, .. } => Input::Declare { vacant, begin },
+        Input::Register { holder_ended, .. } => Input::Register {
+            holder_ended,
+            begin,
+        },
+        Input::RequestLoad { trigger, .. } => Input::RequestLoad { trigger, begin },
+        Input::RequestRetry { trigger, .. } => Input::RequestRetry { trigger, begin },
+        Input::ReleaseHeld { outcome, .. } => Input::ReleaseHeld { outcome, begin },
+        Input::RequestCreate { launch, .. } => Input::RequestCreate { launch, begin },
+        other => panic!("{other:?} carries no number"),
+    }
+}
+
+/// Every input that makes a record, or begins something of it, carries the
+/// number of that begin from the hosted set's one increasing sequence. A
+/// record that has no number takes one where it is made (a listing, a
+/// declaration); every load, re-attempt, registration (under a dormant
+/// record, in the place of an ended mob the set ran, and in the place of a
+/// handle a host inserted before), release and create of it takes a higher
+/// one. A number that is not ahead of the record's is
+/// refused by an arm of its own, changes nothing, and the same input with a
+/// number ahead is admitted and leaves the record at that number.
+#[test]
+fn a_begin_whose_number_is_not_ahead_of_the_records_is_refused_and_changes_nothing() {
+    // Each case: the record, the input, and the phase the admitted input
+    // leaves the record in.
+    type Case = (&'static str, fn() -> Authority, fn() -> Input, Phase);
+    let cases: [Case; 11] = [
+        (
+            "a listing of a record with no number",
+            Authority::new,
+            census,
+            Phase::Dormant,
+        ),
+        (
+            "a declaration of a record with no number",
+            Authority::new,
+            || declare(false),
+            Phase::Dormant,
+        ),
+        (
+            "a host's handle over a listed store",
+            || authority_in(Phase::Dormant),
+            register,
+            Phase::Managed,
+        ),
+        (
+            "a host's handle in the place of a mob the set ran that has ended",
+            || authority_in(Phase::Managed),
+            register_over_ended,
+            Phase::Managed,
+        ),
+        (
+            "a host's handle in the place of a handle a host inserted before",
+            hosts_own_mob,
+            register,
+            Phase::Managed,
+        ),
+        (
+            "a load of a listed store",
+            || authority_in(Phase::Dormant),
+            || request_load(LoadTrigger::Lookup),
+            Phase::Loading,
+        ),
+        (
+            "a load on demand of a store that is known not to be stopped",
+            || dormant_with_stop(Stop::NotStopped),
+            || request_load(LoadTrigger::Demand),
+            Phase::Loading,
+        ),
+        (
+            "a re-attempt of a quarantined store",
+            || authority_in(Phase::Quarantined),
+            || request_retry(Trigger::Explicit),
+            Phase::Retrying,
+        ),
+        (
+            "the release of a held mob as managed",
+            || authority_in(Phase::Held),
+            || release_held(Outcome::Managed),
+            Phase::Managed,
+        ),
+        (
+            "a create under an id no record stands for",
+            Authority::new,
+            || request_create(false),
+            Phase::Creating,
+        ),
+        (
+            "the launch's create in a declared store that holds no mob",
+            || declared_store(true),
+            || request_create(true),
+            Phase::Creating,
+        ),
+    ];
+
+    for (case, record, input, admitted_into) in cases {
+        let mut authority = record();
+        let held = authority.state().begin;
+        // The record's own number, and every number behind it.
+        let mut not_ahead = vec![held];
+        if held > 0 {
+            not_ahead.push(held - 1);
+            not_ahead.push(0);
+        }
+        for begin in not_ahead {
+            let before = authority.state().clone();
+            let refused = apply(&mut authority, at_begin(input(), begin));
+            assert_refused(&refused, Refusal::BeginNotAhead);
+            assert_eq!(
+                authority.state(),
+                &before,
+                "{case}: a number that is not ahead changes nothing ({begin} against {held})"
+            );
+        }
+
+        let ahead = next_begin();
+        assert!(ahead > held, "{case}: the sequence only rises");
+        let admitted = apply(&mut authority, at_begin(input(), ahead));
+        assert!(
+            !matches!(only_effect(&admitted), Effect::RequestRefused { .. }),
+            "{case}: a number ahead is admitted, got {:?}",
+            admitted.effects()
+        );
+        assert_eq!(authority.state().lifecycle_phase, admitted_into, "{case}");
+        assert_eq!(
+            authority.state().begin,
+            ahead,
+            "{case}: the record holds the number of its latest begin"
+        );
+    }
+}
+
+/// A record keeps the number it was made with while nothing of it begins:
+/// a later listing and a later declaration of a record that has its number
+/// leave it. Every begin of the record then raises it, so a number read
+/// before a begin is never the record's number after it.
+#[test]
+fn a_record_keeps_its_number_until_something_of_it_begins() {
+    let mut record = Authority::new();
+    assert_eq!(record.state().begin, 0, "a record filed for nothing");
+    apply(&mut record, census());
+    let made = record.state().begin;
+    assert!(made > 0, "a listed record has its number");
+
+    // A later pass over a record the set knows changes nothing.
+    let listed = record.state().clone();
+    let again = apply(&mut record, census());
+    assert!(matches!(only_effect(&again), Effect::StoreListed));
+    assert_eq!(record.state(), &listed);
+    // A declaration of a listed record keeps the number too.
+    let mut declared = authority_in(Phase::Dormant);
+    let listed_at = declared.state().begin;
+    apply(&mut declared, declare(false));
+    assert_eq!(declared.state().begin, listed_at);
+
+    // Each begin takes a higher number: a load, the re-attempt of the
+    // quarantine it ends in, and the release of the hold after it.
+    let mut read_before = made;
+    let begins: [(&str, Input, Option<Input>); 3] = [
+        (
+            "the load",
+            request_load(LoadTrigger::Lookup),
+            Some(resolve_load(
+                Outcome::Failed,
+                MobQuarantineClass::StoreUnavailable,
+            )),
+        ),
+        (
+            "the re-attempt",
+            request_retry(Trigger::Explicit),
+            Some(resolve_retry(
+                Outcome::Held,
+                MobQuarantineClass::StoreUnavailable,
+            )),
+        ),
+        ("the release", release_held(Outcome::Managed), None),
+    ];
+    for (begin, input, resolution) in begins {
+        let admitted = apply(&mut record, input);
+        assert!(
+            !matches!(only_effect(&admitted), Effect::RequestRefused { .. }),
+            "{begin} is admitted, got {:?}",
+            admitted.effects()
+        );
+        let now = record.state().begin;
+        assert!(
+            now > read_before,
+            "{begin} raises the number ({read_before} to {now})"
+        );
+        read_before = now;
+        if let Some(resolution) = resolution {
+            apply(&mut record, resolution);
+            assert_eq!(
+                record.state().begin,
+                now,
+                "the end of {begin} leaves the number"
+            );
+        }
+    }
+    assert_eq!(record.state().lifecycle_phase, Phase::Managed);
+}
+
+/// No two records hold one number: each takes its own from the one
+/// sequence where it is made. A record filed again for an id whose mob was
+/// destroyed is another record with another number, so a reading of the
+/// earlier record never equals a reading of the later one, and neither is
+/// 0.
+#[test]
+fn a_record_made_again_after_its_mob_was_destroyed_holds_another_number() {
+    let earlier = authority_in(Phase::Gone);
+    let read_of_the_earlier = earlier.state().begin;
+    assert!(read_of_the_earlier > 0);
+
+    let mut later = Authority::new();
+    apply(&mut later, census());
+    assert!(later.state().begin > 0);
+    assert_ne!(later.state().begin, read_of_the_earlier);
+
+    // Every record the rows of this file make has a number of its own.
+    let records: Vec<Authority> = ALL_PHASES
+        .iter()
+        .map(|&phase| authority_in(phase))
+        .collect();
+    let mut numbers: Vec<u64> = records.iter().map(|record| record.state().begin).collect();
+    assert!(numbers.iter().all(|&number| number > 0), "{numbers:?}");
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(
+        numbers.len(),
+        records.len(),
+        "no two records hold one number"
     );
 }

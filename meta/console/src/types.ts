@@ -489,6 +489,9 @@ export interface ConsoleAccessRule {
   effect?: "allow" | "deny";
   subjects?: string[];
   groups?: string[];
+  /** Permission keys and patterns. A tool the rule lets a person add to an
+   * agent (or denies) is an entry of its own, `agent.tools.assign:<tool
+   * name>`: the rule has no other member for tools. */
   actions: string[];
   agents?: string[];
   roles?: string[];
@@ -618,6 +621,23 @@ export interface MemoryFullRecord extends Omit<MemoryPanelRecord, "body_bytes"> 
   body: string;
   /// Detail-only: the content hash a quarantine decision binds to.
   content_hash?: string;
+  /// Detail-only: the record's content was purged (a retired record with no
+  /// text left).
+  purged?: boolean;
+}
+
+/// The answer to meta/agent_memory/forget_in_scope.
+export interface MemoryForgetInScopeResult {
+  memory_id: string;
+  deleted: boolean;
+}
+
+/// The answer to meta/agent_memory/purge: every record whose content was
+/// blanked (the record and the earlier versions it replaced).
+export interface MemoryPurgeResult {
+  memory_id: string;
+  purged: boolean;
+  purged_ids: string[];
 }
 
 export interface MemoryInjectionEntry {

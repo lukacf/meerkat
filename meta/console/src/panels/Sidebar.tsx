@@ -86,7 +86,7 @@ export {
   writeSidebarStringSet,
 };
 
-export type NavKind = "topology" | "timeline" | "gating" | "roster" | "routing" | "logs" | "health" | "access" | "memory" | "workgraph" | "schedules";
+export type NavKind = "topology" | "timeline" | "gating" | "roster" | "routing" | "logs" | "health" | "access" | "memory" | "workgraph" | "workorders" | "schedules";
 
 /** The roster's row density: the Display setting (B21). */
 export type SidebarDensity = "comfortable" | "compact";
@@ -193,7 +193,7 @@ interface SidebarProps {
 ///
 /// Embedders can drop the query string into the iframe URL without
 /// touching the React tree. Reads once on mount; reload to change.
-export const ALL_NAV: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "schedules"];
+export const ALL_NAV: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
 /** Each nav kind's label: the nav button's accessible name, and the pane menu's. */
 export const NAV_LABEL: Record<NavKind, string> = {
   topology: "Topology",
@@ -206,6 +206,7 @@ export const NAV_LABEL: Record<NavKind, string> = {
   access: "Access",
   memory: "Memory",
   workgraph: "WorkGraph",
+  workorders: "Work orders",
   schedules: "Schedules",
 };
 /** Each nav kind's sprite icon: the sidebar's Workbench list and the pane menu. */
@@ -220,6 +221,7 @@ export const NAV_ICON: Record<NavKind, string> = {
   access: "i-access",
   memory: "i-memory",
   workgraph: "i-workgraph",
+  workorders: "i-workorders",
   schedules: "i-schedules",
 };
 

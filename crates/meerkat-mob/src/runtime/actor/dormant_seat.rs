@@ -513,12 +513,36 @@ impl MobActor {
         // it on the actor.
         let full_profile_override_requested = spec.override_profile.is_some();
         let effective_model_override = spec.model_override.clone();
-        let mut profile = match spec.override_profile.take() {
-            Some(profile) => profile,
+        // Keep the original override in the spec. A kickoff returns that spec
+        // to the spawn path, which must receive all the caller's restrictions.
+        let mut profile = match &spec.override_profile {
+            Some(profile) => {
+                let role = crate::build::current_role_profile(
+                    &self.definition,
+                    &spec.role_name,
+                    self.realm_profile_store.as_ref(),
+                )
+                .await?;
+                crate::council_restriction::refuse_outside_role_definition(
+                    &self.definition,
+                    &spec.role_name,
+                    profile,
+                    role.as_ref(),
+                )?;
+                profile.clone()
+            }
             None => {
-                self.definition
+                let profile = self
+                    .definition
                     .resolve_profile(&spec.role_name, self.realm_profile_store.as_ref())
-                    .await?
+                    .await?;
+                crate::council_restriction::refuse_outside_role_definition(
+                    &self.definition,
+                    &spec.role_name,
+                    &profile,
+                    Some(&profile),
+                )?;
+                profile
             }
         };
         if let Some(model) = spec.model_override.clone() {
@@ -538,6 +562,18 @@ impl MobActor {
         let effective_profile_override = (full_profile_override_requested
             || spec.tool_category_overrides != meerkat_core::ToolCategoryOverrides::default())
         .then(|| crate::council_restriction::member_record_of(&profile));
+        // Plan against the row without copying its choices into the dormant seat.
+        // Wake reads the row again before building the member.
+        if let Some(overrides) = self
+            .store_owned_build_tool_overrides(&agent_identity, spec.created_custody)
+            .await?
+        {
+            super::super::identity_change::apply_row_tool_overrides(
+                &mut profile,
+                &overrides,
+                &self.definition,
+            );
+        }
         let explicit_workgraph = profile.tools.workgraph;
         let binding = resolve_binding(
             spec.binding.clone(),

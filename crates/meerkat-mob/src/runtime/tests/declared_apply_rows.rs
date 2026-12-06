@@ -4871,3 +4871,263 @@ async fn a_retryable_build_preparation_and_a_first_boot_request_are_told_apart_b
     );
     mob.wake_refused_for_host_preparation("imported").await;
 }
+
+/// A hook that records what the read handle it is given answers for the
+/// mob's composition authority, before any member can run.
+fn recording_authority_hook() -> (
+    crate::MobBeforeActivation,
+    Arc<std::sync::Mutex<Vec<MobCompositionAuthority>>>,
+) {
+    let seen: Arc<std::sync::Mutex<Vec<MobCompositionAuthority>>> = Arc::default();
+    let recorded = seen.clone();
+    let hook: crate::MobBeforeActivation = Arc::new(move |read: crate::MobReadHandle| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let authority = read.composition_authority()?;
+            recorded.lock().expect("seen").push(authority);
+            Ok(())
+        })
+    });
+    (hook, seen)
+}
+
+/// What a host's own handle reads of the mob's composition authority.
+fn authority_read_by(handle: &MobHandle) -> MobCompositionAuthority {
+    handle
+        .composition_authority()
+        .expect("the host's handle reads the machine's state")
+}
+
+/// What the read handle of a host's own handle reads of it.
+fn authority_read_through(handle: &MobHandle) -> MobCompositionAuthority {
+    handle
+        .read_handle()
+        .composition_authority()
+        .expect("the host's read handle reads the machine's state")
+}
+
+/// A handle answers the composition authority its mob's machine holds from
+/// the first moment a host can hold one. The value is seeded into the
+/// machine before any handle exists, on a create and on a resume, so the
+/// read handle given to the pre-activation hook already answers it, and
+/// the handle the start returns answers the same. A mob resumed as a
+/// candidate never reads as authoritative, not even inside its hook, and
+/// one resumed authoritative again reads so.
+#[tokio::test]
+async fn a_handle_answers_the_composition_authority_from_the_first_moment_a_host_holds_one() {
+    let keys = tempfile::tempdir().expect("a comms identity root");
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+
+    // Created: no authority stated, so the mob is authoritative.
+    let (hook, seen) = recording_authority_hook();
+    let created = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "authority-read"),
+        storage.clone(),
+    )
+    .with_session_service(service.clone())
+    .with_member_comms_identity_root(keys.path())
+    .before_activation(hook)
+    .create()
+    .await
+    .expect("create the mob");
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![MobCompositionAuthority::Authoritative],
+        "the hook of a create reads the authority once"
+    );
+    assert_eq!(
+        authority_read_by(&created),
+        MobCompositionAuthority::Authoritative
+    );
+    assert_eq!(
+        authority_read_through(&created),
+        MobCompositionAuthority::Authoritative
+    );
+
+    // Resumed as a candidate, then authoritative again: each start's hook
+    // and each returned handle answer what that start was built with.
+    let mut handle = created;
+    let mut service = service;
+    for authority in [
+        MobCompositionAuthority::NonAuthoritative,
+        MobCompositionAuthority::Authoritative,
+    ] {
+        let restarted = Arc::new(service.cold_restart_preserving_durable_state().await);
+        let _ = restarted.enable_runtime_adapter();
+        crash_stop_and_release_routes(handle.clone()).await;
+        service = restarted;
+        let (hook, seen) = recording_authority_hook();
+        let builder = MobBuilder::for_resume(storage.clone())
+            .with_session_service(service.clone())
+            .with_member_comms_identity_root(keys.path())
+            .with_composition_authority(authority)
+            .before_activation(hook)
+            .notify_orchestrator_on_resume(false);
+        handle = tokio::time::timeout(STEP, Box::pin(builder.resume()))
+            .await
+            .expect("the restart answers")
+            .expect("the restart succeeds");
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![authority],
+            "the hook of a resume reads the authority the start was built with"
+        );
+        assert_eq!(authority_read_by(&handle), authority);
+        assert_eq!(authority_read_through(&handle), authority);
+    }
+}
+
+/// A create's handle shows what the build seeded into the mob's machine
+/// from the first moment a host can hold one: inside its pre-activation
+/// hook. The machine's own first value of the composition authority is
+/// "authoritative", so on an authoritative create that value alone cannot
+/// show whether the builder seeded the machine before it made the handle's
+/// view of it. The same seed carries the identities whose first-boot
+/// preparation the host owes, and the machine holds none of its own: an
+/// identity the build named reads as owing that preparation inside the
+/// hook, and one it did not name reads as owing none. A view made before
+/// the seed, or a seed that never ran, reads no preparation owed here.
+#[tokio::test]
+async fn an_authoritative_create_reads_what_its_build_seeded_inside_its_hook() {
+    // What one run of the hook read: the authority, the preparation owed by
+    // the identity the build named, and by one it did not name.
+    type Seen = (
+        MobCompositionAuthority,
+        Option<dsl::HostPreparationCause>,
+        Option<dsl::HostPreparationCause>,
+    );
+    let keys = tempfile::tempdir().expect("a comms identity root");
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let seen: Arc<std::sync::Mutex<Vec<Seen>>> = Arc::default();
+    let recorded = seen.clone();
+    let hook: crate::MobBeforeActivation = Arc::new(move |read: crate::MobReadHandle| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let read_in_the_hook = (
+                read.composition_authority()?,
+                read.host_preparation_owed_for_test(&id("imported"))?,
+                read.host_preparation_owed_for_test(&id("unnamed"))?,
+            );
+            recorded.lock().expect("seen").push(read_in_the_hook);
+            Ok(())
+        })
+    });
+    let created = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "authority-seed-order"),
+        MobStorage::in_memory(),
+    )
+    .with_session_service(service.clone())
+    .with_member_comms_identity_root(keys.path())
+    .with_host_pending_members([id("imported")])
+    .before_activation(hook)
+    .create()
+    .await
+    .expect("create the mob");
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(
+            MobCompositionAuthority::Authoritative,
+            Some(dsl::HostPreparationCause::FirstBootRow),
+            None,
+        )],
+        "the hook of an authoritative create reads the seed once: the authority, the \
+         preparation the build named owed and none for an identity it did not name"
+    );
+    assert_eq!(
+        authority_read_by(&created),
+        MobCompositionAuthority::Authoritative,
+        "the handle the create returns"
+    );
+    assert_eq!(
+        created
+            .read_handle()
+            .host_preparation_owed_for_test(&id("imported"))
+            .expect("the host's read handle reads the machine's state"),
+        Some(dsl::HostPreparationCause::FirstBootRow),
+        "its read handle reads the same preparation owed"
+    );
+}
+
+/// Nothing changes the composition authority after the launch seeded it:
+/// the read made once the start has returned, the read made while the mob
+/// is stopped and the read made after its stop was lifted answer what the
+/// launch was built with, on an authoritative mob.
+#[tokio::test]
+async fn the_composition_authority_reads_as_seeded_after_the_start_and_after_a_stop_and_a_lift() {
+    let authority = MobCompositionAuthority::Authoritative;
+    let keys = tempfile::tempdir().expect("a comms identity root");
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "authority-after-stop"),
+        MobStorage::in_memory(),
+    )
+    .with_session_service(service.clone())
+    .with_member_comms_identity_root(keys.path())
+    .with_composition_authority(authority)
+    .create()
+    .await
+    .expect("create the mob");
+    assert_eq!(
+        authority_read_by(&handle),
+        authority,
+        "once the start has returned"
+    );
+    tokio::time::timeout(STEP, handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("the mob stops");
+    assert_eq!(authority_read_by(&handle), authority, "while stopped");
+    tokio::time::timeout(STEP, handle.resume())
+        .await
+        .expect("the lift answers")
+        .expect("the stop is lifted");
+    assert_eq!(
+        authority_read_by(&handle),
+        authority,
+        "after the stop was lifted"
+    );
+    assert_eq!(authority_read_through(&handle), authority);
+}
+
+/// The composition authority is a fact of the machine's state, and its
+/// read stands on the right every such read stands on: a handle whose
+/// principal does not hold the List scope is refused `ScopeDenied` naming
+/// that scope and learns nothing, and the host's own handle reads it.
+///
+/// RED before the read took the right: it answered every handle.
+#[tokio::test]
+async fn the_composition_authority_is_read_only_with_the_list_scope() {
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let on_the_agent_lane = handle
+        .clone()
+        .with_command_authority(crate::control_policy::CommandAuthority::agent_lane());
+    let denied = on_the_agent_lane.composition_authority();
+    assert!(
+        matches!(
+            &denied,
+            Err(MobError::ScopeDenied(denial)) if denial.required == crate::ControlScope::List
+        ),
+        "a handle without the List scope is refused: {denied:?}"
+    );
+    let denied = on_the_agent_lane.read_handle().composition_authority();
+    assert!(
+        matches!(
+            &denied,
+            Err(MobError::ScopeDenied(denial)) if denial.required == crate::ControlScope::List
+        ),
+        "and so is its read handle: {denied:?}"
+    );
+    assert_eq!(
+        authority_read_by(&handle),
+        MobCompositionAuthority::Authoritative,
+        "the host's own handle reads it as before"
+    );
+    assert_eq!(
+        authority_read_through(&handle),
+        MobCompositionAuthority::Authoritative
+    );
+}

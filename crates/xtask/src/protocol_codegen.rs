@@ -5075,6 +5075,8 @@ fn generate_session_document_authority(machine: &MachineSchema) -> Result<String
         "InstructionDeferReason",
         "InstructionFoldSource",
         "ActivationHeadOrigin",
+        "GuidanceStatus",
+        "GuidanceBuildRoad",
     ] {
         emit_session_document_named_string_enum(&mut out, machine, enum_name)?;
     }
@@ -5188,9 +5190,11 @@ fn session_document_default_variant(name: &str) -> Result<&'static str> {
         "InstructionLowering" => Ok("Unavailable"),
         "InstructionWriteOutcome" => Ok("Duplicate"),
         "InstructionWriteRefusal" => Ok("StaleRevision"),
-        "InstructionDeferReason" => Ok("LeadingPrefixOnly"),
+        "InstructionDeferReason" => Ok("LoweringUnavailable"),
         "InstructionFoldSource" => Ok("Effective"),
         "ActivationHeadOrigin" => Ok("Own"),
+        "GuidanceStatus" => Ok("UnavailableUnresolved"),
+        "GuidanceBuildRoad" => Ok("SkillsUnavailable"),
         other => bail!("unknown SessionDocumentMachine enum `{other}`"),
     }
 }
@@ -6470,6 +6474,8 @@ fn session_document_type_is_copy(type_name: &str) -> bool {
             | "InstructionDeferReason"
             | "InstructionFoldSource"
             | "ActivationHeadOrigin"
+            | "GuidanceStatus"
+            | "GuidanceBuildRoad"
     )
 }
 
@@ -6546,6 +6552,13 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "AuthorizeInstructionFold",
         "RecoverSessionActivationBodies",
         "AuthorizeActivationBodyRetirement",
+        "RecoverSessionGuidance",
+        "ObserveGuidanceAtBuild",
+        "GiveGuidanceAtRunStart",
+        "FoldGuidance",
+        "CarryGuidanceAtFork",
+        "ReplaceGuidancePrompt",
+        "CloseGuidanceAtRunStart",
     ] {
         machine
             .inputs
@@ -6599,6 +6612,13 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "InstructionApplicationDeferred",
         "InstructionFoldAuthorized",
         "ActivationBodyRetirementAuthorized",
+        "SessionGuidanceRecovered",
+        "GuidanceGiven",
+        "GuidanceKept",
+        "GuidanceDeferred",
+        "GuidanceUnavailable",
+        "GuidanceNotApplicable",
+        "GuidanceNotNeeded",
     ] {
         machine
             .effects
@@ -6650,6 +6670,8 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "InstructionDeferReason",
         "InstructionFoldSource",
         "ActivationHeadOrigin",
+        "GuidanceStatus",
+        "GuidanceBuildRoad",
     ] {
         let binding = machine
             .named_types

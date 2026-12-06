@@ -1153,6 +1153,12 @@ export interface WireInstructionEffectiveReadUnreadable {
 
 export type WireInstructionEffectiveRead = WireInstructionEffectiveReadOk | WireInstructionEffectiveReadUnreadable;
 
+export type WireGuidanceStatus = "given" | "deferred" | "unavailable" | "not_applicable";
+
+export type WireGuidanceRoad = "birth" | "run_start";
+
+export type WireGuidanceReason = "awaiting_run_start" | "folded" | "governed_host" | "skills_unavailable" | "unresolved" | "awaiting_first_run";
+
 export interface DecisionAudienceApprover {
   approver_id: string;
   kind: "approver";
@@ -2215,6 +2221,24 @@ export interface SessionNoActionRecordParams {
 
 export interface SessionNoActionRecordResult {
   record?: WireNoActionRecord | null;
+}
+
+export interface WireSessionGuidance {
+  content_sha256: string;
+  guidance: string;
+  reason?: WireGuidanceReason | null;
+  road?: WireGuidanceRoad | null;
+  status: WireGuidanceStatus;
+  version: number;
+}
+
+export interface SessionGuidanceStatusParams {
+  session_id: string;
+}
+
+export interface SessionGuidanceStatusResult {
+  guidance: WireSessionGuidance[];
+  session_id: string;
 }
 
 export interface WireCanonicalPart {
@@ -4354,6 +4378,77 @@ export interface WorkItemView {
   updated_at: string;
 }
 
+export interface WorkOrderErrorData {
+  work_order_refusal: WireWorkOrderRefusal;
+}
+
+export interface WorkOrderFilter {
+  acceptor?: WorkOrderDesignation | null;
+  counterpart_order?: string | null;
+  cursor?: string | null;
+  exchange?: WorkExchangeId | null;
+  item_id?: string | null;
+  limit?: number | null;
+  mine?: WorkOrderRole | null;
+  namespace?: string | null;
+  offerer?: WorkOrderDesignation | null;
+  parent_item_id?: string | null;
+  realm_id?: string | null;
+  states?: WorkOrderState[];
+}
+
+export interface WorkOrderIdParams {
+  order_id: string;
+}
+
+export interface WorkOrderRead {
+  acceptor: WorkOrderParty;
+  carried?: WorkOrderCarried | null;
+  closure?: Record<string, unknown> | null;
+  counterpart_order?: string | null;
+  created_at: string;
+  decisions?: Record<string, unknown>[];
+  id: string;
+  kind: WorkOrderKind;
+  namespace: string;
+  offerer: WorkOrderParty;
+  parent?: Record<string, unknown> | null;
+  protocol: number;
+  realm_id: string;
+  standing: WorkOrderStanding;
+  state: WorkOrderState;
+  subject: { item: Record<string, unknown> } | { proposed: ProposedWorkItem };
+  superseded_by?: string | null;
+  supersedes?: string | null;
+  terminal_at?: string | null;
+  terms?: Record<string, unknown>;
+  updated_at: string;
+  version: number;
+}
+
+export interface WorkOrdersResult {
+  next_cursor?: string | null;
+  orders: WorkOrderRead[];
+}
+
+export interface WorkRegisterErrorData {
+  work_register_refusal: WireWorkRegisterRefusal;
+}
+
+export interface WorkRegisterReadParams {
+  responsibility_id?: WorkResponsibilityId | null;
+  work_id?: string | null;
+}
+
+export interface WorkRegisterReadback {
+  delegated?: WorkDelegationRead[];
+  operative?: WorkRulingRead[];
+  proposals?: WorkProposal[];
+  reader_role: WorkRegisterRole;
+  responsibility: WorkResponsibility;
+  superseded?: WorkRulingRead[];
+}
+
 export interface WorkWaitStatusPage {
   truncated?: boolean;
   waits: WorkWaitStatusRow[];
@@ -4393,6 +4488,35 @@ export interface AttentionReconciliationView {
   reason: string;
   reconciled_from: AttentionWeighingRecordValue;
   starts: number;
+}
+
+export interface ProposedWorkItem {
+  description?: string | null;
+  title: string;
+}
+
+export interface WorkActorRecord {
+  party: WorkOrderParty;
+  source: WorkActorSource;
+}
+
+export interface WorkDeciderBinding {
+  at: string;
+  bound_by: WorkActorRecord;
+  grant: WorkDecisionGrant;
+  party: WorkOrderParty;
+  scope: WorkDecisionScope;
+}
+
+export interface WorkDecisionGrant {
+  reference: WorkGrantRef;
+  source: WorkGrantSource;
+}
+
+export interface WorkDelegationRead {
+  responsibility: WorkResponsibilityId;
+  responsible: WorkOrderParty;
+  work: string;
 }
 
 export interface WorkEdge {
@@ -4439,9 +4563,92 @@ export interface WorkGraphEventRecord {
   seq?: number | null;
 }
 
+export interface WorkMemberSeat {
+  member_generation: number;
+  mob_incarnation: string;
+}
+
 export interface WorkOwnerKey {
   id: string;
   kind: WorkOwnerKind;
+}
+
+export interface WorkParticipant {
+  at: string;
+  named_by: WorkActorRecord;
+  party: WorkOrderParty;
+  role: WorkParticipantRole;
+}
+
+export interface WorkProposal {
+  affects: string[];
+  answers?: WorkProposalAnswer[];
+  created_at: string;
+  id: WorkProposalId;
+  proposer: WorkActorRecord;
+  proposer_role: WorkRegisterRole;
+  question: string;
+  responsibility: WorkResponsibilityId;
+  ruling?: WorkRulingId | null;
+  scope: WorkDecisionScope;
+  state: WorkProposalState;
+}
+
+export interface WorkProposalAnswer {
+  at: string;
+  by: WorkActorRecord;
+  role: WorkRegisterRole;
+  text: string;
+}
+
+export interface WorkResponsibility {
+  created_at: string;
+  decider?: WorkDeciderBinding | null;
+  delegated_by?: WorkActorRecord | null;
+  id: WorkResponsibilityId;
+  namespace: string;
+  parent?: WorkResponsibilityId | null;
+  participants?: WorkParticipant[];
+  predecessors?: WorkResponsibilityTenure[];
+  realm_id: string;
+  responsible: WorkOrderParty;
+  state: WorkResponsibilityState;
+  updated_at: string;
+  version: number;
+  work: string;
+}
+
+export interface WorkResponsibilityTenure {
+  party: WorkOrderParty;
+  succession_generation?: number | null;
+  until: string;
+}
+
+export interface WorkRuling {
+  affects: string[];
+  decider: WorkActorRecord;
+  exceptions?: WorkRulingException[];
+  grant: WorkDecisionGrant;
+  id: WorkRulingId;
+  proposal: WorkProposalId;
+  responsibility: WorkResponsibilityId;
+  ruled_at: string;
+  scope: WorkDecisionScope;
+  state: WorkRulingState;
+  statement: string;
+  superseded_by?: WorkRulingId | null;
+  supersedes?: WorkRulingId | null;
+  verdict: WorkVerdict;
+}
+
+export interface WorkRulingException {
+  text: string;
+  work?: string | null;
+}
+
+export interface WorkRulingRead {
+  inherited_from?: WorkResponsibilityId | null;
+  ruling: WorkRuling;
 }
 
 export interface WorkItemClaim {
@@ -6141,15 +6348,318 @@ export interface WorkCompletionPolicyReviewerQuorum {
 
 export type WorkCompletionPolicy = WorkCompletionPolicySelfAttest | WorkCompletionPolicyHostConfirmed | WorkCompletionPolicyPrincipalConfirmed | WorkCompletionPolicySupervisor | WorkCompletionPolicyReviewerQuorum;
 
+export type WorkCounterpartPartyRef = string;
+
 export type WorkEdgeKind = "blocks" | "parent" | "related" | "supersedes" | "derived_from";
 
 export type WorkEvidenceKind = "host_confirmation" | "principal_confirmation" | "supervisor_confirmation" | "reviewer_confirmation" | "self_attest";
 
+export type WorkExchangeId = string;
+
 export type WorkGraphEventKind = "created" | "updated" | "readiness_observed" | "claimed" | "released" | "blocked" | "closed" | "linked" | "evidence_added" | "attention_created" | "attention_updated" | "execution_bound" | "execution_transitioned";
+
+export interface WireWorkOrderRefusalActorRequired {
+  code: "actor_required";
+}
+
+export interface WireWorkOrderRefusalNotIntendedAcceptor {
+  code: "not_intended_acceptor";
+}
+
+export interface WireWorkOrderRefusalNotOfferer {
+  code: "not_offerer";
+}
+
+export interface WireWorkOrderRefusalNotHolder {
+  code: "not_holder";
+  holder: WorkOrderParty;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalStaleOrderVersion {
+  code: "stale_order_version";
+  current: number;
+  expected: number;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalOrderStateMismatch {
+  code: "order_state_mismatch";
+  holder?: WorkOrderParty | null;
+  order_id: string;
+  state: WorkOrderState;
+  version: number;
+}
+
+export interface WireWorkOrderRefusalOfferExpired {
+  code: "offer_expired";
+  expired_at: string;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalItemRevisionMoved {
+  code: "item_revision_moved";
+  current: number;
+  item_id: string;
+  pinned: number;
+}
+
+export interface WireWorkOrderRefusalOldOwnerMismatch {
+  code: "old_owner_mismatch";
+  item_id: string;
+}
+
+export interface WireWorkOrderRefusalOldOwnerLeaseExpired {
+  code: "old_owner_lease_expired";
+  item_id: string;
+}
+
+export interface WireWorkOrderRefusalItemNotTransferable {
+  code: "item_not_transferable";
+  item_id: string;
+  status: WorkStatus;
+}
+
+export interface WireWorkOrderRefusalAcceptorNotSeated {
+  code: "acceptor_not_seated";
+}
+
+export interface WireWorkOrderRefusalParentNotHeld {
+  code: "parent_not_held";
+  item_id: string;
+}
+
+export interface WireWorkOrderRefusalOrderPending {
+  code: "order_pending";
+  item_id: string;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalOrderHeld {
+  code: "order_held";
+  item_id: string;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalOrderCloseRequired {
+  code: "order_close_required";
+  item_id: string;
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalEvidenceRequired {
+  code: "evidence_required";
+}
+
+export interface WireWorkOrderRefusalEvidenceUnknown {
+  code: "evidence_unknown";
+  evidence_id: string;
+}
+
+export interface WireWorkOrderRefusalAttentionTargetOccupied {
+  code: "attention_target_occupied";
+}
+
+export interface WireWorkOrderRefusalAuthorityNotLive {
+  code: "authority_not_live";
+}
+
+export interface WireWorkOrderRefusalAuthorityFenceUnsupported {
+  code: "authority_fence_unsupported";
+}
+
+export interface WireWorkOrderRefusalProtocolUnsupported {
+  code: "protocol_unsupported";
+  offered: number;
+  supported: number;
+}
+
+export interface WireWorkOrderRefusalCustodyStaysLocal {
+  code: "custody_stays_local";
+}
+
+export interface WireWorkOrderRefusalCounterpartDecides {
+  code: "counterpart_decides";
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalOrderNotFound {
+  code: "order_not_found";
+  order_id: string;
+}
+
+export interface WireWorkOrderRefusalOperationNotServed {
+  code: "operation_not_served";
+  operation: "offer_transfer" | "offer_assign" | "accept" | "decline" | "withdraw" | "close" | "sever";
+}
+
+export interface WireWorkOrderRefusalAuthorityNotKnown {
+  code: "authority_not_known";
+}
+
+export type WireWorkOrderRefusal = WireWorkOrderRefusalActorRequired | WireWorkOrderRefusalNotIntendedAcceptor | WireWorkOrderRefusalNotOfferer | WireWorkOrderRefusalNotHolder | WireWorkOrderRefusalStaleOrderVersion | WireWorkOrderRefusalOrderStateMismatch | WireWorkOrderRefusalOfferExpired | WireWorkOrderRefusalItemRevisionMoved | WireWorkOrderRefusalOldOwnerMismatch | WireWorkOrderRefusalOldOwnerLeaseExpired | WireWorkOrderRefusalItemNotTransferable | WireWorkOrderRefusalAcceptorNotSeated | WireWorkOrderRefusalParentNotHeld | WireWorkOrderRefusalOrderPending | WireWorkOrderRefusalOrderHeld | WireWorkOrderRefusalOrderCloseRequired | WireWorkOrderRefusalEvidenceRequired | WireWorkOrderRefusalEvidenceUnknown | WireWorkOrderRefusalAttentionTargetOccupied | WireWorkOrderRefusalAuthorityNotLive | WireWorkOrderRefusalAuthorityFenceUnsupported | WireWorkOrderRefusalProtocolUnsupported | WireWorkOrderRefusalCustodyStaysLocal | WireWorkOrderRefusalCounterpartDecides | WireWorkOrderRefusalOrderNotFound | WireWorkOrderRefusalOperationNotServed | WireWorkOrderRefusalAuthorityNotKnown;
+
+export type WorkOrderCarried = "carried" | "not_yet" | "not_known";
+
+export interface WorkOrderDesignationLocal {
+  key: WorkOwnerKey;
+  kind: "local";
+}
+
+export interface WorkOrderDesignationCounterpart {
+  exchange: WorkExchangeId;
+  kind: "counterpart";
+  party_ref: WorkCounterpartPartyRef;
+}
+
+export type WorkOrderDesignation = WorkOrderDesignationLocal | WorkOrderDesignationCounterpart;
+
+export type WorkOrderEventKind = "offered" | "accepted" | "declined" | "withdrawn" | "superseded" | "expired" | "closed" | "lapsed" | "severed" | "take_back_requested";
+
+export type WorkOrderKind = "transfer" | "assign";
+
+export interface WorkOrderPartyLocal {
+  key: WorkOwnerKey;
+  kind: "local";
+  seat?: WorkMemberSeat | null;
+}
+
+export interface WorkOrderPartyCounterpart {
+  exchange: WorkExchangeId;
+  generation: number;
+  kind: "counterpart";
+  party_ref: WorkCounterpartPartyRef;
+}
+
+export type WorkOrderParty = WorkOrderPartyLocal | WorkOrderPartyCounterpart;
+
+export type WorkOrderRole = "acceptor" | "offerer" | "holder";
+
+export type WorkOrderStanding = "current" | "offer_expired_unobserved" | "holder_lapsed_unobserved" | "item_ended_unobserved" | "not_classified";
+
+export type WorkOrderState = "offered" | "accepted" | "declined" | "withdrawn" | "superseded" | "expired" | "closed" | "lapsed" | "severed";
 
 export type WorkOwnerKind = "principal" | "agent" | "session" | "mob" | "label";
 
 export type WorkStatus = "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
+
+export interface WireWorkRegisterRefusalActorRequired {
+  code: "actor_required";
+}
+
+export interface WireWorkRegisterRefusalResponsibilityNotFound {
+  code: "responsibility_not_found";
+}
+
+export interface WireWorkRegisterRefusalResponsibilityExists {
+  code: "responsibility_exists";
+}
+
+export interface WireWorkRegisterRefusalWorkNotHeld {
+  code: "work_not_held";
+}
+
+export interface WireWorkRegisterRefusalNotAChild {
+  code: "not_a_child";
+}
+
+export interface WireWorkRegisterRefusalNotResponsible {
+  code: "not_responsible";
+}
+
+export interface WireWorkRegisterRefusalParticipantNotSeated {
+  code: "participant_not_seated";
+}
+
+export interface WireWorkRegisterRefusalParticipantExists {
+  code: "participant_exists";
+}
+
+export interface WireWorkRegisterRefusalProposalNotFound {
+  code: "proposal_not_found";
+}
+
+export interface WireWorkRegisterRefusalProposalNotOpen {
+  code: "proposal_not_open";
+}
+
+export interface WireWorkRegisterRefusalNotTheDecider {
+  code: "not_the_decider";
+}
+
+export interface WireWorkRegisterRefusalOutsideDeciderScope {
+  code: "outside_decider_scope";
+}
+
+export interface WireWorkRegisterRefusalWorkNotUnderResponsibility {
+  code: "work_not_under_responsibility";
+}
+
+export interface WireWorkRegisterRefusalRulingNotOperative {
+  code: "ruling_not_operative";
+}
+
+export interface WireWorkRegisterRefusalStaleRegisterVersion {
+  code: "stale_register_version";
+  current: number;
+  expected: number;
+}
+
+export interface WireWorkRegisterRefusalNotTheSuccessor {
+  code: "not_the_successor";
+}
+
+export interface WireWorkRegisterRefusalAuthorityNotLive {
+  code: "authority_not_live";
+}
+
+export interface WireWorkRegisterRefusalAuthorityNotKnown {
+  code: "authority_not_known";
+}
+
+export interface WireWorkRegisterRefusalReplacementTooNarrow {
+  code: "replacement_too_narrow";
+}
+
+export type WireWorkRegisterRefusal = WireWorkRegisterRefusalActorRequired | WireWorkRegisterRefusalResponsibilityNotFound | WireWorkRegisterRefusalResponsibilityExists | WireWorkRegisterRefusalWorkNotHeld | WireWorkRegisterRefusalNotAChild | WireWorkRegisterRefusalNotResponsible | WireWorkRegisterRefusalParticipantNotSeated | WireWorkRegisterRefusalParticipantExists | WireWorkRegisterRefusalProposalNotFound | WireWorkRegisterRefusalProposalNotOpen | WireWorkRegisterRefusalNotTheDecider | WireWorkRegisterRefusalOutsideDeciderScope | WireWorkRegisterRefusalWorkNotUnderResponsibility | WireWorkRegisterRefusalRulingNotOperative | WireWorkRegisterRefusalStaleRegisterVersion | WireWorkRegisterRefusalNotTheSuccessor | WireWorkRegisterRefusalAuthorityNotLive | WireWorkRegisterRefusalAuthorityNotKnown | WireWorkRegisterRefusalReplacementTooNarrow;
+
+export type WorkActorSource = "mob_member" | "host_principal" | "counterpart";
+
+export interface WorkGrantSourceHostDeclaration {
+  kind: "host_declaration";
+  reference: string;
+}
+
+export interface WorkGrantSourcePrincipal {
+  key: WorkOwnerKey;
+  kind: "principal";
+}
+
+export type WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal;
+
+export type WorkParticipantRole = "consulted" | "informed";
+
+export type WorkProposalState = "open" | "ruled";
+
+export type WorkRegisterRole = "responsible" | "decider" | "consulted" | "informed";
+
+export type WorkResponsibilityState = "held";
+
+export type WorkRulingState = "operative" | "superseded";
+
+export type WorkVerdict = "approved" | "rejected";
+
+export type WorkDecisionTopic = string;
+
+export type WorkDecisionScope = WorkDecisionTopic[];
+
+export type WorkGrantRef = string;
+
+export type WorkProposalId = string;
+
+export type WorkResponsibilityId = string;
+
+export type WorkRulingId = string;
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
 export type WorkWaitCondition = "closed" | "evidence" | (string & {});
@@ -6171,6 +6681,32 @@ export type WorkGraphStatus = typeof WORK_GRAPH_STATUSES[number];
 
 export const WORK_GRAPH_PRIORITIES = ["low", "medium", "high"] as const;
 export type WorkGraphPriority = typeof WORK_GRAPH_PRIORITIES[number];
+
+export const WORK_ORDER_STATES = ["offered", "accepted", "declined", "withdrawn", "superseded", "expired", "closed", "lapsed", "severed"] as const;
+
+export const WORK_ORDER_KINDS = ["transfer", "assign"] as const;
+
+export const WORK_ORDER_EVENT_KINDS = ["offered", "accepted", "declined", "withdrawn", "superseded", "expired", "closed", "lapsed", "severed", "take_back_requested"] as const;
+
+export const WORK_ORDER_CARRIED = ["carried", "not_yet", "not_known"] as const;
+
+export const WORK_ORDER_REFUSAL_CODES = ["actor_required", "not_intended_acceptor", "not_offerer", "not_holder", "stale_order_version", "order_state_mismatch", "offer_expired", "item_revision_moved", "old_owner_mismatch", "old_owner_lease_expired", "item_not_transferable", "acceptor_not_seated", "parent_not_held", "order_pending", "order_held", "order_close_required", "evidence_required", "evidence_unknown", "attention_target_occupied", "authority_not_live", "authority_fence_unsupported", "protocol_unsupported", "custody_stays_local", "counterpart_decides", "order_not_found", "operation_not_served", "authority_not_known"] as const;
+export type WorkOrderRefusalCode = typeof WORK_ORDER_REFUSAL_CODES[number];
+
+export const WORK_REGISTER_ROLES = ["responsible", "decider", "consulted", "informed"] as const;
+
+export const WORK_PARTICIPANT_ROLES = ["consulted", "informed"] as const;
+
+export const WORK_RESPONSIBILITY_STATES = ["held"] as const;
+
+export const WORK_PROPOSAL_STATES = ["open", "ruled"] as const;
+
+export const WORK_RULING_STATES = ["operative", "superseded"] as const;
+
+export const WORK_VERDICTS = ["approved", "rejected"] as const;
+
+export const WORK_REGISTER_REFUSAL_CODES = ["actor_required", "responsibility_not_found", "responsibility_exists", "work_not_held", "not_a_child", "not_responsible", "participant_not_seated", "participant_exists", "proposal_not_found", "proposal_not_open", "not_the_decider", "outside_decider_scope", "work_not_under_responsibility", "ruling_not_operative", "stale_register_version", "not_the_successor", "authority_not_live", "authority_not_known", "replacement_too_narrow"] as const;
+export type WorkRegisterRefusalCode = typeof WORK_REGISTER_REFUSAL_CODES[number];
 
 export const WORK_GRAPH_EVENT_KINDS = ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"] as const;
 

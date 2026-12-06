@@ -33,8 +33,10 @@ pub const ACTION_OPERATOR_MEMORY_READ: &str = "operator.memory.read";
 /// reads the caller's own operator scope only; reading anyone else's needs
 /// this action on top. Admins hold it, as they hold every action.
 pub const ACTION_OPERATOR_MEMORY_READ_ANY: &str = "operator.memory.read_any";
-/// Administrative memory operations on an identity's store (imports,
-/// re-keying, floor overrides). Reserved: no console RPC maps to it yet.
+/// Administrative memory operations: the purge of a retired record's
+/// content (`meta/agent_memory/purge`), on the identity for an identity's
+/// record and unscoped for a record of a shared scope. Imports, re-keying
+/// and floor overrides map to no console RPC yet.
 pub const ACTION_AGENT_MEMORY_ADMIN: &str = "agent.memory.admin";
 /// Read mob-scoped memory records in the console Memory panel.
 pub const ACTION_MOB_MEMORY_READ: &str = "mob.memory.read";
@@ -44,6 +46,9 @@ pub const ACTION_MOB_MEMORY_PROPOSE: &str = "mob.memory.propose";
 /// commit RPC — steward promotions ride the gating flow (`gating.decide`),
 /// not this action, so nothing maps to it yet.
 pub const ACTION_MOB_MEMORY_COMMIT: &str = "mob.memory.commit";
+/// Retire a mob-scoped memory record (`meta/agent_memory/forget_in_scope`).
+/// It names no agent: a rule grants it for the console as a whole.
+pub const ACTION_MOB_MEMORY_DELETE: &str = "mob.memory.delete";
 /// Read the quarantine queue and its verdict surfaces (§10.3).
 pub const ACTION_MEMORY_QUARANTINE_REVIEW: &str = "memory.quarantine.review";
 /// Create new members: ensure/spawn/fork helpers, run flows.
@@ -58,6 +63,32 @@ pub const ACTION_AGENT_RESET: &str = "agent.reset";
 /// (`meta/tool_grants/grant` and `meta/tool_grants/revoke`). Reading them
 /// (`list`, `audit`) rides `agent.view`.
 pub const ACTION_AGENT_TOOL_GRANTS_MANAGE: &str = "agent.tool_grants.manage";
+/// Add single tools to an agent's record beyond what its profile gives.
+///
+/// A tool is a unit of this action, and a rule names a unit in its action
+/// entry: `agent.tools.assign:<tool name>`. An allow rule gives a caller a
+/// tool only by such an entry that names that tool; the bare action, and a
+/// wildcard that covers it (`agent.*`, `*`), give no tool. A deny rule
+/// that names the bare action, or covers it by a wildcard, denies every
+/// tool; one with `agent.tools.assign:<tool name>` denies that tool. A
+/// subject the configuration lists in `admins` holds every tool the host
+/// makes available. See `AccessControlConfig::for_tool_unit`.
+pub const ACTION_AGENT_TOOLS_ASSIGN: &str = "agent.tools.assign";
+
+/// The tool a rule's action entry names as a unit of
+/// [`ACTION_AGENT_TOOLS_ASSIGN`] (`agent.tools.assign:<tool name>`);
+/// `None` for any other entry, and for one that names no tool: an empty
+/// name, a name with space at either end, a name of space alone. A name is
+/// compared as written, so an entry that pads it would name no tool, and a
+/// deny of it would read as a deny and deny nothing: such an entry is no
+/// known action and the configuration that holds it is refused
+/// ([`validate_access_config`]).
+pub(crate) fn tool_unit_of(entry: &str) -> Option<&str> {
+    entry
+        .strip_prefix(ACTION_AGENT_TOOLS_ASSIGN)?
+        .strip_prefix(':')
+        .filter(|unit| !unit.is_empty() && unit.trim() == *unit)
+}
 /// Create long-term agents (`meta/identity/create`). It names no agent: a
 /// rule grants it for the console as a whole. Which profiles a caller may
 /// create agents of, and under which outcome, is the host's identity
@@ -198,12 +229,14 @@ pub const ACCESS_ACTIONS: &[&str] = &[
     ACTION_MOB_MEMORY_READ,
     ACTION_MOB_MEMORY_PROPOSE,
     ACTION_MOB_MEMORY_COMMIT,
+    ACTION_MOB_MEMORY_DELETE,
     ACTION_MEMORY_QUARANTINE_REVIEW,
     ACTION_AGENT_SPAWN,
     ACTION_AGENT_RESPAWN,
     ACTION_AGENT_RETIRE,
     ACTION_AGENT_RESET,
     ACTION_AGENT_TOOL_GRANTS_MANAGE,
+    ACTION_AGENT_TOOLS_ASSIGN,
     ACTION_AGENT_IDENTITY_CREATE,
     ACTION_AGENT_IDENTITY_MANAGE,
     ACTION_AGENT_IDENTITY_REMOVE,
@@ -443,6 +476,44 @@ pub struct AccessRule {
     pub mobs: Vec<String>,
 }
 
+impl AccessControlConfig {
+    /// This configuration as a check of the single tool `unit` reads it
+    /// ([`ACTION_AGENT_TOOLS_ASSIGN`]): its rules as rules about the bare
+    /// action, so the ordinary evaluation (subjects, groups, resource
+    /// selectors, mobs, deny over allow) decides the unit. A deny rule is
+    /// kept when it names the bare action, covers it by a wildcard, or
+    /// names this unit. An allow rule is kept only when an entry of it
+    /// names this unit: the bare action and every wildcard give no tool.
+    pub(crate) fn for_tool_unit(&self, unit: &str) -> Self {
+        let names_unit = |rule: &AccessRule| {
+            rule.actions
+                .iter()
+                .any(|entry| tool_unit_of(entry) == Some(unit))
+        };
+        let rules =
+            self.rules
+                .iter()
+                .filter(|rule| match rule.effect {
+                    AccessEffect::Allow => names_unit(rule),
+                    AccessEffect::Deny => {
+                        names_unit(rule)
+                            || rule.actions.iter().any(|entry| {
+                                action_pattern_matches(entry, ACTION_AGENT_TOOLS_ASSIGN)
+                            })
+                    }
+                })
+                .map(|rule| AccessRule {
+                    actions: vec![ACTION_AGENT_TOOLS_ASSIGN.to_owned()],
+                    ..rule.clone()
+                })
+                .collect();
+        Self {
+            rules,
+            ..self.clone()
+        }
+    }
+}
+
 impl AccessRule {
     /// True when the rule constrains the resource in any way.
     pub fn has_resource_selector(&self) -> bool {
@@ -640,7 +711,7 @@ impl std::fmt::Display for AccessConfigError {
 impl std::error::Error for AccessConfigError {}
 
 fn action_pattern_is_known(pattern: &str) -> bool {
-    if pattern == "*" {
+    if pattern == "*" || tool_unit_of(pattern).is_some() {
         return true;
     }
     if let Some(prefix) = pattern.strip_suffix(".*") {
@@ -971,6 +1042,45 @@ mod tests {
             validate_access_config(&config),
             Err(AccessConfigError::UnknownAction { .. })
         ));
+    }
+
+    /// A rule's tool entry names its tool exactly. One whose name has space
+    /// at either end, or is only space, names no tool: were it accepted, a
+    /// deny of it would read as a deny and deny nothing. It is refused like
+    /// any unknown action, with the entry as written.
+    #[test]
+    fn a_tool_entry_with_space_around_its_name_is_an_unknown_action() {
+        let config_of = |entry: &str| AccessControlConfig {
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![rule("r1", &[entry])],
+            ..AccessControlConfig::default()
+        };
+        assert!(validate_access_config(&config_of("agent.tools.assign:apply_patch")).is_ok());
+        for padded in [
+            "agent.tools.assign: apply_patch",
+            "agent.tools.assign:apply_patch ",
+            "agent.tools.assign:\tapply_patch",
+            "agent.tools.assign:apply_patch\n",
+            "agent.tools.assign: ",
+        ] {
+            assert_eq!(
+                validate_access_config(&config_of(padded)),
+                Err(AccessConfigError::UnknownAction {
+                    rule: "r1".to_string(),
+                    action: padded.to_string(),
+                }),
+                "{padded:?}"
+            );
+        }
+        let mut deny = config_of("agent.tools.assign: apply_patch");
+        deny.rules[0].effect = AccessEffect::Deny;
+        assert_eq!(
+            validate_access_config(&deny),
+            Err(AccessConfigError::UnknownAction {
+                rule: "r1".to_string(),
+                action: "agent.tools.assign: apply_patch".to_string(),
+            })
+        );
     }
 
     #[test]

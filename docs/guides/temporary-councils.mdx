@@ -389,9 +389,11 @@ refused before anything is created.
   a restricted member delegates to, and a member of a mob it creates, are
   members of other mobs: the restriction does not go with them, and they
   hold only the source authority that is their own.
-- **It is read at each council**, from the mob's current definition. A
-  definition update that changes or removes the entry applies to the next
-  council; a council already admitted keeps running.
+- **It is read at each council**, from the mob's current definition. If the
+  tool-serving host cannot resolve a member's current seat, it refuses the
+  council; not finding the member on that host does not make the session
+  standalone. A definition update that changes or removes the entry applies
+  to the next council; a council already admitted keeps running.
 - **Only an inline profile of a mob definition holds it.** A realm profile and
   a spawn's own profile are refused with it (a member build refuses a realm
   profile that holds one). A member's recorded profile never carries a copy.
@@ -405,13 +407,33 @@ refused before anything is created.
   placed member's mob tools there are the operator tools it reaches through
   the controlling host, and `council` is not one of them.
 
+### Standalone sessions and Rust hosts
+
+A standalone agent has no member profile, but the host must still establish
+who is making the call. The bundled session services recognize a freshly
+created standalone session while its original actor is running. Resuming a
+session after a process restart does not restore that evidence. If the host
+can establish neither a current member seat nor a standalone caller, it
+refuses the new council before creating it. This does not cancel a council
+that was already admitted.
+
+For Rust hosts that need a session ID before creation,
+`SessionBuildOptions::mint_fresh_session()` allocates the ID and keeps its
+original session in the build options. `mint_session_with_id(id)` uses a
+caller-supplied ID; it does not establish that the caller is standalone.
+A `MobSessionService` decorator should forward `standalone_tool_caller_actor`
+to its inner service. The default supplies no evidence: an existing service
+can leave the method unimplemented, but that does not preserve standalone
+council admission. No form of caller identification grants authority over a
+participant's mob.
+
 ### Releases that do not know the restriction
 
-A release before this one reads the entry as a malformed tool name, because it
-holds a space, and refuses the definition that holds it. It does not run the
-mob without the restriction. This was run against 0.9.18 and 0.9.19 with the
-mob builder and storage of each, and through a 0.9.18 gateway; earlier
-releases were not run:
+0.9.18 and 0.9.19 reject the entry as a malformed tool name because it
+contains spaces. The checks below covered the mob builder and storage of
+those two releases and the 0.9.18 gateway. Do not rely on this refusal in
+an earlier release: a reader that ignores `tools.deny` can ignore both the
+restriction and a plain `council` deny. The checks establish the following:
 
 - creating a mob from such a definition, and updating a mob to one, is refused
   with `definition error: malformed_tool_deny: profiles.<name> tools.deny[<i>]
@@ -435,11 +457,11 @@ started on them.
 The refusal ends when the entry is no longer in the mob's current definition.
 How to get there depends on where the mob runs:
 
-- **Before stepping back, under this release.** Update the definition to one
-  without the entry (or with the plain `council` entry, which every release
-  enforces). The older release then resumes the mob, with the earlier
-  definitions in its history. This works for every mob and is the way to
-  step back.
+- **Before stepping back, under this release.** Remove the entry from the
+  current definition. To prevent all councils on 0.9.18 or 0.9.19, replace
+  it with the plain `council` deny instead. Those releases can then resume
+  the mob with the earlier definitions in its history. For a different
+  destination release, verify its deny-list support before relying on it.
 - **A gateway's launch mob, under the older release.** Launch the older
   `rpc_gateway` with the definition file without the entry and a declared
   update (`declare_spec_update` with the stored revision): it commits the

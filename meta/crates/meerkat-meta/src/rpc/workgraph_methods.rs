@@ -117,12 +117,21 @@ pub(crate) fn is_workgraph_method(method: &str) -> bool {
     method.starts_with("meta/workgraph/")
 }
 
+/// Whether `method` reads the WorkGraph: an item read, or a read of the
+/// caller's work orders ([`super::work_order_methods`]).
 pub(crate) fn is_workgraph_read_method(method: &str) -> bool {
     WORKGRAPH_READ_METHODS.contains(&method)
+        || super::work_order_methods::WORK_ORDER_READ_METHODS.contains(&method)
 }
 
+/// Whether `method` writes the WorkGraph: an item write, a work order write
+/// ([`super::work_order_methods`]), or the apply of the host's work order
+/// exchange declaration ([`super::work_order_exchange_methods`]).
 pub(crate) fn is_workgraph_mutating_method(method: &str) -> bool {
-    WORKGRAPH_MUTATE_METHODS.contains(&method) || WORKGRAPH_CONSOLE_MUTATE_METHODS.contains(&method)
+    WORKGRAPH_MUTATE_METHODS.contains(&method)
+        || WORKGRAPH_CONSOLE_MUTATE_METHODS.contains(&method)
+        || super::work_order_methods::WORK_ORDER_MUTATE_METHODS.contains(&method)
+        || method == super::work_order_exchange_methods::EXCHANGES_APPLY_METHOD
 }
 
 fn invalid_params(message: impl std::fmt::Display) -> JsonRpcError {
@@ -1208,7 +1217,7 @@ fn reassign_error_to_rpc(
 /// retry), check failures keep the standard workgraph error mapping, and a
 /// failed cross-process sidecar lock fails CLOSED as a workgraph error — an
 /// unserialized admission is exactly the race the lock exists to prevent.
-fn admission_error_to_rpc(error: WorkGraphAdmissionError) -> JsonRpcError {
+pub(super) fn admission_error_to_rpc(error: WorkGraphAdmissionError) -> JsonRpcError {
     match error {
         WorkGraphAdmissionError::Occupied { detail } => workgraph_conflict(detail),
         WorkGraphAdmissionError::Service(error) => workgraph_error_to_rpc(error),

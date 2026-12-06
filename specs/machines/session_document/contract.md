@@ -39,6 +39,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `session_activation_rows`: `Map<SessionId, Map<String, u64>>`
 - `session_activation_retired`: `Map<SessionId, Map<String, u64>>`
 - `session_activation_head_origin`: `Map<SessionId, Map<String, ActivationHeadOrigin>>`
+- `session_guidance_version`: `Map<SessionId, Map<String, u64>>`
+- `session_guidance_digest`: `Map<SessionId, Map<String, String>>`
+- `session_guidance_rendering`: `Map<SessionId, Map<String, Option<String>>>`
+- `session_guidance_status`: `Map<SessionId, Map<String, GuidanceStatus>>`
 
 ## Inputs
 - `MarkSessionInitialTurnPending`(session_id: SessionId)
@@ -99,10 +103,17 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `SetSessionInstruction`(session_id: SessionId, slot: String, revision: u64, effect: InstructionEffect, digest: String, body_bytes: u64, member_bound: Bool)
 - `RebindInstructionOwner`(session_id: SessionId, owner: InstructionTargetOwner, mob_id: String, member_bound: Bool)
 - `ReleaseInstructionTarget`(session_id: SessionId, mob_id: String)
-- `ResolveRunStartInstructions`(session_id: SessionId, run_start: InstructionRunStart, lowering: InstructionLowering, transcript_is_system_prefix: Bool)
+- `ResolveRunStartInstructions`(session_id: SessionId, run_start: InstructionRunStart, lowering: InstructionLowering)
 - `AuthorizeInstructionFold`(session_id: SessionId, at_run_start: Bool, lowering: InstructionLowering)
 - `RecoverSessionActivationBodies`(session_id: SessionId, rows: Map<String, u64>, retired: Map<String, u64>, head_origin: Map<String, ActivationHeadOrigin>)
 - `AuthorizeActivationBodyRetirement`(session_id: SessionId)
+- `RecoverSessionGuidance`(session_id: SessionId, records: u64, version: Map<String, u64>, digest: Map<String, String>, rendering: Map<String, Option<String>>, status: Map<String, GuidanceStatus>)
+- `ObserveGuidanceAtBuild`(session_id: SessionId, guidance: String, version: u64, digest: String, applicable: Bool, born_with: Bool, road: GuidanceBuildRoad, creates: Bool)
+- `GiveGuidanceAtRunStart`(session_id: SessionId, guidance: String, run_start: InstructionRunStart, rendering: Option<String>, road: GuidanceBuildRoad)
+- `FoldGuidance`(session_id: SessionId, guidance: String)
+- `CarryGuidanceAtFork`(session_id: SessionId, guidance: String, carried: Bool)
+- `ReplaceGuidancePrompt`(session_id: SessionId, guidance: String, birth_prompt: Bool)
+- `CloseGuidanceAtRunStart`(session_id: SessionId, guidance: String, run_start: InstructionRunStart, road: GuidanceBuildRoad)
 
 ## Signals
 
@@ -160,6 +171,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `InstructionApplicationDeferred`(reason: InstructionDeferReason)
 - `InstructionFoldAuthorized`(entry_sequence: u64, source: InstructionFoldSource, generation: u64)
 - `ActivationBodyRetirementAuthorized`
+- `SessionGuidanceRecovered`
+- `GuidanceGiven`
+- `GuidanceKept`
+- `GuidanceDeferred`
+- `GuidanceUnavailable`
+- `GuidanceNotApplicable`
+- `GuidanceNotNeeded`
 
 ## Helpers
 - `phase_allows_initial_turn_overrides`(phase: SessionFirstTurnPhase) -> `Bool`
@@ -182,8 +200,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `instruction_slot_count_within_limit`(revision: Map<String, u64>) -> `Bool`
 - `instruction_slot_set_empty`(revision: Map<String, u64>) -> `Bool`
 - `instruction_change_pending`(target_revision: Map<String, u64>, target_effect: Map<String, InstructionEffect>, target_digest: Map<String, String>, effective_revision: Map<String, u64>, effective_effect: Map<String, InstructionEffect>, effective_digest: Map<String, String>) -> `Bool`
-- `instruction_entry_lowers`(lowering: InstructionLowering, transcript_is_system_prefix: Bool) -> `Bool`
+- `instruction_entry_lowers`(lowering: InstructionLowering) -> `Bool`
 - `activation_body_maps_consistent`(rows: Map<String, u64>, retired: Map<String, u64>, head_origin: Map<String, ActivationHeadOrigin>) -> `Bool`
+- `guidance_maps_consistent`(version: Map<String, u64>, digest: Map<String, String>, rendering: Map<String, Option<String>>, status: Map<String, GuidanceStatus>) -> `Bool`
+- `guidance_status_given`(status: GuidanceStatus) -> `Bool`
+- `guidance_status_closable`(status: GuidanceStatus) -> `Bool`
+- `guidance_due_on_road`(status: GuidanceStatus, road: GuidanceBuildRoad) -> `Bool`
 
 ## Invariants
 - `live_interaction_transcript_binding_is_complete`
@@ -197,6 +219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `instruction_mob_owner_names_its_mob`
 - `activation_body_maps_lockstep`
 - `activation_effective_body_live`
+- `guidance_state_maps_lockstep`
 
 ## Transitions
 ### `MarkSessionInitialTurnPendingInactiveOrPending`
@@ -1388,7 +1411,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveRunStartInstructionsApply`
 - From: `Ready`
-- On: `ResolveRunStartInstructions`(session_id, run_start, lowering, transcript_is_system_prefix)
+- On: `ResolveRunStartInstructions`(session_id, run_start, lowering)
 - Guards:
   - ``
   - `fresh_run`
@@ -1398,23 +1421,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ResolveRunStartInstructionsNoChange`
 - From: `Ready`
-- On: `ResolveRunStartInstructions`(session_id, run_start, lowering, transcript_is_system_prefix)
+- On: `ResolveRunStartInstructions`(session_id, run_start, lowering)
 - Guards:
   - ``
 - Emits: `InstructionEntryNotNeeded`
 - To: `Ready`
 
-### `ResolveRunStartInstructionsDeferredLeadingPrefix`
-- From: `Ready`
-- On: `ResolveRunStartInstructions`(session_id, run_start, lowering, transcript_is_system_prefix)
-- Guards:
-  - ``
-- Emits: `InstructionApplicationDeferred`
-- To: `Ready`
-
 ### `ResolveRunStartInstructionsDeferredUnavailable`
 - From: `Ready`
-- On: `ResolveRunStartInstructions`(session_id, run_start, lowering, transcript_is_system_prefix)
+- On: `ResolveRunStartInstructions`(session_id, run_start, lowering)
 - Guards:
   - ``
 - Emits: `InstructionApplicationDeferred`
@@ -1454,6 +1469,184 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `ActivationBodyRetirementAuthorized`
 - To: `Ready`
 
+### `RecoverSessionGuidance`
+- From: `Ready`
+- On: `RecoverSessionGuidance`(session_id, records, version, digest, rendering, status)
+- Guards:
+  - ``
+- Emits: `SessionGuidanceRecovered`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildBorn`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceGiven`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildHeld`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceKept`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildOwedAfterFold`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildOwed`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildGovernedHost`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceUnavailable`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildSkillsUnavailable`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceUnavailable`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildNotApplicable`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceNotApplicable`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildNothingDue`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceNotNeeded`
+- To: `Ready`
+
+### `GiveGuidanceAtRunStart`
+- From: `Ready`
+- On: `GiveGuidanceAtRunStart`(session_id, guidance, run_start, rendering, road)
+- Guards:
+  - ``
+  - `fresh_run`
+  - `resolved`
+- Emits: `GuidanceGiven`
+- To: `Ready`
+
+### `GiveGuidanceAtRunStartUnresolved`
+- From: `Ready`
+- On: `GiveGuidanceAtRunStart`(session_id, guidance, run_start, rendering, road)
+- Guards:
+  - ``
+- Emits: `GuidanceUnavailable`
+- To: `Ready`
+
+### `GiveGuidanceAtRunStartNothingDue`
+- From: `Ready`
+- On: `GiveGuidanceAtRunStart`(session_id, guidance, run_start, rendering, road)
+- Guards:
+  - ``
+- Emits: `GuidanceNotNeeded`
+- To: `Ready`
+
+### `FoldGuidance`
+- From: `Ready`
+- On: `FoldGuidance`(session_id, guidance)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `FoldGuidanceNothingFolded`
+- From: `Ready`
+- On: `FoldGuidance`(session_id, guidance)
+- Guards:
+  - ``
+- Emits: `GuidanceNotNeeded`
+- To: `Ready`
+
+### `CarryGuidanceAtForkOwed`
+- From: `Ready`
+- On: `CarryGuidanceAtFork`(session_id, guidance, carried)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `CarryGuidanceAtForkKept`
+- From: `Ready`
+- On: `CarryGuidanceAtFork`(session_id, guidance, carried)
+- Guards:
+  - ``
+- Emits: `GuidanceKept`
+- To: `Ready`
+
+### `ReplaceGuidancePromptOwed`
+- From: `Ready`
+- On: `ReplaceGuidancePrompt`(session_id, guidance, birth_prompt)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `ReplaceGuidancePromptKept`
+- From: `Ready`
+- On: `ReplaceGuidancePrompt`(session_id, guidance, birth_prompt)
+- Guards:
+  - ``
+- Emits: `GuidanceKept`
+- To: `Ready`
+
+### `ObserveGuidanceAtBuildOwedAtFirstRun`
+- From: `Ready`
+- On: `ObserveGuidanceAtBuild`(session_id, guidance, version, digest, applicable, born_with, road, creates)
+- Guards:
+  - ``
+- Emits: `GuidanceDeferred`
+- To: `Ready`
+
+### `CloseGuidanceAtRunStartGovernedHost`
+- From: `Ready`
+- On: `CloseGuidanceAtRunStart`(session_id, guidance, run_start, road)
+- Guards:
+  - ``
+- Emits: `GuidanceUnavailable`
+- To: `Ready`
+
+### `CloseGuidanceAtRunStartSkillsUnavailable`
+- From: `Ready`
+- On: `CloseGuidanceAtRunStart`(session_id, guidance, run_start, road)
+- Guards:
+  - ``
+- Emits: `GuidanceUnavailable`
+- To: `Ready`
+
+### `CloseGuidanceAtRunStartNothingClosed`
+- From: `Ready`
+- On: `CloseGuidanceAtRunStart`(session_id, guidance, run_start, road)
+- Guards:
+  - ``
+- Emits: `GuidanceKept`
+- To: `Ready`
+
 ## Coverage
 ### Code Anchors
 - `session_document_authority` (machine `SessionDocumentMachine`): `crates/meerkat-core/src/generated/session_document.rs` — generated SessionDocumentMachine owner for MarkSessionInitialTurnPendingInactiveOrPending, MarkSessionInitialTurnPendingConsumed, StartSessionInitialTurnPending, StartSessionInitialTurnInactive, StartSessionInitialTurnConsumed, ResolveSessionFirstTurnOverridesAllowed, ResolveSessionFirstTurnOverridesDenied, StageSessionInitialPromptStore, StageSessionInitialPromptClear, StageSessionToolResults, ConsumeSessionDeferredInputsPending, ConsumeSessionDeferredInputsInactive, ConsumeSessionDeferredInputsConsumed, RestoreSessionConsumedInputs, RestoreSessionConsumedInputsNoPhaseRollback, RecoverSessionFirstTurnPhase, ResolveRealtimeItemObservedDiscardedAssistant, ResolveRealtimeItemObservedPresent, ResolveRealtimeItemSkipped, ResolveRealtimeUserTranscriptFinalEmpty, ResolveRealtimeUserTranscriptFinalStore, ResolveRealtimeUserTranscriptFinalReplayOrConflict, ResolveRealtimeAssistantDeltaInvalidOrDuplicate, ResolveRealtimeAssistantDeltaDiscarded, ResolveRealtimeAssistantDeltaLaneConflict, ResolveRealtimeAssistantDeltaAccepted, ResolveRealtimeAssistantReplacementInvalid, ResolveRealtimeAssistantReplacementDiscarded, ResolveRealtimeAssistantReplacementLocked, ResolveRealtimeAssistantReplacementLaneConflict, ResolveRealtimeAssistantReplacementAccepted, ResolveRealtimeAssistantTurnCompletedInvalid, ResolveRealtimeAssistantTurnCompletedDiscard, ResolveRealtimeAssistantTurnCompletedToolUse, ResolveRealtimeAssistantTurnCompletedRecord, ResolveRealtimeAssistantTurnInterruptedInvalid, ResolveRealtimeAssistantTurnInterruptedValid, ResolveRealtimeMaterializeAlreadyDone, ResolveRealtimeMaterializeWaitForPredecessor, ResolveRealtimeMaterializeSkipped, ResolveRealtimeMaterializeWaitForReadyText, ResolveRealtimeMaterializeUser, ResolveRealtimeMaterializeAssistant, ResolveRealtimeMaterializeAssistantMissingCompletion, AuthorizeRestoreRealtimeTranscriptState, SessionFirstTurnPhaseResolved, SessionFirstTurnOverridesResolved, SessionInitialPromptStageResolved, SessionToolResultsStageResolved, SessionConsumedInputsRestoreResolved, SessionFirstTurnPhaseRecovered, RealtimeTranscriptEventResolved, RealtimeMaterializeCandidateResolved, RealtimeTranscriptSnapshotRestoreAuthorized, AuthorizeSessionMetadataPersist, AuthorizeSessionBuildStatePersist, RestoreSessionBuildState, SessionMetadataPersistAuthorized, SessionBuildStatePersistAuthorized, and SessionBuildStateRestoreAuthorized
@@ -1465,5 +1658,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `session_realtime_transcript_event_resolve` — ResolveRealtimeItemObservedDiscardedAssistant, ResolveRealtimeItemObservedPresent, ResolveRealtimeItemSkipped, ResolveRealtimeUserTranscriptFinalEmpty, ResolveRealtimeUserTranscriptFinalStore, ResolveRealtimeUserTranscriptFinalReplayOrConflict, ResolveRealtimeAssistantDeltaInvalidOrDuplicate, ResolveRealtimeAssistantDeltaDiscarded, ResolveRealtimeAssistantDeltaLaneConflict, ResolveRealtimeAssistantDeltaAccepted, ResolveRealtimeAssistantReplacementInvalid, ResolveRealtimeAssistantReplacementDiscarded, ResolveRealtimeAssistantReplacementLocked, ResolveRealtimeAssistantReplacementLaneConflict, ResolveRealtimeAssistantReplacementAccepted, ResolveRealtimeAssistantTurnCompletedInvalid, ResolveRealtimeAssistantTurnCompletedDiscard, ResolveRealtimeAssistantTurnCompletedToolUse, ResolveRealtimeAssistantTurnInterruptedInvalid, and ResolveRealtimeAssistantTurnInterruptedValid resolve the realtime-transcript action vector from typed raw observations (set membership, segment concat emptiness, lane, completion) under RealtimeTranscriptEventResolved without the shell deciding; the shell mirrors the emitted action vector onto its bulky SessionRealtimeTranscriptState
 - `session_realtime_transcript_materialize_and_restore` — ResolveRealtimeAssistantTurnCompletedRecord, ResolveRealtimeMaterializeAlreadyDone, ResolveRealtimeMaterializeWaitForPredecessor, ResolveRealtimeMaterializeSkipped, ResolveRealtimeMaterializeWaitForReadyText, ResolveRealtimeMaterializeUser, ResolveRealtimeMaterializeAssistant, ResolveRealtimeMaterializeAssistantMissingCompletion, and AuthorizeRestoreRealtimeTranscriptState resolve the per-item materialize verdict and durable snapshot-restore legality under RealtimeMaterializeCandidateResolved and RealtimeTranscriptSnapshotRestoreAuthorized; the shell performs only the topological ordering and message assembly
 - `session_durable_config_authorize_restore` — AuthorizeSessionMetadataPersist, AuthorizeSessionBuildStatePersist, and RestoreSessionBuildState decide durable-config persist/restore admission from typed presence/count/kind observations the meerkat-core shell extracts from SessionMetadata and SessionBuildState under SessionMetadataPersistAuthorized, SessionBuildStatePersistAuthorized, and SessionBuildStateRestoreAuthorized; a rejected request matches no transition and surfaces as Err, and the shell mirrors the verdict and passes the original typed value through unchanged
-- `session_operator_instruction_region` — RecoverSessionInstructionState, RecoverSessionInstructionTarget and RecoverSessionInstructionEffective recover the per-session owner and the mob it names, the target generation and the entry sequence, then the recorded target and the slots in effect per slot (revision, effect, digest, body bytes) with the generation they realize and the later entry-sequence high-water, and refuse a torn projection; RecordInstructionTargetAdvance, RecordInstructionTargetActiveBudgetExceeded, RecordInstructionTargetSlotLimitExceeded, RecordInstructionTargetAlreadyRecorded, RecordInstructionTargetOwnedBySession and RecordInstructionTargetOwnedByOtherMob record a mob snapshot by generation alone for the mob that owns the target, within the slot limit and the active budget, and refuse one over either; RecordInstructionTargetAdopt, RecordInstructionTargetAdoptActiveBudgetExceeded and RecordInstructionTargetAdoptSlotLimitExceeded take over, in one step, the session-owned target of a mob member's session (its host wrote it before the mob seated the session: an attach) within the same limits, and a session-owned target of a session no mob seated refuses the record; SetSessionInstructionNew, SetSessionInstructionAdvance, SetSessionInstructionActiveBudgetExceeded, SetSessionInstructionDuplicate, SetSessionInstructionStale, SetSessionInstructionConflict, SetSessionInstructionOwnedByMob, SetSessionInstructionSlotLimitExceeded and SetSessionInstructionUnknownSlot decide a session-owned write per slot from the recorded slot, and SetSessionInstructionMemberSession refuses every write of its own host on a mob member's session, from the session's binding fact; RebindInstructionOwner attaches a mob to a session-owned target from the slots in effect and RebindInstructionOwnerUnowned starts a new owner of an unowned target from that empty target, each checking ownership in a guard of its own, RebindInstructionOwnerMemberSession refuses a mob member's session to its own host, and no rebind takes a mob-owned target; ReleaseInstructionTarget, ReleaseInstructionTargetAlreadyUnowned, ReleaseInstructionTargetOwnedByOtherMob and ReleaseInstructionTargetOwnedBySession let only the owning mob release its target, which empties it so that the next fresh run start revokes what the mob had in effect, and the release verdict says whether the mob owned it; ResolveRunStartInstructionsApply, ResolveRunStartInstructionsNoChange, ResolveRunStartInstructionsDeferredLeadingPrefix and ResolveRunStartInstructionsDeferredUnavailable decide at a run start, from the machine's own target and slots in effect, whether one coalesced entry applies the pending changes, which puts the target's Active slots in effect; AuthorizeInstructionFoldAtRunStart and AuthorizeInstructionFoldEffective decide the set a compaction fold renders. The shell persists the machine's state and decides nothing
+- `session_operator_instruction_region` — RecoverSessionInstructionState, RecoverSessionInstructionTarget and RecoverSessionInstructionEffective recover the per-session owner and the mob it names, the target generation and the entry sequence, then the recorded target and the slots in effect per slot (revision, effect, digest, body bytes) with the generation they realize and the later entry-sequence high-water, and refuse a torn projection; RecordInstructionTargetAdvance, RecordInstructionTargetActiveBudgetExceeded, RecordInstructionTargetSlotLimitExceeded, RecordInstructionTargetAlreadyRecorded, RecordInstructionTargetOwnedBySession and RecordInstructionTargetOwnedByOtherMob record a mob snapshot by generation alone for the mob that owns the target, within the slot limit and the active budget, and refuse one over either; RecordInstructionTargetAdopt, RecordInstructionTargetAdoptActiveBudgetExceeded and RecordInstructionTargetAdoptSlotLimitExceeded take over, in one step, the session-owned target of a mob member's session (its host wrote it before the mob seated the session: an attach) within the same limits, and a session-owned target of a session no mob seated refuses the record; SetSessionInstructionNew, SetSessionInstructionAdvance, SetSessionInstructionActiveBudgetExceeded, SetSessionInstructionDuplicate, SetSessionInstructionStale, SetSessionInstructionConflict, SetSessionInstructionOwnedByMob, SetSessionInstructionSlotLimitExceeded and SetSessionInstructionUnknownSlot decide a session-owned write per slot from the recorded slot, and SetSessionInstructionMemberSession refuses every write of its own host on a mob member's session, from the session's binding fact; RebindInstructionOwner attaches a mob to a session-owned target from the slots in effect and RebindInstructionOwnerUnowned starts a new owner of an unowned target from that empty target, each checking ownership in a guard of its own, RebindInstructionOwnerMemberSession refuses a mob member's session to its own host, and no rebind takes a mob-owned target; ReleaseInstructionTarget, ReleaseInstructionTargetAlreadyUnowned, ReleaseInstructionTargetOwnedByOtherMob and ReleaseInstructionTargetOwnedBySession let only the owning mob release its target, which empties it so that the next fresh run start revokes what the mob had in effect, and the release verdict says whether the mob owned it; ResolveRunStartInstructionsApply, ResolveRunStartInstructionsNoChange and ResolveRunStartInstructionsDeferredUnavailable decide at a run start, from the machine's own target and slots in effect, whether one coalesced entry applies the pending changes, which puts the target's Active slots in effect, on every lowering that carries an entry; AuthorizeInstructionFoldAtRunStart and AuthorizeInstructionFoldEffective decide the set a compaction fold renders. The shell persists the machine's state and decides nothing
 - `session_activation_body_retirement_region` — RecoverSessionActivationBodies recovers, per instruction activation key, how many activation rows the session's transcript holds, how many of them (oldest first) carry a retired body and whether the newest row is the session's own, and refuses a torn projection (maps naming different keys, a key without rows, more retired rows than rows, a retired own newest row); AuthorizeActivationBodyRetirement decides, under ActivationBodyRetirementAuthorized, that a compaction retires every row a later row of its key follows, never lowers a recovered count and never retires an own newest row. The shell maps the retired count of each key onto that key's oldest rows and decides nothing
+- `session_product_guidance_region` — RecoverSessionGuidance recovers, per guidance, the version and digest of the text a session's status speaks of and that status, and refuses a torn projection (maps naming different guidance, a version of zero, an empty digest); ObserveGuidanceAtBuild decides from what a build observed where the session stands: given at birth when the build creates the session with the text in its first prompt, owed at the session's first fresh run start on every road when the build creates it without the text in its first prompt, kept when the session was given the text at this digest, deferred to the next fresh run start on an open road, unavailable with the road's reason on a governed runtime or without a skill engine for a session that existed before, and not applicable when the build's tools include no tool the guidance is for; CloseGuidanceAtRunStart, asked before a run's input is resolved, closes a text that is due to a session which existed before when the road of the run's build is not open, as a build on that road does; GiveGuidanceAtRunStart gives a text only at a fresh run start whose input carries it and on whose road it is due (the first run of a session created under the guidance on every road, any other on an open road), records an unresolved text as unavailable, and gives nothing on a resumed run; FoldGuidance returns a text given at a run start to deferred; CarryGuidanceAtFork decides a fork's copied record from whether the fork's rows hold what gave the text: held, it stands as given and is not given again, and dropped by the fork's selection, it is owed once at the fork's first fresh run start; ReplaceGuidancePrompt returns a text given at birth to deferred when a host replaces the prompt the session was born with, and changes nothing for a text given at a run start or for another prompt. The shell states facts (what a build observed, the kind of run start it is at and the road of its build, whether the text resolved, whether a fork's rows hold what gave the text, which prompt a host replaced), resolves and renders the text, and takes every verdict from the machine

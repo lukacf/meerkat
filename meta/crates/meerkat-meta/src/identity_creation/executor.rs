@@ -72,6 +72,7 @@ use super::request::{
     EdgeBasis, IdentityRequest, RequestAction, Requester, UpdatedSpec, core_member_name,
     identity_name_of_member,
 };
+use super::tool_overrides::{row_tool_overrides, set_row_tool_overrides};
 
 mod core_commit;
 mod preparation;
@@ -91,7 +92,13 @@ pub use meerkat_mob::IdentityChangeConsentInput as ChangeConsent;
 /// and `notify` commit at once. `None` for a plan that holds a decision: its
 /// consent is the decision's execution permit.
 pub fn consent_of_plan(plan: &ApprovalPlan) -> Option<ChangeConsent<'static>> {
-    match plan.outcome {
+    consent_of_outcome(&plan.outcome)
+}
+
+/// [`consent_of_plan`] by the plan's outcome alone: a change of an agent's
+/// tools alone has a plan of another type, which names no change class.
+pub(crate) fn consent_of_outcome(outcome: &PlannedOutcome) -> Option<ChangeConsent<'static>> {
+    match outcome {
         PlannedOutcome::Allow => Some(ChangeConsent::Policy(IdentityPolicyOutcome::Allow)),
         PlannedOutcome::Notify { .. } => Some(ChangeConsent::Policy(IdentityPolicyOutcome::Notify)),
         PlannedOutcome::Review { .. } | PlannedOutcome::RequireApproval { .. } => None,
@@ -472,6 +479,16 @@ pub trait AgentSpecs: Send + Sync {
     /// Whether the label key `key` is an authority field of the launch's
     /// policy.
     fn is_authority_field(&self, key: &str) -> bool;
+
+    /// Whether the launch's answer on agent memory for `profile` of the
+    /// mob of `definition` is a bound: the host said no agent memory for
+    /// the profile, or the profile is bound by reference and the host gave
+    /// no answer. The write of an agent's row then takes no memory enable.
+    /// A launch that says nothing of it bounds no profile.
+    fn memory_bound(&self, definition: &meerkat_mob::MobDefinition, profile: &str) -> bool {
+        let _ = (definition, profile);
+        false
+    }
 }
 
 /// What the seam asks its launch about the mobs an agent's session owns:
@@ -1024,6 +1041,51 @@ pub(crate) async fn whole_change_grant_refusal(
     core_commit::whole_change_grant_refusal(mob, requester, &operation, member).await
 }
 
+/// The gate one write of an agent's record is handed to Core under: the
+/// launch's gate `launch`, no wider than the write needs. A write that
+/// leaves the record's tool choice as it is (`before`, `None` for a record
+/// the write makes; `after`, the choice the write leaves) goes under the
+/// closed gate; one that changes the single tools alone under the gate
+/// for single tools; one that changes a family under the launch's own.
+/// A launch whose gate is closed hands Core the closed gate for every
+/// write. So Core refuses a write the family's judgment did not foresee,
+/// whatever the launch's gate lets through at most.
+pub(super) fn gate_for_write(
+    launch: meerkat_mob::IdentityToolChoiceGate,
+    before: Option<&meerkat_mob::IdentityToolOverrides>,
+    after: &meerkat_mob::IdentityToolOverrides,
+) -> meerkat_mob::IdentityToolChoiceGate {
+    use meerkat_mob::IdentityToolChoiceGate as Gate;
+    if launch.is_closed() || Gate::closed().admits(before, after) {
+        Gate::closed()
+    } else if Gate::single_tools().admits(before, after) {
+        Gate::single_tools()
+    } else {
+        launch
+    }
+}
+
+/// [`gate_for_write`] for the records one create makes, each with the
+/// choice it is made with: the widest gate any of them needs.
+pub(super) fn gate_for_created<'a>(
+    launch: meerkat_mob::IdentityToolChoiceGate,
+    created: impl IntoIterator<Item = &'a meerkat_mob::IdentityToolOverrides>,
+) -> meerkat_mob::IdentityToolChoiceGate {
+    use meerkat_mob::IdentityToolChoiceGate as Gate;
+    let mut widest = Gate::closed();
+    for choice in created {
+        let needed = gate_for_write(launch, None, choice);
+        if needed.is_closed() {
+            continue;
+        }
+        if needed != Gate::single_tools() {
+            return needed;
+        }
+        widest = needed;
+    }
+    widest
+}
+
 /// The executor over Core's change path: each change is one call of the
 /// mob's handle (`create_store_owned_identities`,
 /// `update_store_owned_identity`, `archive_identity`, `unarchive_identity`,
@@ -1034,6 +1096,13 @@ pub struct CoreChangeExecutor {
     instructions: Option<Arc<dyn InstructionStep>>,
     specs: Option<Arc<dyn AgentSpecs>>,
     owned_mobs: Option<Arc<dyn OwnedMobs>>,
+    /// The gate on tool choices of the launch this executor serves
+    /// ([`Self::with_tool_choice_gate`]): closed unless the launch handed
+    /// one in. The gateway's launch hands in the whole gate; every
+    /// create and update is then handed to Core under a gate no wider than
+    /// that write needs ([`gate_for_write`]), and an adoption under the
+    /// closed one.
+    tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
 }
 
 impl CoreChangeExecutor {
@@ -1066,6 +1135,20 @@ impl CoreChangeExecutor {
     #[must_use]
     pub fn with_owned_mobs(mut self, owned: Arc<dyn OwnedMobs>) -> Self {
         self.owned_mobs = Some(owned);
+        self
+    }
+
+    /// This executor, serving a launch whose gate on tool choices is
+    /// `gate` ([`meerkat_mob::IdentityToolChoiceGate`]): the widest gate a
+    /// create or an update is handed to Core under, each write under no
+    /// wider a gate than it needs (`gate_for_write`). Without it the
+    /// gate is closed: Core refuses, `unsupported`
+    /// ([`super::TOOL_CHOICES_NOT_TAKEN`]), a change that would give an
+    /// agent's record a tool choice, change the one it holds or take it
+    /// back, and writes nothing.
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: meerkat_mob::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
         self
     }
 
@@ -1367,15 +1450,29 @@ async fn commit_update(
                 feature: AGENT_SPECS_NOT_GIVEN.to_owned(),
             }));
         };
-        let (authority_now, descriptive_now): (BTreeMap<String, String>, BTreeMap<String, String>) =
-            current
-                .labels
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .partition(|(key, _)| specs.is_authority_field(key));
-        let mut labels = update.descriptive_labels.clone().unwrap_or(descriptive_now);
-        labels.extend(update.authority_fields.clone().unwrap_or(authority_now));
-        spec.labels = labels;
+        spec.labels = update.labels_left(&current.labels, |key| specs.is_authority_field(key));
+    }
+    // The overrides are replaced whole in the row; every other update
+    // leaves the row's as they are, since it edits the row's own spec.
+    let memory_bound = executor
+        .specs
+        .as_ref()
+        .is_some_and(|specs| specs.memory_bound(commit.mob.definition(), spec.profile.as_str()));
+    // What the row holds as this write runs is no new write, unless the
+    // update moves the agent: then every family is judged on the new
+    // profile.
+    let stored = (spec.profile == current.profile).then(|| row_tool_overrides(&current));
+    if let Some(overrides) = &update.tool_overrides
+        && let Err(refusal) = set_row_tool_overrides(
+            &mut spec,
+            overrides,
+            commit.mob.definition(),
+            memory_bound,
+            stored.as_ref(),
+            "set.tool_overrides",
+        )
+    {
+        return refused(refusal);
     }
     let grant = matches!(commit.requester, ChangeRequester::Agent { .. })
         .then(|| IdentityGrantRequest::for_update(&current.profile, &spec));
@@ -1412,6 +1509,11 @@ async fn commit_update(
     // first use, and Core refuses an update that names a mode. The update of
     // an agent that still awaits its preparation changes its record and
     // leaves it waiting.
+    let tool_choice_gate = gate_for_write(
+        executor.tool_choice_gate,
+        Some(&current.tool_overrides),
+        &spec.tool_overrides,
+    );
     let mut change = StoreOwnedIdentityUpdate::new(
         operation,
         requester,
@@ -1420,6 +1522,7 @@ async fn commit_update(
     );
     change.peers_add = peers_add;
     change.peers_remove = peers_remove;
+    change.tool_choice_gate = tool_choice_gate;
     let mut committed = match commit
         .mob
         .update_store_owned_identity(change, commit.consent)
@@ -1512,10 +1615,15 @@ async fn commit_adopt(
     // The labels the adoption would record, read back should Core refuse
     // it its approval branches' reservation.
     let configured_labels = row.labels.clone();
+    // An adoption writes the record of a roster's row, which holds no tool
+    // choice: it is handed to Core under the closed gate, whatever the
+    // launch's gate lets through, so a row that did carry a choice is
+    // refused there and not written unjudged.
     match commit
         .mob
         .adopt_identity(
-            IdentityAdoption::new(operation, requester, member, AdoptionSource::roster(row)),
+            IdentityAdoption::new(operation, requester, member, AdoptionSource::roster(row))
+                .with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::closed()),
             commit.consent,
         )
         .await
@@ -1829,4 +1937,58 @@ pub(super) fn core_name(
 ) -> Result<meerkat_mob::AgentIdentity, IdentityRefusal> {
     core_member_name(name)
         .ok_or_else(|| IdentityRefusal::new(IdentityRefusalKind::InvalidName).at(field))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod gate_for_write_rows {
+    use meerkat_mob::{
+        IdentityToolChoiceGate as Gate, IdentityToolFamily, IdentityToolOverrides,
+        IdentityToolSwitch,
+    };
+
+    use super::{gate_for_created, gate_for_write};
+
+    /// Each write goes to Core under a gate no wider than it needs, and
+    /// never wider than the launch's: closed for a write that leaves the
+    /// choice as it is, for single tools where only they change, the
+    /// launch's own where a family changes; a closed launch hands Core the
+    /// closed gate for every write.
+    #[test]
+    fn a_write_goes_to_core_under_no_wider_a_gate_than_it_needs() {
+        let none = IdentityToolOverrides::default();
+        let tool = IdentityToolOverrides::default().with_tools(["task_list"]);
+        let shell = IdentityToolOverrides::from_families([(
+            IdentityToolFamily::Shell,
+            IdentityToolSwitch::Enable,
+        )]);
+        let whole = Gate::whole();
+        assert_eq!(gate_for_write(whole, None, &none), Gate::closed());
+        assert_eq!(gate_for_write(whole, Some(&tool), &tool), Gate::closed());
+        assert_eq!(gate_for_write(whole, None, &tool), Gate::single_tools());
+        assert_eq!(
+            gate_for_write(whole, Some(&tool), &none),
+            Gate::single_tools()
+        );
+        assert_eq!(gate_for_write(whole, None, &shell), whole);
+        assert_eq!(gate_for_write(whole, Some(&shell), &none), whole);
+        // A launch open for single tools hands Core that gate for a write
+        // that changes a family, and Core refuses it.
+        let single = Gate::single_tools();
+        assert_eq!(gate_for_write(single, None, &shell), single);
+        assert!(!gate_for_write(single, None, &shell).admits(None, &shell));
+        for (before, after) in [(None, &tool), (None, &shell), (Some(&tool), &none)] {
+            let handed = gate_for_write(Gate::closed(), before, after);
+            assert!(handed.is_closed());
+            assert!(!handed.admits(before, after), "Core refuses the write");
+        }
+
+        assert_eq!(gate_for_created(whole, [&none, &none]), Gate::closed());
+        assert_eq!(
+            gate_for_created(whole, [&none, &tool]),
+            Gate::single_tools()
+        );
+        assert_eq!(gate_for_created(whole, [&tool, &shell, &none]), whole);
+        assert!(gate_for_created(Gate::closed(), [&tool, &shell]).is_closed());
+    }
 }

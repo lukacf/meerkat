@@ -58,6 +58,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -97,6 +98,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -144,6 +146,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -203,6 +206,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -263,6 +267,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -323,6 +328,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -384,6 +390,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -445,6 +452,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -505,6 +513,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -565,6 +574,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -625,6 +635,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -686,6 +697,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -746,6 +758,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -806,6 +819,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -867,6 +881,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -928,6 +943,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -989,6 +1005,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1049,6 +1066,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1109,6 +1127,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],
@@ -1171,6 +1190,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/work-orders/SKILL.md",
         "skills/workgraph-workflow/SKILL.md",
         "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
     ],

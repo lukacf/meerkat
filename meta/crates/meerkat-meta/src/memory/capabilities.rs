@@ -209,6 +209,20 @@ pub trait StewardStore: StagedMemoryStore + TombstoneSource {
     /// one cheap aggregate.
     async fn scope_overview(&self, realm: &str) -> Result<Vec<ScopeOverview>, AgentMemoryError>;
 
+    /// Count one load-bearing verdict on the exact revision in `scope`.
+    /// Check the realm, scope and non-tombstoned row at the write. Return
+    /// `false` if that row no longer exists there. A provider with only
+    /// unscoped usage marking cannot safely make this write.
+    async fn mark_judged_useful_in_scope(
+        &self,
+        _scope: &MemoryScope,
+        _id: &str,
+    ) -> Result<bool, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider does not support scope-bound usage marking".to_string(),
+        ))
+    }
+
     /// Pending/held proposals, oldest first (§8.5 promotion queue).
     async fn pending_proposals(
         &self,

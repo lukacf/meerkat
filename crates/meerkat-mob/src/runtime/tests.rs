@@ -87,6 +87,10 @@ mod survivor_dispatch_doors_today;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod work_order_host_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod work_register_host_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod workgraph_pursuit_rows;
 use crate::definition::{
     BackendConfig, CollectionPolicy, ConditionExpr, DependencyMode, DispatchMode, FlowSpec,
@@ -706,6 +710,24 @@ fn factory_recorded_restrictions(
         session = serde_json::from_value(raw).expect("test session deserializes");
     }
     session
+}
+
+/// The mock owns the first build, as the factory does. Persist its actual
+/// handoff on the session body a cold restore will read. Never use this to
+/// fill missing evidence on an existing session.
+fn mock_minted_visibility(
+    session: Session,
+    ceiling: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+) -> Session {
+    let mut state = meerkat_core::SessionToolVisibilityState::default();
+    if let Some(ceiling) = ceiling {
+        state.inherited_base_filter = ceiling.filter().clone();
+        state.filter_witnesses.clone_from(ceiling.witnesses());
+    }
+    let mut raw = serde_json::to_value(session).expect("encode mock session");
+    raw["metadata"][meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY] =
+        serde_json::to_value(state).expect("encode mock visibility");
+    serde_json::from_value(raw).expect("decode mock session")
 }
 
 fn test_llm_identity(model: impl Into<String>) -> SessionLlmIdentity {
@@ -4880,6 +4902,15 @@ impl MockSessionService {
                         .map_err(|error| error.to_string()),
                 );
             }
+        }
+        if req.build.as_ref().is_none_or(|build| {
+            build.session_build_intent() == meerkat_core::SessionBuildIntent::Mint
+        }) {
+            let ceiling = req
+                .build
+                .as_ref()
+                .and_then(|build| build.initial_tool_visibility_state.as_ref());
+            session = mock_minted_visibility(session, ceiling);
         }
         let _authority_guard = self.resume_authority_gate.lock().await;
         self.live_session_data
@@ -17408,6 +17439,7 @@ async fn archived_document_without_runtime_record_is_revivable() {
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("materialize imported archived document through the real resume transaction");
@@ -57205,6 +57237,7 @@ async fn provision_runtime_backed_disposal_fixture(
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .unwrap_or_else(|error| {
@@ -61048,6 +61081,7 @@ async fn test_provision_member_uses_local_bindings_before_routed_runtime_bound()
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("member provision should install local runtime resources");
@@ -61137,6 +61171,7 @@ async fn retained_resume_request(
         runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
         held_bound: None,
         continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+        member_generation: None,
     }
 }
 
@@ -61459,6 +61494,7 @@ async fn test_multi_backend_session_provision_forwards_injected_authorized_resum
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect_err("stale injected authority must fail after Prepared");
@@ -61531,6 +61567,7 @@ async fn test_multi_backend_session_provision_forwards_injected_authorized_resum
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("session arm should consume the injected resume authorization");
@@ -61820,6 +61857,7 @@ async fn test_fresh_provision_failure_preserves_resumable_document_and_quiesces_
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect_err("post-create owner mismatch must fail before receipt publication");
@@ -61898,6 +61936,7 @@ async fn test_fresh_provision_failure_preserves_resumable_document_and_quiesces_
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("explicit resume should reconstruct the preserved session");
@@ -61977,6 +62016,7 @@ async fn test_retired_session_revival_failure_preserves_resumable_document() {
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("seed session provision");
@@ -62056,6 +62096,7 @@ async fn test_retired_session_revival_failure_preserves_resumable_document() {
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect_err("post-attachment validation must fail");
@@ -62144,6 +62185,7 @@ async fn test_retired_session_revival_failure_preserves_resumable_document() {
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
             held_bound: None,
             continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+            member_generation: None,
         })
         .await
         .expect("explicit resume should reconstruct the preserved promoted session");
@@ -109332,6 +109374,9 @@ mod retirement_isolation;
 /// take the lease a concurrent raw unregister holds into its cleanup.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rollback_boundary_order;
+/// The roster's guard a host holds across a commit pinned to a member's seat.
+#[cfg(not(target_arch = "wasm32"))]
+mod roster_guard;
 /// A sender reads, by the envelope id its send returned, when it sent, how
 /// long the message has been queued at the peer, and what became of it.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

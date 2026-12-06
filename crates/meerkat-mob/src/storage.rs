@@ -1152,18 +1152,43 @@ impl MobStorage {
     pub async fn read_member_binding_history(
         path: impl AsRef<Path>,
     ) -> Result<MemberBindingHistory, MemberBindingHistoryReadError> {
-        let mut read =
-            crate::store::read_member_binding_store_at(path.as_ref().to_path_buf()).await?;
+        Self::read_identified_member_binding_history(path.as_ref())
+            .await
+            .map(|(_, history)| history)
+    }
+
+    /// Whether this exact dormant mob has a current or unborn member session
+    /// with the given id. `None` means the file did not identify the expected
+    /// mob; it is not evidence that the session is free. The same read-only
+    /// transaction identifies the mob and supplies its binding history.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_member_session_reservation(
+        path: impl AsRef<Path>,
+        expected_mob: &crate::MobId,
+        session: &meerkat_core::SessionId,
+    ) -> Result<Option<bool>, MemberBindingHistoryReadError> {
+        let (mob_id, history) = Self::read_identified_member_binding_history(path.as_ref()).await?;
+        Ok((mob_id.as_ref() == Some(expected_mob)).then(|| {
+            history.session_unborn(session)
+                || history
+                    .binding_for_session(session)
+                    .is_some_and(|binding| binding.is_live())
+        }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_identified_member_binding_history(
+        path: &Path,
+    ) -> Result<(Option<crate::MobId>, MemberBindingHistory), MemberBindingHistoryReadError> {
+        let mut read = crate::store::read_member_binding_store_at(path.to_path_buf()).await?;
         let mob_id = Self::member_binding_history_mob(&read.events)?;
         let intent_rows = mob_id
             .as_ref()
             .and_then(|mob_id| read.intent_rows.remove(mob_id))
             .unwrap_or_default();
-        Ok(MemberBindingHistory::from_journal(
-            &read.events,
-            intent_rows,
-            mob_id.as_ref(),
-        ))
+        let history =
+            MemberBindingHistory::from_journal(&read.events, intent_rows, mob_id.as_ref());
+        Ok((mob_id, history))
     }
 
     /// The member binding history of this storage's mob, read with no
@@ -1233,7 +1258,26 @@ impl MobStorage {
     pub async fn read_identity_record_rows(
         path: impl AsRef<Path>,
     ) -> Result<BTreeMap<crate::MobId, IdentityRecordRows>, IdentityRecordRowsReadError> {
-        crate::store::read_identity_record_rows_at(path.as_ref().to_path_buf()).await
+        crate::store::read_identity_record_rows_at(path.as_ref().to_path_buf(), |census| {
+            census.rows
+        })
+        .await
+    }
+
+    /// Count each mob's identity rows and saved tool choices in one read
+    /// transaction. The row selection, read-only guarantees and errors are
+    /// the same as [`Self::read_identity_record_rows`]. An unreadable row
+    /// contributes to the unreadable count, not the known choices.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn read_identity_store_row_census(
+        path: impl AsRef<Path>,
+    ) -> Result<BTreeMap<crate::MobId, crate::IdentityStoreRowCensus>, IdentityRecordRowsReadError>
+    {
+        crate::store::read_identity_record_rows_at(
+            path.as_ref().to_path_buf(),
+            std::convert::identity,
+        )
+        .await
     }
 
     /// The identity-store rows of schema version 2 and later of this

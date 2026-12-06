@@ -285,6 +285,75 @@ pub struct AgentMemoryForgetResult {
     pub deleted: bool,
 }
 
+/// The answer to a purge of a tombstoned record's content. `purged` is
+/// false when nothing was blanked: the id is unknown, is a record of another
+/// scope, or was purged before. `purged_ids` names every record whose
+/// content was blanked, newest first: the record and the earlier versions
+/// it replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentMemoryPurgeResult {
+    pub memory_id: String,
+    pub purged: bool,
+    pub purged_ids: Vec<String>,
+}
+
+impl AgentMemoryPurgeResult {
+    /// A receipt for the requested revision and the revisions actually blanked,
+    /// newest first. An empty list means the call changed no content.
+    #[must_use]
+    pub fn from_purged_ids(memory_id: impl Into<String>, purged_ids: Vec<String>) -> Self {
+        Self {
+            memory_id: memory_id.into(),
+            purged: !purged_ids.is_empty(),
+            purged_ids,
+        }
+    }
+}
+
+/// Why a purge did not run.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AgentMemoryPurgeError {
+    /// The record named is not tombstoned: retiring a record and erasing it
+    /// are two decisions. `status` is the kind of the status it has
+    /// (`active`, `superseded` or `quarantined`). A caller that wants the
+    /// content gone forgets the record first and purges it then.
+    NotTombstoned {
+        memory_id: String,
+        status: &'static str,
+    },
+    /// The store could not do it.
+    Memory(AgentMemoryError),
+}
+
+impl AgentMemoryPurgeError {
+    /// The kind the RPC surfaces carry in the refusal's `data` for
+    /// [`Self::NotTombstoned`].
+    pub const NOT_TOMBSTONED_KIND: &'static str = "record_not_tombstoned";
+}
+
+impl std::fmt::Display for AgentMemoryPurgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotTombstoned { memory_id, status } => write!(
+                f,
+                "invalid agent memory record: record '{memory_id}' is {status}; only a \
+                 tombstoned record can be purged (forget it first)"
+            ),
+            Self::Memory(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for AgentMemoryPurgeError {}
+
+impl From<AgentMemoryError> for AgentMemoryPurgeError {
+    fn from(err: AgentMemoryError) -> Self {
+        Self::Memory(err)
+    }
+}
+
 /// Receipt for an authored (LLM-principal) write: the landed status is part
 /// of the contract so callers can report quarantine truthfully instead of
 /// re-deriving the gate's decision (§8.2 — "stored but quarantined pending
@@ -556,6 +625,18 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    /// The stored identity-scope key of a revision, without decoding its
+    /// contents. None for other scope kinds, missing IDs, or a store without
+    /// this index. A gateway uses this hint to resolve a kept-apart member;
+    /// the mutation still checks its authorized scope at the store.
+    async fn revision_identity_scope_key(
+        &self,
+        _realm: &str,
+        _memory_id: &str,
+    ) -> Result<Option<String>, AgentMemoryError> {
+        Ok(None)
+    }
+
     // ---- whole records under a record id ----
     //
     // An edit stores a new revision of a record. A record id
@@ -563,6 +644,22 @@ pub trait AgentMemoryProvider: Send + Sync {
     // record across its revisions, and any revision's id names its record
     // where one is taken. Default-unsupported, like the surfaces above: the
     // Recorder uses them where `supports_whole_records` answers true.
+
+    /// The lineage id of revision `id` in this exact scope. The default can
+    /// prove it only through the scope-bound whole-record read. Stores that
+    /// can identify inactive revisions in scope may answer for them too.
+    /// A foreign or absent revision gives no evidence; never read it through
+    /// a realm-wide panel to distinguish the two.
+    async fn record_id_of_scope_revision(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<Option<MemoryId>, AgentMemoryError> {
+        Ok(self
+            .read_whole(scope, id)
+            .await?
+            .map(|whole| whole.record_id))
+    }
 
     /// The active records of `scope` that `request` selects (its selection,
     /// query and bound; its `identity` and `realm` are not consulted), each
@@ -623,6 +720,23 @@ pub trait AgentMemoryProvider: Send + Sync {
         ))
     }
 
+    /// Forget the record once, with the same stable-id result as
+    /// [`Self::forget_record_authored`]. A store that knows the exact revision
+    /// it retired in that write returns its id alongside the result. `None`
+    /// supplies no such evidence; it does not mean the requested id was the
+    /// revision retired. Existing providers keep their own write path.
+    async fn forget_record_with_revision_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: crate::memory::records::MemoryAuthor,
+    ) -> Result<(AgentMemoryForgetResult, Option<MemoryId>), AgentMemoryError> {
+        let result = self
+            .forget_record_authored(scope, memory_id, author)
+            .await?;
+        Ok((result, None))
+    }
+
     /// The record id of each of the revisions `ids` of `realm`, in order. An
     /// id the provider does not know stands for itself, as does every id of
     /// a provider that keeps no revisions (the default).
@@ -635,6 +749,30 @@ pub trait AgentMemoryProvider: Send + Sync {
     }
 
     fn supports_whole_records(&self) -> bool {
+        false
+    }
+
+    /// Blank the content of the tombstoned record `memory_id` of `scope`
+    /// and of the earlier versions it replaced, keeping the rows. A record
+    /// that is not tombstoned is refused
+    /// ([`AgentMemoryPurgeError::NotTombstoned`]); an unknown id and a
+    /// record of another scope answer `purged: false` alike. What a purge
+    /// leaves (copies that are records of their own, proposals, staged
+    /// batches) is the caller's to purge or accept.
+    async fn purge_authored(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _author: crate::memory::records::MemoryAuthor,
+    ) -> Result<AgentMemoryPurgeResult, AgentMemoryPurgeError> {
+        Err(AgentMemoryPurgeError::Memory(
+            AgentMemoryError::Unsupported(
+                "provider does not support purging a record's content".to_string(),
+            ),
+        ))
+    }
+
+    fn supports_purge(&self) -> bool {
         false
     }
 
@@ -1246,18 +1384,62 @@ impl AgentMemoryCustomizer {
     }
 }
 
+/// What a profile says of agent memory for its agents: the one answer the
+/// build customizer, the side chat's gate and the family of a mob's
+/// long-term agents all read ([`profile_memory_answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileMemoryAnswer {
+    /// No agent of the profile gets agent memory, whatever its record
+    /// stores: the host said no for the profile, or the profile is bound by
+    /// reference to a realm profile and the host gave no answer for it (its
+    /// declaration is not read here, so it fails closed).
+    Bound,
+    /// The profile's own switch decides where an agent's record stores no
+    /// choice, and an agent's stored choice wins over it either way: the
+    /// host's explicit yes, or the inline profile's `tools.memory`.
+    Own(bool),
+}
+
+/// The answer of the customizer's build for the agent of `spec`: the
+/// host's explicit answer for its profile, else the mob's definition
+/// ([`profile_memory_answer`]). A build with no mob handle and no explicit
+/// answer has no definition to ask and gets agent memory.
 fn profile_enables_agent_memory(
     context: &AgentBuildContext,
     spec: &DurableAgentSpec,
     explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
-) -> bool {
-    if let Some(enabled) = explicit_policy.get(&spec.profile) {
-        return *enabled;
+) -> ProfileMemoryAnswer {
+    match context.runtime_services.mob_handle() {
+        Some(handle) => profile_memory_answer(handle.definition(), &spec.profile, explicit_policy),
+        None => match explicit_policy.get(&spec.profile) {
+            Some(false) => ProfileMemoryAnswer::Bound,
+            Some(true) | None => ProfileMemoryAnswer::Own(true),
+        },
     }
-    let Some(handle) = context.runtime_services.mob_handle() else {
-        return true;
-    };
-    definition_profile_enables_agent_memory(handle.definition(), &spec.profile, explicit_policy)
+}
+
+/// What `profile` of the mob of `definition` says of agent memory, under
+/// the host's explicit answers `explicit_policy`: the host's no is a bound
+/// and its yes a switch that is on; without an explicit answer an inline
+/// profile's `tools.memory` is the switch, and a profile the definition
+/// only references is a bound (it fails closed), as is a profile the
+/// definition lacks.
+pub(crate) fn profile_memory_answer(
+    definition: &meerkat_mob::MobDefinition,
+    profile: &meerkat_mob::ProfileName,
+    explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
+) -> ProfileMemoryAnswer {
+    match explicit_policy.get(profile) {
+        Some(true) => ProfileMemoryAnswer::Own(true),
+        Some(false) => ProfileMemoryAnswer::Bound,
+        None => definition
+            .profiles
+            .get(profile)
+            .and_then(|binding| binding.as_inline())
+            .map_or(ProfileMemoryAnswer::Bound, |profile| {
+                ProfileMemoryAnswer::Own(profile.tools.memory)
+            }),
+    }
 }
 
 /// Whether an agent on `profile` gets agent memory: the host's explicit
@@ -1270,14 +1452,73 @@ pub(crate) fn definition_profile_enables_agent_memory(
     profile: &meerkat_mob::ProfileName,
     explicit_policy: &BTreeMap<meerkat_mob::ProfileName, bool>,
 ) -> bool {
-    if let Some(enabled) = explicit_policy.get(profile) {
-        return *enabled;
+    matches!(
+        profile_memory_answer(definition, profile, explicit_policy),
+        ProfileMemoryAnswer::Own(true)
+    )
+}
+
+/// Whether the build of an agent gets agent memory (the recorder tool and
+/// the build's memory section), given what its profile says
+/// (`per_profile`, [`ProfileMemoryAnswer`]) and the agent's own override of
+/// the memory family. No record holds a disable (a request that names one
+/// is refused); a value that held one would get neither. A stored enable
+/// applies only where the profile's own switch decides: an agent switched on gets
+/// both while its profile's switch is off, and gets neither where the
+/// profile's answer is a bound (the host said no, or the profile is bound
+/// by reference with no answer). Core mounts its memory tools by its own
+/// rule, from the profile's switch and the stored choice; the host's
+/// answer governs only what this customizer adds.
+fn agent_memory_enabled(
+    overrides: &crate::identity_creation::AgentToolOverrides,
+    per_profile: ProfileMemoryAnswer,
+) -> bool {
+    use crate::identity_creation::{ToolFamily, ToolSwitch};
+    match (overrides.switch_of(ToolFamily::Memory), per_profile) {
+        (Some(ToolSwitch::Disable), _) | (_, ProfileMemoryAnswer::Bound) => false,
+        (Some(ToolSwitch::Enable), ProfileMemoryAnswer::Own(_)) => true,
+        (None, ProfileMemoryAnswer::Own(on)) => on,
     }
-    definition
-        .profiles
-        .get(profile)
-        .and_then(|binding| binding.as_inline())
-        .is_some_and(|profile| profile.tools.memory)
+}
+
+/// The tool overrides of the agent a build is of, as its row in the mob's
+/// identity store holds them: none for an agent of the host's roster (it
+/// has no row), for a build with no mob handle, and while the row has no
+/// member for them. A store read: no actor command, and it wakes nothing.
+///
+/// A read that fails refuses the build, whatever the failure: a store
+/// fault, a handle whose principal may not read the mob's records, and a
+/// row this build cannot read. What the agent's record holds is then not
+/// known, and a build is not given memory on a guess.
+pub(crate) async fn build_tool_overrides(
+    context: &AgentBuildContext,
+) -> Result<crate::identity_creation::AgentToolOverrides, CustomizerError> {
+    use crate::identity_creation::tool_overrides::{row_holds_tool_overrides, row_tool_overrides};
+    let none = crate::identity_creation::AgentToolOverrides::default;
+    if !row_holds_tool_overrides() {
+        return Ok(none());
+    }
+    let (Some(handle), Some(member)) = (
+        context.runtime_services.mob_handle(),
+        crate::identity_creation::core_member_name(context.identity.as_str()),
+    ) else {
+        return Ok(none());
+    };
+    match handle.identity_record(&member).await {
+        Ok(Some(meerkat_mob::CreatedIdentityObservation::Created(record))) => {
+            Ok(record.spec.as_ref().map_or_else(none, row_tool_overrides))
+        }
+        Ok(None) => Ok(none()),
+        Ok(Some(_)) => Err(CustomizerError::BuildFailed(format!(
+            "the record of '{}' in the mob's identity store cannot be read by this build, so \
+             its tool overrides are not known",
+            context.identity
+        ))),
+        Err(error) => Err(CustomizerError::Io(format!(
+            "reading the tool overrides of '{}': {error}",
+            context.identity
+        ))),
+    }
 }
 
 #[async_trait]
@@ -1296,7 +1537,15 @@ impl AgentCustomizer for AgentMemoryCustomizer {
         // Respect the same `profiles.<name>.tools.memory` declaration used by
         // Meerkat's native memory surface so a memory-disabled member receives
         // neither the Meta recorder nor its behavioral/injection prompt.
-        if !profile_enables_agent_memory(context, spec, &self.profile_memory_policy) {
+        // The agent's own override of the memory family wins over its
+        // profile's switch either way, so a memory switched off for one
+        // agent is off on the actual action, and one switched on brings
+        // the recorder and the build's memory section with Core's memory
+        // tools; it does not win over the host's no for the profile, nor
+        // over a profile bound by reference the host gave no answer for.
+        let per_profile = profile_enables_agent_memory(context, spec, &self.profile_memory_policy);
+        let overrides = build_tool_overrides(context).await?;
+        if !agent_memory_enabled(&overrides, per_profile) {
             return Ok(());
         }
 
@@ -1592,6 +1841,9 @@ fn memory_tool_input_schema() -> serde_json::Value {
     })
 }
 
+/// The durable key of the recorder's `memory` tool in its provenance.
+const RECORDER_TOOL_SOURCE_ID: &str = "mobkit_agent_memory";
+
 fn memory_tool_def() -> meerkat_core::ToolDef {
     meerkat_core::ToolDef {
         audience: Default::default(),
@@ -1602,7 +1854,7 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
             kind: meerkat_core::types::ToolSourceKind::Memory,
             // A durable key, not a name: persisted session visibility
             // witnesses match on it, so it is unchanged by the 0.9 rename.
-            source_id: meerkat_core::types::ToolSourceId::new("mobkit_agent_memory"),
+            source_id: meerkat_core::types::ToolSourceId::new(RECORDER_TOOL_SOURCE_ID),
             artifact: None,
         }),
     }
@@ -2320,13 +2572,52 @@ pub(crate) enum ReboundMemory<'a> {
     Untouched,
 }
 
+/// The `memory` tool of the tools a rebinding recorder wraps, as they are
+/// at one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InnerMemory {
+    /// The wrapped tools hold no `memory` tool.
+    None,
+    /// The wrapped tools hold a recorder's `memory` tool: the one this
+    /// module's recorders serve ([`memory_tool_def`]), another member's.
+    Recorder,
+    /// The wrapped tools hold another tool of that name: a host's own.
+    Other,
+}
+
+impl InnerMemory {
+    /// The `memory` tool among `tools`: a recorder's by its provenance
+    /// (the kind and the durable key [`memory_tool_def`] gives it).
+    fn of(tools: &[Arc<meerkat_core::ToolDef>]) -> Self {
+        let Some(tool) = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME)
+        else {
+            return Self::None;
+        };
+        let a_recorders = tool.provenance.as_ref().is_some_and(|provenance| {
+            provenance.kind == meerkat_core::types::ToolSourceKind::Memory
+                && provenance.source_id.as_str() == RECORDER_TOOL_SOURCE_ID
+        });
+        if a_recorders {
+            Self::Recorder
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether the wrapped tools hold a `memory` tool at all.
+    pub(crate) fn held(self) -> bool {
+        self != Self::None
+    }
+}
+
 /// Decides, at each read of a member's tools, what a rebinding recorder
 /// does with the `memory` tool: a recorder that is bound after the member
 /// was built is served from the read at which it can be built.
 pub(crate) trait ReboundRecorder: Send + Sync {
-    /// `inner_holds_memory`: whether the wrapped tools hold a `memory` tool
-    /// of their own now.
-    fn memory(&self, inner_holds_memory: bool) -> ReboundMemory<'_>;
+    /// `inner`: the `memory` tool the wrapped tools hold now.
+    fn memory(&self, inner: InnerMemory) -> ReboundMemory<'_>;
 }
 
 static NEXT_RECORDER_EXECUTION_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
@@ -2344,14 +2635,11 @@ impl RecorderToolDispatcher {
             .flatten()
     }
 
-    /// Whether the wrapped tools hold a `memory` tool of their own now.
-    fn inner_holds_memory(&self) -> bool {
-        self.inner.as_ref().is_some_and(|inner| {
-            inner
-                .tools()
-                .iter()
-                .any(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME)
-        })
+    /// The `memory` tool the wrapped tools hold now.
+    fn inner_memory(&self) -> InnerMemory {
+        self.inner
+            .as_ref()
+            .map_or(InnerMemory::None, |inner| InnerMemory::of(&inner.tools()))
     }
 
     /// Whether this is a rebinding recorder whose composition binds no
@@ -2360,10 +2648,7 @@ impl RecorderToolDispatcher {
         match &self.binding {
             RecorderBinding::Composed { .. } => false,
             RecorderBinding::Rebound(late) => {
-                matches!(
-                    late.memory(self.inner_holds_memory()),
-                    ReboundMemory::Untouched
-                )
+                matches!(late.memory(self.inner_memory()), ReboundMemory::Untouched)
             }
         }
     }
@@ -2374,7 +2659,7 @@ impl RecorderToolDispatcher {
     fn recorder_now(&self) -> Option<&MemoryRecorder> {
         match &self.binding {
             RecorderBinding::Composed { recorder, .. } => Some(recorder),
-            RecorderBinding::Rebound(late) => match late.memory(self.inner_holds_memory()) {
+            RecorderBinding::Rebound(late) => match late.memory(self.inner_memory()) {
                 ReboundMemory::Own(recorder) => Some(recorder),
                 ReboundMemory::Withheld | ReboundMemory::Untouched => None,
             },
@@ -2663,17 +2948,14 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
             RecorderBinding::Rebound(late) => late,
         };
         let Some(inner) = self.inner.as_ref() else {
-            return match late.memory(false) {
+            return match late.memory(InnerMemory::None) {
                 ReboundMemory::Own(_) => Arc::from([Arc::clone(&self.memory_tool)]),
                 ReboundMemory::Withheld | ReboundMemory::Untouched => Arc::from([]),
             };
         };
         // One read of the wrapped tools decides the whole list.
         let wrapped = inner.tools();
-        let holds_memory = wrapped
-            .iter()
-            .any(|tool| tool.name.as_ref() == MEMORY_TOOL_NAME);
-        let own = match late.memory(holds_memory) {
+        let own = match late.memory(InnerMemory::of(&wrapped)) {
             ReboundMemory::Untouched => return wrapped,
             ReboundMemory::Own(_) => true,
             ReboundMemory::Withheld => false,
@@ -3471,6 +3753,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_legacy_record_forget_reports_no_retired_revision() -> Result<(), AgentMemoryError> {
+        use crate::memory::records::MemoryAuthor;
+
+        struct LegacyForget(AtomicBool);
+        #[async_trait]
+        impl AgentMemoryProvider for LegacyForget {
+            async fn recall(
+                &self,
+                _: AgentMemoryRecallRequest,
+            ) -> Result<Vec<AgentMemoryRecord>, AgentMemoryError> {
+                Ok(Vec::new())
+            }
+
+            async fn forget_record_authored(
+                &self,
+                scope: &MemoryScope,
+                memory_id: &str,
+                author: MemoryAuthor,
+            ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+                assert_eq!(scope.realm(), "test");
+                assert_eq!(memory_id, "earlier-revision");
+                assert_eq!(author, MemoryAuthor::Application);
+                assert!(!self.0.swap(true, Ordering::SeqCst), "forget must run once");
+                Ok(AgentMemoryForgetResult {
+                    memory_id: "stable-record".into(),
+                    deleted: true,
+                })
+            }
+        }
+
+        let store = LegacyForget(AtomicBool::new(false));
+        let scope = MemoryScope::Realm {
+            realm: "test".into(),
+        };
+        let (record, retired_revision) = store
+            .forget_record_with_revision_authored(
+                &scope,
+                "earlier-revision",
+                MemoryAuthor::Application,
+            )
+            .await?;
+        assert!(store.0.load(Ordering::SeqCst));
+        assert!(record.deleted);
+        assert_eq!(record.memory_id, "stable-record");
+        assert_eq!(retired_revision, None);
+        Ok(())
+    }
+
     struct FailingProvider;
 
     #[async_trait]
@@ -4014,6 +4345,133 @@ memory = false
             &realm_profile,
             &explicit_policy,
         ));
+        Ok(())
+    }
+
+    /// Agent memory follows the agent's own switch of the memory family
+    /// where its profile's own switch decides: a value that named a
+    /// disable (no request is taken with one, and no record holds one)
+    /// would get neither the recorder nor the build's memory section
+    /// whatever its profile gives, an agent switched on gets both while its profile's
+    /// switch is off, and an agent that overrides another family, or none,
+    /// gets what its profile gives. Where the profile's answer is a bound
+    /// (the host said no, or the profile is bound by reference and the host
+    /// gave no answer) no agent gets it, a stored enable included.
+    #[test]
+    fn agent_memory_follows_the_agents_own_memory_switch_over_its_profiles()
+    -> Result<(), Box<dyn Error>> {
+        let host = crate::identity_creation::Requester::Host {
+            surface: "rpc".to_owned(),
+        };
+        let overrides = |family: &str, switch: &str| {
+            crate::identity_creation::ToolOverridesRequest::of([(family, switch)])
+                .normalized(&host, "set.tool_overrides")
+                .map_err(|refusal| refusal.to_string())
+        };
+        // A request that names a disable is refused for what it asks, at
+        // the family's field: the kind, the feature and the field.
+        let refused =
+            match crate::identity_creation::ToolOverridesRequest::of([("memory", "disable")])
+                .normalized(&host, "set.tool_overrides")
+            {
+                Err(refusal) => refusal.to_data(),
+                Ok(taken) => {
+                    return Err(
+                        format!("a request that names a disable was taken: {taken:?}").into(),
+                    );
+                }
+            };
+        assert_eq!(
+            refused,
+            serde_json::json!({
+                "kind": "unsupported",
+                "feature": "tool_family_not_removed_per_agent",
+                "field": "set.tool_overrides.families.memory",
+            })
+        );
+        let off: crate::identity_creation::AgentToolOverrides =
+            serde_json::from_value(serde_json::json!({"families": {"memory": "disable"}}))?;
+        let on = overrides("memory", "enable")?;
+        let other = overrides("shell", "enable")?;
+        let none = crate::identity_creation::AgentToolOverrides::default();
+        for per_profile in [false, true] {
+            let own = ProfileMemoryAnswer::Own(per_profile);
+            assert!(!agent_memory_enabled(&off, own), "{per_profile}");
+            assert!(agent_memory_enabled(&on, own), "{per_profile}");
+            assert_eq!(agent_memory_enabled(&other, own), per_profile);
+            assert_eq!(agent_memory_enabled(&none, own), per_profile);
+        }
+        for stored in [&off, &on, &other, &none] {
+            assert!(
+                !agent_memory_enabled(stored, ProfileMemoryAnswer::Bound),
+                "{stored:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What a profile says of agent memory, one answer for the build, the
+    /// side chat, the write and the read: the host's no is a bound, its
+    /// yes a switch that is on; with no explicit answer an inline profile's
+    /// `tools.memory` is the switch, and a profile bound by reference, or
+    /// one the mob lacks, is a bound.
+    #[test]
+    fn a_profiles_answer_on_agent_memory_is_a_bound_or_its_own_switch() -> Result<(), Box<dyn Error>>
+    {
+        fn name(profile: &str) -> meerkat_mob::ProfileName {
+            meerkat_mob::ProfileName::from(profile)
+        }
+        let definition = meerkat_mob::MobDefinition::from_toml(
+            "[mob]\nid = \"answers\"\n\n[profiles.keeper]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.keeper.tools]\ncomms = true\nmemory = true\n\n\
+             [profiles.plain]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.plain.tools]\ncomms = true\n\n\
+             [profiles.shared]\nrealm_profile = \"shared\"\n",
+        )?;
+        let none = BTreeMap::new();
+        let answer = |profile: &str, explicit: &BTreeMap<meerkat_mob::ProfileName, bool>| {
+            profile_memory_answer(&definition, &name(profile), explicit)
+        };
+        assert_eq!(answer("keeper", &none), ProfileMemoryAnswer::Own(true));
+        assert_eq!(answer("plain", &none), ProfileMemoryAnswer::Own(false));
+        assert_eq!(answer("shared", &none), ProfileMemoryAnswer::Bound);
+        assert_eq!(answer("absent", &none), ProfileMemoryAnswer::Bound);
+        for profile in ["keeper", "plain", "shared", "absent"] {
+            let yes = BTreeMap::from([(name(profile), true)]);
+            let no = BTreeMap::from([(name(profile), false)]);
+            assert_eq!(
+                answer(profile, &yes),
+                ProfileMemoryAnswer::Own(true),
+                "{profile}"
+            );
+            assert_eq!(
+                answer(profile, &no),
+                ProfileMemoryAnswer::Bound,
+                "{profile}"
+            );
+            // The side chat's gate and the build read the same answer.
+            assert!(definition_profile_enables_agent_memory(
+                &definition,
+                &name(profile),
+                &yes
+            ));
+            assert!(!definition_profile_enables_agent_memory(
+                &definition,
+                &name(profile),
+                &no
+            ));
+        }
+        assert!(definition_profile_enables_agent_memory(
+            &definition,
+            &name("keeper"),
+            &none
+        ));
+        for profile in ["plain", "shared", "absent"] {
+            assert!(
+                !definition_profile_enables_agent_memory(&definition, &name(profile), &none),
+                "{profile}"
+            );
+        }
         Ok(())
     }
 

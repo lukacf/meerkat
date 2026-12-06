@@ -273,6 +273,14 @@ async getWorkGraphSnapshot(filter?: WorkGraphSnapshotFilter): Promise<WorkGraphS
 async listWorkGraphEvents(filter?: WorkGraphEventFilter): Promise<WorkEventsResult>
 async getWorkGraphGoalStatus(params: GoalStatusRequest): Promise<GoalStatusResult>
 async listWorkGraphAttention(params?: AttentionListRequest): Promise<AttentionListResult>
+// Work orders: reads only, made for the party the host bound on the server's
+// WorkGraph service; a plain rkat-rpc binds none and refuses actor_required.
+async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead>
+async listWorkGraphOrders(filter?: WorkOrderFilter): Promise<WorkOrdersResult>
+// The responsibility register: one read, of one responsibility named by its
+// id or its work item, made for the party the host bound; a plain rkat-rpc
+// binds none and refuses actor_required. The register is unstable.
+async readWorkGraphRegister(target: { responsibilityId: string } | { workId: string }): Promise<WorkRegisterReadback>
 
 async readMobEvents(mobId: string, options?: MobEventsOptions): Promise<MobEventsResult>
 async spawnMobMembers(mobId: string, specs: SpawnSpec[]): Promise<MobSpawnManyResultEntry[]>

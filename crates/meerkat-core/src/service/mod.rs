@@ -4,12 +4,14 @@
 //! Implementations may be ephemeral (in-memory only) or persistent (backed by a store).
 
 pub mod context_append;
+pub mod guidance;
 pub mod operator_instructions;
 pub mod transport;
 pub use context_append::{
     ContextControlFacts, PreparedSystemContextAppend, SystemContextAppendControl,
     SystemContextControlRequest,
 };
+pub use guidance::{SessionGuidanceRead, SessionGuidanceReadError, SessionServiceGuidanceExt};
 pub use operator_instructions::{
     SessionInstructionError, SessionInstructionRead, SessionServiceInstructionExt,
 };
@@ -1554,6 +1556,14 @@ pub enum SessionBuildIntent {
     Mint,
 }
 
+impl SessionBuildIntent {
+    /// A build with no session carrier mints a fresh session. With a carrier,
+    /// its declared intent distinguishes a pre-assigned mint from a resume.
+    pub fn for_carrier(self, carrier: Option<&Session>) -> Self {
+        if carrier.is_some() { self } else { Self::Mint }
+    }
+}
+
 /// Optional build-time options used by factory-backed session builders.
 #[derive(Clone)]
 pub struct SessionBuildOptions {
@@ -2446,19 +2456,46 @@ pub struct ParentToolCompositionAuthority {
 struct ParentToolCompositionAuthorityInner {
     tool_scope: RwLock<Option<crate::ToolScope>>,
     resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+    session_id: crate::SessionId,
+    build_intent: SessionBuildIntent,
+    member_binding: Option<crate::MobMemberBinding>,
 }
 
 impl ParentToolCompositionAuthority {
     #[cfg_attr(not(meerkat_internal_agent_factory_build), allow(dead_code))]
     fn new_from_agent_factory_composition(
         resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+        session_id: crate::SessionId,
+        build_intent: SessionBuildIntent,
+        member_binding: Option<crate::MobMemberBinding>,
     ) -> Self {
         Self {
             inner: Arc::new(ParentToolCompositionAuthorityInner {
                 tool_scope: RwLock::new(None),
                 resolved_tool_access_policy,
+                session_id,
+                build_intent,
+                member_binding,
             }),
         }
+    }
+
+    /// The session the factory built, whether it minted or resumed that
+    /// session, and the member binding it resolved. A resume with no binding
+    /// is unclassified: an older member session need not record one. These
+    /// are facts about the build, not a current role or a grant.
+    pub fn session_member_binding(
+        &self,
+    ) -> (
+        &crate::SessionId,
+        SessionBuildIntent,
+        Option<&crate::MobMemberBinding>,
+    ) {
+        (
+            &self.inner.session_id,
+            self.inner.build_intent,
+            self.inner.member_binding.as_ref(),
+        )
     }
 
     #[cfg_attr(not(meerkat_internal_agent_factory_build), allow(dead_code))]
@@ -2614,17 +2651,23 @@ fn validate_agent_factory_parent_tool_composition_bridge_token(
 #[doc(hidden)]
 #[allow(improper_ctypes_definitions, unsafe_code)]
 #[unsafe(export_name = concat!(
-    "__meerkat_agent_factory_parent_tool_composition_authority_new_v2_",
+    "__meerkat_agent_factory_parent_tool_composition_authority_new_v4_",
     env!("MEERKAT_AGENT_FACTORY_POLICY_BRIDGE_SYMBOL_SUFFIX")
 ))]
 pub(crate) extern "Rust" fn agent_factory_parent_tool_composition_authority_new(
     token: &'static (dyn std::any::Any + Send + Sync),
     resolved_tool_access_policy: Option<crate::ops::ToolAccessPolicy>,
+    session_id: crate::SessionId,
+    build_intent: SessionBuildIntent,
+    member_binding: Option<crate::MobMemberBinding>,
 ) -> Result<ParentToolCompositionAuthority, String> {
     validate_agent_factory_parent_tool_composition_bridge_token(token)?;
     Ok(
         ParentToolCompositionAuthority::new_from_agent_factory_composition(
             resolved_tool_access_policy,
+            session_id,
+            build_intent,
+            member_binding,
         ),
     )
 }
@@ -2750,6 +2793,16 @@ pub struct ResumeOverrideMask {
 }
 
 impl SessionBuildOptions {
+    /// Allocate the ID for a new build and keep its original in-process seed.
+    /// Unlike `mint_session_with_id`, this cannot claim a caller-selected ID.
+    pub fn mint_fresh_session(&mut self) -> SessionId {
+        let session = Session::new();
+        let id = session.id().clone();
+        self.resume_session = Some(session);
+        self.resume_session_intent = SessionBuildIntent::Mint;
+        id
+    }
+
     /// Seat this build on a new session minted under the pre-assigned
     /// `session_id`.
     pub fn mint_session_with_id(&mut self, session_id: SessionId) {
@@ -2768,10 +2821,8 @@ impl SessionBuildOptions {
     /// pre-assigned id of a mint, [`SessionBuildIntent::Resume`] when it
     /// continues the session it carries.
     pub fn session_build_intent(&self) -> SessionBuildIntent {
-        match self.resume_session {
-            None => SessionBuildIntent::Mint,
-            Some(_) => self.resume_session_intent,
-        }
+        self.resume_session_intent
+            .for_carrier(self.resume_session.as_ref())
     }
 
     /// Apply the shared rehydration rule for mob operator access.
@@ -5234,7 +5285,12 @@ mod tests {
             "a gated name no grant opened stays hidden"
         );
 
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(None);
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            None,
+            crate::SessionId::new(),
+            SessionBuildIntent::Mint,
+            None,
+        );
         authority.set_tool_scope_from_agent_factory_composition(&scope);
         let snapshot = authority
             .snapshot_visible_tools()
@@ -5353,7 +5409,12 @@ mod tests {
             crate::tool_scope::generated_test_tool_visibility_owner_from(visibility_owner),
         )
         .expect("tool scope");
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(None);
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            None,
+            crate::SessionId::new(),
+            SessionBuildIntent::Mint,
+            None,
+        );
         authority.set_tool_scope_from_agent_factory_composition(&scope);
 
         for open_first in [true, false] {
@@ -5661,6 +5722,7 @@ mod tests {
             | AgentError::HookExecutionFailed { .. }
             | AgentError::HookConfigInvalid { .. }
             | AgentError::TerminalFailure { .. }
+            | AgentError::EmptyProviderResponse { .. }
             | AgentError::NoPendingBoundary
             | AgentError::ControlAppendBlockedByCallbackBatch
             | AgentError::DurableSnapshotSyncUnsupported
@@ -6449,9 +6511,22 @@ mod tests {
         let policy = crate::ops::ToolAccessPolicy::DenyList(
             ["restricted".to_string()].into_iter().collect(),
         );
-        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(Some(
-            policy.clone(),
-        ));
+        let session = crate::SessionId::new();
+        let member = crate::MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let authority = ParentToolCompositionAuthority::new_from_agent_factory_composition(
+            Some(policy.clone()),
+            session.clone(),
+            SessionBuildIntent::Resume,
+            Some(member.clone()),
+        );
+        assert_eq!(
+            authority.session_member_binding(),
+            (&session, SessionBuildIntent::Resume, Some(&member))
+        );
         authority.set_tool_scope_from_agent_factory_composition(&tool_scope);
         let ctx = MobToolSnapshotContext::ParentOwned(authority);
         match ctx {

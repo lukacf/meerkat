@@ -1,0 +1,543 @@
+{
+  "agent": {
+    "profile": "worker",
+    "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spec_revision": 2,
+    "can_change": true,
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false}, "hand_back": {"allowed": true}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "shell",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off", "lock": "not_offered_by_host"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no", "reason": "not_offered_by_host"},
+        "switchable": {"enable": false, "disable": false, "reason": "not_offered_by_host"},
+        "entries": [
+          {"name": "shell", "title": "shell", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_job_status", "title": "shell_job_status", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_jobs", "title": "shell_jobs", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_job_cancel", "title": "shell_job_cancel", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "monitor_start", "title": "monitor_start", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "memory",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "memory_search", "title": "memory_search", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "workgraph",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off", "lock": "not_offered_by_host"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no", "reason": "not_offered_by_host"},
+        "switchable": {"enable": false, "disable": false, "reason": "grants_authority"},
+        "grants": ["workgraph_namespace"],
+        "entries": [
+          {"name": "workgraph_create", "title": "workgraph_create", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_get", "title": "workgraph_get", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_list", "title": "workgraph_list", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_ready", "title": "workgraph_ready", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_snapshot", "title": "workgraph_snapshot", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_events", "title": "workgraph_events", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_claim", "title": "workgraph_claim", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_release", "title": "workgraph_release", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_update", "title": "workgraph_update", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_policy_escalate", "title": "workgraph_policy_escalate", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_block", "title": "workgraph_block", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_close", "title": "workgraph_close", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_link", "title": "workgraph_link", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_add_evidence", "title": "workgraph_add_evidence", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_attention_reassign", "title": "workgraph_attention_reassign", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "mob",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no"},
+        "switchable": {"enable": false, "disable": false, "reason": "grants_authority"},
+        "grants": ["spawn_profiles"],
+        "entries": [
+          {"name": "delegate", "title": "delegate", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "conclude_objective", "title": "conclude_objective", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "fork_off", "title": "fork_off", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "council", "title": "council", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_create", "title": "mob_create", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_destroy", "title": "mob_destroy", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_spawn_member", "title": "mob_spawn_member", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_retire_member", "title": "mob_retire_member", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_check_member", "title": "mob_check_member", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_list_members", "title": "mob_list_members", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_list", "title": "mob_list", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_wire", "title": "mob_wire", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_unwire", "title": "mob_unwire", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_create", "title": "mob_profile_create", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_get", "title": "mob_profile_get", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_list", "title": "mob_profile_list", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_update", "title": "mob_profile_update", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_delete", "title": "mob_profile_delete", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "mob_profile_list_sources", "title": "mob_profile_list_sources", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "schedule",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "meerkat_schedule_create", "title": "meerkat_schedule_create", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_get", "title": "meerkat_schedule_get", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_list", "title": "meerkat_schedule_list", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_update", "title": "meerkat_schedule_update", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_pause", "title": "meerkat_schedule_pause", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_resume", "title": "meerkat_schedule_resume", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_delete", "title": "meerkat_schedule_delete", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "meerkat_schedule_occurrences", "title": "meerkat_schedule_occurrences", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "image_generation",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off", "lock": "not_offered_by_host"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no", "reason": "not_offered_by_host"},
+        "switchable": {"enable": false, "disable": false, "reason": "not_offered_by_host"},
+        "entries": [
+          {"name": "generate_image", "title": "generate_image", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      }
+    ]
+  },
+  "agent_built": {
+    "profile": "worker",
+    "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spec_revision": 2,
+    "can_change": true,
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "on", "source": "live"},
+        "usable": {"state": "yes"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "tools": ["datetime"],
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false}, "hand_back": {"allowed": true}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}}
+        ]
+      }
+    ]
+  },
+  "agent_under_a_rule": {
+    "profile": "worker",
+    "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spec_revision": 2,
+    "can_change": true,
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "access_denied"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false}, "hand_back": {"allowed": true}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "tool_grant_required"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "shell",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off", "lock": "not_offered_by_host"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no", "reason": "not_offered_by_host"},
+        "switchable": {"enable": false, "disable": false, "reason": "not_offered_by_host"},
+        "entries": [
+          {"name": "shell", "title": "shell", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_job_status", "title": "shell_job_status", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_jobs", "title": "shell_jobs", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "shell_job_cancel", "title": "shell_job_cancel", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "monitor_start", "title": "monitor_start", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "tool_given_by_profile"}, "hand_back": {"allowed": true}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "memory",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no"},
+        "switchable": {"enable": false, "disable": false, "reason": "access_denied"},
+        "entries": [
+          {"name": "memory_search", "title": "memory_search", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+        ]
+      }
+    ]
+  },
+  "agent_denied": {
+    "profile": "worker",
+    "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spec_revision": 2,
+    "can_change": false,
+    "change_refusal": {"kind": "access_denied"},
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      }
+    ]
+  },
+  "agent_approval_unavailable": {
+    "profile": "worker",
+    "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "spec_revision": 2,
+    "can_change": false,
+    "change_refusal": {"kind": "approval_unavailable"},
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "access_denied"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      }
+    ]
+  },
+  "profile_change_denied": {
+    "profile": "worker",
+    "can_change": false,
+    "change_refusal": {"kind": "change_denied", "change": "tools"},
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "resolved": {"state": "off"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "shell",
+        "preset": "off",
+        "resolved": {"state": "off", "lock": "not_offered_by_host"},
+        "switchable": {"enable": false, "disable": false, "reason": "not_offered_by_host"},
+        "entries": [
+          {"name": "shell", "title": "shell", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "shell_job_status", "title": "shell_job_status", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "shell_jobs", "title": "shell_jobs", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "shell_job_cancel", "title": "shell_job_cancel", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "monitor_start", "title": "monitor_start", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "resolved": {"state": "on"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "memory",
+        "preset": "off",
+        "resolved": {"state": "off"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "memory_search", "title": "memory_search", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      }
+    ]
+  },
+  "agent_owner_read_only": {
+    "profile": "worker",
+    "spec_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "can_change": false,
+    "change_refusal": {"kind": "owner_read_only"},
+    "access_configured": true,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "override": "inherit",
+        "resolved": {"state": "off"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "no"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "override": "inherit",
+        "resolved": {"state": "on"},
+        "active": {"state": "not_known", "source": "none"},
+        "usable": {"state": "not_known"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "access_denied"}, "hand_back": {"allowed": false, "reason": "access_denied"}}
+        ]
+      }
+    ]
+  },
+  "profile_alone": {
+    "profile": "worker",
+    "can_change": false,
+    "change_refusal": {"kind": "access_denied"},
+    "access_configured": false,
+    "removal": "not_supported",
+    "units": [
+      {
+        "kind": "family",
+        "id": "builtins",
+        "preset": "off",
+        "resolved": {"state": "off"},
+        "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        "entries": [
+          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}}
+        ]
+      },
+      {
+        "kind": "family",
+        "id": "comms",
+        "preset": "on",
+        "resolved": {"state": "on"},
+        "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        "entries": [
+          {"name": "send_message", "title": "send_message", "profile": "on", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "reply_to_peer", "title": "reply_to_peer", "profile": "on", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "send_request", "title": "send_request", "profile": "on", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "send_response", "title": "send_response", "profile": "on", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}},
+          {"name": "peers", "title": "peers", "profile": "on", "add": {"allowed": false, "reason": "no_access_configuration"}, "hand_back": {"allowed": false, "reason": "no_access_configuration"}}
+        ]
+      }
+    ]
+  }
+}

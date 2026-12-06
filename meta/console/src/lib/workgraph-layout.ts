@@ -81,7 +81,7 @@ export function workGraphOwnerMob(id: string): string {
 /// of the key's mob. For a mob other than the console's own that the
 /// directory holds members of, that is the member `<mob>/<member>`, never a
 /// member of the same name in another mob.
-function workGraphOwnerMemberEntry(id: string, directory?: AgentDirectory): AgentDirectoryEntry | undefined {
+export function workGraphOwnerMemberEntry(id: string, directory?: AgentDirectory): AgentDirectoryEntry | undefined {
   const member = workGraphOwnerMember(id);
   if (member === id.trim()) return undefined;
   const mob = workGraphOwnerMob(id);

@@ -1204,6 +1204,30 @@
       "name": "mob/release_member",
       "params_type": "MobReleaseMemberParams",
       "result_type": "MobReleaseMemberResult"
+    },
+    {
+      "description": "Get one work order of the bound party",
+      "name": "workgraph/orders/get",
+      "params_type": "WorkOrderIdParams",
+      "result_type": "WorkOrderRead"
+    },
+    {
+      "description": "List the bound party's work orders",
+      "name": "workgraph/orders/list",
+      "params_type": "WorkOrderFilter",
+      "result_type": "WorkOrdersResult"
+    },
+    {
+      "description": "Read one responsibility as the bound party",
+      "name": "workgraph/register/read",
+      "params_type": "WorkRegisterReadParams",
+      "result_type": "WorkRegisterReadback"
+    },
+    {
+      "description": "Read where a session stands with each guidance the product gives it, without materializing it",
+      "name": "session/guidance_status",
+      "params_type": "SessionGuidanceStatusParams",
+      "result_type": "SessionGuidanceStatusResult"
     }
   ],
   "notifications": [

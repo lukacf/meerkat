@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+A gateway with the next-run instruction change answers `applies_at_next_run`
+for models that accept system instructions only in the leading prefix.
+The SDK still accepts `applies_after_compaction` from an older gateway.
+
+### Added
+
+- `identities.tools({ name?, profile? })` reads an agent's tools
+  (`meta/identity/tools`): the tools of the agent `name`, of a profile
+  alone, or of the agent as it would stand on a profile. It resolves an
+  `AgentToolsPage`: `profile`, `specDigest`, `specRevision`, `canChange`
+  with `changeRefusal`, `accessConfigured` (`false` where nobody can add a
+  tool until the host lists an administrator), `removal` (`not_supported`)
+  and `units`, one `AgentToolUnit` per tool family. A unit carries `kind`,
+  `id`, `preset`, `override`, `resolved` (`AgentToolResolved`: `state`,
+  `lock`), `active` (`AgentToolActive`: `state`, `source`, `asOfMs`),
+  `usable` (`AgentToolUsable`: `state`, `reason`), `switchable`
+  (`AgentToolSwitchable`: `enable`, `disable`, `reason`: which of the
+  family's switches a change by the caller may store), `grants`, `tools`
+  (the family's tools the agent's member has mounted) and `entries`, one
+  `AgentToolEntry` per tool of the family: `name`, `title`, `description`,
+  `profile` (`on`, `off`, `not_known`), `stored` (`add` or `null`) and the
+  two `AgentToolChoice` values `add` and `handBack` (`allowed`, `reason`).
+  A page's `changeRefusal` is an `AgentToolsChangeRefusal` (`kind`,
+  `feature`, `change`). The read wakes no agent and writes nothing.
+
+- `AGENT_TOOL_REASONS` is the closed vocabulary of an `AgentToolChoice`'s
+  `reason` (ten tokens), `AgentToolReason` its union and
+  `isAgentToolReason` its guard. A reason of a gateway newer than this SDK
+  is kept as its token, and the guard is `false` for it.
+
+- The SDK sends no choice of tools. `identities.create` and
+  `identities.update` have no member for an agent's stored tools, so an
+  update leaves them as they are.
+
+- `IdentityChangePlan.toolsOutcome`: on the plan of a change that also
+  changes or carries an agent's tools, what the host's rules for a change
+  of tools gave by themselves (`allow`, `require_approval`; advisory, a
+  value of a newer gateway is kept as its text). `outcome` is then the
+  stricter of the two and `change` stays the class. The member is optional:
+  it is absent on a plan with no tools in it and on the plan of an update
+  of tools alone, whose `change` is `tools`.
+
 ## 0.9.20
 
 ### Added

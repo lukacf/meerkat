@@ -47,17 +47,18 @@ function renderDock(agents: ConsoleAgent[], visibleControls?: NavKind[]) {
   return { view, chatPaneId, handlers, focusedPanelId: state.focusedPanelId };
 }
 
-const ALL_VIEWS: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "schedules"];
+const ALL_VIEWS: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
 const ids = (container: HTMLElement, prefix: string) => [...container.querySelectorAll(`[data-testid^="${prefix}"]`)]
   .map((node) => node.getAttribute("data-testid")?.slice(prefix.length));
 
 describe("MetaDock pane menu (B16)", () => {
   it("lists every view the sidebar lists, in its order and with icons", () => {
     // The host's controls arrive in its own order; the menu shows the nav's.
-    const { view, chatPaneId } = renderDock([agent("router", "Router")], ["schedules", "memory", "topology", "access", "workgraph", "gating"]);
+    const { view, chatPaneId } = renderDock([agent("router", "Router")], ["schedules", "workorders", "memory", "topology", "access", "workgraph", "gating"]);
     fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
-    expect(ids(view.container, "pane-menu-view:")).toEqual(["topology", "gating", "access", "memory", "workgraph", "schedules"]);
-    for (const kind of ["memory", "workgraph", "access", "schedules"]) {
+    expect(ids(view.container, "pane-menu-view:")).toEqual(["topology", "gating", "access", "memory", "workgraph", "workorders", "schedules"]);
+    expect(view.getByTestId("pane-menu-view:workorders").textContent).toBe("Work orders");
+    for (const kind of ["memory", "workgraph", "workorders", "access", "schedules"]) {
       expect(view.getByTestId(`pane-menu-view:${kind}`).querySelector("svg.pane-menu__icon use")?.getAttribute("href")).toBe(`#i-${kind}`);
     }
     expect(view.getByTestId("pane-menu-view:gating").textContent).toBe("Approvals");

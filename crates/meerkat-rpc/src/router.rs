@@ -1852,6 +1852,23 @@ pub(crate) enum ProcessDefaultRoute {
     Leave,
 }
 
+/// The answer of `session/guidance_status` for a read the session's document
+/// gave. A record whose status has no wire form in this build refuses the
+/// whole read as the server's fault: the answer never names a status it
+/// could not read as another, and never leaves a record out.
+fn guidance_status_response(
+    id: Option<crate::protocol::RpcId>,
+    projected: Result<
+        meerkat_contracts::SessionGuidanceStatusResult,
+        meerkat_contracts::GuidanceStatusNotOnWire,
+    >,
+) -> RpcResponse {
+    match projected {
+        Ok(result) => RpcResponse::success(id, result),
+        Err(not_on_wire) => RpcResponse::error(id, error::INTERNAL_ERROR, not_on_wire.to_string()),
+    }
+}
+
 impl MethodRouter {
     /// Create a new method router.
     ///
@@ -3033,6 +3050,9 @@ impl MethodRouter {
             "session/no_action_record" => {
                 routed_arm(|| self.handle_session_no_action_record(id, params)).await
             }
+            "session/guidance_status" => {
+                routed_arm(|| self.handle_session_guidance_status(id, params)).await
+            }
             "session/restore_transcript_revision" => {
                 routed_arm(|| self.handle_session_restore_transcript_revision(id, params)).await
             }
@@ -3234,6 +3254,24 @@ impl MethodRouter {
             "workgraph/waits" => {
                 routed_arm(|| handlers::workgraph::handle_waits(id, params, self.runtime.clone()))
                     .await
+            }
+            "workgraph/orders/get" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_order_get(id, params, self.runtime.clone())
+                })
+                .await
+            }
+            "workgraph/orders/list" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_order_list(id, params, self.runtime.clone())
+                })
+                .await
+            }
+            "workgraph/register/read" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_register_read(id, params, self.runtime.clone())
+                })
+                .await
             }
             "turn/start" => {
                 routed_arm(|| {
@@ -4958,6 +4996,54 @@ impl MethodRouter {
                     record,
                     asked_run.as_ref(),
                 ),
+            ),
+            Err(error) => RpcResponse::from_error(id, error),
+        }
+    }
+
+    /// `session/guidance_status`: where the session stands with each
+    /// guidance the product gives it, from its committed document, read
+    /// without materializing it. A mob member's session is read through its
+    /// mob's session service.
+    async fn handle_session_guidance_status(
+        &self,
+        id: Option<crate::protocol::RpcId>,
+        params: Option<&serde_json::value::RawValue>,
+    ) -> RpcResponse {
+        let params: meerkat_contracts::SessionGuidanceStatusParams =
+            match handlers::parse_params(params) {
+                Ok(params) => params,
+                Err(response) => return response.with_id(id),
+            };
+        let session_id = match handlers::parse_session_id_for_runtime(
+            id.clone(),
+            &params.session_id,
+            &self.runtime,
+        ) {
+            Ok(session_id) => session_id,
+            Err(response) => return response,
+        };
+        let read = match self.resolve_session_owner(&session_id).await {
+            Some(SessionOwner::Runtime) => self.runtime.read_session_guidance(&session_id).await,
+            #[cfg(feature = "mob")]
+            Some(SessionOwner::Mob) => self
+                .mob_state
+                .session_service()
+                .read_member_guidance(&session_id)
+                .await
+                .map_err(crate::session_runtime::session_guidance_read_error_to_rpc),
+            None => {
+                return RpcResponse::error(
+                    id,
+                    error::SESSION_NOT_FOUND,
+                    format!("Session not found: {session_id}"),
+                );
+            }
+        };
+        match read {
+            Ok(read) => guidance_status_response(
+                id,
+                meerkat_contracts::SessionGuidanceStatusResult::from_read(&session_id, &read),
             ),
             Err(error) => RpcResponse::from_error(id, error),
         }
@@ -17000,6 +17086,181 @@ mod tests {
             status["slots"][0]["recorded"],
             serde_json::json!({ "revision": 1, "effect": "active" })
         );
+    }
+
+    /// `session/guidance_status` over JSON-RPC: a session no build matched a
+    /// guidance to answers an empty list under its own id, a session that
+    /// does not exist answers `SESSION_NOT_FOUND`, and params with a field
+    /// the method does not name are refused before anything is read.
+    #[tokio::test]
+    async fn session_guidance_status_reads_over_rpc() {
+        let (router, _notif_rx) = test_router().await;
+        let created = router
+            .dispatch(make_request(
+                "session/create",
+                serde_json::json!({ "prompt": "Hello" }),
+            ))
+            .await
+            .unwrap();
+        let session_id = result_value(&created)["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let status = result_value(
+            &router
+                .dispatch(make_request(
+                    "session/guidance_status",
+                    serde_json::json!({ "session_id": session_id }),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            status,
+            serde_json::json!({ "session_id": session_id, "guidance": [] }),
+            "the test router composes no work order tools, so no guidance is matched"
+        );
+
+        let missing = router
+            .dispatch(make_request(
+                "session/guidance_status",
+                serde_json::json!({ "session_id": SessionId::new() }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            missing.error.as_ref().map(|error| error.code),
+            Some(error::SESSION_NOT_FOUND)
+        );
+
+        let named = router
+            .dispatch(make_request(
+                "session/guidance_status",
+                serde_json::json!({ "session_id": session_id, "guidance": "work-orders" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            named.error.as_ref().map(|error| error.code),
+            Some(error::INVALID_PARAMS),
+            "the read takes a session and nothing else"
+        );
+    }
+
+    /// A record whose status has no wire form in this build refuses the
+    /// whole `session/guidance_status` read as the server's fault: no
+    /// result, no data, and the message names the guidance.
+    #[test]
+    fn session_guidance_status_refuses_a_status_without_a_wire_form() {
+        let response = guidance_status_response(
+            Some(crate::protocol::RpcId::Num(7)),
+            Err(meerkat_contracts::GuidanceStatusNotOnWire::of(
+                "work-orders",
+            )),
+        );
+        assert!(response.result.is_none(), "a refused read answers nothing");
+        let refused = response.error.as_ref().expect("the read is refused");
+        assert_eq!(refused.code, error::INTERNAL_ERROR);
+        assert!(refused.data.is_none(), "{:?}", refused.data);
+        assert_eq!(
+            refused.message,
+            "the session's record of the guidance `work-orders` holds a status that has no wire form"
+        );
+    }
+
+    /// `session/guidance_status` answers a session whose build composed the
+    /// work order tools with its record, end to end: the wire record a
+    /// client reads, at the product's version and the digest of its text.
+    #[cfg(feature = "workgraph")]
+    #[tokio::test]
+    async fn session_guidance_status_reads_a_record_over_rpc() {
+        let (router, _notif_rx) = test_router().await;
+        let llm_override: Arc<dyn LlmClient> = Arc::new(MockLlmClient::anthropic());
+        let order_tools: Arc<dyn meerkat_core::AgentToolDispatcher> = Arc::new(
+            meerkat::WorkGraphToolSurface::new(meerkat::WorkGraphService::new(Arc::new(
+                meerkat::MemoryWorkGraphStore::new(),
+            )))
+            .with_order_tools(),
+        );
+        let created = router
+            .runtime
+            .core_session_service()
+            .create_session(meerkat_core::service::CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: "claude-sonnet-4-5".to_string(),
+                prompt: "Hello".to_string().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: None,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+                build: Some(meerkat_core::service::SessionBuildOptions {
+                    llm_client_override: Some(meerkat::encode_llm_client_override_for_service(
+                        llm_override,
+                    )),
+                    override_workgraph: meerkat_core::ToolCategoryOverride::Enable,
+                    realm_id: Some(meerkat_core::RealmId::parse("default").expect("a realm")),
+                    workgraph_namespace_grant: Some(
+                        meerkat::WorkGraphNamespaceGrant::new("default", "default").unwrap(),
+                    ),
+                    workgraph_tools: Some(order_tools),
+                    ..Default::default()
+                }),
+                labels: None,
+            })
+            .await
+            .expect("a session whose build composes the order tools");
+
+        let status = result_value(
+            &router
+                .dispatch(make_request(
+                    "session/guidance_status",
+                    serde_json::json!({ "session_id": created.session_id }),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            status,
+            serde_json::json!({
+                "session_id": created.session_id.to_string(),
+                "guidance": [{
+                    "guidance": meerkat::WORK_ORDER_GUIDANCE_SKILL,
+                    "version": meerkat::WORK_ORDER_GUIDANCE_VERSION,
+                    "content_sha256": meerkat::WORK_ORDER_GUIDANCE_VERSIONS
+                        .last()
+                        .expect("the version table has a row")
+                        .content_sha256,
+                    "status": "given",
+                    "road": "birth",
+                }],
+            }),
+            "the door answers the record the session's document holds"
+        );
+    }
+
+    /// A mob member's session answers `session/guidance_status` through its
+    /// mob's session service, under the member session's own id.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn session_guidance_status_reads_a_mob_members_session() {
+        let (router, _notif_rx) = test_router().await;
+        let mob_id = "mob-guidance-status-member-session";
+        mob_with_one_worker(&router, mob_id).await;
+        let session_id = resolve_mob_bridge_session_id(&router, mob_id, "worker-1").await;
+
+        let status = result_value(
+            &router
+                .dispatch(make_request(
+                    "session/guidance_status",
+                    serde_json::json!({ "session_id": session_id }),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status["session_id"], serde_json::json!(session_id));
+        assert_eq!(status["guidance"], serde_json::json!([]));
     }
 
     /// A member target's `include_forks` crosses the router both ways:

@@ -209,7 +209,7 @@ fn buildbuddy_machine_authority_lane_runs_tlc_machine_verify() {
         "xtask BUILD must declare machine_verify_all_tlc_test"
     );
     // The lane is split so each part fits a CI job limit: the machine-verify
-    // sweep and forty-nine hand-written audit shards, run in parallel;
+    // sweep and fifty-three hand-written audit shards, run in parallel;
     // together they are exactly `make machine-verify` (`--part all`).
     for (target, part) in [
         ("machine_verify_audits_a_tlc_test", "audits-a"),
@@ -251,8 +251,12 @@ fn buildbuddy_machine_authority_lane_runs_tlc_machine_verify() {
         ("machine_verify_audits_al_tlc_test", "audits-al"),
         ("machine_verify_audits_am_tlc_test", "audits-am"),
         ("machine_verify_audits_an_tlc_test", "audits-an"),
+        ("machine_verify_audits_ao_tlc_test", "audits-ao"),
+        ("machine_verify_audits_ap_tlc_test", "audits-ap"),
+        ("machine_verify_audits_aq_tlc_test", "audits-aq"),
         ("machine_verify_audits_as_tlc_test", "audits-as"),
         ("machine_verify_audits_at_tlc_test", "audits-at"),
+        ("machine_verify_audits_au_tlc_test", "audits-au"),
         ("machine_verify_audits_av_tlc_test", "audits-av"),
         ("machine_verify_audits_ax_tlc_test", "audits-ax"),
         ("machine_verify_audits_ay_tlc_test", "audits-ay"),
@@ -308,6 +312,7 @@ fn buildbuddy_machine_authority_lane_runs_tlc_machine_verify() {
         wrapper.contains("machine-verify --all --skip-cargo-tests")
             && wrapper.contains("--skip-tlc-composition meerkat_mob_seam")
             && wrapper.contains("--skip-tlc-composition adaptive_mob_bundle")
+            && wrapper.contains("--skip-tlc-composition work_order_item_bundle")
             && wrapper.contains(
                 "running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness"
             )

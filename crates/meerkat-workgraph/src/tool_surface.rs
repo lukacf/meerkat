@@ -19,15 +19,20 @@ use meerkat_core::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::register_service::WorkRegisterService;
 use crate::tools::{
-    LinkScope, MutationAnswer, WorkGraphToolRefusal, all_workgraph_tool_definitions,
-    answer_workgraph_tools_call, refusal_text_for_caller, say_of_the_caller,
+    LinkScope, MutationAnswer, WorkGraphToolRefusal, WorkOrderToolContract, WorkOrderToolError,
+    WorkRegisterToolContract, WorkRegisterToolError, all_workgraph_tool_definitions,
+    answer_workgraph_tools_call, handle_work_order_tools_call, handle_work_register_tools_call,
+    refusal_text_for_caller, say_of_the_caller, work_order_tools_list, work_register_tools_list,
 };
 use crate::{
     AttentionContextProjection, AttentionProjectionRequest, CloseWorkItemRequest,
     GoalRequestCloseRequest, ProjectedAttentionAuthority, WorkEdgeKind,
     WorkGraphHostedToolContract, WorkGraphService,
 };
+
+pub(crate) const WORKGRAPH_SOURCE_ID: &str = "workgraph";
 
 pub const WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY: &str = "workgraph.attention_projection";
 
@@ -196,6 +201,14 @@ pub struct WorkGraphToolSurface {
     /// keeps no waits a host can serve.
     tool_defs_without_hosted: Arc<[Arc<ToolDef>]>,
     attention_projection: Option<AttentionContextProjection>,
+    /// Whether this surface offers the work order tools. Set only by
+    /// [`Self::with_order_tools`]; a surface without it neither lists nor
+    /// dispatches one.
+    order_tools: bool,
+    /// The register's service, on a surface that offers the register
+    /// tools. Set only by [`Self::with_register_tools`]; a surface without
+    /// it neither lists nor dispatches one.
+    register: Option<WorkRegisterService>,
 }
 
 impl WorkGraphToolSurface {
@@ -207,6 +220,8 @@ impl WorkGraphToolSurface {
             tool_defs_without_hosted: without_hosted(&tool_defs),
             tool_defs,
             attention_projection: None,
+            order_tools: false,
+            register: None,
         }
     }
 
@@ -222,7 +237,111 @@ impl WorkGraphToolSurface {
             tool_defs_without_hosted: without_hosted(&tool_defs),
             tool_defs,
             attention_projection: Some(projection),
+            order_tools: false,
+            register: None,
         }
+    }
+
+    /// The same surface with the work order tools (`workgraph_order_*`)
+    /// beside the item tools.
+    ///
+    /// Host code only: a host calls this where it serves work orders for
+    /// this agent's graph. The surface's service is then that one agent's
+    /// own copy, on which the host bound the agent as the acting party
+    /// ([`WorkGraphService::bound_to`]) and installed its answers about an
+    /// acceptor ([`WorkGraphService::with_order_host_facts`]). Every order
+    /// tool acts as that bound actor and no argument can name another; a
+    /// service bound to nobody answers each of them with the service's own
+    /// [`WorkOrderRefusal::ActorRequired`](crate::WorkOrderRefusal::ActorRequired).
+    ///
+    /// Nothing of the order service is built here: this adds nine static
+    /// tool definitions, and the service, its store and the host's answers
+    /// are reached only when a tool is called.
+    ///
+    /// The order tools follow the item tools' family rule and add nothing
+    /// to it. They are tools of the WorkGraph family, so whatever gives or
+    /// withholds the family gives or withholds them, and a tool restriction
+    /// names each by its own name. A surface scoped to an attention
+    /// projection offers none: an attention's authority names the item
+    /// operations it allows and no order operation, so under a projection,
+    /// whether the surface was built with it or a turn carries it, an order
+    /// tool is refused as any tool outside that authority is.
+    #[must_use]
+    pub fn with_order_tools(mut self) -> Self {
+        if self.attention_projection.is_none() && !self.order_tools {
+            self.order_tools = true;
+            self.add_tool_defs(work_order_tools_list());
+        }
+        self
+    }
+
+    /// Add `tools` after the tools this surface has, in every list it offers
+    /// from: the whole list and the two that leave hosted tools out. The
+    /// order and register tools are served whether or not a host serves the
+    /// store's waits, so each of the three lists holds them.
+    fn add_tool_defs(&mut self, tools: Vec<Value>) {
+        let added = tool_defs_from_values(tools);
+        self.tool_defs = self
+            .tool_defs
+            .iter()
+            .chain(added.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        self.tool_defs_without_wait = without_wait(&self.tool_defs);
+        self.tool_defs_without_hosted = without_hosted(&self.tool_defs);
+    }
+
+    /// Whether this surface offers the work order tools.
+    pub const fn offers_order_tools(&self) -> bool {
+        self.order_tools
+    }
+
+    /// The same surface with the responsibility register's tools
+    /// (`workgraph_register_*`) beside the tools it has.
+    ///
+    /// Host code only: a host calls this where it serves the register of
+    /// this agent's graph, and gives it `register`, that one agent's own
+    /// copy of the register's service: over the register store of this
+    /// surface's WorkGraph, with the agent bound as the acting party
+    /// ([`WorkRegisterService::bound_to`]) and the host's answers about
+    /// seats, decision grants and successions installed
+    /// ([`WorkRegisterService::with_host_facts`]). Every register tool acts
+    /// as that bound actor and no argument can name another; a service
+    /// bound to nobody answers each of them with the service's own
+    /// [`WorkRegisterRefusal::ActorRequired`](crate::WorkRegisterRefusal::ActorRequired).
+    /// A refusal goes out as the service gave it, with its typed form
+    /// beside the text.
+    ///
+    /// Nothing of the register is built or read here: this adds ten static
+    /// tool definitions and keeps the service, which is reached only when
+    /// a register tool is called. Asked again, the tools stay listed once
+    /// and the later service is the one that answers.
+    ///
+    /// The register tools follow the item tools' family rule and add
+    /// nothing to it. They are tools of the WorkGraph family, so whatever
+    /// gives or withholds the family gives or withholds them, and a tool
+    /// restriction names each by its own name. A surface scoped to an
+    /// attention projection offers none: an attention's authority names
+    /// the item operations it allows and no register step, so under a
+    /// projection, whether the surface was built with it or a turn carries
+    /// it, a register tool is refused as any tool outside that authority
+    /// is. The register tools and the work order tools are asked for each
+    /// on their own; neither brings the other.
+    #[must_use]
+    pub fn with_register_tools(mut self, register: WorkRegisterService) -> Self {
+        if self.attention_projection.is_none() {
+            if self.register.is_none() {
+                self.add_tool_defs(work_register_tools_list());
+            }
+            self.register = Some(register);
+        }
+        self
+    }
+
+    /// Whether this surface offers the responsibility register's tools.
+    pub const fn offers_register_tools(&self) -> bool {
+        self.register.is_some()
     }
 
     pub fn service(&self) -> &WorkGraphService {
@@ -249,14 +368,11 @@ impl WorkGraphToolSurface {
         projection: &AttentionContextProjection,
     ) -> Result<TurnToolOverlay, crate::WorkGraphError> {
         let allowed = allowed_tools_for_projection(projection);
-        let blocked_tools = all_workgraph_tool_definitions()
+        let blocked_tools = crate::tools::workgraph_tool_names()
             .into_iter()
-            .filter_map(|tool| {
-                tool["name"]
-                    .as_str()
-                    .map(meerkat_core::types::ToolName::from)
-            })
-            .filter(|name| !allowed.contains(name.as_str()))
+            .chain(crate::tools::workgraph_hosted_tool_names())
+            .filter(|name| !allowed.contains(name))
+            .map(meerkat_core::types::ToolName::from)
             .collect::<Vec<_>>();
         // Fail-closed: a projection that cannot serialize must never produce
         // an overlay without its dispatch-context witness — the consumer
@@ -335,7 +451,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
                         true,
                         tool.provenance.clone().unwrap_or_else(|| ToolProvenance {
                             kind: ToolSourceKind::WorkGraph,
-                            source_id: "workgraph".into(),
+                            source_id: WORKGRAPH_SOURCE_ID.into(),
                             artifact: None,
                         }),
                     )
@@ -505,6 +621,29 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             say_of_the_caller(service, &mut result);
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
+        if self.order_tools && WorkOrderToolContract::from_name(call.name).is_some() {
+            // The order service decides, as the actor the host bound on
+            // this surface's service. A refusal goes out as the service
+            // gave it. A step is written through the view of the caller
+            // this call is dispatched for, so the events of the item
+            // ledger it appends name that caller, as a plain write's do.
+            let result = handle_work_order_tools_call(service, call.name, &args)
+                .await
+                .map_err(WorkOrderToolError::into_tool_error)?;
+            return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
+        }
+        if let Some(register) = &self.register
+            && WorkRegisterToolContract::from_name(call.name).is_some()
+        {
+            // The register keeps its own actor, host and paired store. Its
+            // item reads have the reach of this dispatch, not the reach
+            // of the service from which the host built the register.
+            let register = register.for_item_reader(service.audience_grant());
+            let result = handle_work_register_tools_call(&register, call.name, &args)
+                .await
+                .map_err(WorkRegisterToolError::into_tool_error)?;
+            return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
+        }
         // An agent's tool dispatch: a write that names no answer answers its
         // receipt. A session under an attention projection may read its own
         // item only, so of that item's links it is answered only those to
@@ -541,12 +680,28 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
 /// asks for the caller's own events to be left out (any `exclude_own` other
 /// than `false`). The other reads do not. A name this function does not
 /// know is treated as a write.
+///
+/// A work order tool that makes an input is a write: the events of the
+/// item ledger its step appends name the caller. A work order read appends
+/// nothing. A tool of the responsibility register is served by the
+/// register's own service, which this surface's caller is not bound on.
 fn call_depends_on_caller(name: &str, args: &Value) -> bool {
     use crate::tools::WorkGraphToolContract as Tool;
     let caller_free_read = [Tool::Get, Tool::List, Tool::Ready, Tool::Snapshot]
         .iter()
         .any(|tool| tool.name() == name);
     if caller_free_read {
+        return false;
+    }
+    if matches!(
+        WorkOrderToolContract::from_name(name),
+        Some(
+            WorkOrderToolContract::Get
+                | WorkOrderToolContract::List
+                | WorkOrderToolContract::Pending
+        )
+    ) || WorkRegisterToolContract::from_name(name).is_some()
+    {
         return false;
     }
     if name == Tool::Events.name() {
@@ -642,7 +797,7 @@ fn tool_defs_from_values(tools: Vec<Value>) -> Arc<[Arc<ToolDef>]> {
                 input_schema: tool["inputSchema"].clone(),
                 provenance: Some(ToolProvenance {
                     kind: ToolSourceKind::WorkGraph,
-                    source_id: "workgraph".into(),
+                    source_id: WORKGRAPH_SOURCE_ID.into(),
                     artifact: None,
                 }),
             })
@@ -3627,7 +3782,11 @@ mod tests {
             .flatten()
             .map(|name| name.as_str().to_string())
             .collect();
-        for name in ["workgraph_wait", "workgraph_wait_status"] {
+        for name in ["workgraph_wait", "workgraph_wait_status"]
+            .into_iter()
+            .chain(crate::tools::work_order_tool_names())
+            .chain(crate::tools::work_register_tool_names())
+        {
             assert!(
                 blocked.iter().any(|blocked| blocked == name),
                 "the confined turn's overlay does not block {name}: {blocked:?}"

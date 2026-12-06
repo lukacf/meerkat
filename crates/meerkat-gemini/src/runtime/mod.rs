@@ -476,6 +476,10 @@ impl GeminiCopilotChatClient {
 #[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
 #[async_trait]
 impl LlmClient for GeminiCopilotChatClient {
+    fn counts_model_requests(&self, request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        self.inner.counts_model_requests(request)
+    }
+
     fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
         self.inner.on_reasoning_effort_unavailable()
     }

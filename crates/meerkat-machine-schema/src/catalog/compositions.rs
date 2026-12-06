@@ -5314,3 +5314,792 @@ pub fn auth_lease_bundle_composition() -> CompositionSchema {
         closed_world: true,
     }
 }
+
+/// One work order, the subject item of this graph it moves (with the
+/// admission identity an item it creates binds), and the attention bound to
+/// that item.
+///
+/// The order machine owns which acts a move of the order carries for the
+/// item and its attention, and names each as an effect; this composition
+/// routes every one of them to the item's or the attention's own machine.
+/// The order's one commit (`WorkGraphStore::commit_order_step`) realizes the
+/// routes of a move atomically, beside the order itself.
+///
+/// It is where an attention Stop that an order causes is declared. An
+/// attention Stop has three declared origins across two compositions: a
+/// terminal close of the work item (`workgraph_attention_bundle` declares it
+/// for the item service's own close; this composition declares the same
+/// route as an order's close realizes it), an order severed at its holder's
+/// seat end, and an accepted transfer (both declared here, as the order's
+/// `StopSubjectAttention`).
+pub fn work_order_item_bundle_composition() -> CompositionSchema {
+    const STOP_ORIGINS: &str = "An attention Stop has three declared origins across two compositions: (1) a terminal close of the work item (the WorkGraph Closed effect), declared in `workgraph_attention_bundle` as `work_item_close_stops_attention` for the item service's own close and here as `work_order_item_close_stops_attention` for the close an order's commit makes; (2) an order severed at its holder's seat end and (3) an accepted transfer, both declared here as `work_order_stops_attention` (the order's StopSubjectAttention effect). A lapse, an expiry, a decline, a withdrawal, a replacement and a hand-over stop nothing";
+    let literal = |to_field: &str, expr: Expr| RouteFieldBinding {
+        to_field: fld_id(to_field),
+        source: RouteBindingSource::Literal(expr),
+    };
+    let to_item = |name: &str, effect: &str, input: &str, bindings: &[RouteFieldBinding]| {
+        route(
+            name,
+            "order",
+            effect,
+            "workgraph",
+            RouteTargetKind::Input,
+            input,
+            bindings,
+        )
+    };
+    let close_bindings = [
+        bind("expected_revision", "expected_revision"),
+        bind("at_utc_ms", "at_utc_ms"),
+    ];
+    let stop_bindings = [
+        bind("at_utc_ms", "at_utc_ms"),
+        owner_bind("expected_revision"),
+    ];
+    // (route, source instance, effect, target instance, input, what the pair says)
+    let routes: [(&str, &str, &str, &str, &str, &str); 9] = [
+        (
+            "work_order_assign_creates_item",
+            "order",
+            "CreateSubjectItem",
+            "workgraph",
+            "CreateOpen",
+            "an accepted assignment creates the item its offer proposed, in the order's own commit and under no admission key of its own (the admission identity is the accept's key)",
+        ),
+        (
+            "work_order_item_create_binds_admission",
+            "workgraph",
+            "Created",
+            "admission",
+            "Bind",
+            "the item an accepted assignment creates binds its admission identity as every created item does: unkeyed, since the accept's own key is the identity of that commit",
+        ),
+        (
+            "work_order_accept_claims_item",
+            "order",
+            "ClaimSubjectItem",
+            "workgraph",
+            "Claim",
+            "an accepted assignment and an accepted transfer claim the subject item for the acceptor, at the item revision the order names: the created item's first revision, or the revision after the offerer's release",
+        ),
+        (
+            "work_order_releases_item",
+            "order",
+            "ReleaseSubjectItem",
+            "workgraph",
+            "Release",
+            "an accepted transfer releases the offerer's claim and a sever at a seat end releases the gone holder's, at the item revision the order names",
+        ),
+        (
+            "work_order_close_completes_item",
+            "order",
+            "CloseSubjectItemCompleted",
+            "workgraph",
+            "CloseCompleted",
+            "a holder's closure that states the work done closes the subject item as completed, at the item revision read with the subject",
+        ),
+        (
+            "work_order_close_fails_item",
+            "order",
+            "CloseSubjectItemFailed",
+            "workgraph",
+            "CloseFailed",
+            "a holder's closure that states the work failed closes the subject item as failed, at the item revision read with the subject",
+        ),
+        (
+            "work_order_close_cancels_item",
+            "order",
+            "CloseSubjectItemCancelled",
+            "workgraph",
+            "CloseCancelled",
+            "a holder's closure that states the work cancelled closes the subject item as cancelled, at the item revision read with the subject",
+        ),
+        (
+            "work_order_item_close_stops_attention",
+            "workgraph",
+            "Closed",
+            "attention",
+            "Stop",
+            "the item's terminal close that an order's closure makes stops the attention bound to the item, as the item service's own close does",
+        ),
+        (
+            "work_order_stops_attention",
+            "order",
+            "StopSubjectAttention",
+            "attention",
+            "Stop",
+            "a sever at a seat end and an accepted transfer stop the attention bound to the subject item: it goes with the holder that gave the item up",
+        ),
+    ];
+    let actor_of = |instance: &str| match instance {
+        "order" => "order_authority",
+        "workgraph" => "workgraph_authority",
+        "admission" => "admission_authority",
+        _ => "attention_authority",
+    };
+    let mut invariants = Vec::new();
+    for (name, from, effect, to, input, says) in routes {
+        let stops = input == "Stop";
+        let references_machines = vec![mi_id(from), mi_id(to)];
+        let references_actors = vec![act_id(actor_of(from)), act_id(actor_of(to))];
+        invariants.push(CompositionInvariant {
+            name: format!("{name}_route_present"),
+            kind: CompositionInvariantKind::RoutePresent {
+                from_machine: mi_id(from),
+                effect_variant: ev_id(effect),
+                to_machine: mi_id(to),
+                input_variant: rv(RouteTargetKind::Input, input),
+            },
+            statement: if stops {
+                format!("structural: {says}. {STOP_ORIGINS}")
+            } else {
+                format!("structural: {says}")
+            },
+            references_machines: references_machines.clone(),
+            references_actors: references_actors.clone(),
+        });
+        invariants.push(CompositionInvariant {
+            name: format!("{name}_originates_from_its_effect"),
+            kind: CompositionInvariantKind::ObservedRouteInputOriginatesFromEffect {
+                route_name: route_id(name),
+                to_machine: mi_id(to),
+                input_variant: rv(RouteTargetKind::Input, input),
+                from_machine: mi_id(from),
+                effect_variant: ev_id(effect),
+            },
+            statement: format!(
+                "observed provenance: every {to} {input} that arrives over {name} originates from the {from} {effect} effect with the same payload; the check is scoped to this route, so an input of the same kind that arrives over another declared route is judged by that route's own invariant"
+            ),
+            references_machines,
+            references_actors,
+        });
+    }
+    CompositionSchema {
+        name: comp_id("work_order_item_bundle"),
+        machines: vec![
+            MachineInstance {
+                instance_id: mi_id("order"),
+                machine_name: mach_id("WorkOrderLifecycleMachine"),
+                actor: act_id("order_authority"),
+            },
+            MachineInstance {
+                instance_id: mi_id("workgraph"),
+                machine_name: mach_id("WorkGraphLifecycleMachine"),
+                actor: act_id("workgraph_authority"),
+            },
+            MachineInstance {
+                instance_id: mi_id("attention"),
+                machine_name: mach_id("WorkAttentionLifecycleMachine"),
+                actor: act_id("attention_authority"),
+            },
+            MachineInstance {
+                instance_id: mi_id("admission"),
+                machine_name: mach_id("WorkItemAdmissionMachine"),
+                actor: act_id("admission_authority"),
+            },
+        ],
+        actors: vec![
+            machine_actor("order_authority"),
+            machine_actor("workgraph_authority"),
+            machine_actor("attention_authority"),
+            machine_actor("admission_authority"),
+        ],
+        handoff_protocols: vec![],
+        entry_inputs: vec![],
+        routes: vec![
+            // The created item is the plain item its offer proposed, as the
+            // default create request makes it: no dates, no blockers yet,
+            // the default completion and join policies, and no admission
+            // identity of its own.
+            to_item(
+                "work_order_assign_creates_item",
+                "CreateSubjectItem",
+                "CreateOpen",
+                &[
+                    literal("due_at_utc_ms", Expr::None),
+                    literal("not_before_utc_ms", Expr::None),
+                    literal("snoozed_until_utc_ms", Expr::None),
+                    literal(
+                        "completion_policy",
+                        named_variant("WorkCompletionPolicy", "SelfAttest"),
+                    ),
+                    literal("completion_supervisor_owner_key", Expr::None),
+                    literal("completion_reviewer_quorum_threshold", Expr::None),
+                    literal("unresolved_blocker_count", Expr::U64(0)),
+                    literal(
+                        "failed_child_join_policy",
+                        named_variant("FailedChildJoinPolicy", "RequireSuccess"),
+                    ),
+                    literal(
+                        "cancelled_child_join_policy",
+                        named_variant("CancelledChildJoinPolicy", "RequireSuccess"),
+                    ),
+                    literal("admission_key", Expr::None),
+                    literal("admission_request_digest", Expr::None),
+                ],
+            ),
+            route(
+                "work_order_item_create_binds_admission",
+                "workgraph",
+                "Created",
+                "admission",
+                RouteTargetKind::Input,
+                "Bind",
+                &[
+                    bind("admission_key", "admission_key"),
+                    bind("request_digest", "admission_request_digest"),
+                ],
+            ),
+            // The order holds no identity: the acceptor's key is the
+            // owner's. The commit applies the claim only where the item's
+            // child join is satisfied (a claim the item refuses fails the
+            // whole commit). The claim's lease is the holder lease the
+            // order's terms state; the route names no value for it.
+            to_item(
+                "work_order_accept_claims_item",
+                "ClaimSubjectItem",
+                "Claim",
+                &[
+                    bind("expected_revision", "expected_revision"),
+                    bind("now_utc_ms", "at_utc_ms"),
+                    owner_bind("owner_key"),
+                    literal("child_join_satisfied", Expr::Bool(true)),
+                ],
+            ),
+            to_item(
+                "work_order_releases_item",
+                "ReleaseSubjectItem",
+                "Release",
+                &[bind("expected_revision", "expected_revision")],
+            ),
+            to_item(
+                "work_order_close_completes_item",
+                "CloseSubjectItemCompleted",
+                "CloseCompleted",
+                &close_bindings,
+            ),
+            to_item(
+                "work_order_close_fails_item",
+                "CloseSubjectItemFailed",
+                "CloseFailed",
+                &close_bindings,
+            ),
+            to_item(
+                "work_order_close_cancels_item",
+                "CloseSubjectItemCancelled",
+                "CloseCancelled",
+                &close_bindings,
+            ),
+            route(
+                "work_order_item_close_stops_attention",
+                "workgraph",
+                "Closed",
+                "attention",
+                RouteTargetKind::Input,
+                "Stop",
+                &stop_bindings,
+            ),
+            route(
+                "work_order_stops_attention",
+                "order",
+                "StopSubjectAttention",
+                "attention",
+                RouteTargetKind::Input,
+                "Stop",
+                &stop_bindings,
+            ),
+        ],
+        route_target_selectors: vec![],
+        driver: None,
+        transaction_plans: vec![
+            transaction_plan(
+                "transactional_order_accept_moves_item",
+                "accept_work_order",
+                "an accepted order and what its accept does to the subject item commit together: the order's step, and for an assignment the new item claimed by the acceptor under the holder lease the order's terms state (its Created and Claimed events, its parent edge), for a transfer the item released and claimed at its pinned revision with every running attention binding of it stopped at the revision read; production fan-out applies the stop per binding",
+                "WorkGraphStore::commit_order_step",
+                &[
+                    "work_order_assign_creates_item",
+                    "work_order_item_create_binds_admission",
+                    "work_order_accept_claims_item",
+                    "work_order_releases_item",
+                    "work_order_stops_attention",
+                ],
+            ),
+            transaction_plan(
+                "transactional_order_close_closes_item",
+                "close_work_order",
+                "a holder's closure and the terminal close of its subject item commit together, with every running attention binding of the item stopped at the revision read; production fan-out applies the stop per binding",
+                "WorkGraphStore::commit_order_step",
+                &[
+                    "work_order_close_completes_item",
+                    "work_order_close_fails_item",
+                    "work_order_close_cancels_item",
+                    "work_order_item_close_stops_attention",
+                ],
+            ),
+            transaction_plan(
+                "transactional_order_sever_releases_item",
+                "sever_work_order",
+                "a sever at a seat end and the release of the gone holder's claim commit together, with every running attention binding of the item stopped at the revision read, while the host's answers are held (`commit_order_step_while` runs this same commit under the hold); production fan-out applies the stop per binding",
+                "WorkGraphStore::commit_order_step",
+                &["work_order_releases_item", "work_order_stops_attention"],
+            ),
+        ],
+        actor_priorities: vec![],
+        scheduler_rules: vec![],
+        invariants,
+        witnesses: vec![
+            work_order_assignment_witness(),
+            work_order_closure_witness("Completed", "completes"),
+            work_order_closure_witness("Failed", "fails"),
+            work_order_closure_witness("Cancelled", "cancels"),
+            work_order_sever_witness(),
+            work_order_transfer_witness(),
+        ],
+        deep_domain_cardinality: 2,
+        deep_domain_overrides: std::collections::BTreeMap::new(),
+        witness_domain_cardinality: 2,
+        ci_limits: Some(default_ci_limits()),
+        closed_world: true,
+    }
+}
+
+fn work_order_variant(enum_name: &str, variant: &str) -> Expr {
+    named_variant(enum_name, variant)
+}
+
+/// An offer of a proposed item by a principal of this graph, to a principal
+/// (`to_member` false) or to a mob member on its seat and its apply.
+fn work_order_offer_witness_input(to_member: bool) -> CompositionWitnessInput {
+    let kind = |variant: &str| work_order_variant("WorkOrderPartyKind", variant);
+    witness_input(
+        "order",
+        "Offer",
+        vec![
+            witness_field("offerer_bound", Expr::Bool(true)),
+            witness_field("offerer_kind", kind("Principal")),
+            witness_field("acceptor_is_offerer", Expr::Bool(false)),
+            witness_field("now_utc_ms", Expr::U64(1)),
+            witness_field("offer_expires_at_utc_ms", Expr::None),
+            witness_field("host_answers_installed", Expr::Bool(to_member)),
+            witness_field("store_holds_steps", Expr::Bool(to_member)),
+            witness_field(
+                "offerer_standing",
+                work_order_variant("WorkOrderStandingAnswer", "NotAsked"),
+            ),
+            witness_field(
+                "acceptor_kind",
+                kind(if to_member { "Member" } else { "Principal" }),
+            ),
+            witness_field(
+                "acceptor_answer",
+                work_order_variant(
+                    "WorkOrderAcceptorAnswer",
+                    if to_member { "Present" } else { "NotAsked" },
+                ),
+            ),
+            witness_field(
+                "acceptor_apply",
+                work_order_variant(
+                    "WorkOrderApplyAnswer",
+                    if to_member {
+                        "AppliedToAnsweredSeat"
+                    } else {
+                        "NotAsked"
+                    },
+                ),
+            ),
+            // The offerer's own checks were run and hold.
+            witness_field(
+                "item_preconditions",
+                work_order_variant("WorkOrderItemPreconditions", "Hold"),
+            ),
+        ],
+    )
+}
+
+/// The acceptor accepts the assignment at the offer's version.
+fn work_order_accept_witness_input(by_member: bool) -> CompositionWitnessInput {
+    let standing = |variant: &str| work_order_variant("WorkOrderStandingAnswer", variant);
+    witness_input(
+        "order",
+        "Accept",
+        vec![
+            witness_field(
+                "actor",
+                work_order_variant("WorkOrderActorRelation", "Acceptor"),
+            ),
+            witness_field("expected_version", Expr::U64(1)),
+            witness_field("now_utc_ms", Expr::U64(1)),
+            witness_field("host_answers_installed", Expr::Bool(by_member)),
+            witness_field("store_holds_steps", Expr::Bool(by_member)),
+            witness_field(
+                "acceptor_standing",
+                standing(if by_member { "Pinned" } else { "NotAsked" }),
+            ),
+            witness_field("offerer_standing", standing("NotAsked")),
+            witness_field(
+                "offered_subject",
+                work_order_variant("WorkOrderOfferedSubject", "Proposed"),
+            ),
+            witness_field("subject_revision", Expr::U64(0)),
+            // The item's own preconditions of the accept were run and hold.
+            witness_field(
+                "item_preconditions",
+                work_order_variant("WorkOrderItemPreconditions", "Hold"),
+            ),
+        ],
+    )
+}
+
+fn work_order_witness_limits() -> CompositionStateLimits {
+    CompositionStateLimits {
+        step_limit: 24,
+        pending_input_limit: 8,
+        pending_route_limit: 8,
+        delivered_route_limit: 8,
+        emitted_effect_limit: 16,
+        seq_limit: 0,
+        set_limit: 0,
+        map_limit: 0,
+    }
+}
+
+/// The transitions of a witness and their order: `steps` follow each other,
+/// and the item the order creates binds its unkeyed admission identity
+/// after the create, beside whatever else follows.
+fn work_order_witness_order(
+    steps: &[(&str, &str)],
+) -> (
+    Vec<CompositionWitnessTransition>,
+    Vec<CompositionWitnessTransitionOrder>,
+) {
+    let mut transitions: Vec<_> = steps
+        .iter()
+        .map(|(machine, transition)| witness_transition(machine, transition))
+        .collect();
+    let mut order: Vec<_> = steps
+        .windows(2)
+        .map(|pair| CompositionWitnessTransitionOrder {
+            earlier: witness_transition(pair[0].0, pair[0].1),
+            later: witness_transition(pair[1].0, pair[1].1),
+        })
+        .collect();
+    transitions.push(witness_transition("admission", "BindUnkeyed"));
+    order.push(CompositionWitnessTransitionOrder {
+        earlier: witness_transition("workgraph", "CreateOpen"),
+        later: witness_transition("admission", "BindUnkeyed"),
+    });
+    (transitions, order)
+}
+
+/// A principal accepts an assignment: the proposed item is created and then
+/// claimed, in that order, and no attention is stopped.
+fn work_order_assignment_witness() -> CompositionWitness {
+    let (expected_transitions, expected_transition_order) = work_order_witness_order(&[
+        ("order", "OfferToPrincipal"),
+        ("order", "AcceptAssignUnheld"),
+        ("workgraph", "CreateOpen"),
+        ("workgraph", "ClaimOpen"),
+    ]);
+    CompositionWitness {
+        name: witness_id("accepted_assignment_creates_and_claims_item"),
+        preload_inputs: vec![
+            work_order_offer_witness_input(false),
+            work_order_accept_witness_input(false),
+        ],
+        expected_routes: vec![
+            route_id("work_order_assign_creates_item"),
+            route_id("work_order_item_create_binds_admission"),
+            route_id("work_order_accept_claims_item"),
+        ],
+        expected_scheduler_rules: vec![],
+        expected_states: vec![],
+        expected_transitions,
+        expected_transition_order,
+        state_limits: work_order_witness_limits(),
+    }
+}
+
+/// The holder of an accepted assignment closes it with `outcome`: the item
+/// is closed that way at the revision its claim left it at, and the item's
+/// own close stops the attention bound to it.
+fn work_order_closure_witness(outcome: &str, verb: &str) -> CompositionWitness {
+    let order_close = format!("CloseUnheld{outcome}");
+    let item_close = format!("CloseInProgress{outcome}");
+    let (expected_transitions, expected_transition_order) = work_order_witness_order(&[
+        ("order", "OfferToPrincipal"),
+        ("order", "AcceptAssignUnheld"),
+        ("workgraph", "CreateOpen"),
+        ("workgraph", "ClaimOpen"),
+        ("order", order_close.as_str()),
+        ("workgraph", item_close.as_str()),
+        ("attention", "StopActive"),
+    ]);
+    CompositionWitness {
+        name: witness_id(&format!("holders_closure_{verb}_item_and_stops_attention")),
+        preload_inputs: vec![
+            work_order_offer_witness_input(false),
+            work_order_accept_witness_input(false),
+            witness_input(
+                "order",
+                "Close",
+                vec![
+                    witness_field(
+                        "actor",
+                        work_order_variant("WorkOrderActorRelation", "Acceptor"),
+                    ),
+                    witness_field("expected_version", Expr::U64(2)),
+                    witness_field("now_utc_ms", Expr::U64(1)),
+                    witness_field(
+                        "subject_item",
+                        work_order_variant("WorkOrderSubjectItem", "InProgress"),
+                    ),
+                    witness_field(
+                        "subject_claim",
+                        work_order_variant("WorkOrderSubjectClaim", "Holder"),
+                    ),
+                    witness_field("claim_lease_expires_at_utc_ms", Expr::None),
+                    witness_field("host_answers_installed", Expr::Bool(false)),
+                    witness_field("store_holds_steps", Expr::Bool(false)),
+                    witness_field(
+                        "holder_standing",
+                        work_order_variant("WorkOrderStandingAnswer", "NotAsked"),
+                    ),
+                    witness_field("outcome", work_order_variant("WorkOrderCloseKind", outcome)),
+                    // Created at revision 1, claimed at 2.
+                    witness_field("subject_revision", Expr::U64(2)),
+                    // The item's own preconditions of the closure were run
+                    // and hold.
+                    witness_field(
+                        "item_preconditions",
+                        work_order_variant("WorkOrderItemPreconditions", "Hold"),
+                    ),
+                ],
+            ),
+        ],
+        expected_routes: vec![
+            route_id("work_order_assign_creates_item"),
+            route_id("work_order_item_create_binds_admission"),
+            route_id("work_order_accept_claims_item"),
+            route_id(&format!("work_order_close_{verb}_item")),
+            route_id("work_order_item_close_stops_attention"),
+        ],
+        expected_scheduler_rules: vec![],
+        expected_states: vec![],
+        expected_transitions,
+        expected_transition_order,
+        state_limits: work_order_witness_limits(),
+    }
+}
+
+/// A principal accepts a transfer of an item its offerer holds: the item
+/// exists and is claimed by an owner before the order is offered (the
+/// witness makes it so with the item's own inputs, naming the owner), and
+/// the accepted transfer releases it at the revision the order pinned,
+/// claims it at the next and stops the attention bound to it. The item is
+/// created at revision 1, claimed at 2, released at 3 and claimed again at
+/// 4: it ends in progress at revision 4, which no path reaches without both
+/// acts of the transfer in their order.
+fn work_order_transfer_witness() -> CompositionWitness {
+    let transitions = [
+        ("workgraph", "CreateOpen"),
+        ("workgraph", "ClaimOpen"),
+        ("order", "OfferToPrincipal"),
+        ("order", "AcceptTransferUnheld"),
+        ("workgraph", "ReleaseInProgress"),
+        ("attention", "StopActive"),
+        ("admission", "BindUnkeyed"),
+    ];
+    let before = |earlier: (&str, &str), later: (&str, &str)| CompositionWitnessTransitionOrder {
+        earlier: witness_transition(earlier.0, earlier.1),
+        later: witness_transition(later.0, later.1),
+    };
+    let mut accept = work_order_accept_witness_input(false);
+    for field in &mut accept.fields {
+        match field.field.as_str() {
+            "offered_subject" => {
+                field.expr = work_order_variant("WorkOrderOfferedSubject", "Existing");
+            }
+            // Created at revision 1, claimed by its owner at 2: the
+            // revision the offer pinned.
+            "subject_revision" => field.expr = Expr::U64(2),
+            _ => {}
+        }
+    }
+    CompositionWitness {
+        name: witness_id("accepted_transfer_releases_claims_item_and_stops_attention"),
+        preload_inputs: vec![
+            witness_input(
+                "workgraph",
+                "CreateOpen",
+                vec![
+                    witness_field("due_at_utc_ms", Expr::None),
+                    witness_field("not_before_utc_ms", Expr::None),
+                    witness_field("snoozed_until_utc_ms", Expr::None),
+                    witness_field(
+                        "completion_policy",
+                        named_variant("WorkCompletionPolicy", "SelfAttest"),
+                    ),
+                    witness_field("completion_supervisor_owner_key", Expr::None),
+                    witness_field("completion_reviewer_quorum_threshold", Expr::None),
+                    witness_field("unresolved_blocker_count", Expr::U64(0)),
+                    witness_field(
+                        "failed_child_join_policy",
+                        named_variant("FailedChildJoinPolicy", "RequireSuccess"),
+                    ),
+                    witness_field(
+                        "cancelled_child_join_policy",
+                        named_variant("CancelledChildJoinPolicy", "RequireSuccess"),
+                    ),
+                    witness_field("admission_key", Expr::None),
+                    witness_field("admission_request_digest", Expr::None),
+                ],
+            ),
+            witness_input(
+                "workgraph",
+                "Claim",
+                vec![
+                    witness_field("expected_revision", Expr::U64(1)),
+                    // The offerer's owner key: a structural record, spelled
+                    // as the record's fields.
+                    witness_field(
+                        "owner_key",
+                        Expr::MapLiteral(vec![
+                            (
+                                Expr::String("kind".into()),
+                                Expr::String("Principal".into()),
+                            ),
+                            (Expr::String("id".into()), Expr::String("alpha".into())),
+                        ]),
+                    ),
+                    witness_field("now_utc_ms", Expr::U64(1)),
+                    witness_field("lease_expires_at_utc_ms", Expr::None),
+                    witness_field("child_join_satisfied", Expr::Bool(true)),
+                ],
+            ),
+            work_order_offer_witness_input(false),
+            accept,
+        ],
+        expected_routes: vec![
+            route_id("work_order_item_create_binds_admission"),
+            route_id("work_order_releases_item"),
+            route_id("work_order_accept_claims_item"),
+            route_id("work_order_stops_attention"),
+        ],
+        expected_scheduler_rules: vec![],
+        expected_states: vec![
+            CompositionWitnessState {
+                machine: mi_id("workgraph"),
+                phase: Some(phase_id("InProgress")),
+                fields: vec![witness_field("revision", Expr::U64(4))],
+            },
+            CompositionWitnessState {
+                machine: mi_id("order"),
+                phase: Some(phase_id("Accepted")),
+                fields: vec![],
+            },
+        ],
+        expected_transitions: transitions
+            .iter()
+            .map(|(machine, transition)| witness_transition(machine, transition))
+            .collect(),
+        expected_transition_order: vec![
+            before(("workgraph", "CreateOpen"), ("workgraph", "ClaimOpen")),
+            before(("workgraph", "CreateOpen"), ("admission", "BindUnkeyed")),
+            before(
+                ("order", "OfferToPrincipal"),
+                ("order", "AcceptTransferUnheld"),
+            ),
+            before(
+                ("order", "AcceptTransferUnheld"),
+                ("workgraph", "ReleaseInProgress"),
+            ),
+            before(
+                ("order", "AcceptTransferUnheld"),
+                ("attention", "StopActive"),
+            ),
+        ],
+        state_limits: work_order_witness_limits(),
+    }
+}
+
+/// The offerer severs an accepted assignment whose holder, a mob member, is
+/// gone: the host knows the pinned seat to have ended. The holder's claim is
+/// released at the revision read, and the attention bound to the item is
+/// stopped by the order's own effect: a release alone stops nothing.
+fn work_order_sever_witness() -> CompositionWitness {
+    // The release and the stop are two acts of one commit on two machines:
+    // each follows the sever, and neither waits for the other.
+    let (mut expected_transitions, mut expected_transition_order) = work_order_witness_order(&[
+        ("order", "OfferToAppliedMember"),
+        ("order", "AcceptAssignHeld"),
+        ("workgraph", "CreateOpen"),
+        ("workgraph", "ClaimOpen"),
+        ("order", "SeverSeatEnded"),
+        ("workgraph", "ReleaseInProgress"),
+    ]);
+    expected_transitions.push(witness_transition("attention", "StopActive"));
+    expected_transition_order.push(CompositionWitnessTransitionOrder {
+        earlier: witness_transition("order", "SeverSeatEnded"),
+        later: witness_transition("attention", "StopActive"),
+    });
+    CompositionWitness {
+        name: witness_id("sever_at_seat_end_releases_item_and_stops_attention"),
+        preload_inputs: vec![
+            work_order_offer_witness_input(true),
+            work_order_accept_witness_input(true),
+            witness_input(
+                "order",
+                "Sever",
+                vec![
+                    witness_field(
+                        "actor",
+                        work_order_variant("WorkOrderActorRelation", "Offerer"),
+                    ),
+                    witness_field(
+                        "actor_kind",
+                        work_order_variant("WorkOrderPartyKind", "Principal"),
+                    ),
+                    witness_field("operator_mark", Expr::Bool(false)),
+                    witness_field("expected_version", Expr::U64(2)),
+                    witness_field("now_utc_ms", Expr::U64(1)),
+                    witness_field(
+                        "subject_item",
+                        work_order_variant("WorkOrderSubjectItem", "InProgress"),
+                    ),
+                    witness_field(
+                        "subject_claim",
+                        work_order_variant("WorkOrderSubjectClaim", "Holder"),
+                    ),
+                    witness_field("claim_lease_expires_at_utc_ms", Expr::None),
+                    witness_field("host_answers_installed", Expr::Bool(true)),
+                    witness_field("store_holds_steps", Expr::Bool(true)),
+                    witness_field(
+                        "holder_seat_end",
+                        work_order_variant("WorkOrderSeatEndAnswer", "Ended"),
+                    ),
+                    witness_field(
+                        "asker_standing",
+                        work_order_variant("WorkOrderStandingAnswer", "NotAsked"),
+                    ),
+                    // Created at revision 1, claimed at 2.
+                    witness_field("subject_revision", Expr::U64(2)),
+                ],
+            ),
+        ],
+        expected_routes: vec![
+            route_id("work_order_assign_creates_item"),
+            route_id("work_order_item_create_binds_admission"),
+            route_id("work_order_accept_claims_item"),
+            route_id("work_order_releases_item"),
+            route_id("work_order_stops_attention"),
+        ],
+        expected_scheduler_rules: vec![],
+        expected_states: vec![],
+        expected_transitions,
+        expected_transition_order,
+        state_limits: work_order_witness_limits(),
+    }
+}

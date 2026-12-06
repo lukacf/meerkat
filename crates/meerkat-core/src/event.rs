@@ -542,7 +542,8 @@ impl AgentErrorReason {
 impl From<&AgentError> for AgentErrorClass {
     fn from(error: &AgentError) -> Self {
         match error {
-            AgentError::WithSettlementFailures { error, .. } => Self::from(error.as_ref()),
+            AgentError::WithSettlementFailures { error, .. }
+            | AgentError::EmptyProviderResponse { error } => Self::from(error.primary_error()),
             AgentError::Llm { .. } => Self::Llm,
             AgentError::OperationRefused { .. } => Self::OperationRefused,
             AgentError::StoreError(_) => Self::Store,
@@ -667,6 +668,21 @@ pub struct TurnErrorMetadata {
 }
 
 impl TurnErrorMetadata {
+    /// The last provider attempt's known cause, when the producer recorded
+    /// one. A cut stream and an older record without a code do not report
+    /// [`crate::error::LlmProviderErrorCause::EmptyProviderResponse`].
+    pub fn provider_error_cause(&self) -> Option<crate::error::LlmProviderErrorCause> {
+        let AgentErrorReason::LlmProviderError {
+            provider_error_kind,
+            provider_error,
+            ..
+        } = self.reason.as_ref()?
+        else {
+            return None;
+        };
+        crate::error::LlmProviderErrorCause::from_details(*provider_error_kind, provider_error)
+    }
+
     pub fn terminal(
         kind: TurnTerminalCauseKind,
         outcome: TurnTerminalOutcome,
@@ -3933,6 +3949,33 @@ fn truncate_str(s: &str, max_bytes: usize) -> &str {
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_provider_response_reader_requires_the_explicit_code_and_kind() {
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+
+        let error = AgentError::llm_empty_response("mock");
+        let metadata = TurnErrorMetadata::retry_exhausted_from_llm_error(&error).unwrap();
+        let wire = serde_json::to_value(metadata).unwrap();
+        let read = |wire| {
+            serde_json::from_value::<TurnErrorMetadata>(wire)
+                .unwrap()
+                .provider_error_cause()
+        };
+        assert_eq!(read(wire.clone()), Some(EmptyProviderResponse));
+        let mut other_kind = wire.clone();
+        other_kind["reason"]["provider_error_kind"] = serde_json::json!("server_error");
+        assert_eq!(read(other_kind), None);
+        for details in [
+            serde_json::json!({"reason": "provider completed without user-visible text, images, or tool calls"}),
+            serde_json::json!({"cause": "a_future_code"}),
+            serde_json::json!({"cause": {"empty_provider_response": null}}),
+        ] {
+            let mut wire = wire.clone();
+            wire["reason"]["provider_error"] = details;
+            assert_eq!(read(wire), None);
+        }
+    }
 
     /// A resumed run's announcement carries its run, its cursor's round and
     /// where it continues, under its own wire name, and reads back unchanged.

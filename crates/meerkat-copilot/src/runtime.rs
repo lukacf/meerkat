@@ -1663,6 +1663,13 @@ impl CopilotRoutedClient {
 
 #[async_trait]
 impl meerkat_llm_core::LlmClient for CopilotRoutedClient {
+    fn counts_model_requests(&self, request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        // Without a route witness stream_prepared refuses before any send.
+        request
+            .route_witness::<PreparedCopilotRoute>()
+            .is_none_or(|route| route.client.counts_model_requests(request))
+    }
+
     /// The current route's account limit.
     fn output_token_limit(&self) -> Option<u32> {
         self.sync_client().output_token_limit()
@@ -2068,6 +2075,10 @@ fn account_prompt_limit(limits: &crate::CopilotModelLimits, output_budget: u32) 
 
 #[async_trait]
 impl meerkat_llm_core::LlmClient for CopilotCapabilityGatedClient {
+    fn counts_model_requests(&self, request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        self.inner.counts_model_requests(request)
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), AuthError> {
         self.inner.prepare_controller_credential().await
     }

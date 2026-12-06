@@ -4,26 +4,23 @@
 //! apart on purpose:
 //!
 //! - The **validation schema** is what [`LlmClient::compile_schema`] returns
-//!   for Anthropic: the configured schema with `additionalProperties: false`
-//!   on every object that declares `properties` and leaves it open. The agent
-//!   validates the model's reply against it, retries on a violation, and it is
-//!   the schema to show the model. Every constraint the caller wrote is in it.
-//! - The **slot schema** is what [`lower_output_format_schema`] derives from
-//!   the validation schema for `output_config.format`. Anthropic compiles that
-//!   slot into a decoding grammar, and the grammar compiler rejects part of
-//!   JSON Schema with HTTP 400. The slot schema is only ever sent in that slot;
-//!   it never feeds validation.
+//!   for the agent to display and validate. By default it is the caller's
+//!   schema, including its policy for extra properties. Only explicit strict
+//!   mode closes objects that declare `properties` but omit `additionalProperties`.
+//! - The **slot schema** is a separate copy for `output_config.format`.
+//!   The request builder closes those objects for Anthropic's decoding grammar
+//!   even in non-strict mode, then [`lower_slot_keywords`] rewrites keywords
+//!   the grammar rejects. The slot never feeds application validation.
 //!
-//! The lowering removes a keyword only when all three hold:
+//! After object closure, the keyword lowering removes a keyword only when all three hold:
 //!
 //! 1. Anthropic rejects it (the documented "Not supported" list for structured
 //!    outputs, confirmed keyword by keyword against the live API for number,
 //!    integer, string, array, object and composition nodes on 2026-09-25 with
 //!    claude-haiku-4-5, claude-sonnet-4-6 and claude-opus-5-5, which all
 //!    answered identically).
-//! 2. Removing it only relaxes the schema, so every value the validation
-//!    schema accepts is still accepted by the slot. The grammar can then never
-//!    force the model away from a value meerkat would accept.
+//! 2. Removing it only relaxes the object-closed slot schema. This keyword
+//!    rewrite introduces no further restriction on accepted values.
 //! 3. meerkat's reply validator enforces it for the validation schema's JSON
 //!    Schema draft (see [`ValidationDraft`]), so anything the removed keyword
 //!    forbade is still caught by validation and retried. `discriminator` is
@@ -60,8 +57,8 @@
 //!
 //! Each removed keyword is restated in the node's `description`, as
 //! Anthropic's own SDKs do, so the model still reads it in the format
-//! instructions Anthropic derives from the slot. A schema that uses none of
-//! the rejected keywords lowers to itself.
+//! instructions Anthropic derives from the slot. If an object-closed slot uses
+//! none of the rejected keywords, the keyword pass leaves it unchanged.
 //!
 //! The lowering adds no `SchemaWarning` and does not read
 //! `OutputSchema::compat`: validation still enforces everything it removes.
@@ -251,18 +248,12 @@ const ANY_OF: &str = "anyOf";
 /// Label that introduces restated constraints in a node's description.
 const RESTATED_CONSTRAINTS_LABEL: &str = "Constraints (JSON Schema): ";
 
-/// Lower a validation schema into the schema sent in Anthropic's
-/// `output_config.format` slot.
-///
-/// See the module documentation for the rules. The input is never modified;
-/// the caller keeps validating against it. A validation schema whose
-/// `$schema` the validator refuses is sent as it is.
-pub(crate) fn lower_output_format_schema(validation_schema: &Value) -> Value {
-    let mut slot = validation_schema.clone();
-    if let Some(draft) = ValidationDraft::of(validation_schema) {
-        lower_schema_node(&mut slot, draft);
+/// Relax unsupported keywords on the owned, object-closed native-slot copy.
+/// An unrecognized `$schema` skips these keyword rewrites.
+pub(crate) fn lower_slot_keywords(slot: &mut Value) {
+    if let Some(draft) = ValidationDraft::of(slot) {
+        lower_schema_node(slot, draft);
     }
-    slot
 }
 
 /// Lower one schema node, then the child schemas the grammar compiler reads.
@@ -378,6 +369,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Test the keyword lowering independently of native object closure.
+    fn lowered_keywords(schema: &Value) -> Value {
+        let mut slot = schema.clone();
+        lower_slot_keywords(&mut slot);
+        slot
+    }
+
     /// Keywords whose removal the structural relaxation check accepts.
     /// `format` is not one of them: see
     /// `string_formats_are_never_lowered_because_validation_does_not_assert_them`.
@@ -467,7 +465,7 @@ mod tests {
     }
 
     fn lower_and_check(validation: &Value) -> Value {
-        let slot = lower_output_format_schema(validation);
+        let slot = lowered_keywords(validation);
         assert_only_relaxes(validation, &slot, "#");
         slot
     }
@@ -872,7 +870,7 @@ mod tests {
     fn lowering_never_modifies_the_validation_schema() {
         let validation = closed(json!({"type": "number", "minimum": 0, "maximum": 1}));
         let before = validation.clone();
-        let slot = lower_output_format_schema(&validation);
+        let slot = lowered_keywords(&validation);
         assert_eq!(validation, before);
         assert_ne!(slot, validation);
         assert_eq!(validation["properties"]["x"]["minimum"], json!(0));
@@ -888,7 +886,7 @@ mod tests {
             "uniqueItems": true
         }));
         let once = lower_and_check(&validation);
-        assert_eq!(lower_output_format_schema(&once), once);
+        assert_eq!(lowered_keywords(&once), once);
     }
 
     #[test]
@@ -1002,7 +1000,7 @@ mod tests {
         ] {
             let mut schema = closed(json!({"type": "number", "minimum": 0}));
             schema[SCHEMA_DIALECT] = json!(dialect);
-            assert_eq!(lower_output_format_schema(&schema), schema, "{dialect}");
+            assert_eq!(lowered_keywords(&schema), schema, "{dialect}");
         }
     }
 
@@ -1182,7 +1180,7 @@ mod tests {
         for draft in std::iter::once(None).chain(DRAFTS.map(Some)) {
             for (keyword, property, value) in &cases {
                 let validation = closed_under(property.clone(), draft);
-                let slot = lower_output_format_schema(&validation);
+                let slot = lowered_keywords(&validation);
                 let instance = json!({"x": value});
                 let removed = slot["properties"]["x"].get(*keyword).is_none();
                 if let Some(rejected) = SlotRejectedKeyword::ALL

@@ -398,6 +398,11 @@ fn every_console_method_is_in_the_member_field_table() {
             .iter()
             .chain(crate::rpc::workgraph_methods::WORKGRAPH_MUTATE_METHODS)
             .chain(crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS)
+            // The work order doors the console serves by a test of their
+            // family: the order doors and the exchange's read.
+            .chain(crate::rpc::work_order_methods::WORK_ORDER_READ_METHODS)
+            .chain(crate::rpc::work_order_methods::WORK_ORDER_MUTATE_METHODS)
+            .chain(&[crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD])
             .chain(crate::mob_announcements::rpc::ANNOUNCEMENT_METHODS)
             .chain(crate::rpc::mob_methods::MEMBER_DECLARATION_METHODS)
             .map(|method| (*method).to_string()),

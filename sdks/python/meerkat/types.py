@@ -801,6 +801,54 @@ from .generated.types import ReadyWorkFilter as ReadyWorkFilter  # noqa: E402
 from .generated.types import WorkGraphSnapshotFilter as WorkGraphSnapshotFilter  # noqa: E402
 from .generated.types import WorkGraphEventFilter as WorkGraphEventFilter  # noqa: E402
 
+# Generated wire types for the work order reads (`workgraph/orders/get`,
+# `workgraph/orders/list`). The hand-written readers that check them are in
+# `meerkat.work_orders`.
+from .generated.types import ProposedWorkItem as ProposedWorkItem  # noqa: E402
+from .generated.types import WorkMemberSeat as WorkMemberSeat  # noqa: E402
+from .generated.types import WireWorkOrderRefusal as WireWorkOrderRefusal  # noqa: E402
+from .generated.types import WorkOrderCarried as WorkOrderCarried  # noqa: E402
+from .generated.types import WorkOrderDesignation as WorkOrderDesignation  # noqa: E402
+from .generated.types import WorkOrderEventKind as WorkOrderEventKind  # noqa: E402
+from .generated.types import WorkOrderFilter as WorkOrderFilter  # noqa: E402
+from .generated.types import WorkOrderIdParams as WorkOrderIdParams  # noqa: E402
+from .generated.types import WorkOrderKind as WorkOrderKind  # noqa: E402
+from .generated.types import WorkOrderParty as WorkOrderParty  # noqa: E402
+from .generated.types import WorkOrderRead as WorkOrderRead  # noqa: E402
+from .generated.types import WorkOrderRefusalCode as WorkOrderRefusalCode  # noqa: E402
+from .generated.types import WorkOrderRole as WorkOrderRole  # noqa: E402
+from .generated.types import WorkOrdersResult as WorkOrdersResult  # noqa: E402
+from .generated.types import WorkOrderStanding as WorkOrderStanding  # noqa: E402
+from .generated.types import WorkOrderState as WorkOrderState  # noqa: E402
+
+# Generated wire types for the responsibility register's read
+# (`workgraph/register/read`). The hand-written readers that check them are
+# in `meerkat.work_register`.
+from .generated.types import WireWorkRegisterRefusal as WireWorkRegisterRefusal  # noqa: E402
+from .generated.types import WorkActorRecord as WorkActorRecord  # noqa: E402
+from .generated.types import WorkActorSource as WorkActorSource  # noqa: E402
+from .generated.types import WorkDeciderBinding as WorkDeciderBinding  # noqa: E402
+from .generated.types import WorkDecisionGrant as WorkDecisionGrant  # noqa: E402
+from .generated.types import WorkDelegationRead as WorkDelegationRead  # noqa: E402
+from .generated.types import WorkGrantSource as WorkGrantSource  # noqa: E402
+from .generated.types import WorkParticipant as WorkParticipant  # noqa: E402
+from .generated.types import WorkParticipantRole as WorkParticipantRole  # noqa: E402
+from .generated.types import WorkProposal as WorkProposal  # noqa: E402
+from .generated.types import WorkProposalAnswer as WorkProposalAnswer  # noqa: E402
+from .generated.types import WorkProposalState as WorkProposalState  # noqa: E402
+from .generated.types import WorkRegisterReadback as WorkRegisterReadback  # noqa: E402
+from .generated.types import WorkRegisterReadParams as WorkRegisterReadParams  # noqa: E402
+from .generated.types import WorkRegisterRefusalCode as WorkRegisterRefusalCode  # noqa: E402
+from .generated.types import WorkRegisterRole as WorkRegisterRole  # noqa: E402
+from .generated.types import WorkResponsibility as WorkResponsibility  # noqa: E402
+from .generated.types import WorkResponsibilityState as WorkResponsibilityState  # noqa: E402
+from .generated.types import WorkResponsibilityTenure as WorkResponsibilityTenure  # noqa: E402
+from .generated.types import WorkRuling as WorkRuling  # noqa: E402
+from .generated.types import WorkRulingException as WorkRulingException  # noqa: E402
+from .generated.types import WorkRulingRead as WorkRulingRead  # noqa: E402
+from .generated.types import WorkRulingState as WorkRulingState  # noqa: E402
+from .generated.types import WorkVerdict as WorkVerdict  # noqa: E402
+
 
 class MobEventCursorEntry(TypedDict, total=False):
     cursor: int

@@ -160,6 +160,13 @@ pub mod topology_control;
 pub mod types;
 pub mod unified_runtime;
 pub mod unobserved;
+// The host's work order exchange declaration: its form, its rules and their
+// rows. The launch options, the exchange doors, the capability, the
+// host's answers and its carrier of orders between two of its mobs reach
+// it; the crate exports none of it. What nothing but the module's own rows
+// calls is compiled for tests only or carries its own allowance there.
+mod work_order_exchange;
+pub(crate) mod work_register_declaration;
 pub mod workgraph_admission;
 pub mod workgraph_events;
 pub mod workgraph_pursuit;
@@ -313,8 +320,9 @@ pub use memory::{
     QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
     ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
     SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, TaintLlmWriteGate, TaintObserverGuard,
-    TaintableStore, TrustTier, spawn_member_event_observer, spawn_taint_observer,
+    StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate,
+    TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
+    spawn_taint_observer,
 };
 pub use mob_handle_runtime::{
     AfterCreateHook, CapabilityFlags, MobBootstrapOptions, MobBootstrapSpec, MobRuntime,

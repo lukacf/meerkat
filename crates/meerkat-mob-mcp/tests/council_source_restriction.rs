@@ -95,6 +95,9 @@ struct MappingRun {
     effective_deny: Vec<String>,
     /// The deny list of the profile a fork of the convener would run on.
     fork_deny: Vec<String>,
+    /// The temporary mob's actual profile for each seated participant in
+    /// the restricted-participant case, observed during its first round.
+    seated_denies: Vec<Vec<String>>,
 }
 
 /// One run of the mapping fixture, on the supported file-configured route.
@@ -138,6 +141,13 @@ async fn mapping_run(
             json!({ "mob_id": mob_id, "member_id": member_id, "role": "witness" })
         })
         .collect();
+    let expand = |entry: &str| {
+        entry
+            .replace("{host}", &host_mob)
+            .replace("{first}", &first)
+            .replace("{second}", &second)
+    };
+    let participant_deny: Vec<_> = participant_deny.iter().map(|entry| expand(entry)).collect();
     let created = |mob_id: &str| {
         json!({ "definition": {
             "id": mob_id,
@@ -177,6 +187,8 @@ async fn mapping_run(
 
     let seen: Arc<Mutex<Option<Vec<(bool, String)>>>> = Arc::default();
     let sink = Arc::clone(&seen);
+    let seat_gate = (!participant_deny.is_empty()).then(support::TurnGate::new);
+    let gate_for_turn = seat_gate.clone();
     let script = move |request: &LlmRequest| {
         if !last_user_text(request).contains(MAPPING_PROBE) {
             // A council participant's turns: the summary, then its position.
@@ -184,7 +196,11 @@ async fn mapping_run(
                 return ScriptedTurn::Text(COUNCIL_SUMMARY.to_string());
             }
             if let Some(role) = role_in_request(request) {
-                return ScriptedTurn::Text(format!("position from {role}"));
+                let position = format!("position from {role}");
+                return match &gate_for_turn {
+                    Some(gate) => ScriptedTurn::Gated(gate.clone(), position),
+                    None => ScriptedTurn::Text(position),
+                };
             }
             return ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string());
         }
@@ -222,13 +238,7 @@ async fn mapping_run(
     let deny_line = |entries: &[&str]| {
         let entries: Vec<String> = entries
             .iter()
-            .map(|entry| {
-                let entry = entry
-                    .replace("{host}", &host_mob)
-                    .replace("{first}", &first)
-                    .replace("{second}", &second);
-                format!("{entry:?}")
-            })
+            .map(|entry| format!("{:?}", expand(entry)))
             .collect();
         format!("deny = [{}]", entries.join(", "))
     };
@@ -316,7 +326,46 @@ comms = true
         )
         .await
         .expect("the convener's turn starts");
-    tokio::time::timeout(Duration::from_mins(3), work.wait_bounded(spec))
+    let council_id = meerkat_mob::temporary_council::TemporaryCouncilId::new(&raw_council_id)
+        .expect("council id");
+    let mut finished = std::pin::pin!(work.wait_bounded(spec));
+    let mut seated_denies = Vec::new();
+    if let Some(gate) = seat_gate {
+        tokio::select! {
+            () = gate.wait_entered(1) => {},
+            _ = &mut finished => panic!("the council ended before a participant took its turn"),
+        }
+        let temporary = state
+            .handle_for(&council_id.temporary_mob_id())
+            .await
+            .unwrap();
+        let record = state
+            .temporary_council()
+            .load(&council_id)
+            .await
+            .unwrap()
+            .unwrap();
+        for slot in &record.participants {
+            let session = slot.seated_session_id.as_ref().expect("a seated fork");
+            let seat = temporary
+                .get_member(&slot.target_identity)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(seat.bridge_session_id(), Some(session));
+            assert_eq!(seat.role, slot.target_profile);
+            let profile = temporary
+                .definition()
+                .profiles
+                .get(&seat.role)
+                .and_then(meerkat_mob::ProfileBinding::as_inline)
+                .expect("the temporary mob holds the seated fork's execution profile");
+            seated_denies.push(profile.tools.deny.clone());
+        }
+        drop(temporary);
+        gate.open();
+    }
+    tokio::time::timeout(Duration::from_mins(3), finished)
         .await
         .expect("the convener's turn ends within the hang guard")
         .expect("a refused call does not fail the convener's turn");
@@ -329,18 +378,18 @@ comms = true
     assert_eq!(results.len(), 5, "one result per call: {results:#?}");
     let council = results.pop().expect("the council call's result");
 
-    let council_id = meerkat_mob::temporary_council::TemporaryCouncilId::new(&raw_council_id)
-        .expect("council id");
     let recorded = state
         .temporary_council()
         .load(&council_id)
         .await
         .expect("read the council store")
         .is_some();
-    let temporary_mob = state
-        .handle_for(&council_id.temporary_mob_id())
-        .await
-        .is_ok();
+    let temporary_id = council_id.temporary_mob_id();
+    let temporary_mob = match state.handle_for(&temporary_id).await {
+        Ok(_) => true,
+        Err(meerkat_mob::MobError::MobNotFound(id)) if id == temporary_id => false,
+        Err(error) => panic!("post-call lookup of temporary mob {temporary_id} failed: {error}"),
+    };
 
     for created in [&first, &second] {
         let _ = state
@@ -358,6 +407,7 @@ comms = true
         temporary_mob,
         effective_deny,
         fork_deny,
+        seated_denies,
     }
 }
 
@@ -392,7 +442,7 @@ fn assert_mapping_admitted(what: &str, run: &MappingRun, seats: usize) {
     assert!(run.recorded, "{what}: the admitted council has its record");
 }
 
-/// The council of `run` was refused `access_denied` and left nothing.
+/// After the refused call, no council record or temporary mob is found.
 fn assert_mapping_refused(what: &str, run: &MappingRun) {
     let (is_error, text) = &run.council;
     assert!(
@@ -405,7 +455,7 @@ fn assert_mapping_refused(what: &str, run: &MappingRun) {
     );
     assert!(
         !run.temporary_mob,
-        "{what}: the refusal creates no temporary mob"
+        "{what}: the expected temporary mob must be absent after refusal"
     );
 }
 
@@ -574,7 +624,10 @@ async fn a_source_restriction_opens_nothing_the_plain_deny_closes() {
         "the plain deny refuses the council a restriction names the source of: {text}"
     );
     assert!(!run.recorded, "the denied council leaves no record");
-    assert!(!run.temporary_mob, "the denied council creates no mob");
+    assert!(
+        !run.temporary_mob,
+        "the expected temporary mob is absent after the denied call"
+    );
 }
 
 /// The profile a fork of a restricted member runs on carries the plain
@@ -622,6 +675,10 @@ async fn a_member_of_a_restricted_profile_is_seated_as_a_participant() {
     .await;
     assert_mapping_setup_admitted("participants of a restricted profile", &run);
     assert_mapping_admitted("participants of a restricted profile", &run, 2);
+    assert_eq!(
+        run.seated_denies,
+        [vec!["council".to_owned()], vec!["council".to_owned()]]
+    );
 }
 
 /// A spawn's own profile cannot hold a restriction: the council tool reads

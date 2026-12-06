@@ -231,6 +231,10 @@ pub struct StoreOwnedIdentityCreate {
     /// recorded, never authority.
     pub source_evidence: Option<IdentitySourceEvidence>,
     pub identities: Vec<CreatedIdentityRequest>,
+    /// The gate on tool choices the create is made under
+    /// ([`crate::identity::IdentityToolChoiceGate`]): closed, unless the
+    /// host that judged the writer handed an open one in with the write.
+    pub tool_choice_gate: crate::identity::IdentityToolChoiceGate,
 }
 
 impl StoreOwnedIdentityCreate {
@@ -246,7 +250,16 @@ impl StoreOwnedIdentityCreate {
             proposer: None,
             source_evidence: None,
             identities,
+            tool_choice_gate: crate::identity::IdentityToolChoiceGate::closed(),
         }
+    }
+
+    /// The create, under the gate on tool choices `gate`
+    /// ([`Self::tool_choice_gate`]).
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: crate::identity::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
+        self
     }
 
     #[must_use]
@@ -376,6 +389,10 @@ pub struct StoreOwnedIdentityUpdate {
     /// The peers whose edges the update ends: each must be an edge the
     /// identity owns. The edge's realization is unwired.
     pub peers_remove: Vec<AgentIdentity>,
+    /// The gate on tool choices the update is made under
+    /// ([`crate::identity::IdentityToolChoiceGate`]): closed, unless the
+    /// host that judged the writer handed an open one in with the write.
+    pub tool_choice_gate: crate::identity::IdentityToolChoiceGate,
 }
 
 impl StoreOwnedIdentityUpdate {
@@ -394,7 +411,16 @@ impl StoreOwnedIdentityUpdate {
             preparation: IdentityPreparationMode::None,
             peers_add: Vec::new(),
             peers_remove: Vec::new(),
+            tool_choice_gate: crate::identity::IdentityToolChoiceGate::closed(),
         }
+    }
+
+    /// The update, under the gate on tool choices `gate`
+    /// ([`Self::tool_choice_gate`]).
+    #[must_use]
+    pub fn with_tool_choice_gate(mut self, gate: crate::identity::IdentityToolChoiceGate) -> Self {
+        self.tool_choice_gate = gate;
+        self
     }
 
     #[must_use]
@@ -1005,7 +1031,8 @@ impl std::fmt::Display for IdentityChangeRefusal {
 
 /// What an identity change asks of its requester's grant: for each identity
 /// it creates or changes, the profile and whether its spec sets each field
-/// only manage scope admits, as the spawn tools observe a spawn's arguments.
+/// only manage scope admits, as the spawn tools observe a spawn's arguments
+/// (a spec's tool overrides are its tooling selection).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IdentityGrantRequest {
@@ -1021,6 +1048,10 @@ pub struct IdentityGrantEntry {
     pub backend_present: bool,
     pub binding_present: bool,
     pub placement_present: bool,
+    /// Whether the spec overrides a tool family
+    /// ([`CreatedIdentitySpec::tool_overrides`]): its tooling selection,
+    /// which only manage scope admits, as a spawn's.
+    pub tooling_present: bool,
 }
 
 impl IdentityGrantEntry {
@@ -1033,6 +1064,7 @@ impl IdentityGrantEntry {
             backend_present: spec.backend.is_some(),
             binding_present: spec.binding.is_some(),
             placement_present: spec.placement.is_some(),
+            tooling_present: !spec.tool_overrides.is_inherit(),
         }
     }
 
@@ -1046,6 +1078,7 @@ impl IdentityGrantEntry {
             backend_present: false,
             binding_present: false,
             placement_present: false,
+            tooling_present: false,
         }
     }
 
@@ -1058,6 +1091,7 @@ impl IdentityGrantEntry {
             && (self.backend_present || !needed.backend_present)
             && (self.binding_present || !needed.binding_present)
             && (self.placement_present || !needed.placement_present)
+            && (self.tooling_present || !needed.tooling_present)
     }
 }
 
@@ -1691,6 +1725,15 @@ pub(super) fn change_target_profile(
         .map(|profile| ProfileName::from(profile.as_str()))
 }
 
+/// The refusal of a write the gate on tool choices does not let through
+/// ([`crate::identity::IdentityToolChoiceGate::admits`]): `unsupported`,
+/// naming [`crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN`].
+pub(super) fn tool_choice_not_taken() -> IdentityChangeRefusal {
+    IdentityChangeRefusal::Unsupported {
+        feature: crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN.to_string(),
+    }
+}
+
 /// The stale refusal of a removal, archive or unarchive decided against the
 /// spec whose digest is `expected`: a store-owned identity's row whose spec
 /// digest differs answers [`IdentityChangeRefusal::StaleSpec`] with its
@@ -2088,6 +2131,8 @@ pub(super) enum DeclaredChangeKind {
         expected_spec_digest: String,
         peers_add: Vec<crate::identity::OwnedIdentityEdge>,
         peers_remove: Vec<AgentIdentity>,
+        /// The gate on tool choices the update is made under.
+        tool_choice_gate: crate::identity::IdentityToolChoiceGate,
     },
 }
 
@@ -2194,6 +2239,11 @@ pub(super) fn declared_entry_receipt_outcome(
 /// A `spec` whose labels add an approval branch's label to a row that does
 /// not carry it is refused [`MobError::ApprovalBranchReserved`]
 /// (`introduces_approval_branch_label`, the reservation's own rule).
+///
+/// A `spec` whose tool choice is not the one the row holds is refused
+/// `unsupported` while `tool_choice_gate` is closed
+/// ([`tool_choice_not_taken`]): the row is read here, in the step that
+/// writes it, so the choice compared is the one the write would replace.
 pub(super) fn store_owned_update_row(
     spec: &CreatedIdentitySpec,
     expected_spec_digest: &str,
@@ -2201,6 +2251,7 @@ pub(super) fn store_owned_update_row(
     seat_trails: bool,
     current: Option<crate::identity::CreatedIdentityObservation>,
     roster_owned: bool,
+    tool_choice_gate: crate::identity::IdentityToolChoiceGate,
 ) -> Result<(CreatedIdentityRowWrite, Option<IdentityChangeRefusal>), MobError> {
     let invalid = |error: crate::identity::IdentityIntentError| {
         MobError::Internal(format!("a store-owned update's row: {error}"))
@@ -2240,6 +2291,17 @@ pub(super) fn store_owned_update_row(
             current_digest,
             current_revision: Some(row.revision),
         });
+    // A closed gate on tool choices lets through only an update that
+    // leaves the row's choice as it is: one that gives a choice, changes
+    // it or takes it back is refused, whether or not it is stale.
+    let no_choice = crate::identity::IdentityToolOverrides::default();
+    let held = row
+        .spec
+        .as_ref()
+        .map_or(&no_choice, |stored| &stored.tool_overrides);
+    if !tool_choice_gate.admits(Some(held), &spec.tool_overrides) {
+        return Err(refused(tool_choice_not_taken()));
+    }
     let expected = CreatedIdentityRowExpectation::Current {
         authority_digest: row.authority_digest.clone(),
     };
@@ -2688,7 +2750,7 @@ fn spawn_admission_input(
         privileged_runtime_mode_present: privileged && entry.runtime_mode_present,
         privileged_launch_mode_present: false,
         privileged_tool_access_policy_present: false,
-        privileged_tooling_present: false,
+        privileged_tooling_present: privileged && entry.tooling_present,
         privileged_auth_binding_present: false,
         privileged_binding_present: privileged && entry.binding_present,
         privileged_placement_present: privileged && entry.placement_present,
@@ -2860,6 +2922,7 @@ impl super::MobHandle {
                     runtime_mode_present: privileged && entry.runtime_mode_present,
                     binding_present: privileged && entry.binding_present,
                     placement_present: privileged && entry.placement_present,
+                    tooling_present: privileged && entry.tooling_present,
                     ..super::SpawnMemberAdmissionObservations::default()
                 };
                 let admission = match asked.iter().find(|(asked, _)| *asked == observations) {
@@ -3043,6 +3106,13 @@ impl super::MobHandle {
     /// host's preparation, hosted on its first use, held). A retry of a
     /// committed operation with the same request answers
     /// [`IdentityChangeOutcome::Replayed`].
+    ///
+    /// A create that gives an identity a tool choice of its own
+    /// ([`CreatedIdentitySpec::tool_overrides`]) is refused
+    /// [`IdentityChangeRefusal::Unsupported`], naming
+    /// [`crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN`], with nothing
+    /// written, while the gate it is made under is closed
+    /// ([`StoreOwnedIdentityCreate::tool_choice_gate`]).
     pub async fn create_store_owned_identities(
         &self,
         create: StoreOwnedIdentityCreate,
@@ -3061,7 +3131,16 @@ impl super::MobHandle {
             proposer,
             source_evidence,
             identities,
+            tool_choice_gate,
         } = create;
+        // A closed gate on tool choices lets through only a create whose
+        // identities follow their profiles.
+        if identities
+            .iter()
+            .any(|request| !tool_choice_gate.admits(None, &request.spec.tool_overrides))
+        {
+            return Err(refused(tool_choice_not_taken()));
+        }
         let mut items = Vec::with_capacity(identities.len());
         for request in &identities {
             if !self.definition.profiles.contains_key(&request.spec.profile) {
@@ -3278,8 +3357,10 @@ fn privileged_field(entry: &IdentityGrantEntry) -> &'static str {
         "backend"
     } else if entry.binding_present {
         "binding"
-    } else {
+    } else if entry.placement_present {
         "placement"
+    } else {
+        "tool_overrides"
     }
 }
 
@@ -3808,6 +3889,10 @@ pub(super) enum StoreOwnedSeatRow {
         label_restamp_owed: bool,
         /// Whether an adoption from a roster spec wrote the row.
         adopted_from_roster: bool,
+        /// The tool families the row's spec switches for the identity:
+        /// every build of its member applies them to the profile it
+        /// resolves.
+        tool_overrides: crate::identity::IdentityToolOverrides,
     },
     /// The store holds no row of the identity, or one with no spec.
     Absent,
@@ -3833,6 +3918,7 @@ pub(super) async fn store_owned_seat_row(
                         labels: spec.labels,
                         label_restamp_owed,
                         adopted_from_roster,
+                        tool_overrides: spec.tool_overrides,
                     },
                     None => StoreOwnedSeatRow::Absent,
                 }
@@ -3843,6 +3929,296 @@ pub(super) async fn store_owned_seat_row(
             None => StoreOwnedSeatRow::Absent,
         },
     )
+}
+
+/// The tool overrides a build of store-owned `identity`'s member takes: the
+/// ones its row in `store` holds now, by one point read
+/// ([`store_owned_seat_row`]); none when the store holds no row of the
+/// identity, or one with no spec. Every build of such a member reads them
+/// here (its spawn, its seat, and each rebuild that resolves its profile
+/// without the wake's own row read) and applies them to the profile it
+/// resolved, after its host's answer and after the profile snapshot of the
+/// member is taken: they are never recorded as a profile of the member, so
+/// a family the row does not name follows the profile at the next build.
+///
+/// A row this build cannot read, and a read the store cannot serve, end
+/// the build: the member is never built on its bare profile in place of
+/// overrides that could not be read. Both reach the caller as this
+/// function's error: the row this build cannot read (one a later release
+/// wrote) as the error below, and every error of the store's point read as
+/// the store's own error, a transient one included (the read is made once
+/// and not tried again here). What the caller does with it differs by
+/// site: a spawn fails and writes nothing, and a respawn is refused before
+/// its predecessor is retired; the plan of a dormant seat refuses the seat;
+/// an explicit resume and a reload's rebuild fail the member's rebuild for
+/// good, as they do for a profile that cannot be resolved, so the member
+/// is Broken until, once the row reads again, it is respawned or the mob
+/// starts again (while the row stays unreadable a respawn is refused too).
+/// Only the member's wake, which makes its own read of the row, waits and
+/// is tried again. The read is made for every store-owned member, whether
+/// or not its row holds an override.
+///
+/// No row at all reads as no overrides, as it did before the overrides
+/// existed: after the host operator's purge of the mob's rows the store
+/// holds none while the members stay, and their builds go on.
+pub(super) async fn store_owned_build_tool_overrides(
+    store: &dyn crate::store::MobIdentityMemberStore,
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<crate::identity::IdentityToolOverrides, MobError> {
+    match store_owned_seat_row(store, mob_id, identity).await? {
+        StoreOwnedSeatRow::Row { tool_overrides, .. } => Ok(tool_overrides),
+        StoreOwnedSeatRow::Absent => Ok(crate::identity::IdentityToolOverrides::default()),
+        StoreOwnedSeatRow::Unreadable => Err(MobError::Internal(format!(
+            "the identity store holds a row of store-owned '{identity}' that this build cannot \
+             read: its member is not built, since the row may switch tool families this build \
+             cannot see"
+        ))),
+    }
+}
+
+/// [`store_owned_build_tool_overrides`] for a build that resolves its
+/// profile away from the actor: `store` is the mob's identity store when
+/// the member's identity is a store-owned entry, `None` for any other
+/// member, whose build takes no overrides.
+pub(super) async fn build_tool_overrides(
+    store: Option<&Arc<dyn crate::store::MobIdentityMemberStore>>,
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<Option<crate::identity::IdentityToolOverrides>, MobError> {
+    match store {
+        Some(store) => store_owned_build_tool_overrides(store.as_ref(), mob_id, identity)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Apply `overrides`, the tool overrides of a store-owned identity's row,
+/// to `profile`, the profile a build of its member resolved: the build's
+/// own rule ([`crate::identity::IdentityToolOverrides::resolve_tools`]),
+/// under the mob's current `definition`. The enable of a family the
+/// definition does not offer is set aside for this build: the family is
+/// then as the profile has it, as for a member with no override, and the
+/// row keeps the override.
+pub(super) fn apply_row_tool_overrides(
+    profile: &mut crate::profile::Profile,
+    overrides: &crate::identity::IdentityToolOverrides,
+    definition: &MobDefinition,
+) {
+    if !overrides.is_inherit() {
+        profile.tools = overrides.resolve_tools(&profile.tools, definition);
+    }
+}
+
+/// Resolve the tools of one build without changing the recorded profile. A
+/// witnessed ceiling excludes the row's extras; only a build without an
+/// explicit profile opens categories for that ceiling. Return the workgraph
+/// choice before opening categories, for the spawn's execution observation.
+pub(super) fn compose_build_tools(
+    profile: &mut crate::profile::Profile,
+    overrides: Option<&crate::identity::IdentityToolOverrides>,
+    definition: &MobDefinition,
+    ceiling: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+    has_profile_override: bool,
+) -> bool {
+    // A store-owned member records `All` in exactly the same way as no
+    // inherited restriction. It is not authority to open additional families
+    // on its first build only. Other hosts retain their explicit-filter rule.
+    let has_ceiling = ceiling.is_some_and(|authority| {
+        overrides.is_none() || !matches!(authority.filter(), meerkat_core::ToolFilter::All)
+    });
+    if !has_ceiling && let Some(overrides) = overrides {
+        apply_row_tool_overrides(profile, overrides, definition);
+    }
+    let explicit_workgraph = profile.tools.workgraph;
+    if has_ceiling && !has_profile_override {
+        crate::build::open_profile_tool_categories_for_inherited_filter(profile);
+    }
+    explicit_workgraph
+}
+
+/// Inputs to the final handoff. A category choice is not a validation of the
+/// request against the full witness map in the authorized resume document.
+#[derive(Clone)]
+pub(super) enum ResumeToolHandoff {
+    Direct(Option<meerkat_core::InheritedToolVisibilityAuthority>),
+    StoreOwned {
+        recorded: meerkat_core::InheritedVisibilityEvidence,
+        requested: Option<meerkat_core::InheritedToolVisibilityAuthority>,
+    },
+}
+
+impl ResumeToolHandoff {
+    /// Select categories from the recorded ceiling without discarding the
+    /// original request. Provisioning checks it on the authorized document.
+    pub(super) fn from_recorded(
+        recorded: meerkat_core::InheritedVisibilityEvidence,
+        requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+    ) -> Result<(Option<meerkat_core::InheritedToolVisibilityAuthority>, Self), MobError> {
+        let ceiling = rebuild_ceiling(&recorded, requested)?;
+        Ok((
+            ceiling,
+            Self::StoreOwned {
+                recorded,
+                requested: requested.cloned(),
+            },
+        ))
+    }
+
+    /// Use the strict committed read already made during direct-resume
+    /// preparation. The authorization step may later return a newer document.
+    pub(super) fn from_document(
+        session: &meerkat_core::Session,
+        expected: &SessionId,
+        requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+    ) -> Result<(Option<meerkat_core::InheritedToolVisibilityAuthority>, Self), MobError> {
+        let ceiling = checked_rebuild_ceiling(session, expected, None, requested)?;
+        let recorded = meerkat_core::InheritedVisibilityEvidence::from_committed_session(session)
+            .map_err(|error| {
+            MobError::Internal(format!("tool visibility for {expected}: {error}"))
+        })?;
+        Ok((
+            ceiling,
+            Self::StoreOwned {
+                recorded,
+                requested: requested.cloned(),
+            },
+        ))
+    }
+
+    pub(super) fn for_session(
+        self,
+        session: &meerkat_core::Session,
+        expected: &SessionId,
+    ) -> Result<Option<meerkat_core::InheritedToolVisibilityAuthority>, MobError> {
+        match self {
+            Self::Direct(requested) => Ok(requested),
+            Self::StoreOwned {
+                recorded,
+                requested,
+            } => checked_rebuild_ceiling(session, expected, Some(&recorded), requested.as_ref()),
+        }
+    }
+}
+
+pub(super) struct RebuildToolProfile {
+    pub(super) profile: crate::profile::Profile,
+    pub(super) handoff: ResumeToolHandoff,
+}
+
+/// A same-session build can narrow a recorded ceiling, never replace it.
+/// Keep the witnesses as well as the filter in the build request.
+fn rebuild_ceiling(
+    recorded: &meerkat_core::InheritedVisibilityEvidence,
+    requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+) -> Result<Option<meerkat_core::InheritedToolVisibilityAuthority>, MobError> {
+    match (recorded, requested) {
+        (meerkat_core::InheritedVisibilityEvidence::Unrestricted, requested) => {
+            Ok(requested.cloned())
+        }
+        (meerkat_core::InheritedVisibilityEvidence::Ceiling(kept), None) => Ok(Some(kept.clone())),
+        (meerkat_core::InheritedVisibilityEvidence::Ceiling(kept), Some(requested)) => kept
+            .narrowed_with(requested)
+            .map(Some)
+            .map_err(|error| MobError::Internal(error.to_string())),
+    }
+}
+
+/// The cold restore already holds the authorized document. Read that exact
+/// copy instead of issuing a second store read that could see a different build.
+#[cfg(feature = "runtime-adapter")]
+pub(super) fn committed_rebuild_ceiling(
+    session: &meerkat_core::Session,
+    expected: &SessionId,
+    requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+) -> Result<Option<meerkat_core::InheritedToolVisibilityAuthority>, MobError> {
+    checked_rebuild_ceiling(session, expected, None, requested)
+}
+
+fn checked_rebuild_ceiling(
+    session: &meerkat_core::Session,
+    expected: &SessionId,
+    prepared: Option<&meerkat_core::InheritedVisibilityEvidence>,
+    requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+) -> Result<Option<meerkat_core::InheritedToolVisibilityAuthority>, MobError> {
+    if session.id() != expected {
+        return Err(MobError::Internal(format!(
+            "tool visibility read for {expected} returned a different session"
+        )));
+    }
+    meerkat_core::InheritedVisibilityEvidence::same_session_handoff(session, prepared, requested)
+        .map_err(|error| MobError::Internal(format!("tool visibility for {expected}: {error}")))
+}
+
+/// The worker reads these inputs before a rebuild. A warm reload receives
+/// the host's restriction only after the machine authorizes its attempt.
+/// Keep the profile unmodified until that restriction is known.
+pub(super) struct RebuildToolInputs {
+    profile: crate::profile::Profile,
+    has_profile_override: bool,
+    store_owned: Option<(
+        crate::identity::IdentityToolOverrides,
+        meerkat_core::InheritedVisibilityEvidence,
+    )>,
+}
+
+impl RebuildToolInputs {
+    pub(super) async fn read(
+        profile: crate::profile::Profile,
+        definition: &MobDefinition,
+        store: Option<&Arc<dyn crate::store::MobIdentityMemberStore>>,
+        entry: &crate::roster::RosterEntry,
+        service: &dyn super::MobSessionService,
+        session_id: &SessionId,
+    ) -> Result<Self, MobError> {
+        let store_owned =
+            match build_tool_overrides(store, &definition.id, &entry.agent_identity).await? {
+                Some(choices) => Some((
+                    choices,
+                    service.inherited_visibility_for_rebuild(session_id).await?,
+                )),
+                None => None,
+            };
+        Ok(Self {
+            profile,
+            has_profile_override: entry.effective_profile_override.is_some(),
+            store_owned,
+        })
+    }
+
+    pub(super) fn compose(
+        mut self,
+        definition: &MobDefinition,
+        requested: Option<&meerkat_core::InheritedToolVisibilityAuthority>,
+    ) -> Result<RebuildToolProfile, MobError> {
+        let handoff = if let Some((choices, recorded)) = self.store_owned {
+            let (ceiling, handoff) = ResumeToolHandoff::from_recorded(recorded, requested)?;
+            compose_build_tools(
+                &mut self.profile,
+                Some(&choices),
+                definition,
+                ceiling.as_ref(),
+                self.has_profile_override,
+            );
+            handoff
+        } else {
+            // No identity row to read. Use the host's filter for both the
+            // profile categories and the provisioner, as on cold restore.
+            compose_build_tools(
+                &mut self.profile,
+                None,
+                definition,
+                requested,
+                self.has_profile_override,
+            );
+            ResumeToolHandoff::Direct(requested.cloned())
+        };
+        Ok(RebuildToolProfile {
+            profile: self.profile,
+            handoff,
+        })
+    }
 }
 
 impl super::MobHandle {
@@ -3939,6 +4315,14 @@ impl super::MobHandle {
     /// construction, is in flight is refused
     /// [`MobError::LifecycleOperationPending`], retryable, and so is an
     /// update while another declared apply of the mob runs.
+    ///
+    /// An update whose spec holds another tool choice than the identity's
+    /// row (it gives one, changes it or takes it back) is refused
+    /// [`IdentityChangeRefusal::Unsupported`], naming
+    /// [`crate::identity::IDENTITY_TOOL_CHOICE_NOT_TAKEN`], with nothing
+    /// written, while the gate it is made under is closed
+    /// ([`StoreOwnedIdentityUpdate::tool_choice_gate`]); an update that
+    /// leaves the row's choice as it is asks nothing of the gate.
     pub async fn update_store_owned_identity(
         &self,
         update: StoreOwnedIdentityUpdate,
@@ -3952,6 +4336,7 @@ impl super::MobHandle {
             preparation,
             peers_add,
             peers_remove,
+            tool_choice_gate,
         } = update;
         let invalid = |problem: String| refused(IdentityChangeRefusal::InvalidRequest { problem });
         if operation.operation_id.trim().is_empty() || operation.request_digest.trim().is_empty() {
@@ -4016,6 +4401,7 @@ impl super::MobHandle {
                 expected_spec_digest,
                 peers_add,
                 peers_remove,
+                tool_choice_gate,
             },
         };
         #[cfg(test)]

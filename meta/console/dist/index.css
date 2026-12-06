@@ -18595,6 +18595,113 @@ svg[data-svg=fit],
 .roster__drawer .identity-confirm {
   margin-top: var(--_cc-sp-4, 8px);
 }
+.identity-tools__rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+.identity-tools__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.identity-tools__row + .identity-tools__row {
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.identity-tools__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.identity-tools__title {
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 600;
+  color: var(--_cc-foreground);
+}
+.identity-tools__hint,
+.identity-tools__stored {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__line {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground);
+}
+.identity-tools__choices {
+  max-height: none;
+  margin-top: 4px;
+}
+.identity-tools__unsaved {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground);
+  font-style: italic;
+}
+.identity-tools__notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__reset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.identity-tools__row[data-invalid=true] .identity-tools__choices {
+  border-color: var(--_cc-negative);
+}
+.identity-tools__entries {
+  margin-top: 6px;
+  min-width: 0;
+}
+.identity-tools__entries-summary {
+  cursor: pointer;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+}
+.identity-tools__entry-rows {
+  display: flex;
+  flex-direction: column;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  border-left: 2px solid var(--_cc-border-soft);
+}
+.identity-tools__entry {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 0 6px 10px;
+  min-width: 0;
+}
+.identity-tools__entry + .identity-tools__entry {
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.identity-tools__entry-title {
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 500;
+  color: var(--_cc-foreground);
+}
+.identity-tools__entry-name {
+  font-size: var(--_cc-panel-fs-meta);
+}
+.identity-tools__entry[data-invalid=true] {
+  border-left: 2px solid var(--_cc-negative);
+}
 
 /* src/styles/routing.css */
 .routing__body {
@@ -23681,6 +23788,85 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph-goal__bindings {
     padding-left: 14px;
   }
+}
+
+/* src/styles/work-orders.css */
+.work-orders {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.work-orders__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.work-orders__heading {
+  margin: 0;
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 600;
+  color: var(--_cc-foreground);
+}
+.work-orders__rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+.work-orders__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.work-orders__row + .work-orders__row {
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.work-orders__head,
+.work-orders__party {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.work-orders__title {
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 600;
+  color: var(--_cc-foreground);
+}
+.work-orders__party-label,
+.work-orders__line--quiet {
+  color: var(--_cc-foreground-meta);
+}
+.work-orders__party,
+.work-orders__line {
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground);
+}
+.work-orders__id {
+  font-size: var(--_cc-panel-fs-meta);
+}
+.work-orders__form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-self: stretch;
+  min-width: 0;
+}
+.work-orders__field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-meta);
 }
 
 /* src/styles/health.css */

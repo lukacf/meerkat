@@ -28,21 +28,21 @@ use meerkat_core::{
 use meerkat_runtime::RuntimeStore;
 
 mod operator_instruction_forks;
-mod operator_instruction_reseat;
+pub(super) mod operator_instruction_reseat;
 
 const WAIT: Duration = Duration::from_secs(30);
 const BODY: &str = "Always state your uncertainty explicitly.";
 
 /// Records every model request and holds each reply until released.
 #[derive(Clone)]
-struct ScriptedClient {
+pub(super) struct ScriptedClient {
     requests: Arc<Mutex<Vec<meerkat_client::LlmRequest>>>,
     released: tokio::sync::watch::Sender<bool>,
     started: tokio::sync::watch::Sender<usize>,
 }
 
 impl ScriptedClient {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (released, _) = tokio::sync::watch::channel(true);
         let (started, _) = tokio::sync::watch::channel(0);
         Self {
@@ -60,7 +60,7 @@ impl ScriptedClient {
         self.released.send_replace(true);
     }
 
-    fn requests(&self) -> Vec<meerkat_client::LlmRequest> {
+    pub(super) fn requests(&self) -> Vec<meerkat_client::LlmRequest> {
         self.requests.lock().expect("recorded requests").clone()
     }
 

@@ -2078,12 +2078,18 @@ fn inline_local_schema_refs(
                         }
                         inlined_obj.insert(
                             key.clone(),
-                            inline_local_schema_refs(
+                            meerkat_core::schema::map_schema_keyword_value(
+                                key,
                                 value,
-                                root,
-                                active_refs,
-                                depth + 1,
-                                unresolved_refs,
+                                |child, levels| {
+                                    inline_local_schema_refs(
+                                        child,
+                                        root,
+                                        active_refs,
+                                        depth + levels,
+                                        unresolved_refs,
+                                    )
+                                },
                             ),
                         );
                     }
@@ -2100,19 +2106,19 @@ fn inline_local_schema_refs(
             for (key, value) in obj {
                 mapped.insert(
                     key.clone(),
-                    inline_local_schema_refs(value, root, active_refs, depth + 1, unresolved_refs),
+                    meerkat_core::schema::map_schema_keyword_value(key, value, |child, levels| {
+                        inline_local_schema_refs(
+                            child,
+                            root,
+                            active_refs,
+                            depth + levels,
+                            unresolved_refs,
+                        )
+                    }),
                 );
             }
             Value::Object(mapped)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    inline_local_schema_refs(item, root, active_refs, depth + 1, unresolved_refs)
-                })
-                .collect(),
-        ),
         _ => node.clone(),
     }
 }
@@ -2145,68 +2151,20 @@ fn text_event_for_part(
 
 fn validate_gemini_response_json_schema(schema: &Value, provider: Provider) -> Vec<SchemaWarning> {
     let mut warnings = Vec::new();
-    inspect_gemini_json_schema_node(schema, "", provider, &mut warnings);
+    meerkat_core::schema::visit_schema_objects(schema, |path, obj| {
+        for key in obj
+            .keys()
+            .filter(|key| !is_gemini_supported_schema_keyword(key))
+        {
+            let token = key.replace('~', "~0").replace('/', "~1");
+            warnings.push(SchemaWarning {
+                provider,
+                path: format!("{path}/{token}"),
+                message: format!("Keyword '{key}' may be ignored by Gemini responseJsonSchema"),
+            });
+        }
+    });
     warnings
-}
-
-fn inspect_gemini_json_schema_node(
-    value: &Value,
-    path: &str,
-    provider: Provider,
-    warnings: &mut Vec<SchemaWarning>,
-) {
-    match value {
-        Value::Object(obj) => {
-            for key in obj.keys() {
-                if !is_gemini_supported_schema_keyword(key) {
-                    warnings.push(SchemaWarning {
-                        provider,
-                        path: join_path(path, key),
-                        message: format!(
-                            "Keyword '{key}' may be ignored by Gemini responseJsonSchema"
-                        ),
-                    });
-                }
-            }
-
-            for (key, child) in obj {
-                match key.as_str() {
-                    // Map values are schemas keyed by arbitrary names.
-                    "properties" | "$defs" => {
-                        inspect_schema_map(child, &join_path(path, key), provider, warnings);
-                    }
-                    _ => inspect_gemini_json_schema_node(
-                        child,
-                        &join_path(path, key),
-                        provider,
-                        warnings,
-                    ),
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                inspect_gemini_json_schema_node(item, &join_index(path, index), provider, warnings);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn inspect_schema_map(
-    value: &Value,
-    path: &str,
-    provider: Provider,
-    warnings: &mut Vec<SchemaWarning>,
-) {
-    match value {
-        Value::Object(map) => {
-            for (name, child) in map {
-                inspect_gemini_json_schema_node(child, &join_path(path, name), provider, warnings);
-            }
-        }
-        other => inspect_gemini_json_schema_node(other, path, provider, warnings),
-    }
 }
 
 fn is_gemini_supported_schema_keyword(key: &str) -> bool {
@@ -2241,22 +2199,6 @@ fn is_gemini_supported_schema_keyword(key: &str) -> bool {
             | "propertyOrdering"
             | "nullable"
     )
-}
-
-fn join_path(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        format!("/{key}")
-    } else {
-        format!("{prefix}/{key}")
-    }
-}
-
-fn join_index(prefix: &str, index: usize) -> String {
-    if prefix.is_empty() {
-        format!("/{index}")
-    } else {
-        format!("{prefix}/{index}")
-    }
 }
 
 impl GeminiClient {
@@ -2340,12 +2282,14 @@ impl GeminiClient {
                 message: "could not construct model request".to_owned(),
             })?;
             let mut diagnostics = Vec::new();
-            let response = http::execute_with_authorization(
+            let response = http::execute_with_authorization_counted(
                 http, req, check.as_ref(), &mut diagnostics,
+                prepared.and_then(meerkat_llm_core::PreparedLlmRequest::model_request_counter),
                 |_| LlmError::NetworkTimeout { duration_ms: 30000 },
             ).await;
             for diagnostic in diagnostics { yield diagnostic; }
             let response = response?;
+            let dispatch = http::response_model_request_dispatch(&response);
 
             let status_code = response.status().as_u16();
             let stream_result = if (200..=299).contains(&status_code) {
@@ -2383,6 +2327,12 @@ impl GeminiClient {
                             resp.candidates.as_deref(),
                         );
                         if let Some(usage) = resp.usage_metadata {
+                            if let Some(dispatch) = &dispatch {
+                                let mut report = meerkat_core::ModelRequestTokenUsage::new(usage.prompt_token_count, usage.candidates_token_count);
+                                report.reasoning_tokens = usage.thoughts_token_count;
+                                report.cache_read_tokens = usage.cached_content_token_count;
+                                dispatch.record_reported_usage(report);
+                            }
                             chunk_yielded.set(true);
                             yield LlmEvent::UsageUpdate {
                                 usage: meerkat_core::TurnUsage::try_from_usage(Usage {
@@ -2613,6 +2563,10 @@ fn gemini_finish_reason_stop(reason: &str) -> Result<StopReason, LlmError> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl LlmClient for GeminiClient {
+    fn counts_model_requests(&self, _request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
         let authorizer = self
             .authorizer
@@ -3157,6 +3111,97 @@ mod tests {
             meerkat_models::capabilities_for(Provider::Gemini, MODEL)
                 .is_some_and(|caps| !caps.supports_mid_conversation_system_messages),
             "{MODEL}: the catalog row refuses mid-conversation System rows"
+        );
+    }
+
+    /// An operator-instruction entry of a session of a Gemini model, on this
+    /// wire. The session appends the entry at its transcript tail and its
+    /// model request places it at the end of the leading System prefix: that
+    /// request lowers, with the entry as a part of `systemInstruction` after
+    /// the prompt. The rows as the transcript holds them, which is what a
+    /// release that does not place entries sends, are refused before the
+    /// provider is called.
+    #[test]
+    fn a_placed_operator_instruction_entry_lowers_and_the_unplaced_rows_are_refused() {
+        const MODEL: &str = "gemini-3.5-flash";
+        const HEAD: &str = "You are the calendar domain agent.";
+        let client = GeminiClient::new("test-key".to_string());
+        let lower = |messages: Vec<Message>| -> Result<Value, LlmError> {
+            let mut request = LlmRequest::new(MODEL, messages);
+            request.messages = client.project_replay_messages(&request.messages)?;
+            client.build_request_body(&request)
+        };
+        let mut session = meerkat_core::Session::new();
+        session.append_system_message(HEAD);
+        session.push(Message::User(UserMessage::text("note tomorrow's agenda")));
+        session.push(Message::BlockAssistant(BlockAssistantMessage::new(
+            vec![AssistantBlock::Text {
+                text: "Tomorrow: standup at 9, dentist at 14.".to_string(),
+                meta: None,
+            }],
+            StopReason::EndTurn,
+        )));
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::types::InstructionNamespace::new("app.example")
+                        .unwrap(),
+                    key: meerkat_core::types::InstructionKey::new("times").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Give every time in 24-hour form.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let applied = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                applied,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "{applied:?}"
+        );
+        session.push(Message::User(UserMessage::text(
+            "what is left for tomorrow?",
+        )));
+
+        let placed = session
+            .messages_for_model_request(meerkat_core::InstructionLowering::LeadingPrefixOnly)
+            .unwrap();
+        let body = lower(placed).expect("the placed request lowers");
+        let parts = body["systemInstruction"]["parts"]
+            .as_array()
+            .expect("system instruction parts");
+        assert_eq!(parts.len(), 2, "the prompt, then the entry: {parts:?}");
+        assert_eq!(parts[0]["text"], HEAD);
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Give every time in 24-hour form.")),
+            "{parts:?}"
+        );
+        assert_eq!(
+            body["contents"].as_array().map(Vec::len),
+            Some(3),
+            "the conversation keeps its rows and their order"
+        );
+
+        let unplaced = session.messages_for_model_boundary().unwrap();
+        let error = lower(unplaced).expect_err("the rows as the transcript holds them are refused");
+        let LlmError::InvalidInputShape { message } = &error else {
+            panic!("expected an input-shape refusal, got {error:?}");
+        };
+        assert!(
+            message.contains("System rows must form a leading prefix"),
+            "{message}"
         );
     }
 
@@ -5272,7 +5317,11 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let mut stream = client.stream(&request);
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let projection = client.project_replay_request(&request.messages)?;
+        let prepared = meerkat_llm_core::PreparedLlmRequest::from_projection(request, projection)
+            .with_model_request_counter(counter.clone());
+        let mut stream = client.stream_prepared(&prepared);
         let mut usage_update = None;
         while let Some(event) = stream.next().await {
             match event? {
@@ -5288,6 +5337,10 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cache_read_tokens, Some(64));
         assert_eq!(usage.cache_creation_tokens, None);
+        let mut report = meerkat_core::ModelRequestTokenUsage::new(Some(100), Some(5));
+        report.cache_read_tokens = Some(64);
+        assert_eq!(counter.count(), Some(1));
+        assert_eq!(counter.observed_requests()[0].reported_usage, Some(report));
         Ok(())
     }
 
@@ -7646,6 +7699,29 @@ mod tests {
             "string"
         );
         assert_gemini_schema_fields_only(&parameters);
+        Ok(())
+    }
+
+    #[test]
+    fn root_union_tool_parameters_keep_every_target_shape() -> Result<(), LlmError> {
+        let path = serde_json::json!({"type": "string"});
+        let inline =
+            serde_json::json!({"type": "object", "properties": {"body": {"type": "string"}}});
+        for keyword in ["oneOf", "anyOf"] {
+            for (first, second) in [(&path, &inline), (&inline, &path)] {
+                let branches = serde_json::json!([
+                    {"type": "object", "properties": {"target": first}, "required": ["target"]},
+                    {"type": "object", "properties": {"target": second}, "required": ["target"]}
+                ]);
+                let parameters = lower_tool_parameters_via_request_builder(serde_json::json!({
+                    "type": "object", (keyword): branches
+                }))?;
+                assert_eq!(
+                    parameters,
+                    serde_json::json!({"type": "object", "anyOf": branches})
+                );
+            }
+        }
         Ok(())
     }
 

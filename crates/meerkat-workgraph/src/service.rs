@@ -159,7 +159,7 @@ impl PageBounds {
     }
 }
 
-fn bounded_collection_limit(limit: Option<usize>) -> Result<usize, WorkGraphError> {
+pub(crate) fn bounded_collection_limit(limit: Option<usize>) -> Result<usize, WorkGraphError> {
     let limit = limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
     if limit > MAX_COLLECTION_LIMIT {
         return Err(WorkGraphError::InvalidInput(format!(
@@ -201,6 +201,29 @@ pub struct WorkGraphService {
     /// or cannot say: neither answer can change back, so the store is not
     /// asked again). Shared by every copy of this service.
     store_audience_history: Arc<std::sync::atomic::AtomicU8>,
+    // The actor the host bound for order inputs, and the host's answers
+    // about a new offer's acceptor (order_service.rs). Never set from a
+    // request.
+    pub(crate) order_actor: Option<crate::order::WorkActor>,
+    pub(crate) order_host_facts: Option<Arc<dyn crate::order_service::WorkOrderHostFacts>>,
+    // Whether the host marked the bound actor as an operator of work
+    // orders (order_service.rs). Never set from a request.
+    pub(crate) order_operator: bool,
+    // Whose reference the host's own sever of an order is made under, and
+    // the exchange the host withdraws (order_service.rs). Bound by the
+    // host from the path the sever arrives on; never set from a request.
+    pub(crate) order_sever_origin: Option<(
+        crate::order::WorkOrderSeverOrigin,
+        crate::order::WorkExchangeId,
+    )>,
+    // Whether the host built this service to list the live orders that any
+    // exchange carries (order_service.rs). Bound by host code; never set
+    // from a request.
+    pub(crate) order_carried_listing: bool,
+    // The exchange the host marked the bound actor as an observer of, at
+    // one generation of its declaration (order_service.rs). Never set from
+    // a request.
+    pub(crate) order_observation: Option<crate::order_read::WorkOrderObservation>,
 }
 
 /// [`WorkGraphService::store_audience_history`]: the store was not asked.
@@ -462,6 +485,12 @@ impl WorkGraphService {
             attention_start_pass_source: None,
             call_session: None,
             store_audience_history: Arc::default(),
+            order_actor: None,
+            order_host_facts: None,
+            order_operator: false,
+            order_sever_origin: None,
+            order_carried_listing: false,
+            order_observation: None,
         }
     }
 
@@ -792,6 +821,12 @@ impl WorkGraphService {
             attention_start_pass_source: None,
             call_session: None,
             store_audience_history: Arc::default(),
+            order_actor: None,
+            order_host_facts: None,
+            order_operator: false,
+            order_sever_origin: None,
+            order_carried_listing: false,
+            order_observation: None,
         })
     }
 
@@ -3846,6 +3881,18 @@ impl WorkGraphService {
         Ok((closed, bindings))
     }
 
+    /// The stops of an item's live attention bindings, for a store write of
+    /// another service of this crate that ends the item's attention with its
+    /// own step: an order step that moves or closes the subject item. One
+    /// listing, as the close's own ([`Self::attention_at_close`]).
+    pub(crate) async fn attention_stop_updates_for_item(
+        &self,
+        item: &WorkItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>, WorkGraphError> {
+        Ok(self.attention_at_close(item, now).await?.stop_updates)
+    }
+
     /// The bindings of an item at its close, from one listing.
     async fn attention_at_close(
         &self,
@@ -4950,7 +4997,7 @@ impl WorkGraphService {
     /// store then says that the realm and namespace never held an audience,
     /// which is asked after the read as everywhere. Any other reader is
     /// decided by the store from the item's id.
-    async fn reader_is_given_after_reading(
+    pub(crate) async fn reader_is_given_after_reading(
         &self,
         of: &WorkItemRef,
     ) -> Result<bool, WorkGraphError> {
@@ -4961,16 +5008,49 @@ impl WorkGraphService {
             .await
     }
 
+    /// Judge the work behind one assembled answer at one audience observation.
+    /// A keyed judgment suffices for one distinct item. For several, separate
+    /// item decisions (or separate item and edge lists) are not one observation.
+    pub(crate) async fn reader_is_given_work_together(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        work: &WorkItemId,
+        related: &BTreeSet<WorkItemId>,
+    ) -> Result<bool, WorkGraphError> {
+        if !self.an_audience_could_hide_in(realm_id, namespace).await? {
+            return Ok(true);
+        }
+        if related.iter().all(|id| id == work) {
+            return self.reader_is_given_id(realm_id, namespace, work).await;
+        }
+        let (_, items, edges) = self.store.read_namespace_graph(realm_id, namespace).await?;
+        let audience = crate::audience::AudienceIndex::new(self.reader_grant(), &items, &edges);
+        Ok(audience.reads(work) && related.iter().all(|id| audience.reads(id)))
+    }
+
     /// Whether an audience could hide the item `of` from this service's
     /// reader: its grant does not read every audience, and the store does
     /// not say that the item's realm and namespace never held one. Asked
     /// after the read it speaks for, as [`Self::store_never_held_an_audience`]
     /// is everywhere.
-    async fn an_audience_could_hide(&self, of: &WorkItemRef) -> Result<bool, WorkGraphError> {
+    pub(crate) async fn an_audience_could_hide(
+        &self,
+        of: &WorkItemRef,
+    ) -> Result<bool, WorkGraphError> {
+        self.an_audience_could_hide_in(&of.realm_id, &of.namespace)
+            .await
+    }
+
+    pub(crate) async fn an_audience_could_hide_in(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<bool, WorkGraphError> {
         if self.reader_grant().reads_every_audience() {
             return Ok(false);
         }
-        if self.serves_the_scope_of(&of.realm_id, &of.namespace)
+        if self.serves_the_scope_of(realm_id, namespace)
             && self.store_never_held_an_audience().await?
         {
             return Ok(false);
@@ -5139,7 +5219,7 @@ impl WorkGraphService {
         }
     }
 
-    fn notify_item(&self, item: &WorkItem) {
+    pub(crate) fn notify_item(&self, item: &WorkItem) {
         if let Some(observer) = self.commit_observer.as_ref() {
             observer.committed(WorkGraphCommitNotice {
                 realm_id: item.realm_id.clone(),
@@ -5713,7 +5793,7 @@ impl WorkGraphService {
     ///
     /// Nothing here refuses the write: what the host cannot say is left
     /// out ([`Self::sessions_the_host_says_are`]).
-    async fn item_write_mark(
+    pub(crate) async fn item_write_mark(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -6016,7 +6096,7 @@ impl WorkGraphService {
     /// said goes to the host's log.
     ///
     /// Every other answer, the written value included, passes through.
-    async fn answer_of_a_marked_write<T>(
+    pub(crate) async fn answer_of_a_marked_write<T>(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
@@ -9942,6 +10022,81 @@ mod tests {
                 .expect("a wrapper that forwards"),
             WorkGraphAudienceHistory::NeverHeld
         );
+    }
+
+    /// A receipt for an open names only the owner's item. A receipt for a
+    /// delegation and the full handoff each need both items in one graph read.
+    #[tokio::test]
+    async fn a_register_answer_judges_its_related_work_in_one_observation() {
+        use crate::register_rows::{REALM, Rig, StoreKind, actor, committed, member, to};
+        use crate::{
+            WorkGraphAudienceGrant, WorkRegisterInput, WorkRegisterOutcome, WorkRegisterService,
+        };
+
+        let rig = Rig::on(StoreKind::Memory);
+        let owner = rig.held_item(&member("liaison"), "plan").await;
+        let child = rig.held_item(&member("worker"), "migration").await;
+        rig.part_of(&child, &owner).await;
+        let writer = rig.as_actor("liaison", 3);
+        let open = rig.request(WorkRegisterInput::open(owner.id));
+        let first = committed(writer.input(open.clone()).await);
+        let delegate = rig.request(WorkRegisterInput::delegate(
+            first.responsibility_id.clone(),
+            first.responsibility_version,
+            child.id.clone(),
+            to("worker"),
+        ));
+        let second = committed(writer.input(delegate.clone()).await);
+        let steps = rig.steps().await;
+
+        // This wrapper reports unknown audience history and counts namespace
+        // reads. Its keyed item judgment just forwards to the underlying store.
+        let store = Arc::new(RefreshConflictStore {
+            inner: rig.graph.clone(),
+            ..RefreshConflictStore::new()
+        });
+        let graph = WorkGraphService::with_scope(store.clone(), REALM, WorkNamespace::default());
+        let reader = WorkRegisterService::new(graph, rig.register.clone())
+            .with_host_facts(rig.host.clone())
+            .bound_to(actor("liaison", 3))
+            .for_item_reader(&WorkGraphAudienceGrant::outside_every_audience());
+        let id = first.responsibility_id.clone();
+        assert_eq!(
+            reader.input(open).await.unwrap(),
+            WorkRegisterOutcome::Replayed { receipt: first }
+        );
+        assert_eq!(store.namespace_reads(), 0);
+        assert_eq!(
+            reader.input(delegate).await.unwrap(),
+            WorkRegisterOutcome::Replayed { receipt: second }
+        );
+        assert_eq!(store.namespace_reads(), 1);
+        let full = reader.readback(&id).await.unwrap();
+        assert_eq!(full.delegated.len(), 1);
+        assert_eq!(full.delegated[0].work, child.id);
+        assert_eq!(store.namespace_reads(), 2);
+        assert_eq!(rig.steps().await, steps);
+    }
+
+    #[tokio::test]
+    async fn a_compound_audience_read_requires_a_store_observation() {
+        let graph = WorkGraphService::new(Arc::new(LedgerOnlyStore { events: Vec::new() }));
+        let namespace = WorkNamespace::default();
+        let owner = WorkItemId::new("work_owner").unwrap();
+        let related = BTreeSet::from([WorkItemId::new("work_related").unwrap()]);
+        // This store serves empty item and edge lists, but no namespace snapshot.
+        assert!(
+            !graph
+                .reader_is_given_work_together("default", &namespace, &owner, &BTreeSet::new())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            graph
+                .reader_is_given_work_together("default", &namespace, &owner, &related)
+                .await,
+            Err(crate::WorkGraphError::UnsupportedBackend(_))
+        ));
     }
 
     /// AN AUDIENCE IN ANOTHER REALM OR NAMESPACE OF THE STORE CHANGES NOTHING

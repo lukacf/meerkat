@@ -38,6 +38,7 @@ describe("an agent's details and the changes of its record", () => {
       flags: { available: true, canCreate: true, canChange: true, canRemove: true },
       revision: 0,
       pending: [],
+      ended: [],
       mintRequestId: () => "request-1",
       loadRecord,
       change,

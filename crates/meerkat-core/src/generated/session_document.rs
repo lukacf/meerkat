@@ -367,7 +367,6 @@ pub enum InstructionWriteRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum InstructionDeferReason {
     #[default]
-    LeadingPrefixOnly,
     LoweringUnavailable,
 }
 
@@ -383,6 +382,28 @@ pub enum ActivationHeadOrigin {
     #[default]
     Own,
     Copied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum GuidanceStatus {
+    GivenAtBirth,
+    GivenAtRunStart,
+    DeferredAwaitingRunStart,
+    DeferredFolded,
+    UnavailableGovernedHost,
+    UnavailableSkillsUnavailable,
+    #[default]
+    UnavailableUnresolved,
+    NotApplicable,
+    DeferredAwaitingFirstRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum GuidanceBuildRoad {
+    Open,
+    GovernedHost,
+    #[default]
+    SkillsUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,7 +800,6 @@ pub enum SessionDocumentInput {
         session_id: SessionDocumentKey,
         run_start: InstructionRunStart,
         lowering: InstructionLowering,
-        transcript_is_system_prefix: bool,
     },
     AuthorizeInstructionFold {
         session_id: SessionDocumentKey,
@@ -794,6 +814,51 @@ pub enum SessionDocumentInput {
     },
     AuthorizeActivationBodyRetirement {
         session_id: SessionDocumentKey,
+    },
+    RecoverSessionGuidance {
+        session_id: SessionDocumentKey,
+        records: u64,
+        version: BTreeMap<String, u64>,
+        digest: BTreeMap<String, String>,
+        rendering: BTreeMap<String, Option<String>>,
+        status: BTreeMap<String, GuidanceStatus>,
+    },
+    ObserveGuidanceAtBuild {
+        session_id: SessionDocumentKey,
+        guidance: String,
+        version: u64,
+        digest: String,
+        applicable: bool,
+        born_with: bool,
+        road: GuidanceBuildRoad,
+        creates: bool,
+    },
+    GiveGuidanceAtRunStart {
+        session_id: SessionDocumentKey,
+        guidance: String,
+        run_start: InstructionRunStart,
+        rendering: Option<String>,
+        road: GuidanceBuildRoad,
+    },
+    FoldGuidance {
+        session_id: SessionDocumentKey,
+        guidance: String,
+    },
+    CarryGuidanceAtFork {
+        session_id: SessionDocumentKey,
+        guidance: String,
+        carried: bool,
+    },
+    ReplaceGuidancePrompt {
+        session_id: SessionDocumentKey,
+        guidance: String,
+        birth_prompt: bool,
+    },
+    CloseGuidanceAtRunStart {
+        session_id: SessionDocumentKey,
+        guidance: String,
+        run_start: InstructionRunStart,
+        road: GuidanceBuildRoad,
     },
 }
 
@@ -1033,6 +1098,13 @@ pub enum SessionDocumentEffect {
         generation: u64,
     },
     ActivationBodyRetirementAuthorized,
+    SessionGuidanceRecovered,
+    GuidanceGiven,
+    GuidanceKept,
+    GuidanceDeferred,
+    GuidanceUnavailable,
+    GuidanceNotApplicable,
+    GuidanceNotNeeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1105,6 +1177,10 @@ pub struct SessionDocumentMachineState {
     session_activation_retired: BTreeMap<SessionDocumentKey, BTreeMap<String, u64>>,
     session_activation_head_origin:
         BTreeMap<SessionDocumentKey, BTreeMap<String, ActivationHeadOrigin>>,
+    session_guidance_version: BTreeMap<SessionDocumentKey, BTreeMap<String, u64>>,
+    session_guidance_digest: BTreeMap<SessionDocumentKey, BTreeMap<String, String>>,
+    session_guidance_rendering: BTreeMap<SessionDocumentKey, BTreeMap<String, Option<String>>>,
+    session_guidance_status: BTreeMap<SessionDocumentKey, BTreeMap<String, GuidanceStatus>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1257,12 +1333,33 @@ enum SessionDocumentTransition {
     ReleaseInstructionTargetOwnedBySession,
     ResolveRunStartInstructionsApply,
     ResolveRunStartInstructionsNoChange,
-    ResolveRunStartInstructionsDeferredLeadingPrefix,
     ResolveRunStartInstructionsDeferredUnavailable,
     AuthorizeInstructionFoldAtRunStart,
     AuthorizeInstructionFoldEffective,
     RecoverSessionActivationBodies,
     AuthorizeActivationBodyRetirement,
+    RecoverSessionGuidance,
+    ObserveGuidanceAtBuildBorn,
+    ObserveGuidanceAtBuildHeld,
+    ObserveGuidanceAtBuildOwedAfterFold,
+    ObserveGuidanceAtBuildOwed,
+    ObserveGuidanceAtBuildGovernedHost,
+    ObserveGuidanceAtBuildSkillsUnavailable,
+    ObserveGuidanceAtBuildNotApplicable,
+    ObserveGuidanceAtBuildNothingDue,
+    GiveGuidanceAtRunStart,
+    GiveGuidanceAtRunStartUnresolved,
+    GiveGuidanceAtRunStartNothingDue,
+    FoldGuidance,
+    FoldGuidanceNothingFolded,
+    CarryGuidanceAtForkOwed,
+    CarryGuidanceAtForkKept,
+    ReplaceGuidancePromptOwed,
+    ReplaceGuidancePromptKept,
+    ObserveGuidanceAtBuildOwedAtFirstRun,
+    CloseGuidanceAtRunStartGovernedHost,
+    CloseGuidanceAtRunStartSkillsUnavailable,
+    CloseGuidanceAtRunStartNothingClosed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1307,6 +1404,10 @@ impl SessionDocumentMachineAuthority {
         state.session_activation_rows = BTreeMap::new();
         state.session_activation_retired = BTreeMap::new();
         state.session_activation_head_origin = BTreeMap::new();
+        state.session_guidance_version = BTreeMap::new();
+        state.session_guidance_digest = BTreeMap::new();
+        state.session_guidance_rendering = BTreeMap::new();
+        state.session_guidance_status = BTreeMap::new();
         Self { state }
     }
 
@@ -2035,6 +2136,90 @@ impl SessionDocumentMachineAuthority {
             .cloned()
             .ok_or(SessionDocumentError {
                 op: "session_activation_head_origin",
+            })
+    }
+
+    #[must_use]
+    pub fn session_guidance_version_for(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Option<BTreeMap<String, u64>> {
+        self.state.session_guidance_version.get(key).cloned()
+    }
+
+    fn session_guidance_version_value(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Result<BTreeMap<String, u64>, SessionDocumentError> {
+        self.state
+            .session_guidance_version
+            .get(key)
+            .cloned()
+            .ok_or(SessionDocumentError {
+                op: "session_guidance_version",
+            })
+    }
+
+    #[must_use]
+    pub fn session_guidance_digest_for(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Option<BTreeMap<String, String>> {
+        self.state.session_guidance_digest.get(key).cloned()
+    }
+
+    fn session_guidance_digest_value(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Result<BTreeMap<String, String>, SessionDocumentError> {
+        self.state
+            .session_guidance_digest
+            .get(key)
+            .cloned()
+            .ok_or(SessionDocumentError {
+                op: "session_guidance_digest",
+            })
+    }
+
+    #[must_use]
+    pub fn session_guidance_rendering_for(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Option<BTreeMap<String, Option<String>>> {
+        self.state.session_guidance_rendering.get(key).cloned()
+    }
+
+    fn session_guidance_rendering_value(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Result<BTreeMap<String, Option<String>>, SessionDocumentError> {
+        self.state
+            .session_guidance_rendering
+            .get(key)
+            .cloned()
+            .ok_or(SessionDocumentError {
+                op: "session_guidance_rendering",
+            })
+    }
+
+    #[must_use]
+    pub fn session_guidance_status_for(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Option<BTreeMap<String, GuidanceStatus>> {
+        self.state.session_guidance_status.get(key).cloned()
+    }
+
+    fn session_guidance_status_value(
+        &self,
+        key: &SessionDocumentKey,
+    ) -> Result<BTreeMap<String, GuidanceStatus>, SessionDocumentError> {
+        self.state
+            .session_guidance_status
+            .get(key)
+            .cloned()
+            .ok_or(SessionDocumentError {
+                op: "session_guidance_status",
             })
     }
 
@@ -7797,7 +7982,6 @@ impl SessionDocumentMachineAuthority {
                 session_id,
                 run_start,
                 lowering,
-                transcript_is_system_prefix,
             } => {
                 let mut matches = Vec::new();
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
@@ -7834,7 +8018,7 @@ impl SessionDocumentMachineAuthority {
                             self.session_instruction_effective_digest_value(&session_id)?,
                         )))
                     && (run_start == InstructionRunStart::FreshRun)
-                    && (instruction_entry_lowers(lowering, transcript_is_system_prefix))
+                    && (instruction_entry_lowers(lowering))
                 {
                     matches.push(SessionDocumentTransition::ResolveRunStartInstructionsApply);
                 }
@@ -7883,48 +8067,6 @@ impl SessionDocumentMachineAuthority {
                                 ) == false))))
                 {
                     matches.push(SessionDocumentTransition::ResolveRunStartInstructionsNoChange);
-                }
-                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
-                    && (((!(run_start == InstructionRunStart::FreshRun))
-                        || ((((((self
-                            .state
-                            .session_instruction_target_revision
-                            .contains_key(&session_id))
-                            && (self
-                                .state
-                                .session_instruction_target_effect
-                                .contains_key(&session_id)))
-                            && (self
-                                .state
-                                .session_instruction_target_digest
-                                .contains_key(&session_id)))
-                            && (self
-                                .state
-                                .session_instruction_effective_revision
-                                .contains_key(&session_id)))
-                            && (self
-                                .state
-                                .session_instruction_effective_effect
-                                .contains_key(&session_id)))
-                            && (self
-                                .state
-                                .session_instruction_effective_digest
-                                .contains_key(&session_id))))
-                        && ((run_start == InstructionRunStart::FreshRun)
-                            && (instruction_change_pending(
-                                self.session_instruction_target_revision_value(&session_id)?,
-                                self.session_instruction_target_effect_value(&session_id)?,
-                                self.session_instruction_target_digest_value(&session_id)?,
-                                self.session_instruction_effective_revision_value(&session_id)?,
-                                self.session_instruction_effective_effect_value(&session_id)?,
-                                self.session_instruction_effective_digest_value(&session_id)?,
-                            ))
-                            && (lowering == InstructionLowering::LeadingPrefixOnly)
-                            && (transcript_is_system_prefix == false)))
-                {
-                    matches.push(
-                        SessionDocumentTransition::ResolveRunStartInstructionsDeferredLeadingPrefix,
-                    );
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(run_start == InstructionRunStart::FreshRun))
@@ -8017,14 +8159,6 @@ impl SessionDocumentMachineAuthority {
                     SessionDocumentTransition::ResolveRunStartInstructionsNoChange => {
                         self.state.lifecycle_phase = SessionDocumentPhase::Ready;
                         Ok(vec![SessionDocumentEffect::InstructionEntryNotNeeded])
-                    }
-                    SessionDocumentTransition::ResolveRunStartInstructionsDeferredLeadingPrefix => {
-                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
-                        Ok(vec![
-                            SessionDocumentEffect::InstructionApplicationDeferred {
-                                reason: InstructionDeferReason::LeadingPrefixOnly,
-                            },
-                        ])
                     }
                     SessionDocumentTransition::ResolveRunStartInstructionsDeferredUnavailable => {
                         self.state.lifecycle_phase = SessionDocumentPhase::Ready;
@@ -8200,6 +8334,1076 @@ impl SessionDocumentMachineAuthority {
                     #[allow(unreachable_patterns)]
                     _ => Err(SessionDocumentError {
                         op: "AuthorizeActivationBodyRetirement_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::RecoverSessionGuidance {
+                session_id,
+                records,
+                version,
+                digest,
+                rendering,
+                status,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((version.len() as u64) == records)
+                        && (guidance_maps_consistent(
+                            version.clone(),
+                            digest.clone(),
+                            rendering.clone(),
+                            status.clone(),
+                        )))
+                {
+                    matches.push(SessionDocumentTransition::RecoverSessionGuidance);
+                }
+                let transition = Self::single_transition(matches, "RecoverSessionGuidance")?;
+                match transition {
+                    SessionDocumentTransition::RecoverSessionGuidance => {
+                        self.state
+                            .session_guidance_version
+                            .insert(session_id.clone(), version.clone());
+                        self.state
+                            .session_guidance_digest
+                            .insert(session_id.clone(), digest.clone());
+                        self.state
+                            .session_guidance_rendering
+                            .insert(session_id.clone(), rendering.clone());
+                        self.state
+                            .session_guidance_status
+                            .insert(session_id.clone(), status.clone());
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::SessionGuidanceRecovered])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "RecoverSessionGuidance_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::ObserveGuidanceAtBuild {
+                session_id,
+                guidance,
+                version,
+                digest,
+                applicable,
+                born_with,
+                road,
+                creates,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && ((self.state.session_guidance_status.contains_key(&session_id))
+                        && (applicable)
+                        && (born_with)
+                        && (version >= 1)
+                        && (digest.clone() != "".to_string()))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildBorn);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable))
+                            || ((!(born_with == false))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && ((!((self
+                                        .session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                        || ((self
+                                            .state
+                                            .session_guidance_digest
+                                            .contains_key(&session_id))
+                                            && ((!((self.session_guidance_digest_value(
+                                                &session_id,
+                                            )?)
+                                            .get(&guidance.clone())
+                                            .cloned()
+                                            .unwrap_or_default()
+                                                == digest.clone()))
+                                                || ((self
+                                                    .state
+                                                    .session_guidance_status
+                                                    .contains_key(&session_id))
+                                                    && ((!(guidance_status_given(
+                                                        (self.session_guidance_status_value(
+                                                            &session_id,
+                                                        )?)
+                                                        .get(&guidance.clone())
+                                                        .cloned()
+                                                        .unwrap_or_default(),
+                                                    ))) || ((!(creates == false))
+                                                        || (self
+                                                            .state
+                                                            .session_guidance_status
+                                                            .contains_key(&session_id))))))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && ((self.session_guidance_digest_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                == digest.clone())
+                            && (guidance_status_given(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ))
+                            && (((creates == false)
+                                && (guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                )))
+                                || (road == GuidanceBuildRoad::SkillsUnavailable))))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildHeld);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable))
+                            || ((!(born_with == false))
+                                || ((!(creates == false))
+                                    || ((!(road == GuidanceBuildRoad::Open))
+                                        || ((self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id))
+                                            && ((!((self.session_guidance_status_value(
+                                                &session_id,
+                                            )?)
+                                            .contains_key(&guidance.clone())))
+                                                || ((self
+                                                    .state
+                                                    .session_guidance_digest
+                                                    .contains_key(&session_id))
+                                                    && ((!((self
+                                                        .session_guidance_digest_value(
+                                                            &session_id,
+                                                        )?)
+                                                    .get(&guidance.clone())
+                                                    .cloned()
+                                                    .unwrap_or_default()
+                                                        == digest.clone()))
+                                                        || (self
+                                                            .state
+                                                            .session_guidance_status
+                                                            .contains_key(&session_id)))))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && (creates == false)
+                            && (road == GuidanceBuildRoad::Open)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && ((self.session_guidance_digest_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                == digest.clone())
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                == GuidanceStatus::DeferredFolded)))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildOwedAfterFold);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready) && (((!(self.state.session_guidance_status.contains_key(&session_id))) || ((!(applicable)) || ((!(born_with == false)) || ((!(creates == false)) || ((!(road == GuidanceBuildRoad::Open)) || ((!(version >= 1)) || ((!(digest.clone() != "".to_string())) || (((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || (self.state.session_guidance_status.contains_key(&session_id)))) && ((!(((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun))) || ((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.state.session_guidance_digest.contains_key(&session_id)) && (((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || ((self.state.session_guidance_status.contains_key(&session_id)) && ((!(guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false)) || (self.state.session_guidance_status.contains_key(&session_id))))))))))))))))) && ((self.state.session_guidance_status.contains_key(&session_id)) && (applicable) && (born_with == false) && (creates == false) && (road == GuidanceBuildRoad::Open) && (version >= 1) && (digest.clone() != "".to_string()) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || ((guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false) && ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredFolded))))) {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildOwed);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready) && (((!(self.state.session_guidance_status.contains_key(&session_id))) || ((!(applicable)) || ((!(born_with == false)) || ((!(creates == false)) || ((!(road == GuidanceBuildRoad::GovernedHost)) || ((!(version >= 1)) || ((!(digest.clone() != "".to_string())) || (((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || (self.state.session_guidance_status.contains_key(&session_id)))) && ((!(((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun))) || ((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.state.session_guidance_digest.contains_key(&session_id)) && (((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || (self.state.session_guidance_status.contains_key(&session_id))))))))))))))) && ((self.state.session_guidance_status.contains_key(&session_id)) && (applicable) && (born_with == false) && (creates == false) && (road == GuidanceBuildRoad::GovernedHost) && (version >= 1) && (digest.clone() != "".to_string()) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || (guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false)))) {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildGovernedHost);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable))
+                            || ((!(born_with == false))
+                                || ((!(road == GuidanceBuildRoad::SkillsUnavailable))
+                                    || ((!(version >= 1))
+                                        || ((!(digest.clone() != "".to_string()))
+                                            || ((self
+                                                .state
+                                                .session_guidance_status
+                                                .contains_key(&session_id))
+                                                && (((self
+                                                    .session_guidance_status_value(
+                                                        &session_id,
+                                                    )?)
+                                                .contains_key(&guidance.clone())
+                                                    == false)
+                                                    || ((self
+                                                        .state
+                                                        .session_guidance_digest
+                                                        .contains_key(&session_id))
+                                                        && (((self
+                                                            .session_guidance_digest_value(
+                                                                &session_id,
+                                                            )?)
+                                                        .get(&guidance.clone())
+                                                        .cloned()
+                                                        .unwrap_or_default()
+                                                            != digest.clone())
+                                                            || (self
+                                                                .state
+                                                                .session_guidance_status
+                                                                .contains_key(
+                                                                    &session_id,
+                                                                ))))))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && (road == GuidanceBuildRoad::SkillsUnavailable)
+                            && (version >= 1)
+                            && (digest.clone() != "".to_string())
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_digest_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != digest.clone())
+                                || (guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ) == false))))
+                {
+                    matches
+                        .push(SessionDocumentTransition::ObserveGuidanceAtBuildSkillsUnavailable);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable == false))
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && ((!((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                    || ((self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))
+                                        && ((!(guidance_status_given(
+                                            (self.session_guidance_status_value(&session_id)?)
+                                                .get(&guidance.clone())
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        ) == false))
+                                            || (self
+                                                .state
+                                                .session_guidance_status
+                                                .contains_key(&session_id))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable == false)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_status_given(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ) == false)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                != GuidanceStatus::NotApplicable)))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildNotApplicable);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable == false))
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && (((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                    || ((self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))
+                                        && ((guidance_status_given(
+                                            (self.session_guidance_status_value(&session_id)?)
+                                                .get(&guidance.clone())
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        )) || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable == false)
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ))
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    == GuidanceStatus::NotApplicable))))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildNothingDue);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(applicable))
+                            || ((!(born_with == false))
+                                || ((!(road != GuidanceBuildRoad::SkillsUnavailable))
+                                    || ((!(version >= 1))
+                                        || ((!(digest.clone() != "".to_string()))
+                                            || ((creates)
+                                                || ((self
+                                                    .state
+                                                    .session_guidance_status
+                                                    .contains_key(&session_id))
+                                                    && ((!((self
+                                                        .session_guidance_status_value(
+                                                            &session_id,
+                                                        )?)
+                                                    .contains_key(&guidance.clone())))
+                                                        || (self
+                                                            .state
+                                                            .session_guidance_status
+                                                            .contains_key(&session_id)))))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && (road != GuidanceBuildRoad::SkillsUnavailable)
+                            && (version >= 1)
+                            && (digest.clone() != "".to_string())
+                            && ((creates)
+                                || (((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone()))
+                                    && ((self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                        == GuidanceStatus::DeferredAwaitingFirstRun)))))
+                {
+                    matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildOwedAtFirstRun);
+                }
+                let transition = Self::single_transition(matches, "ObserveGuidanceAtBuild")?;
+                match transition {
+                    SessionDocumentTransition::ObserveGuidanceAtBuildBorn => {
+                        self.state.session_guidance_version.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_version_value(&session_id)?,
+                                guidance.clone(),
+                                version,
+                            ),
+                        );
+                        self.state.session_guidance_digest.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_digest_value(&session_id)?,
+                                guidance.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::GivenAtBirth,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceGiven])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildHeld => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceKept])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildOwedAfterFold => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildOwed => {
+                        self.state.session_guidance_version.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_version_value(&session_id)?,
+                                guidance.clone(),
+                                version,
+                            ),
+                        );
+                        self.state.session_guidance_digest.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_digest_value(&session_id)?,
+                                guidance.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::DeferredAwaitingRunStart,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildGovernedHost => {
+                        self.state.session_guidance_version.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_version_value(&session_id)?,
+                                guidance.clone(),
+                                version,
+                            ),
+                        );
+                        self.state.session_guidance_digest.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_digest_value(&session_id)?,
+                                guidance.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::UnavailableGovernedHost,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceUnavailable])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildSkillsUnavailable => {
+                        self.state.session_guidance_version.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_version_value(&session_id)?,
+                                guidance.clone(),
+                                version,
+                            ),
+                        );
+                        self.state.session_guidance_digest.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_digest_value(&session_id)?,
+                                guidance.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::UnavailableSkillsUnavailable,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceUnavailable])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildNotApplicable => {
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::NotApplicable,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceNotApplicable])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildNothingDue => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceNotNeeded])
+                    }
+                    SessionDocumentTransition::ObserveGuidanceAtBuildOwedAtFirstRun => {
+                        self.state.session_guidance_version.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_version_value(&session_id)?,
+                                guidance.clone(),
+                                version,
+                            ),
+                        );
+                        self.state.session_guidance_digest.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_digest_value(&session_id)?,
+                                guidance.clone(),
+                                digest.clone(),
+                            ),
+                        );
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::DeferredAwaitingFirstRun,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "ObserveGuidanceAtBuild_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::GiveGuidanceAtRunStart {
+                session_id,
+                guidance,
+                run_start,
+                rendering,
+                road,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_due_on_road(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                road,
+                            ))))
+                    && (run_start == InstructionRunStart::FreshRun)
+                    && ((rendering != None) && (rendering != Some("".to_string())))
+                {
+                    matches.push(SessionDocumentTransition::GiveGuidanceAtRunStart);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_due_on_road(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                road,
+                            ))
+                            && (run_start == InstructionRunStart::FreshRun)
+                            && (rendering == None)))
+                {
+                    matches.push(SessionDocumentTransition::GiveGuidanceAtRunStartUnresolved);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((run_start != InstructionRunStart::FreshRun)
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && (((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                    || (self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((run_start != InstructionRunStart::FreshRun)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                || (guidance_due_on_road(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    road,
+                                ) == false))))
+                {
+                    matches.push(SessionDocumentTransition::GiveGuidanceAtRunStartNothingDue);
+                }
+                let transition = Self::single_transition(matches, "GiveGuidanceAtRunStart")?;
+                match transition {
+                    SessionDocumentTransition::GiveGuidanceAtRunStart => {
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                rendering,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::GivenAtRunStart,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceGiven])
+                    }
+                    SessionDocumentTransition::GiveGuidanceAtRunStartUnresolved => {
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::UnavailableUnresolved,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceUnavailable])
+                    }
+                    SessionDocumentTransition::GiveGuidanceAtRunStartNothingDue => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceNotNeeded])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "GiveGuidanceAtRunStart_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::FoldGuidance {
+                session_id,
+                guidance,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                == GuidanceStatus::GivenAtRunStart)))
+                {
+                    matches.push(SessionDocumentTransition::FoldGuidance);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::GivenAtRunStart))))
+                {
+                    matches.push(SessionDocumentTransition::FoldGuidanceNothingFolded);
+                }
+                let transition = Self::single_transition(matches, "FoldGuidance")?;
+                match transition {
+                    SessionDocumentTransition::FoldGuidance => {
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::DeferredFolded,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    SessionDocumentTransition::FoldGuidanceNothingFolded => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceNotNeeded])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "FoldGuidance_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::CarryGuidanceAtFork {
+                session_id,
+                guidance,
+                carried,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(carried == false))
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && ((!((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                    || (self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (carried == false)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_status_given(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ))))
+                {
+                    matches.push(SessionDocumentTransition::CarryGuidanceAtForkOwed);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((carried)
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && (((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                    || (self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((carried)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                || (guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ) == false))))
+                {
+                    matches.push(SessionDocumentTransition::CarryGuidanceAtForkKept);
+                }
+                let transition = Self::single_transition(matches, "CarryGuidanceAtFork")?;
+                match transition {
+                    SessionDocumentTransition::CarryGuidanceAtForkOwed => {
+                        self.state.session_guidance_rendering.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_rendering_value(&session_id)?,
+                                guidance.clone(),
+                                None,
+                            ),
+                        );
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::DeferredAwaitingFirstRun,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    SessionDocumentTransition::CarryGuidanceAtForkKept => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceKept])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "CarryGuidanceAtFork_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::ReplaceGuidancePrompt {
+                session_id,
+                guidance,
+                birth_prompt,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(birth_prompt))
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && ((!((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                    || (self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (birth_prompt)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .get(&guidance.clone())
+                                .cloned()
+                                .unwrap_or_default()
+                                == GuidanceStatus::GivenAtBirth)))
+                {
+                    matches.push(SessionDocumentTransition::ReplaceGuidancePromptOwed);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((birth_prompt == false)
+                            || ((self.state.session_guidance_status.contains_key(&session_id))
+                                && (((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                    || (self
+                                        .state
+                                        .session_guidance_status
+                                        .contains_key(&session_id))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((birth_prompt == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::GivenAtBirth))))
+                {
+                    matches.push(SessionDocumentTransition::ReplaceGuidancePromptKept);
+                }
+                let transition = Self::single_transition(matches, "ReplaceGuidancePrompt")?;
+                match transition {
+                    SessionDocumentTransition::ReplaceGuidancePromptOwed => {
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::DeferredAwaitingRunStart,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceDeferred])
+                    }
+                    SessionDocumentTransition::ReplaceGuidancePromptKept => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceKept])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "ReplaceGuidancePrompt_transition",
+                    }),
+                }
+            }
+            SessionDocumentInput::CloseGuidanceAtRunStart {
+                session_id,
+                guidance,
+                run_start,
+                road,
+            } => {
+                let mut matches = Vec::new();
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(run_start == InstructionRunStart::FreshRun))
+                            || ((!(road == GuidanceBuildRoad::GovernedHost))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && ((!((self
+                                        .session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                        || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id)))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (run_start == InstructionRunStart::FreshRun)
+                            && (road == GuidanceBuildRoad::GovernedHost)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_status_closable(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ))))
+                {
+                    matches.push(SessionDocumentTransition::CloseGuidanceAtRunStartGovernedHost);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((!(run_start == InstructionRunStart::FreshRun))
+                            || ((!(road == GuidanceBuildRoad::SkillsUnavailable))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && ((!((self
+                                        .session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())))
+                                        || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id)))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (run_start == InstructionRunStart::FreshRun)
+                            && (road == GuidanceBuildRoad::SkillsUnavailable)
+                            && ((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone()))
+                            && (guidance_status_closable(
+                                (self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ))))
+                {
+                    matches
+                        .push(SessionDocumentTransition::CloseGuidanceAtRunStartSkillsUnavailable);
+                }
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || ((run_start != InstructionRunStart::FreshRun)
+                            || ((road == GuidanceBuildRoad::Open)
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && (((self.session_guidance_status_value(&session_id)?)
+                                        .contains_key(&guidance.clone())
+                                        == false)
+                                        || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id)))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((run_start != InstructionRunStart::FreshRun)
+                                || (road == GuidanceBuildRoad::Open)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .contains_key(&guidance.clone())
+                                    == false)
+                                || (guidance_status_closable(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ) == false))))
+                {
+                    matches.push(SessionDocumentTransition::CloseGuidanceAtRunStartNothingClosed);
+                }
+                let transition = Self::single_transition(matches, "CloseGuidanceAtRunStart")?;
+                match transition {
+                    SessionDocumentTransition::CloseGuidanceAtRunStartGovernedHost => {
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::UnavailableGovernedHost,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceUnavailable])
+                    }
+                    SessionDocumentTransition::CloseGuidanceAtRunStartSkillsUnavailable => {
+                        self.state.session_guidance_status.insert(
+                            session_id.clone(),
+                            session_document_instruction_slot_after_set(
+                                self.session_guidance_status_value(&session_id)?,
+                                guidance.clone(),
+                                GuidanceStatus::UnavailableSkillsUnavailable,
+                            ),
+                        );
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceUnavailable])
+                    }
+                    SessionDocumentTransition::CloseGuidanceAtRunStartNothingClosed => {
+                        self.state.lifecycle_phase = SessionDocumentPhase::Ready;
+                        Ok(vec![SessionDocumentEffect::GuidanceKept])
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(SessionDocumentError {
+                        op: "CloseGuidanceAtRunStart_transition",
                     }),
                 }
             }
@@ -9162,13 +10366,11 @@ impl SessionDocumentMachineAuthority {
         session_id: SessionDocumentKey,
         run_start: InstructionRunStart,
         lowering: InstructionLowering,
-        transcript_is_system_prefix: bool,
     ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
         self.apply_input(SessionDocumentInput::ResolveRunStartInstructions {
             session_id,
             run_start,
             lowering,
-            transcript_is_system_prefix,
         })
     }
 
@@ -9205,6 +10407,117 @@ impl SessionDocumentMachineAuthority {
         session_id: SessionDocumentKey,
     ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
         self.apply_input(SessionDocumentInput::AuthorizeActivationBodyRetirement { session_id })
+    }
+
+    pub fn recover_session_guidance(
+        &mut self,
+        session_id: SessionDocumentKey,
+        records: u64,
+        version: BTreeMap<String, u64>,
+        digest: BTreeMap<String, String>,
+        rendering: BTreeMap<String, Option<String>>,
+        status: BTreeMap<String, GuidanceStatus>,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::RecoverSessionGuidance {
+            session_id,
+            records,
+            version,
+            digest,
+            rendering,
+            status,
+        })
+    }
+
+    pub fn observe_guidance_at_build(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+        version: u64,
+        digest: String,
+        applicable: bool,
+        born_with: bool,
+        road: GuidanceBuildRoad,
+        creates: bool,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::ObserveGuidanceAtBuild {
+            session_id,
+            guidance,
+            version,
+            digest,
+            applicable,
+            born_with,
+            road,
+            creates,
+        })
+    }
+
+    pub fn give_guidance_at_run_start(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+        run_start: InstructionRunStart,
+        rendering: Option<String>,
+        road: GuidanceBuildRoad,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::GiveGuidanceAtRunStart {
+            session_id,
+            guidance,
+            run_start,
+            rendering,
+            road,
+        })
+    }
+
+    pub fn fold_guidance(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::FoldGuidance {
+            session_id,
+            guidance,
+        })
+    }
+
+    pub fn carry_guidance_at_fork(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+        carried: bool,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::CarryGuidanceAtFork {
+            session_id,
+            guidance,
+            carried,
+        })
+    }
+
+    pub fn replace_guidance_prompt(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+        birth_prompt: bool,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::ReplaceGuidancePrompt {
+            session_id,
+            guidance,
+            birth_prompt,
+        })
+    }
+
+    pub fn close_guidance_at_run_start(
+        &mut self,
+        session_id: SessionDocumentKey,
+        guidance: String,
+        run_start: InstructionRunStart,
+        road: GuidanceBuildRoad,
+    ) -> Result<Vec<SessionDocumentEffect>, SessionDocumentError> {
+        self.apply_input(SessionDocumentInput::CloseGuidanceAtRunStart {
+            session_id,
+            guidance,
+            run_start,
+            road,
+        })
     }
 }
 
@@ -9420,12 +10733,8 @@ fn instruction_change_pending(
     }))
 }
 
-fn instruction_entry_lowers(
-    lowering: InstructionLowering,
-    transcript_is_system_prefix: bool,
-) -> bool {
-    (lowering == InstructionLowering::MidConversation)
-        || ((lowering == InstructionLowering::LeadingPrefixOnly) && (transcript_is_system_prefix))
+fn instruction_entry_lowers(lowering: InstructionLowering) -> bool {
+    lowering != InstructionLowering::Unavailable
 }
 
 fn activation_body_maps_consistent(
@@ -9477,6 +10786,70 @@ fn activation_body_maps_consistent(
                             .cloned()
                             .unwrap_or_default()))
         }))
+}
+
+fn guidance_maps_consistent(
+    version: BTreeMap<String, u64>,
+    digest: BTreeMap<String, String>,
+    rendering: BTreeMap<String, Option<String>>,
+    status: BTreeMap<String, GuidanceStatus>,
+) -> bool {
+    ((version
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>())
+        == (digest
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()))
+        && ((version
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>())
+            == (rendering
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()))
+        && ((version
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>())
+            == (status
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()))
+        && (version.keys().all(|guidance| {
+            (version.get(&guidance.clone()).cloned().unwrap_or_default() >= 1)
+                && (digest.get(&guidance.clone()).cloned().unwrap_or_default() != "".to_string())
+                && ((rendering
+                    .get(&guidance.clone())
+                    .cloned()
+                    .unwrap_or_default()
+                    == None)
+                    || ((status.get(&guidance.clone()).cloned().unwrap_or_default()
+                        == GuidanceStatus::GivenAtRunStart)
+                        && (rendering
+                            .get(&guidance.clone())
+                            .cloned()
+                            .unwrap_or_default()
+                            != Some("".to_string()))))
+        }))
+}
+
+fn guidance_status_given(status: GuidanceStatus) -> bool {
+    (status == GuidanceStatus::GivenAtBirth) || (status == GuidanceStatus::GivenAtRunStart)
+}
+
+fn guidance_status_closable(status: GuidanceStatus) -> bool {
+    (status == GuidanceStatus::DeferredAwaitingRunStart)
+        || (status == GuidanceStatus::DeferredFolded)
+}
+
+fn guidance_due_on_road(status: GuidanceStatus, road: GuidanceBuildRoad) -> bool {
+    (status == GuidanceStatus::DeferredAwaitingFirstRun)
+        || ((road == GuidanceBuildRoad::Open)
+            && ((status == GuidanceStatus::DeferredAwaitingRunStart)
+                || (status == GuidanceStatus::DeferredFolded)))
 }
 
 /// One session's slot map with one slot set to `value`.

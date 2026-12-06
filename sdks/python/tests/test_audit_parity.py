@@ -57,6 +57,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "session/set_instruction": (Session, "set_instruction"),
     "session/revoke_instruction": (Session, "revoke_instruction"),
     "session/instruction_status": (Session, "instruction_status"),
+    "session/guidance_status": (Session, "guidance_status"),
     "session/transcript_revision": (MeerkatClient, "read_session_transcript_revision"),
     "session/transcript_revisions": (
         MeerkatClient,
@@ -241,6 +242,9 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "workgraph/goal/status": (MeerkatClient, "get_workgraph_goal_status"),
     "workgraph/attention/list": (MeerkatClient, "list_workgraph_attention"),
     "workgraph/waits": (MeerkatClient, "list_workgraph_waits"),
+    "workgraph/orders/get": (MeerkatClient, "get_workgraph_order"),
+    "workgraph/orders/list": (MeerkatClient, "list_workgraph_orders"),
+    "workgraph/register/read": (MeerkatClient, "read_workgraph_register"),
     "tools/register": (MeerkatClient, "tool"),
 }
 

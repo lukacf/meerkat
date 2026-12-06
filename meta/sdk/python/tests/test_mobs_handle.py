@@ -65,6 +65,7 @@ from meerkat_meta.runtime import (
     _rpc_error_from_payload,
 )
 from meerkat_meta.types import EventQuery
+from meerkat_meta.work_orders import WorkOrderOffer
 
 from .test_identity_first_turn_tickets import _make_runtime
 
@@ -74,7 +75,8 @@ WIRE_METHODS = frozenset(
     """
     live/webrtc/answer
     meta/agent_definitions/list
-    meta/agent_memory/forget meta/agent_memory/manifest meta/agent_memory/recall
+    meta/agent_memory/forget meta/agent_memory/forget_in_scope
+    meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
     meta/agent_memory/remember meta/agent_memory/update
     meta/attach_existing_session
     meta/blob/get meta/blob/upload
@@ -144,10 +146,18 @@ WIRE_METHODS = frozenset(
     meta/workgraph/attention/resume
     meta/workgraph/block meta/workgraph/claim meta/workgraph/close
     meta/workgraph/create meta/workgraph/events meta/workgraph/evidence/add
+    meta/workgraph/exchanges/apply meta/workgraph/exchanges/get
     meta/workgraph/get
     meta/workgraph/goal/confirm meta/workgraph/goal/create
     meta/workgraph/goal/request_close meta/workgraph/goal/status
-    meta/workgraph/link meta/workgraph/list meta/workgraph/policy/escalate
+    meta/workgraph/link meta/workgraph/list
+    meta/workgraph/orders/accept meta/workgraph/orders/close
+    meta/workgraph/orders/decline meta/workgraph/orders/get
+    meta/workgraph/orders/list meta/workgraph/orders/offer
+    meta/workgraph/orders/pairs
+    meta/workgraph/orders/pending meta/workgraph/orders/sever
+    meta/workgraph/orders/withdraw
+    meta/workgraph/policy/escalate
     meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
     meta/workgraph/update
     """.split()
@@ -391,6 +401,7 @@ def _typed_values(handle: MobHandle) -> dict[str, Any]:
         "AnnouncementRoleSelector": {"mob_id": "mob-a", "role": "worker"},
         "bytes": b"png",
         "CompletionCursor": CompletionCursor(epoch=1, turns=1),
+        "WorkOrderOffer": WorkOrderOffer.transfer("worker-1", "item-1", 1),
         "IdentityChangeRequest": AgentRef(
             name="worker-1", expected_spec_digest="digest-1", request_id="request-1"
         ),
@@ -432,6 +443,7 @@ IDENTITIES_BY_METHOD: dict[str, dict[str, Any]] = {
     "withdraw": {"request_id": "request-1"},
     "operation": {"request_id": "request-1"},
     "plan": {"change": "archive"},
+    "tools": {"name": "worker-1"},
 }
 
 # A second call of a method whose requests leave another way with other arguments.
@@ -655,7 +667,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 163
+    assert len(WIRE_METHODS) == 177
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 
@@ -1841,7 +1853,7 @@ def test_a_report_that_is_not_an_object_is_not_read_as_none(report: Any) -> None
 # of them takes a ``mob_id`` of its own. The same agent name under two handles
 # is two agents, each with its own memory.
 
-# The five memory calls: what each is given here, its wire method, and the
+# The seven memory calls: what each is given here, its wire method, and the
 # params that leave besides the mob.
 MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
     "remember_agent_memory": (
@@ -1862,6 +1874,16 @@ MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
     "forget_agent_memory": (
         {"identity": "scribe", "memory_id": "m-1"},
         "meta/agent_memory/forget",
+        {"identity": "scribe", "memory_id": "m-1"},
+    ),
+    "forget_agent_memory_in_scope": (
+        {"scope_kind": "mob", "memory_id": "m-1", "scope_key": "shared"},
+        "meta/agent_memory/forget_in_scope",
+        {"scope": {"kind": "mob", "key": "shared"}, "memory_id": "m-1"},
+    ),
+    "purge_agent_memory": (
+        {"scope_kind": "identity", "memory_id": "m-1", "scope_key": "scribe"},
+        "meta/agent_memory/purge",
         {"identity": "scribe", "memory_id": "m-1"},
     ),
     "manifest_agent_memory": (
@@ -1888,8 +1910,8 @@ NO_IDENTITY_CONTEXT = {
 }
 
 
-def test_the_memory_calls_are_the_handles_five_and_take_no_mob_of_their_own() -> None:
-    on_the_handle = {name for name in _public_names() if name.endswith("_agent_memory")}
+def test_the_memory_calls_are_the_handles_seven_and_take_no_mob_of_their_own() -> None:
+    on_the_handle = {name for name in _public_names() if "_agent_memory" in name}
 
     assert on_the_handle == set(MEMORY_CALLS)
     for name in MEMORY_CALLS:

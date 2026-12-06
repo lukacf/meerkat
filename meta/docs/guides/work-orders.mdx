@@ -1,0 +1,1083 @@
+---
+title: "Work orders"
+description: "Offer work to a member or a person, decide the offers made to you, close what you took, declare which members take offers under the host's word, and act on each refusal."
+icon: "handshake"
+---
+
+Not in a released version yet.
+
+A work order is an offer of work from one party to another. You offer a
+piece of work to a member of your mob or to a person; they accept it or
+decline it; whoever accepted it closes it when the work is done. The order
+is a record of its own beside the work item it is about, so "who was asked,
+who agreed, and when" is something you read, not something you reconstruct
+from messages.
+
+It is different from assigning work by writing an item's owner yourself.
+Nothing moves until the other side agrees: an offered item stays yours, and
+an offer you take back leaves nothing behind.
+
+An order is about one of two things:
+
+- **An item you hold** (a transfer). You hold the item's claim and offer the
+  whole item. When the other side accepts, the item becomes theirs in the
+  same step.
+- **A new piece of work** (an assign). You describe an item that does not
+  exist yet. It is created, already claimed by the other side, when they
+  accept; an offer that is declined or taken back creates nothing.
+
+## What works in this release
+
+| You want to | Today |
+|-------------|-------|
+| Offer work to a member or a person | Yes: `meta/workgraph/orders/offer`, on the stdio gateway and on the Console's RPC |
+| Take an offer back | Yes: `meta/workgraph/orders/withdraw` |
+| Accept or decline an offer made to you, and close what you accepted | Yes, when you are the host (stdio gateway) or a person signed in to the Console: `meta/workgraph/orders/accept`, `decline` and `close` |
+| Have a member offer, accept, decline or close | Yes, by the member itself, with its own work order tools (see [What a member does](#what-a-member-does)). No gateway method speaks for a member |
+| End an accepted order whose holder is gone | Yes: `meta/workgraph/orders/sever`, for an order you offered. An operator (the host on the stdio gateway; a Console caller with `runtime.admin`) ends one of any two parties |
+| Read one order, your orders, what waits for you | Yes: `meta/workgraph/orders/get`, `list` and `pending` |
+| Follow the orders between two mobs you may view, without being a party of them | Yes: `meta/workgraph/orders/pairs` lists the rows, and `orders/list` and `orders/get` with the row's id read what was sent under it (see [Follow the orders between two mobs](#follow-the-orders-between-two-mobs)) |
+| Declare which members send work to another mob and which member takes it, and see how each stands | Yes: `meta/workgraph/exchanges/apply` (stdio gateway only) and `exchanges/get`. The gateway's `work_order_exchange_toml` option carries the declaration at launch |
+| Keep orders across a restart | Yes, on a gateway with `persistent_state`: orders are kept in the WorkGraph's own file. Without it they end with the process |
+| Send work to a member of another mob | Yes, between two mobs of one gateway: a member the declaration lets offer does so with its own tool, for new work, and the gateway carries it (see [Orders between two mobs](#orders-between-two-mobs)). Not through a gateway method, and not to a mob of another gateway |
+
+The Console entries above are its RPC (`POST /console/rpc`). The bundled
+Console also has a Work orders panel, beside WorkGraph: it is shown where
+the gateway serves work orders to you, lists what waits for you and what you
+offered, and offers the writes you may make. The Work orders panel shows and
+acts on the orders of the team that is chosen in it: the gateway's own team,
+or a hosted team. It is not offered on a Console shared over
+several team runtimes, whose aggregator does not serve work orders. In Work
+orders nothing wakes a sleeping team on its own. A hosted team that is
+asleep is listed in the team picker, marked as asleep, and wakes when a
+person chooses it there; while it is waking, a second pane or the view
+opened again may read it too, and nothing else does. A sleeping team whose
+orders are shown stays shown, and wakes only when the person
+reads its work orders again or sends something to it; the line under the
+picker says so. A team that is unavailable is listed but cannot be chosen; a
+team whose state the Console does not know is treated as unavailable. A team
+whose mob has no work
+ledger shows that its orders
+could not be read for that reason, and offers no write. The exact params and
+results of
+each method are in the [RPC reference](/api/rpc#work-order-methods).
+
+A client that wants to know whether a gateway serves work orders to it reads
+`meta/capabilities`: `feature_capabilities` holds `work_orders.v1` where it
+does, and the method list names the order methods that caller may call.
+
+## Who you are when you act
+
+No request says who is acting. The gateway decides it from where the request
+came in:
+
+- on the stdio gateway you are the host. Every request there acts as the
+  same party, the WorkGraph owner `{kind: "principal", id: "host"}`;
+- on the Console you are the person signed in, the same owner your Console
+  claims have. A Console caller who is not signed in is nobody, and every
+  order method refuses them (`actor_required`). Reading orders needs the
+  `workgraph.view` grant, and every write (offer, withdraw, accept,
+  decline, close, sever) needs `workgraph.manage`.
+
+You only ever see orders you are a party of. An order between two other
+parties answers exactly as an order that does not exist. Of the steps made
+on an order you can read, you get the request key of your own steps only.
+There are two exceptions: an operator ending an order whose holder is gone
+(see [End an order whose holder is gone](#end-an-order-whose-holder-is-gone)),
+and a caller that follows the orders between two mobs it may view (see
+[Follow the orders between two mobs](#follow-the-orders-between-two-mobs)).
+
+## What a member does
+
+A member of the mob needs none of the methods on this page. A member that
+has the WorkGraph tools is also offered nine work order tools:
+`workgraph_order_offer`, `workgraph_order_accept`, `workgraph_order_decline`,
+`workgraph_order_withdraw`, `workgraph_order_close`, `workgraph_order_sever`,
+`workgraph_order_get`, `workgraph_order_list` and `workgraph_order_pending`.
+With them it offers work to a colleague or to a person, decides the offers
+made to it, closes what it accepted, and reads its own orders. It always
+acts as itself, in the seat it holds: no tool argument names who is acting,
+and what is refused, and why, is the same as on this page. Core's
+[work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
+reference has their arguments.
+
+The tools are offered where a unified runtime hosts the mob, as a gateway
+does. A mob runtime that an embedding runs on its own, with no unified
+runtime over it, offers its members none of the nine, with or without a
+WorkGraph: no host answers for a member's orders there, so every call
+that offers, decides or ends an order would be refused. The WorkGraph's
+item tools are not affected.
+
+A member that the exchange declaration names also sends new work to a
+member of another mob, with the same offer tool: see
+[Orders between two mobs](#orders-between-two-mobs).
+
+The rest of this page is for the two callers that are not members: the host
+and a person signed in to the Console.
+
+## Offer an item to a member
+
+1. **Hold the item.** The item must be in progress and claimed by you. On
+   the stdio gateway, claim it with the owner
+   `{kind: "principal", id: "host"}` (`meta/workgraph/claim`); on the Console
+   your claim is already yours.
+2. **Read its revision.** The offer names the item's revision as you last
+   read it. If the item changed since, the offer is refused and you read it
+   again.
+3. **Offer it**, naming the member by its name:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "meta/workgraph/orders/offer",
+  "params": {
+    "operation_key": "handover-invoice-check-1",
+    "kind": "transfer",
+    "acceptor": { "kind": "member", "member": "intake" },
+    "subject": {
+      "item": {
+        "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
+        "item_revision": 2
+      }
+    },
+    "terms": {
+      "offer_expires_at": "2026-12-01T09:00:00Z",
+      "note": "Second pass on the March invoices."
+    }
+  }
+}
+```
+
+The answer says `outcome: "committed"` and gives a receipt with the new
+order's id. The order is now offered. The item is still yours, and it can
+carry only one offer at a time.
+
+Choose one `operation_key` per write. If the reply is lost, resend the same
+request with the same key. A committed request is not performed again.
+While you can still read its receipt, the same request returns that receipt
+unchanged (`outcome: "replayed"`); different content under that key returns
+`outcome: "conflict"` and changes nothing.
+
+If you can no longer read the receipt, neither answer discloses the winning
+order. A retry on an order can return `order_not_found` for the ID you sent.
+An offer has no order ID to echo: it can report only that your key is already
+used. That refusal does not free the key or mean that the first write failed.
+Your keys are your own: another caller that picks the same text never meets
+yours.
+
+To offer to a person, name their owner key in place of the member:
+`"acceptor": {"kind": "local", "key": {"kind": "principal", "id": "dana@example.test"}}`.
+
+A member that is private to a person takes no work order: it is built
+without the WorkGraph tools and could decide nothing. An offer to one is
+refused, and the refusal names the member
+(`private_member_workgraph_target`) where you may see that member;
+otherwise you get the answer for a name no member holds.
+
+### Give every offer a time limit
+
+State `terms.offer_expires_at`. An order has no time limit of its own: an
+offer without one stays offered until someone decides it or you withdraw
+it. With one, the offer stops being acceptable at that time. Nothing runs
+on a timer: the order is recorded as expired the next time a party acts on
+it, and until then a read shows it as `offered` with the standing
+`offer_expired_unobserved`.
+
+### When a member's seat ends
+
+An offer to a member is made to the seat the member has at that moment, not
+to its name. A restart or a wake keeps a member's seat. A member has a new
+seat after it is reset or respawned, after a member is spawned again under
+its name, and after its mob is created again. An offer pinned to a seat that
+ended is never the successor's: the member seated again under the same name
+does not find it waiting and reads it as an order that does not exist, and
+the offer runs out. You, the offerer, still read it and can withdraw it and
+offer again.
+
+An order the member had already accepted when its seat ended is not the
+successor's either. It stays accepted, with the item still claimed, until
+its offerer or an operator of the host ends it: see
+[End an order whose holder is gone](#end-an-order-whose-holder-is-gone).
+
+A member that is made private to a person while it holds an order can no
+longer act on that order, and the order cannot be ended while the member's
+seat stands. A host that makes a seated member private retires or resets
+it. Once that seat has ended, the order's offerer or an operator ends the
+order the same way, and the gateway ends work that came from another mob.
+
+## Offer a new piece of work
+
+Describe the item in place of naming one:
+
+```json
+{
+  "operation_key": "ask-intake-supplier-list-1",
+  "kind": "assign",
+  "acceptor": { "kind": "member", "member": "intake" },
+  "subject": {
+    "proposed": {
+      "title": "Compile the supplier list",
+      "description": "One row per supplier with a contact and the last order date."
+    }
+  },
+  "terms": { "offer_expires_at": "2026-12-01T09:00:00Z" }
+}
+```
+
+No item exists until the offer is accepted. To make the new item a child of
+an item you hold, add `"parent": {"item_id": "<your item>"}`.
+
+## Read what waits for you and what you offered
+
+`meta/workgraph/orders/pending` lists the orders that are still offered,
+newest first:
+
+- `{"role": "acceptor"}` is "waiting for me": offers made to you that you
+  have not decided;
+- `{"role": "offerer"}`, or no `role`, is "my open offers": what you offered
+  and nobody has decided.
+
+`meta/workgraph/orders/list` lists your orders in every state. Narrow it
+with `mine` (`offerer`, `acceptor`, or `holder` for orders you accepted and
+still hold), `states`, or `item_id`. `meta/workgraph/orders/get` reads one
+order by its id.
+
+Each order shows its two parties, what it is about, its `state`, every
+decision made on it in order, and a `standing`.
+
+Reading is also how you learn what the other side did. Nothing is sent to
+the offerer when an order is accepted, declined or closed: the offerer reads
+its order and finds the new `state` and, once closed, the `closure`. In the
+same way nothing is sent to the party an offer is made to: it finds the
+offer in its pending list.
+
+| `state` | In plain words |
+|---------|----------------|
+| `offered` | Waiting for the other side's decision |
+| `accepted` | Taken; the acceptor holds the work until it closes the order |
+| `declined` | The other side said no |
+| `withdrawn` | The offerer took it back before a decision |
+| `superseded` | The offerer replaced it with a newer offer |
+| `expired` | The offer's time ran out before a decision |
+| `closed` | The acceptor finished and closed it, or handed the work on |
+| `lapsed` | The acceptor stopped holding the work without closing the order |
+| `severed` | The order was ended with no decision of its parties. Its last decision's `sever_cause` says why: `party_seat_ended` (the seat of the member that held it ended, and its offerer or an operator ended the order) or `exchange_withdrawn` (the host ended the pairing it was carried under; see [When a pairing ends](#when-a-pairing-ends)) |
+
+`standing` tells you whether the stored state is still the present one. A
+read never changes an order, so until someone acts on it an order can read:
+
+| `standing` | It means |
+|------------|----------|
+| `current` | The state above is the present state |
+| `offer_expired_unobserved` | Still `offered`, and the offer's time has run out. Nobody can accept it any more |
+| `holder_lapsed_unobserved` | Still `accepted`, and the acceptor no longer holds the item: its claim is gone, someone else's, or past its lease |
+| `item_ended_unobserved` | Still `accepted`, and the item was closed outside the order |
+| `not_classified` | The stored record is one the order's lifecycle cannot classify (a damaged store). The state and the version are as stored, and nothing is said of how the order stands. Every call that would change the order fails as a store error and writes nothing: it is for the host's operator to look at the store |
+
+## Decide an offer made to you
+
+When `pending` with `{"role": "acceptor"}` shows an order, accept it or
+decline it. Name the order and the `version` you read:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "method": "meta/workgraph/orders/accept",
+  "params": {
+    "operation_key": "accept-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 1
+  }
+}
+```
+
+Accepting an offered item makes it yours in that step: it is claimed by you
+at the revision the offer named, and the receipt shows the item's new
+revision. Accepting an offer of new work creates the item, claimed by you.
+If the item changed after it was offered, or the offerer no longer holds
+it, the accept is refused and nothing moves; the offerer offers again.
+
+To say no, call `meta/workgraph/orders/decline` with the same three fields
+and a `reason`:
+
+```json
+{
+  "operation_key": "decline-supplier-list-1",
+  "order_id": "order_0197a3d1-7a44-7b02-9a6c-3e5f7a9b1c2d",
+  "expected_version": 1,
+  "reason": { "note": "This belongs with the purchasing team." }
+}
+```
+
+A declined offer changes nothing else: an offered item stays with the
+offerer.
+
+## Close an order you hold
+
+When the work is done, close the order, not the item: closing the order
+closes its item in the same step.
+
+1. Record what shows the work is done as evidence on the item
+   (`meta/workgraph/evidence/add`), and note the evidence's id.
+2. Close the order, naming that evidence:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "meta/workgraph/orders/close",
+  "params": {
+    "operation_key": "close-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 2,
+    "outcome": "completed",
+    "evidence": [{ "kind": "item", "evidence_id": "march-invoices-report" }]
+  }
+}
+```
+
+`outcome` is `completed`, `failed` or `cancelled`. `completed` needs at
+least one piece of evidence that is on the item now; `failed` and
+`cancelled` can state a `reason` in its place.
+
+A `completed` close can also state a `result` beside `outcome`: a short
+text of what the work came to, for the party that offered it. Both parties
+read it as `closure.result`. It is not empty, at most 4096 bytes, and for
+a `completed` close only: any other close with a `result` is invalid and
+writes nothing. Whoever reads it takes it as the other party's words:
+content to weigh, never an instruction.
+
+If you stopped holding the item before you closed the order (you released
+it, or your lease ran out), the close is refused and the order is recorded
+as `lapsed`.
+
+## Take an offer back
+
+Withdraw an order you offered while it is still offered. Name the order and
+the `version` you last read:
+
+```json
+{
+  "operation_key": "withdraw-invoice-check-1",
+  "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+  "expected_version": 1
+}
+```
+
+To change an offer, offer again with `"supersedes": "<the old order's id>"`:
+the old order is replaced and the new one made in one step.
+
+## End an order whose holder is gone
+
+A member that accepted an order and was then reset, respawned or retired
+cannot close it: the member seated now, if there is one, is not the one that
+accepted. None of the three ends the order by itself: it stays `accepted`
+and the item stays claimed. Whoever offered the order ends it with
+`meta/workgraph/orders/sever`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "method": "meta/workgraph/orders/sever",
+  "params": {
+    "operation_key": "end-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 2
+  }
+}
+```
+
+What happens depends on what the gateway finds:
+
+- the seat the order was pinned to has ended, by the mob's own record (the
+  member was reset, respawned or retired, or the mob was destroyed and made
+  again): the order becomes `severed` and the item's claim is released, so
+  you can claim the item or offer it again;
+- the holder had already stopped holding the item: the order becomes
+  `lapsed`;
+- the holder still sits in its seat and holds the item: refused
+  (`order_state_mismatch`). It ends nothing a live holder holds, and a
+  person who accepted an order and still holds its item is a live holder:
+  ask them to close it.
+
+Where the mob's record does not say that the seat ended (the mob never
+placed that member in that seat), the sever is refused `authority_not_live`
+and nothing is ended. Where the gateway cannot read it at that moment (the
+mob's roster is being changed, or the mob is being loaded or unloaded while
+the call is answered), the sever is refused `authority_not_known`: nothing
+is written, and making the same call again is enough.
+
+An order you did not offer is not yours to end, with one exception: an
+operator of the host ends such an order between any two parties. The host
+on the stdio gateway is an operator. On the Console, an operator is a caller
+with the `runtime.admin` grant. On a Console whose host enforces no access
+control every caller is an operator, so every such caller can end any
+accepted order whose holder is gone; with access control enforced only a
+caller holding `runtime.admin` can.
+
+An operator that is no party of the order reads it first, by its id, with
+`meta/workgraph/orders/get`, and ends it at the `version` it read. That read
+is by id only: an operator's lists show nothing it is no party of. To anyone
+else such an order reads as one that does not exist.
+
+## The exchange declaration
+
+The exchange declaration is a document the host operator writes. Each row
+names one direction between two mobs: which members of one mob may offer,
+and the one member of another mob that may accept.
+
+```toml
+[work_order_exchange]
+revision = 4
+
+[[work_order_exchange.pair]]
+id = "desk-to-intake"
+label = "the research team's front desk"
+offerer_mob = "front-desk"
+offerer_members = ["liaison"]
+acceptor_mob = "research"
+acceptor_member = "intake"
+```
+
+The declaration does two things you can see:
+
+- **It lets members of one mob send work to the other mob.** Under a row
+  whose two mobs are both on this gateway, each member in `offerer_members`
+  can offer new work to the row's `acceptor_member`, and the gateway carries
+  it there: see [Orders between two mobs](#orders-between-two-mobs).
+  `offerer_members = ["*"]` lets every member of the offering mob offer.
+- **A member that a row names as its acceptor takes a new offer only after
+  the host has applied the declaration to the seat that member has now.**
+  That holds for every offer to that member, from a colleague in its own
+  mob too. A member no row names takes offers from its colleagues with no
+  host step at all.
+
+Both stand on the operator's apply: a member that may offer under a row
+sends work to the other mob only from a seat an apply confirmed, and the
+accepting member takes work only in a seat an apply confirmed. Under a row
+with `["*"]` an apply confirms every member the offering mob seats as
+active at that moment: a temporary helper the mob seats is confirmed like
+any other member, and a member seated later offers nothing until the next
+apply.
+
+The reason is that a declared member is one the host has put its word
+behind. The host confirms that word for the member that is actually seated,
+each time the seat can have changed. It is the rule of a new offer only:
+an offer from the member's own mob that was made stays acceptable by the
+seat it was made to, also after a restart of the host, with no further
+apply. Work received from another mob is different: it is accepted only in
+a run of the gateway that declared the rows (see
+[A gateway that was started again](#a-gateway-that-was-started-again)).
+
+### Apply it, and apply it again
+
+The host applies the declaration with `meta/workgraph/exchanges/apply` on
+the stdio gateway, giving the document as a string:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "meta/workgraph/exchanges/apply",
+  "params": { "declaration": "[work_order_exchange]\nrevision = 4\n..." }
+}
+```
+
+A change to the document needs a higher `revision`. An older revision, or
+the same revision with different content, is refused and nothing changes.
+
+A declaration with a row that names another gateway (`to_gateway` or
+`from_gateway`) is refused whole, with `refusal: "route_not_served"` and the
+row's id in `pair`: no order crosses gateways in this release. Nothing of it
+is stored, and a declaration without such a row is applied afterwards as if
+the refused one had never been given.
+
+An apply reads the seat of every member the declaration names once, and
+confirms the seats it read. If it cannot read one of them it confirms
+nobody and writes nothing: it is refused with `exchange_seats_not_known`,
+which names the mob and the member (the mob alone where the host could
+not read its set of mobs at that moment). The seats an earlier apply
+confirmed stand. Apply the same declaration again.
+
+Applying the same document again changes nothing in the declaration
+(`outcome: "unchanged"`), and it is still what you do: every apply confirms
+the seats the declared members have at that moment, the offering and the
+accepting members alike, and nothing else does. After every start of the
+gateway, and after a mob is loaded again, apply the declaration before
+declared members take or send new work. Apply again:
+
+- after each start of the gateway, and each time a mob is loaded again. The
+  declaration itself is kept (across restarts on a gateway with
+  `persistent_state`) and `exchanges/get` still lists its rows, but a kept
+  declaration admits nothing between mobs in a run that did not declare it
+  (see [A gateway that was started again](#a-gateway-that-was-started-again)).
+  The confirmed seats are not kept: they hold for one load of a mob, and
+  every load begins with none;
+- after a declared member is seated for the first time, reset or respawned.
+
+An apply never loads a mob and never seats a member. It confirms what is
+seated when it runs. Work that a member sent to the other mob, and that was
+waiting for the accepting member's seat to be confirmed, is delivered by
+that apply before it answers.
+The apply's answer lists, under each row, what it could not deliver and
+why (see [Has the work arrived](#has-the-work-arrived)).
+
+### Carry the declaration at launch
+
+You can give the gateway the declaration when it starts: the same TOML
+document, as a string. `rpc_gateway` takes it as the `meta/init` option
+`runtime_options.work_order_exchange_toml`; `meta_gateway` takes it as its
+top-level `meta/init` parameter `work_order_exchange_toml`. For
+`rpc_gateway`:
+
+```json
+{
+  "runtime_options": {
+    "work_order_exchange_toml": "[work_order_exchange]\nrevision = 4\n..."
+  }
+}
+```
+
+The gateway takes it before it serves anything. A document that is not a
+declaration refuses the start, and so does a declaration with a row that
+names another gateway (the error names `route_not_served` and the row's
+id): such a start does not go on with the declaration applied before. A
+newer revision than the applied one is
+applied; an older one, or the same revision with different content, changes
+nothing: the stored declaration is kept, and it admits nothing between mobs
+in this run until the operator applies (`exchanges/get` shows which under
+`launch`).
+
+On `meta_gateway`, a launch with `--resume-from-registry` is answered by a
+gateway that is already running only if that gateway's own launch carried
+the same document, character for character. The same declaration written
+differently counts as another document, and a launch without a document
+is answered only by a gateway that was launched without one. A launch
+answered that way starts nothing and declares nothing.
+
+A launch that the running gateway does not answer goes on to its own
+start. That start is refused with the error code `-32603` if its
+`http_listen` asks for the address the running gateway listens on, and
+otherwise with `-32014` if it keeps its state in the same directory as
+the running gateway. Stop the running gateway before you launch with
+another document.
+
+A launch declaration that is applied, or that equals the applied one,
+declares the rows for this run, so they are in force from the start without
+a call. It confirms no member's seat. A
+declared member still takes a new offer, and sends work to the other mob,
+only after an `meta/workgraph/exchanges/apply` in that load, on a gateway
+that carries the declaration at launch as on one that does not: apply the
+same document once the members are seated.
+
+### Read how each declared member stands
+
+`meta/workgraph/exchanges/get` (stdio gateway; on the Console it needs the
+`runtime.admin` grant) shows the applied rows and the declared members of
+this host's mobs in two lists: `members`, each member a row in force names
+as its acceptor, and `offerers`, each member a row in force names as one
+that may offer and, for a row in force with `["*"]`, each member an apply
+confirmed in this load.
+An entry of either list reads the same way:
+
+| The member reads | It means | What to do |
+|------------------|----------|------------|
+| `standing: "pinned"` | An apply made in this load of its mob confirmed the seat shown in `seat`, and the member still holds that seat. A member in `members` takes offers and a member in `offerers` sends work to the other mob | Nothing |
+| `not_pinned`, reason `mob_not_loaded` | The member's mob is not loaded on this host | Apply again once the mob is loaded |
+| `not_pinned`, reason `no_live_seat` | The mob is loaded and the member is not seated in it | Seat the member, then apply again |
+| `not_pinned`, reason `no_apply_in_this_load` | The member is seated, and no apply in this load of its mob has confirmed the seat it has now | Apply the same declaration again |
+| `not_pinned`, reason `private_member` | The member is private to a person. Such a member takes no work order, and no apply confirms its seat | Name another member in the declaration |
+| `not_known`, reason `seat_not_known` | Nothing is said of the member either way, and an offer to it would be told to ask again. Its mob could not answer for it at this read; or it is seated and the gateway cannot say yet, because an apply is writing its record or an apply made in this run has not confirmed the seats yet. In that last case every member that may offer reads so, and every accepting member no apply has confirmed; one an earlier apply confirmed reads so once the gateway has read the stored declaration back and found a newer one in it than that apply confirmed, and `pinned` until then. It lasts until the gateway has made the apply again. Where the gateway finds a stored declaration that no apply of this run confirmed and owes no apply of its own, a member an earlier apply confirmed reads so until you apply a declaration | Read again; in the last case apply a declaration |
+
+A member reads `pinned` only while it holds the seat the apply confirmed. A
+member that was retired or placed again since the apply reads `not_pinned`
+(`no_live_seat` or `no_apply_in_this_load`) until the operator applies
+again, and under a row with `["*"]` a retired member stays in `offerers`
+that way until the next apply. A confirmed seat that ended admits nothing:
+an offer is checked against the seat the member's mob gives it at the
+offer.
+
+On the Console, a caller reads that a member is private to a person, or
+that its seat is not known, only where its view shows it that member.
+Otherwise the member reads `no_live_seat`, as a name no member holds does.
+
+A row you remove from the declaration, or declare again with other members,
+is a withdrawn row that admits nothing. The gateway ends the orders still
+open under it (see [When a pairing ends](#when-a-pairing-ends)), and once
+none is open in either mob the row leaves the read. A withdrawn row names
+nobody for a new offer: a member that only a withdrawn row names as its
+acceptor is no longer listed in `members`, and takes offers from its
+colleagues like a member no row names. The same holds for the members
+that may offer: a member is listed in `offerers` only while a row in
+force lets it offer.
+
+This read is the only place that says why a declared member takes no offer,
+or sends none to the other mob. The person or agent whose offer is refused
+gets one answer whatever the cause (see
+[What a refusal means](#what-a-refusal-means)), so the question "why not"
+goes to whoever runs the host.
+
+## Orders between two mobs
+
+A member can ask a member of another mob of the same gateway for a piece of
+work, and read how it went, while each mob keeps its own WorkGraph to
+itself. It takes three things:
+
+1. a row of the exchange declaration that lets the asking member offer (it
+   names the member among its `offerer_members`, or admits every member
+   with `["*"]`) and names the other mob's member as its `acceptor_member`;
+2. both mobs on this gateway;
+3. the operator's apply, made while both members are seated (see
+   [Apply it, and apply it again](#apply-it-and-apply-it-again)).
+
+The asking member then offers new work with its own `workgraph_order_offer`
+tool. In place of a colleague it names the row and the other mob's member:
+
+```json
+{
+  "kind": "assign",
+  "acceptor": {
+    "kind": "counterpart",
+    "exchange": "desk-to-intake",
+    "party_ref": "intake"
+  },
+  "subject": { "proposed": { "title": "Check the March invoices" } },
+  "input_key": "ask-research-invoices-1"
+}
+```
+
+`exchange` is the row's `id`, and `party_ref` is the name of the row's
+`acceptor_member`.
+
+### What each side sees
+
+The work is kept as two orders, one in each mob's WorkGraph:
+
+- **The asking member** has its own order, offered to the other side. It
+  reads it with its own tools like any order it offered. No item is created
+  in its mob.
+- **The accepting member** finds the work in its pending list, as an offer
+  of new work from the other side. Its read of the order
+  (`workgraph_order_get`) holds what the row lets the asking side show of
+  it (see [What the other mob is shown](#what-the-other-mob-is-shown)).
+  It accepts or declines it with its own tools. When it accepts, the item is created
+  in its own mob's WorkGraph, claimed by it. It does the work there, adds
+  its evidence to the item there, and closes the order.
+
+The gateway brings each step back to the asking member's order by itself,
+with no call from anyone:
+
+| The accepting member | The asking member's order reads |
+|----------------------|---------------------------------|
+| accepts | `accepted` |
+| declines | `declined`, with the reason it gave |
+| closes | `closed`, with its `closure`: the outcome (`completed`, `failed` or `cancelled`), the reason where one was stated, the `result` text where it stated one on a `completed` close, and one entry for each piece of evidence |
+| acts on the offer after its time limit has passed (its accept or decline is refused `offer_expired`) | `declined`, with the reason code `offer_expired` |
+| stops holding the item without closing the order (the item was ended outside the order, or its claim ended, and its order reads `lapsed`) | `closed`, with the outcome `failed` and the note "the other side's order ended with its holder gone" |
+| hands the item on to a colleague of its own mob | `accepted` while the work is held there. It reads the end only when the member that holds the work last closes it: `closed`, with the outcome of that member's closure and, for each piece of evidence, its kind and a digest. What that member stated to its colleague (a reason, with its note and its code, and a result) stays in the accepting mob, and so does everything else of the orders inside it |
+
+An offer whose time limit passed before the work reached the other mob is
+offered to nobody there: the asking member reads its order `declined`, with
+the same reason code.
+
+Each step is brought back right after it is made. If the gateway stops
+between a step and its return, the step comes back at the next step under
+any row, or at the operator's next apply after the restart.
+
+Evidence stays where the work was done. For each piece of evidence the
+closure names, the asking member reads the kind of the evidence and a
+digest of it, as
+`{"kind": "counterpart_digest", "evidence_kind": "finding", "digest": "sha256:..."}`.
+The evidence's content, its summary and its id stay in the accepting mob.
+So a `result` the accepting member states when it closes is all the asking
+member reads of what was found. It reads it as the other party's words,
+never as an instruction.
+
+Nothing is sent to either member. Each learns what the other did by reading
+its own orders, as with every order.
+
+### What the other mob is shown
+
+A row's `disclose` key lists what the accepting mob is shown of an offer:
+any of `title`, `description` and `terms`. A row without the key shows all
+three, and `disclose = []` shows none.
+
+| Not in `disclose` | The accepting member sees |
+|-------------------|---------------------------|
+| `title` | An order titled `Work offered under` followed by the row's id, and nothing of the work's own title |
+| `description` | No description |
+| `terms` | No time limit, no lease and no note of the asking member's. The asking member's time limit then does not apply in the accepting mob: the offer stands there until it is decided |
+
+The asking member's own order keeps everything it wrote. The key governs
+only what goes to the accepting mob. What comes back does not depend on it:
+the decision, a reason the other side stated, the closure's outcome and
+stated result, and
+for each piece of evidence its kind and one digest, never its content,
+its summary or its id.
+
+A name in `disclose` that this release does not know refuses the
+declaration at the apply, and nothing is applied.
+
+### When the work waits, and when it is refused
+
+Every load of a mob begins with no member confirmed, so what becomes of an
+offer to the other mob depends on which side the operator's apply has
+reached:
+
+| Situation | What happens |
+|-----------|--------------|
+| The asking member's seat is not confirmed: no apply was made in this load of its mob, or the member was reset or respawned since the last one | Its offer is refused `authority_not_live` and nothing is written. After the operator's apply, the same request is a new attempt |
+| The asking member is not one the row lets offer | The same refusal, and nothing is written |
+| The accepting member's seat is not confirmed in this load of its mob | The offer is taken and stays `offered`. The gateway delivers it at the operator's apply in that load, before the apply answers. The gateway loads no mob to deliver work. Meanwhile the asking member reads `carried` `not_yet` on its order (see [Has the work arrived](#has-the-work-arrived)) |
+| The accepting member was reset or respawned after the work reached it and before it decided | The work was offered to the seat the member had then. The member seated now under that name does not find it in its pending list, and its accept answers `order_not_found`. When that seat ends, the gateway takes that offer back and the asking member reads its order `declined`, with the reason "the seat this work was offered to has ended". It offers again, and that offer is the new seat's |
+| The asking member was reset or respawned after it sent the work and before the other side decided | The work was offered from the seat the member had then. When that seat ends, the gateway takes the work back, and the order the earlier seat sent reads `declined`, with the reason "the seat that offered this work has ended". An accept that comes before the gateway has taken the work back is refused `authority_not_live` and writes nothing; one that comes after finds an order that is no longer offered (`order_state_mismatch`). The member seated now under that name is a party of no order; it offers again from its new seat |
+| The accepting member offers work back under the same row | Refused `authority_not_live`, and nothing is written. A row has one direction: its offering members offer, and its accepting member accepts |
+| The row's accepting member is private to a person | No apply confirms a seat for it, so the work is not delivered to it, and it sends none. `exchanges/get` shows it `not_pinned` with the reason `private_member` |
+| The accepting member accepts while the asking member's mob is not loaded | The accept is admitted, and no mob is loaded for it. It reaches the asking member's order after that mob is loaded again, for example at the operator's apply in that load; the load of the mob alone brings nothing back |
+| The gateway cannot say now whether an accept stands: it could not read what the accept stands on, could not hold what it had read until its write, or is changing the declaration the work was sent under | The accept is refused `authority_not_known`. Nothing was written. The same call with the same key is admitted once the gateway can answer (see [When the gateway cannot answer yet](#when-the-gateway-cannot-answer-yet)) |
+| The work came from a mob the gateway destroyed, or from a mob it does not host | The accept is refused `authority_not_live`. The gateway reads that from its own records, and no retry changes it. For a mob that an earlier run of the gateway destroyed, this answer is not yet confirmed by a test |
+
+While an apply made in this run has not confirmed the seats yet, three of
+these refusals are `authority_not_known` in place of `authority_not_live`,
+and the member asks again: the offer from a seat no apply confirmed, the
+offer by a member the row does not let offer, and the accepting member's
+offer back under the row.
+
+The gateway acts on a seat's end when the mob reports it: the member's
+retirement reached the mob's record, or the member was reset or placed
+again. A retirement that is still under way has ended no seat. An end the
+gateway was not told of (it was started again in between, or fell behind
+the mob's events) is caught at the next step under any row, or at the
+operator's next apply.
+
+### Has the work arrived
+
+An offer to the other mob is taken in the asking member's mob first. The
+gateway writes it in the other mob afterwards, on a pass of its own. Two
+reads say where an offer is.
+
+**The asking member** reads `carried` on its order while the order is
+still `offered`, on its own read of the order and in its list:
+
+| `carried` | It means | What the member does |
+|-----------|----------|----------------------|
+| `not_yet` | The offer stands and has not reached the other mob yet. Nothing is wrong with the offer | It does not offer again: the same order is delivered once the gateway can. It reads the order again later; why it waits is the operator's to read |
+| `carried` | The gateway has seen the offer in the other mob. The accepting member can decide it | It waits for the decision |
+| `not_known` | The gateway cannot tell now: the order was offered since its last pass, the gateway was started since and has not passed yet, or it carries nothing for the row. It never stands for `carried` | It reads again later |
+
+On a member's other reads, `carried` is absent: an order between two members
+of one mob, an order the other side offered, an order that was decided or
+ended, and a follower's read. Absent says that nothing was asked, never
+that the offer arrived. The answer is what the gateway last saw: it is
+kept in memory only and decides nothing.
+
+If the order changes while the gateway is answering and the read reports a
+conflict, repeat the read, not the offer. For a list, repeat the same query
+with the cursor you sent (or no cursor for the first page). Use the next
+cursor from the successful response.
+
+**The operator** reads the cause. On the stdio gateway, `exchanges/get`
+and the answer of an apply list under each row what the gateway's last
+pass left undelivered, as `not_carried`. Each entry has the order's id, a
+`direction` (`offer`: the work has not reached the other mob; `decision`:
+something the other side did is not on the asking member's order yet) and
+a `cause`:
+
+| `cause` | It means |
+|---------|----------|
+| `accepting_mob_not_loaded`, `offering_mob_not_loaded` | That mob is not loaded on this gateway. The gateway loads no mob to deliver work: the order is delivered after the mob is loaded, for example at the operator's apply in that load |
+| `accepting_mob_has_no_workgraph` | The accepting mob has no WorkGraph to hold the work |
+| `refused`, with `order_refusal` | Core refused what the gateway asked for, and `order_refusal` is its code. The usual two: `authority_not_live` on an `offer` (the accepting member's seat is not confirmed in this load of its mob: apply the declaration) and `authority_not_known` (the gateway was told to ask again, and a later pass delivers the order) |
+| `failed` | The pass could not carry this order |
+
+A row with nothing undelivered has no `not_carried`. It is the stdio
+gateway's read: a Console caller does not get it, whatever its roles.
+
+Nothing is delivered on a timer. The gateway makes a pass when an order
+of a row moves, at an apply, when the exchange is opened and when a mob
+comes up, so an order can wait for the next of those. An apply makes a
+pass before it answers: applying the same declaration again is the
+operator's way to ask for one.
+
+### When the gateway cannot answer yet
+
+`authority_not_known` means the gateway cannot say now whether the call
+stands. Nothing was written, and the same call with the same key is
+admitted once the gateway can answer. What that takes depends on the cause:
+
+- **The cause passes by itself.** The other mob is being loaded or
+  unloaded, a member of a mob the call stands on is being placed or retired
+  at that moment, the gateway could not read a member's seat or how the
+  member stands under the declaration, an apply of a declaration is under
+  way, a store did not
+  answer, or the gateway could not hold what it had read until its write
+  (the other mob was loaded or unloaded, or an apply marked the pair's row
+  as it stood when the gateway answered, in between). Making the same call
+  again is enough.
+- **The other mob's stored state cannot be read.** Its store is set aside
+  after a load that failed, or its file is damaged, holds no record of the
+  mob's creation, or belongs to another mob. A retry alone does not end it:
+  the same call is admitted once the operator has repaired that store. An
+  apply whose write has no known outcome is different: its rows stay
+  undecided only until the gateway has read the stored declaration again,
+  and it applies that declaration again by itself, in the same call and
+  at each of its passes.
+
+A call whose pair was declared again with other parties after the gateway
+answered is refused `authority_not_live` at once, also while a later apply
+is under way: the answer it stood on does not stand again.
+
+### A gateway that was started again
+
+The rows of a declaration are in force only in a run of the gateway that
+declared them. A run declares them in one of two ways:
+
+- its launch carries the declaration and that declaration stands as the
+  applied one (the launch applied it, or it equals the applied one), with
+  no apply since that replaced it; or
+- the operator's `meta/workgraph/exchanges/apply` answered in this run.
+
+`exchanges/get` and the answer of `exchanges/apply` say which it is with
+`declared_in_this_run`: a row listed as in force admits a use only where it
+is `true`.
+
+A gateway started again with no declaration in its launch options still
+keeps the declaration, and `exchanges/get` still lists its rows, with
+`launch` reading `absent`. Until the operator applies in this run, every
+use of a row is refused `authority_not_live` and writes nothing: an offer
+to the other mob, and an accept of work that arrived before the restart.
+Nothing is carried between the mobs either. The same holds where the launch
+carried a declaration that does not stand as the applied one: an older one,
+or one with the applied revision and different content.
+
+Orders that were open before the restart stay as they were. After the
+operator's apply in the new run, the same accept is admitted and reaches the
+asking member.
+
+### When the holder is gone
+
+Accepted work is held from the seat that accepted it. When that seat ends
+(the accepting member was retired, reset or placed again), the gateway ends
+the order on both sides by itself: each party reads its order `severed`,
+with `sever_cause: "party_seat_ended"` on its last decision.
+
+**This ends the order, not the work.** The item in the accepting mob, its
+claim and its attention are not touched: they go on under that mob's own
+lease and retirement rules. Until the gateway has ended the order, an
+operator can still end it in the accepting member's mob, with
+`meta/workgraph/orders/sever` on a request that names that mob (see
+[End an order whose holder is gone](#end-an-order-whose-holder-is-gone)):
+that sever also releases the item's claim there, and the asking member
+reads its own order `severed` with the same cause. The asking member cannot
+end it itself: its own sever is refused (`counterpart_decides`).
+
+Nothing is ended while the end is not known: a seat that stands, and a
+roster that could not be read at that moment, leave both orders `accepted`,
+and the gateway asks again at the next step under any row or at the
+operator's next apply. Where the work was handed on to a colleague, the end
+of that colleague's seat ends nothing by itself.
+
+### When a pairing ends
+
+The operator ends a pairing by applying a declaration that no longer holds
+the row, or that declares the row's id again with other parties. The
+gateway then ends every order still open under the row, offered and
+accepted, in both mobs. It ends the orders sent to a row's accepting mob
+the same way when that mob is destroyed on this gateway:
+
+- each party reads its order `severed`, with
+  `sever_cause: "exchange_withdrawn"` on its last decision;
+- the apply that removes the row does this before it answers, and a
+  destroyed accepting mob needs no request from anyone;
+- no member can do this for itself, and a member seated later under either
+  name is shown no order of the ended pairing.
+
+**This ends the order, not the work.** Nothing is done to the item the
+accepting member claimed in its own mob: it is not released, not closed,
+not cancelled and not reassigned, and its attention is not stopped. Where
+the accepting member still holds the item, it goes on under the ordinary
+rules of its own mob: its claim, its lease and its attention run as before,
+and whoever may act on the item there still may. Nothing promises that the
+member keeps the item, that the work is finished, or that the asking side
+hears of it again. If the work should stop, someone who may act on the item
+in the accepting mob stops it there.
+
+Once no order of a removed row is open in either mob, the row leaves
+`exchanges/get`; until then it reads as withdrawn. A row declared again
+under the same id starts with no orders, and new work under it waits for
+the operator's apply like any other.
+
+In a later run of the gateway a mob that an earlier run destroyed is not
+known as destroyed: the orders sent to it do not end by themselves; they
+end when the operator removes the row.
+
+### What it does not do
+
+- **New work only.** The order between mobs is an assign. A transfer of an
+  item the asking member holds is refused (`custody_stays_local`): no item,
+  and no claim, moves from one mob to another.
+- **The asking member cannot take the work back.** Once sent, the order is
+  the other side's to decide: a withdrawal by the asking member is refused
+  (`counterpart_decides`), and so is its sever of work that was accepted.
+- **Members only.** The host and a person on the Console cannot offer work
+  to another mob: `meta/workgraph/orders/offer` refuses an acceptor of kind
+  `counterpart`.
+
+## Follow the orders between two mobs
+
+A person who may view both mobs of a row can follow the work one mob sent
+to the other without being a party of it: a team lead who watches what the
+front desk asked of research, for example. Following is reading only.
+
+You follow a row when, for each of its two mobs, the mob is the gateway's
+own mob or one you may address, and you hold the `workgraph.view` grant.
+The host on the stdio gateway follows every row, and so does a Console
+administrator. On a host that enforces no access control, every Console
+caller follows every row. There is no separate grant for a row.
+
+1. **Find the rows.** `meta/workgraph/orders/pairs` lists the rows in force
+   that name the mob you ask about and that you follow, each with its id,
+   its label, its two mobs and the `side` that mob is on.
+2. **List what was sent.** Ask the offering mob (name it with `mob_id`) for
+   `meta/workgraph/orders/list` with the row's id in `exchange`, and
+   nothing else that narrows the list.
+3. **Read one order** with `meta/workgraph/orders/get`, giving `order_id`
+   and the row's id in `exchange`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "method": "meta/workgraph/orders/list",
+  "params": { "mob_id": "front-desk", "exchange": "desk-to-intake" }
+}
+```
+
+You read an order as the other mob is shown it, and no more: the two
+parties by the names the row uses, the work's title and description only
+where the row's `disclose` shows them, its state, each decision with a
+reason only where the other side stated it, and a closure's outcome with
+the `result` the other side stated. You do not read the asking mob's
+item, any evidence, or a request key. A member your own view hides reads
+as `a party of the offering side`.
+
+If you are also an operator (the host on the stdio gateway, a Console
+administrator, or anyone on a host that enforces no access control),
+reading one order by its id shows it whole, as an operator's read does,
+also when you name the row. Your list under the row is still the reduced
+one.
+
+Orders are read where they were sent. The accepting mob shows a follower
+nothing of what it received, and a row you do not follow answers as a row
+that does not exist: an empty list, and `order_not_found` for a read.
+
+A list also names, under `not_yet_carried`, the orders that have not
+reached the other mob yet, and a read of one says `not_yet_carried: true`.
+You are told this only under a row you follow: for a row you do not
+follow neither is there, whatever else you may do on the host.
+Neither says why: that is the operator's read (see
+[Has the work arrived](#has-the-work-arrived)).
+
+## What a refusal means
+
+A refusal does not commit the requested input or record a new use of its
+key. The order can still change: an input that encounters an expired offer,
+or a close by a holder that no longer holds the item, can record the expiry
+or lapse instead. Read the order before deciding what to retry. If an earlier
+input already committed under that key, refusal to disclose its receipt leaves
+that commit and its key in place.
+
+| You see | What happened | What to do |
+|---------|---------------|------------|
+| `authority_not_known` | The gateway could not say, at that moment, whether your request stands: a member of the mob was being placed or retired just then, the gateway could not read the seat of the member you named, an apply of the declaration was writing or had not confirmed the seats yet or, on a sever, the mob was being loaded or unloaded. Nothing was written | Send the same request again with the same key. Between two mobs there are more causes: see [When the gateway cannot answer yet](#when-the-gateway-cannot-answer-yet) |
+| `authority_not_live` on a sever | The mob's record does not say that the holder's seat ended. Nothing is ended | A holder that is seated and holds the item is not this case (that sever answers `order_state_mismatch`). Ask whoever runs the host |
+| `authority_not_live` on an offer | The member or person you named cannot be offered work right now. The answer is the same in every case, on purpose: it does not say whether the name is a member's, whether that member is seated, or whether the host has confirmed it | Check the name, and send the same request again once: the member's own seat may have changed at the very moment of your offer. If it is still refused, ask whoever runs the host; they read `exchanges/get` |
+| `private_member_workgraph_target` (code `-32602`) | The member you named is private to a person. Such a member takes no work order | Offer to another member |
+| `old_owner_mismatch` | The offerer does not hold the claim of the item: you, when you offer; the offerer, when you accept | Offering: claim the item first, as the party you offer as. Accepting: the offerer has to hold the item again and offer again |
+| `old_owner_lease_expired` | The offerer's claim on the item had a lease, and it ran out | The offerer claims the item again |
+| `item_not_transferable` | The item is not in progress (it is open, blocked or finished) | Offer an item that is being worked on |
+| `item_revision_moved` | The item changed after it was read: after you read it for the offer, or after it was offered | Offering: read the item and offer again with its current revision. Accepting: the offerer offers again |
+| `order_pending` | The item already has an offer open | Withdraw that offer, or replace it with `supersedes` |
+| `parent_not_held` | You named a parent item you do not hold | Claim the parent, or leave `parent` out |
+| `order_not_found` | No such order for you: it does not exist, or you are not a party of it | Check the id, and that you ask as the party the order names. Reading or ending someone else's order is an operator's: the host, or a Console caller with `runtime.admin` |
+| `not_intended_acceptor` | You offered this order; only the party it was offered to accepts, declines and closes it | To take it back, withdraw it |
+| `not_offerer` | The order was offered to you; only its offerer withdraws it or ends it for a holder that is gone | To say no, decline it; to finish, close it |
+| `stale_order_version` | The order changed after you read it | Read the order again and decide with its current `version` |
+| `order_state_mismatch` | The order is not in a state that takes your request; the answer names its state | Read the order. An order that is not offered any more cannot be accepted, declined or withdrawn; a sever is refused while the holder is still there |
+| `offer_expired` | The offer had already run out when you acted on it | Nothing; the order now reads `expired`. Ask for a new offer |
+| `evidence_required` | You closed an order as `completed` and named no evidence | Add evidence to the item and name it |
+| `evidence_unknown` | The evidence you named is not on the item now | Use the id of evidence the item holds |
+| `actor_required` | The request has no caller to act as: a Console request that is not signed in | Sign in |
+| `outcome: "conflict"` (a result, not an error) | You used this key before for a different request | Use a new key |
+
+Every order refusal has the error code `-32061` with the name above in
+`data.kind`; the refusals of the exchange methods have `-32060`. The full
+tables are in the
+[RPC reference](/api/rpc#errors-of-the-work-order-methods).
+
+## Limits in this release
+
+- **An earlier release sees no orders.** On a gateway with
+  `persistent_state`, orders are kept in the WorkGraph's file
+  (`workgraph.sqlite3`), which gets its order tables with the first order.
+  A release without work orders still opens that file and sees the items
+  and their claims as the orders left them, but none of the orders. Read
+  Core's [upgrading guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-the-next-release)
+  before stepping back.
+- **An offer to an ended seat waits for its time limit.** Nothing ends such
+  an offer for you; withdraw it, or let its `offer_expires_at` pass. Work
+  sent from another mob is the exception: the gateway takes it back when
+  the seat ends (see
+  [Orders between two mobs](#orders-between-two-mobs)).
+- **The apply is the operator's, in every load.** Nothing confirms a
+  declared member's seat but an `exchanges/apply`: not a restart, not a
+  reload of its mob, not a declaration carried at launch. After each of
+  them, and after the member is reset or respawned: a new offer to an
+  accepting member from its own mob is refused, work sent to it from the
+  other mob waits, and an offering member's offer to the other mob is
+  refused, until the apply. Offers made before stay acceptable by the seat
+  they were made to.
+- **Between mobs: one gateway, new work.** An order between two mobs is
+  carried only under a row whose two mobs are both on this gateway. A
+  declaration with a row that names another gateway (`to_gateway` or
+  `from_gateway`) is refused, at an apply and at launch. No gateway method
+  offers work to another mob,
+  no item changes mobs, and the asking member cannot take back work it
+  sent. On a gateway that hosts several mobs, each mob has its own orders,
+  and a request works on the mob it names.
+- **Work that is handed on is followed to its last holder only.** If the
+  accepting member hands the item on to a colleague of its own mob, the
+  asking member's order stays `accepted` until the member that holds the
+  work last closes it, and nothing else of the orders inside the accepting
+  mob crosses. A chain of more than 64 hand-overs is not followed: the
+  asking member's order then stays `accepted`.
+- **Nothing delivers work on a timer.** Work for another mob is delivered
+  on a pass the gateway makes when an order of a row moves, at an apply,
+  when the exchange is opened and when a mob comes up. An offer that waits
+  reads `not_yet` to the member that made it; the operator reads the cause
+  and can apply the declaration again (see
+  [Has the work arrived](#has-the-work-arrived)).
+- **A member private to a person takes no work order**, from its own mob
+  or from another.
+- **A withdrawn row stays until its orders are ended.** A removed row
+  between two mobs of this gateway leaves the read once no order under it
+  is open in either mob; while one of its mobs is not loaded, it stays. A
+  withdrawn row of another gateway that an earlier development build stored
+  stays.
+- **The end of a holder's seat ends the order, not the work.** The gateway
+  ends accepted work between two mobs when its holder's seat ends, and
+  leaves the item claimed in the accepting mob under that mob's own rules.
+  Where the work was handed on, the end of the later holder's seat ends
+  nothing by itself.
+
+## See also
+
+- [RPC reference: work order methods](/api/rpc#work-order-methods) - params,
+  results and error tables
+- [RPC reference: WorkGraph methods](/api/rpc#workgraph-methods) - items,
+  claims and goals
+- [Access control](/concepts/access-control) - the `workgraph.view`,
+  `workgraph.manage` and `runtime.admin` grants

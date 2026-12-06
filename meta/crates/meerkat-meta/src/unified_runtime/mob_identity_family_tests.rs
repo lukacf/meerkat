@@ -255,6 +255,9 @@ async fn asked_of_the_family(
         family: family.as_ref(),
         requester: crate::rpc::identity_methods::stdio_requester(),
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,
@@ -2208,6 +2211,9 @@ async fn the_scouts_archive(host: &UnifiedRuntime) -> serde_json::Value {
         family: family.as_ref(),
         requester: crate::rpc::identity_methods::stdio_requester(),
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let read = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,
@@ -2594,6 +2600,9 @@ async fn asked_as(
         family: family.as_ref(),
         requester,
         access: None,
+        tools_change_refused: (!host.speaks_for_composition())
+            .then_some(crate::rpc::identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
     };
     let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
         &surface,

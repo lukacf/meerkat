@@ -9405,6 +9405,124 @@ impl MobBuilder {
         self
     }
 
+    /// The host's supply of the work order answers that each member's bound
+    /// WorkGraph service asks ([`meerkat::WorkOrderHostFacts`]).
+    ///
+    /// The mob runtime binds every member's WorkGraph service to that member
+    /// and installs answers about the parties of an order on it. Without
+    /// this option they are the mob's own
+    /// ([`crate::MobWorkOrderHostFacts`]): its members' seats, no
+    /// declaration (a member it places is "not declared", which admits an
+    /// offer made inside the graph) and no exchange. With it, `supply` is
+    /// called once, as soon as a handle of the mob exists and before any
+    /// member is built, with the mob's own answers, and what it returns is
+    /// installed instead on every member service this mob binds.
+    ///
+    /// A host wraps the mob's answers or replaces them. A wrap may hand a
+    /// member's seat, a seat's end and the member hold
+    /// ([`crate::MobWorkOrderHostFacts::commit_while_member_answers`]) to
+    /// the mob's answers, and adds what only the host knows. A host that
+    /// holds exchange declarations answers the apply
+    /// (`WorkOrderHostFacts::offer_apply`) from its OWN record of the
+    /// operator's applies and never delegates that answer to the mob's:
+    /// the mob holds no declaration, so its answer for a member it places
+    /// is "not declared", which is not true of a member the host's
+    /// declaration names. The answers `supply` returns are the host's own:
+    /// the mob checks nothing of them.
+    pub fn with_work_order_host_facts(
+        mut self,
+        supply: impl Fn(crate::MobWorkOrderHostFacts) -> Arc<dyn meerkat::WorkOrderHostFacts>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.member_residency.work_order_host_facts = Some(Arc::new(supply));
+        self
+    }
+
+    /// Offer the work order tools on every member tool surface this mob
+    /// builds (`workgraph_order_offer`, `accept`, `decline`, `withdraw`,
+    /// `close`, `sever`, `get`, `list` and `pending`).
+    ///
+    /// Off by default: a mob built without this call offers no order tool on
+    /// any member surface, whatever else the host set. It is the host's own
+    /// choice and nothing implies it: supplying the answers
+    /// ([`MobBuilder::with_work_order_host_facts`]) does not turn the tools
+    /// on, and turning the tools on supplies no answers. A member's call
+    /// through these tools reaches the service the mob bound to that member,
+    /// so it is admitted on the same answers as any other input of the
+    /// member.
+    ///
+    /// The choice is this builder's, and it is kept nowhere else: a host
+    /// that resumes the mob makes it again on the resuming builder, and a
+    /// member a resume without it builds is offered none.
+    pub fn with_member_work_order_tools(mut self) -> Self {
+        self.member_residency.member_work_order_tools = true;
+        self
+    }
+
+    /// Offer the responsibility register's tools (`workgraph_register_*`)
+    /// on every member tool surface this mob builds, over `store`: the
+    /// register store of the WorkGraph this mob's members use
+    /// ([`MobBuilder::with_workgraph_service`]). The register is unstable,
+    /// as it is in `meerkat-workgraph`.
+    ///
+    /// `store` must be the register store of that very WorkGraph: the one
+    /// made beside its in-memory store, or its SQLite store itself. The mob
+    /// cannot check it. A store beside another graph reads the work an
+    /// open or a delegation stands on from that other graph, inside the
+    /// commit: inputs about this mob's items are then refused
+    /// (`work_not_held`), or admitted on an item of the other graph that
+    /// happens to carry the same id.
+    ///
+    /// Off by default: a mob built without this call builds no register
+    /// service and offers no register tool on any member surface, whatever
+    /// else the host set. It is the host's own choice and nothing implies
+    /// it: supplying the answers
+    /// ([`MobBuilder::with_work_register_host_facts`]), bringing the
+    /// mob's table of declared rows to a record's image
+    /// ([`MobHandle::work_declared_rows_writer`]) and
+    /// offering the work order tools do not turn these tools on.
+    ///
+    /// Each member's register tools act through that member's own register
+    /// service: bound to the member in its seat, and admitted and held on
+    /// this mob's answers ([`crate::MobWorkRegisterHostFacts`]) or the ones
+    /// the host supplied. A mob with no WorkGraph service builds no member
+    /// tool surface, so it offers none of these either.
+    ///
+    /// The choice is this builder's, and it is kept nowhere else: a host
+    /// that resumes the mob makes it again on the resuming builder.
+    pub fn with_member_work_register_tools(
+        mut self,
+        store: Arc<dyn meerkat::WorkRegisterStore>,
+    ) -> Self {
+        self.member_residency.member_work_register_tools = Some(store);
+        self
+    }
+
+    /// Supply the register answers every member's register service asks
+    /// ([`meerkat::WorkRegisterHostFacts`]).
+    ///
+    /// Without this the mob installs its own answers
+    /// ([`crate::MobWorkRegisterHostFacts`]). With it, `supply` is called
+    /// once with the mob's own answers, where the register tools are
+    /// offered on member surfaces
+    /// ([`MobBuilder::with_member_work_register_tools`]) and before any
+    /// member is built, and what it returns is installed instead. A host
+    /// wraps the mob's answers or replaces them; the answers `supply`
+    /// returns are the host's own, and the mob checks nothing of them.
+    /// Supplying answers offers no tool.
+    pub fn with_work_register_host_facts(
+        mut self,
+        supply: impl Fn(crate::MobWorkRegisterHostFacts) -> Arc<dyn meerkat::WorkRegisterHostFacts>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.member_residency.work_register_host_facts = Some(Arc::new(supply));
+        self
+    }
+
     /// Bound on one member wake: the cold restore of a dormant member through
     /// its readiness and topology. Past it MobMachine resolves the attempt
     /// retryable (the member is Dormant again and the next delivery wakes it
@@ -10768,7 +10886,42 @@ impl MobBuilder {
                 // The preview's own tasks count into the actor's guard too.
                 work_guards: wiring.work_guards.clone(),
                 idle_marks: Arc::clone(&wiring.idle_marks),
+                work_register_records: Arc::clone(&wiring.member_residency.work_register_records),
             };
+            // The mob's answers for work orders, installed before
+            // reconciliation builds any member, so every restored member's
+            // bound WorkGraph service carries them. They read the roster and
+            // the published machine state the launched handle reads. A host
+            // that supplies its own answers is handed the mob's
+            // (`MobBuilder::with_work_order_host_facts`).
+            runtime_provisioner.ensure_work_order_host_facts(|| {
+                crate::work_order_host::supplied_host_facts(
+                    wiring.member_residency.work_order_host_facts.as_ref(),
+                    preview_handle.work_order_host_facts(),
+                )
+            });
+            // The work order tools on member surfaces are the host's own
+            // choice, not implied by the answers above
+            // (`MobBuilder::with_member_work_order_tools`).
+            if wiring.member_residency.member_work_order_tools {
+                runtime_provisioner.offer_member_work_order_tools();
+            }
+            // The register tools on member surfaces are a choice of their
+            // own (`MobBuilder::with_member_work_register_tools`): made from
+            // the host's register store and this mob's register answers, or
+            // the ones the host supplied
+            // (`MobBuilder::with_work_register_host_facts`).
+            if let Some(store) = wiring.member_residency.member_work_register_tools.clone() {
+                runtime_provisioner.offer_member_work_register_tools(|| {
+                    crate::work_register_host::MemberWorkRegisterTools {
+                        store,
+                        facts: crate::work_register_host::supplied_host_facts(
+                            wiring.member_residency.work_register_host_facts.as_ref(),
+                            preview_handle.work_register_host_facts(),
+                        ),
+                    }
+                });
+            }
             // An identity a replayed respawn abandonment ended loses its
             // scoped tool grants, and those of the sessions MobMachine held
             // for it, before the mob serves: before the pre-activation read,
@@ -12644,7 +12797,42 @@ impl MobBuilder {
                 member_build_preparer: member_residency.build_preparer.clone(),
                 work_guards: work_guards.clone(),
                 idle_marks: Arc::clone(&idle_marks),
+                work_register_records: Arc::clone(&member_residency.work_register_records),
             };
+            // The mob's answers for work orders: every member's bound
+            // WorkGraph service carries them. A resume installed them from
+            // its preview handle before it restored any member; a create
+            // installs them here, before its actor builds one. The session
+            // backend that binds members is the concrete provisioner's. A
+            // host that supplies its own answers is handed the mob's
+            // (`MobBuilder::with_work_order_host_facts`).
+            member_wake_provisioner.ensure_work_order_host_facts(|| {
+                crate::work_order_host::supplied_host_facts(
+                    member_residency.work_order_host_facts.as_ref(),
+                    handle.work_order_host_facts(),
+                )
+            });
+            // The work order tools on member surfaces are the host's own
+            // choice, not implied by the answers above
+            // (`MobBuilder::with_member_work_order_tools`).
+            if member_residency.member_work_order_tools {
+                member_wake_provisioner.offer_member_work_order_tools();
+            }
+            // The register tools on member surfaces are a choice of their
+            // own (`MobBuilder::with_member_work_register_tools`). A resume
+            // installed them from its preview handle; a create installs
+            // them here, before its actor builds a member.
+            if let Some(store) = member_residency.member_work_register_tools.clone() {
+                member_wake_provisioner.offer_member_work_register_tools(|| {
+                    crate::work_register_host::MemberWorkRegisterTools {
+                        store,
+                        facts: crate::work_register_host::supplied_host_facts(
+                            member_residency.work_register_host_facts.as_ref(),
+                            handle.work_register_host_facts(),
+                        ),
+                    }
+                });
+            }
             if let Some(hook) = before_activation {
                 hook(handle.read_handle()).await?;
             }
@@ -13758,6 +13946,10 @@ pub(super) struct SeatedMemberRestore {
     /// with this reason, before its host is asked to prepare the build and
     /// before anything is built.
     pub(super) host_unanswered: Option<String>,
+    /// The tool families the row of a store-owned identity switches for
+    /// it, read for this build: applied to the profile the build resolves
+    /// and recorded nowhere. None for any other member.
+    pub(super) row_tool_overrides: Option<crate::identity::IdentityToolOverrides>,
 }
 
 /// What a member's restore writes once its request is settled, whatever
@@ -14821,6 +15013,11 @@ async fn restore_resumed_member_body(
     // for good, on labels its row may not hold, and its host is not asked.
     let mut row_unavailable = None;
     let mut owed_row_labels = None;
+    // The same read gives the tool families the row switches for the
+    // identity: this build applies them to the profile it resolves, after
+    // the host's answer below, and records them nowhere, so a family the
+    // row does not name follows the profile at the next build.
+    let mut row_tool_overrides = None;
     if store_owned_seat && let Some(store) = ctx.tool_handle.identity_member.as_ref() {
         use super::identity_change::StoreOwnedSeatRow;
         match super::identity_change::store_owned_seat_row(
@@ -14834,10 +15031,16 @@ async fn restore_resumed_member_body(
                 labels,
                 label_restamp_owed,
                 adopted_from_roster,
-            }) if label_restamp_owed || (adopted_from_roster && candidate.seat_as_adopted) => {
-                owed_row_labels = Some(labels);
+                tool_overrides,
+            }) => {
+                row_tool_overrides = Some(tool_overrides);
+                if label_restamp_owed || (adopted_from_roster && candidate.seat_as_adopted) {
+                    owed_row_labels = Some(labels);
+                }
             }
-            Ok(StoreOwnedSeatRow::Row { .. } | StoreOwnedSeatRow::Absent) => {}
+            Ok(StoreOwnedSeatRow::Absent) => {
+                row_tool_overrides = Some(crate::identity::IdentityToolOverrides::default());
+            }
             Ok(StoreOwnedSeatRow::Unreadable) => {
                 row_unavailable = Some(format!(
                     "the identity store holds a row of store-owned '{}' that this build cannot \
@@ -15112,6 +15315,7 @@ async fn restore_resumed_member_body(
         seat_refusal,
         row_unavailable,
         host_unanswered,
+        row_tool_overrides,
     };
 
     let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
@@ -15388,9 +15592,31 @@ async fn provision_durable_member_restore_body(
         &mut profile,
         restore_spec.resume_provider_params.as_ref(),
     );
-    if restore_spec.inherited_tool_filter.is_some() && restore_profile_override.is_none() {
-        build::open_profile_tool_categories_for_inherited_filter(&mut profile);
-    }
+    let ceiling = if seated.row_tool_overrides.is_some() {
+        match super::identity_change::committed_rebuild_ceiling(
+            &stored_session,
+            bridge_session_id,
+            restore_spec.inherited_tool_filter.as_ref(),
+        ) {
+            Ok(ceiling) => ceiling,
+            Err(error) => {
+                return Ok(MemberRestoreProvision::failed(
+                    profile,
+                    PROFILE_CONTEXT,
+                    member_restore_failure(bridge_session_id, error.to_string()),
+                ));
+            }
+        }
+    } else {
+        restore_spec.inherited_tool_filter.clone()
+    };
+    super::identity_change::compose_build_tools(
+        &mut profile,
+        seated.row_tool_overrides.as_ref(),
+        definition,
+        ceiling.as_ref(),
+        restore_profile_override.is_some(),
+    );
     // The member's own fork of the recovered authority stands in for the
     // provision authority: its turn applies the same inputs to the mob's.
     let mut authority = base.fork();
@@ -15438,7 +15664,7 @@ async fn provision_durable_member_restore_body(
             shell_env: restore_spec.shell_env.clone(),
             mob_tool_authority_context: None,
             mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-            inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
+            inherited_tool_filter: ceiling,
             tool_access_policy: restore_spec.tool_access_policy.clone(),
             system_prompt_override: restore_spec.system_prompt_override.clone(),
         },
@@ -15578,6 +15804,8 @@ async fn provision_durable_member_restore_body(
             runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::ColdRestore,
             held_bound: None,
             continuity_intent,
+            // A restore rebuilds the roster's own incarnation of the member.
+            member_generation: Some(entry.generation),
         })
         .await
     {
@@ -15789,9 +16017,13 @@ async fn provision_fresh_member_restore_body(
         &mut profile,
         restore_spec.resume_provider_params.as_ref(),
     );
-    if restore_spec.inherited_tool_filter.is_some() && restore_profile_override.is_none() {
-        build::open_profile_tool_categories_for_inherited_filter(&mut profile);
-    }
+    super::identity_change::compose_build_tools(
+        &mut profile,
+        seated.row_tool_overrides.as_ref(),
+        definition,
+        restore_spec.inherited_tool_filter.as_ref(),
+        restore_profile_override.is_some(),
+    );
     let outcome = match provision_fresh_member_session(
         ctx,
         entry,
@@ -15961,6 +16193,8 @@ async fn provision_fresh_member_session(
         runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::ColdRestore,
         held_bound: None,
         continuity_intent,
+        // A restore rebuilds the roster's own incarnation of the member.
+        member_generation: Some(entry.generation),
     };
     if session == FreshRestoreSession::UnbornSeat {
         provision_request

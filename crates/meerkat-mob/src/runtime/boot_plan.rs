@@ -93,6 +93,14 @@ impl MobCompositionAuthority {
             Self::NonAuthoritative => mob_dsl::CompositionAuthorityKind::NonAuthoritative,
         }
     }
+
+    /// The authority the mob's machine holds, as this type names it.
+    pub(crate) fn from_machine_kind(kind: mob_dsl::CompositionAuthorityKind) -> Self {
+        match kind {
+            mob_dsl::CompositionAuthorityKind::Authoritative => Self::Authoritative,
+            mob_dsl::CompositionAuthorityKind::NonAuthoritative => Self::NonAuthoritative,
+        }
+    }
 }
 
 /// What a start's member plan was based on.
@@ -202,6 +210,28 @@ pub(crate) struct MemberResidencyConfig {
     /// The host's rule for the members a member's own operator tools may not
     /// know of (`MobBuilder::with_member_tool_audience`).
     pub(crate) member_tool_audience: Option<std::sync::Arc<dyn super::MemberToolAudience>>,
+    /// The host's supply of the work order answers each member's bound
+    /// WorkGraph service asks (`MobBuilder::with_work_order_host_facts`).
+    /// Without one the mob installs its own answers.
+    pub(crate) work_order_host_facts: Option<crate::WorkOrderHostFactsSupply>,
+    /// Whether every member tool surface this mob builds offers the work
+    /// order tools (`MobBuilder::with_member_work_order_tools`). Off unless
+    /// the host asked.
+    pub(crate) member_work_order_tools: bool,
+    /// The host facts of the responsibility register this load of the mob
+    /// holds: the decision grants its host declared and the successions it
+    /// recorded. A builder starts with an empty one, so a created or
+    /// resumed mob holds none until its host writes them again.
+    pub(crate) work_register_records:
+        std::sync::Arc<crate::work_register_host::MobWorkRegisterRecords>,
+    /// The host's supply of the register answers each member's register
+    /// service asks (`MobBuilder::with_work_register_host_facts`). Without
+    /// one the mob installs its own answers.
+    pub(crate) work_register_host_facts: Option<crate::WorkRegisterHostFactsSupply>,
+    /// The store of the register whose tools every member tool surface
+    /// this mob builds offers (`MobBuilder::with_member_work_register_tools`).
+    /// `None` unless the host asked: no member is offered a register tool.
+    pub(crate) member_work_register_tools: Option<std::sync::Arc<dyn meerkat::WorkRegisterStore>>,
 }
 
 impl Default for MemberResidencyConfig {
@@ -225,6 +255,11 @@ impl Default for MemberResidencyConfig {
             identity_changes_held: false,
             member_grant_mint: None,
             member_tool_audience: None,
+            work_order_host_facts: None,
+            member_work_order_tools: false,
+            work_register_records: std::sync::Arc::default(),
+            work_register_host_facts: None,
+            member_work_register_tools: None,
         }
     }
 }
@@ -247,7 +282,20 @@ impl std::fmt::Debug for MemberResidencyConfig {
             )
             .field("identity_changes_held", &self.identity_changes_held)
             .field("member_grant_mint", &self.member_grant_mint.is_some())
-            .field("member_tool_audience", &self.member_tool_audience.is_some());
+            .field("member_tool_audience", &self.member_tool_audience.is_some())
+            .field(
+                "work_order_host_facts",
+                &self.work_order_host_facts.is_some(),
+            )
+            .field("member_work_order_tools", &self.member_work_order_tools)
+            .field(
+                "work_register_host_facts",
+                &self.work_register_host_facts.is_some(),
+            )
+            .field(
+                "member_work_register_tools",
+                &self.member_work_register_tools.is_some(),
+            );
         #[cfg(feature = "runtime-adapter")]
         debug.field("build_preparer", &self.build_preparer.is_some());
         debug.finish()

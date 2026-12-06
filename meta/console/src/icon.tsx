@@ -86,6 +86,7 @@ export function SpriteSheet() {
       <symbol id="i-health" viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6" /></symbol>
       <symbol id="i-access" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4" /><path d="m10.8 12.2 9.2-9.2M17 6l3 3M14.5 8.5l2 2" /></symbol>
       <symbol id="i-workgraph" viewBox="0 0 24 24"><rect x="3" y="4" width="6" height="5" rx="1" /><rect x="15" y="4" width="6" height="5" rx="1" /><rect x="9" y="15" width="6" height="5" rx="1" /><path d="M6 9v1.5a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9M12 12.5V15" /></symbol>
+      <symbol id="i-workorders" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2" /><path d="M9 5V3h6v2M8 11h8M8 15h5" /></symbol>
       <symbol id="i-schedules" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v3h-3" /><path d="M12 8v4l2.5 1.5" /></symbol>
     </svg>
   );

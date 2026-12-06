@@ -62,6 +62,7 @@ import type {
   SessionInstructionStatus,
   SessionInstructionWriteResult,
 } from "./instructions.js";
+import type { SessionGuidanceStatus } from "./guidance.js";
 import type { EventStream } from "./streaming.js";
 import type { EventSubscription } from "./subscription.js";
 
@@ -299,6 +300,11 @@ export class Session {
   /** Read this session's committed operator-instruction state. */
   async instructionStatus(): Promise<SessionInstructionStatus> {
     return this._client.sessionInstructionStatus(this._id);
+  }
+
+  /** Read where this session stands with each guidance the product gives it. */
+  async guidanceStatus(): Promise<SessionGuidanceStatus> {
+    return this._client.sessionGuidanceStatus(this._id);
   }
 
   async restoreTranscriptRevision(

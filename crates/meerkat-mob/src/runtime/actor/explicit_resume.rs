@@ -464,9 +464,10 @@ impl MobActor {
     fn explicit_resume_provision_recipe(
         &mut self,
         work: &ExplicitResumeMemberWork,
-        profile: crate::profile::Profile,
+        tooling: super::super::identity_change::RebuildToolProfile,
         continuity_intent: crate::runtime::SpawnContinuityIntent,
     ) -> Result<Box<DeferredResumeProvision>, MobError> {
+        let super::super::identity_change::RebuildToolProfile { profile, handoff } = tooling;
         let entry = &work.rebuild.entry;
         self.authorize_spawn_profile_material(
             &entry.agent_identity,
@@ -534,7 +535,7 @@ impl MobActor {
             labels: Some(entry.labels.clone()),
             additional_instructions: None,
             shell_env: None,
-            inherited_tool_filter: None,
+            tool_handoff: handoff,
             tool_access_policy: None,
             // The admission the rebuild request carries: the host's, decided
             // by MobMachine from the member's lineage when the rebuild was
@@ -565,6 +566,9 @@ impl MobActor {
             ops_registry: None,
             generated_self_owned_operation_owner: Some(work.rebuild.bridge_session_id.clone()),
             direct_member_incarnation: None,
+            // An explicit resume rebuilds the roster's own incarnation of
+            // the member.
+            member_generation: Some(entry.generation),
             continuity_intent,
             // The customized restore spec's binding, as a boot restore
             // applies it; `None` keeps the one the session recorded.

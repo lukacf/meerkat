@@ -150,6 +150,15 @@ pending or blocked `reason`, `residency`, `lowering`) reads as
 `undefined` for any other error. See
 [RPC operator instructions](/api/rpc#operator-instructions).
 
+A session whose tools include the work order tools is told how to use them
+by the product (the builtin skill `work-orders`).
+`session.guidanceStatus()` (`client.sessionGuidanceStatus(sessionId)`) reads
+where a session stands with it: per guidance its `version`, `content_sha256`
+and `status` (`given` with a `road`, `deferred` or `unavailable` with a
+`reason`, or `not_applicable`), in the wire shape. A status, road or reason
+this SDK does not know reads as `{ unknown: <the value> }` and never fails
+the read. See [session/guidance_status](/api/rpc#product-guidance-status).
+
 Auth profiles and persisted credentials are realm-scoped. Auth login or API
 key provisioning yields an auth binding; pass it as `SessionOptions.authBinding`
 or in a mob member spec instead of embedding provider secrets. A remote member
@@ -289,9 +298,10 @@ const channel = LiveChannel.session(client, session.id, {
 });
 
 const opened: LiveOpenResult = await channel.open();
-await channel.sendInputImage("turn-42-diagram", "image/png", imageDataBase64);
-// Queue acceptance is not durability; wait for user_content_committed with
-// idempotency_key === "turn-42-diagram" before sending dependent input.
+const imageKey = "diagram-1";
+await channel.sendInputImage(imageKey, "image/png", imageDataBase64);
+// This call queues the image. It is durable when a user_content_committed
+// observation carries imageKey as its idempotency_key.
 await channel.sendInputText("hello");
 await channel.commitInput("text");
 const status: LiveStatusResult = await channel.status();

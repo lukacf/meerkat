@@ -37,6 +37,17 @@ pub struct IdentityRefusal {
     /// refusal's source gave one (Core's commit path does). `None` leaves
     /// [`Self::detail`] to describe the kind.
     pub detail: Option<String>,
+    /// Whether the refusal is the surface's own to answer: the family
+    /// refused a change of tools because the caller's surface refuses that
+    /// caller tools, and the surface answers it with its own refusal. A
+    /// surface that does not is answered the kind as it is.
+    pub(crate) by_the_surface: bool,
+    /// Whether [`Self::field`] names one entry of a tool choice (a family
+    /// of it) and not the member as a whole. A surface that answers the
+    /// refusal with its own carries the field of such a refusal, so its
+    /// caller reads which entry was refused; the field of any other
+    /// refusal it answers itself stays unsaid.
+    pub(crate) at_an_entry_of_the_choice: bool,
     /// The sentence for a caller that is not given lists, when
     /// [`Self::detail`] names what such a caller is not told
     /// ([`Self::with_unlisted_detail`]).
@@ -66,10 +77,38 @@ impl IdentityRefusal {
             kind,
             field: None,
             detail: None,
+            by_the_surface: false,
+            at_an_entry_of_the_choice: false,
             unlisted_detail: None,
             needs_an_operator: false,
             count_may_be_incomplete: false,
         }
+    }
+
+    /// This refusal, as the surface's own to answer.
+    #[must_use]
+    pub(crate) fn refused_by_the_surface(mut self) -> Self {
+        self.by_the_surface = true;
+        self
+    }
+
+    /// This refusal, as the surface's own to answer, of the one entry of a
+    /// tool choice its field names: the surface's answer says that field.
+    #[must_use]
+    pub(crate) fn refused_by_the_surface_at_its_entry(mut self) -> Self {
+        self.by_the_surface = true;
+        self.at_an_entry_of_the_choice = true;
+        self
+    }
+
+    /// The entry of a tool choice the surface's own answer names: the
+    /// field of a refusal made at one entry
+    /// ([`Self::refused_by_the_surface_at_its_entry`]), and nothing for
+    /// any other.
+    pub(crate) fn entry_the_surface_names(&self) -> Option<&str> {
+        self.at_an_entry_of_the_choice
+            .then_some(self.field.as_deref())
+            .flatten()
     }
 
     /// This refusal, about the request field `field`.
@@ -520,7 +559,19 @@ pub enum IdentityRefusalKind {
     /// The mob's records were purged before a downgrade: its changes are
     /// refused until it restarts.
     Purged,
+    /// The host's rules for a change of an agent's tools (`approval.tools`)
+    /// do not give the requester this change: none of them governs it, or
+    /// one denies it, or the launch has no policy. Such a change is no
+    /// change class, so [`Self::ChangeDenied`] cannot say it. On the wire
+    /// it reads as a denied change whose `change` is the word
+    /// [`TOOLS_CHANGE_WORD`]: the kind's token is `change_denied`.
+    /// Declared after every kind 0.9.19 published.
+    ToolsChangeDenied,
 }
+
+/// The word the wire says for a change of an agent's tools where it names
+/// what was planned or denied (`change`). It is no change class.
+pub const TOOLS_CHANGE_WORD: &str = "tools";
 
 impl IdentityRefusalKind {
     /// The kind's stable token, the wire's `data.kind`.
@@ -602,6 +653,10 @@ impl IdentityRefusalKind {
             Self::ChangeDenied { .. } => {
                 "The host's rules deny this change for you: it was not made, and repeating it \
                  changes nothing."
+            }
+            Self::ToolsChangeDenied => {
+                "The host's rules for a change of an agent's tools do not give you this change: \
+                 it was not made, and repeating it changes nothing."
             }
             Self::Unsupported { .. } => {
                 "The request needs something this release does not support: leave it out."
@@ -717,6 +772,7 @@ impl IdentityRefusalKind {
             Self::BatchTooLarge { max } => json!({ "max": max }),
             Self::ValidationRefused { reason } => json!({ "reason": reason }),
             Self::ChangeDenied { change } => json!({ "change": change.token() }),
+            Self::ToolsChangeDenied => json!({ "change": TOOLS_CHANGE_WORD }),
             Self::Unsupported { feature } => json!({ "feature": feature }),
             Self::StaleSpec {
                 current_digest,
@@ -837,6 +893,8 @@ closed_tokens!(IdentityRefusalKind {
     MobNotRunning => "mob_not_running",
     Purged => "purged",
     ConstructionRefused => "construction_refused",
+} also {
+    ToolsChangeDenied => "change_denied",
 });
 
 /// Why an identity policy is refused, with where in it. The path is

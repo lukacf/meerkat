@@ -173,6 +173,17 @@ mod second_mob_member_guards_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod shutdown_settlement_tests;
 pub mod types;
+mod work_order_carrier;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod work_order_console_door_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod work_order_door_tests;
+pub(crate) mod work_order_exchange_host;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod work_register_host_tests;
 
 pub use crate::identity_first::{IdentityBootstrapMode, MemberRestore};
 pub use bootstrap_completion::{
@@ -420,6 +431,12 @@ pub struct UnifiedRuntimeCore {
     /// those are is the set's to say; the table holds none before a host
     /// builds such a mob.
     other_mobs: Arc<mob_entries::MobEntries>,
+    /// The host's part of work orders: its exchange, opened at its first
+    /// use, and the answers the order doors act through. The table of the
+    /// other mobs shares the exchange's slot and tells it of a mob's load,
+    /// and the mob runtime's process part carries a clone for the doors
+    /// that are handed a mob runtime only.
+    work_order_host: work_order_exchange_host::WorkOrderHost,
     /// Set when an explicit shutdown has run to its end; the drop path then
     /// has nothing to hand over.
     teardown_settled: AtomicBool,
@@ -583,6 +600,11 @@ pub struct UnifiedRuntimeCore {
     /// by every console router this runtime builds; `None` when that store
     /// keeps no realm documents.
     console_attention: Option<Arc<crate::console_replies::ConsoleAttention>>,
+    /// The host's record of the host facts of the responsibility register
+    /// ([`crate::work_register_declaration`]), kept in `persistent_metadata`:
+    /// one for all the mobs the host serves. What it holds for a mob is
+    /// declared on that mob at every load of it.
+    work_register: Arc<crate::work_register_declaration::WorkRegisterDeclarations>,
     /// The gating owner's state kept in `persistent_metadata`, once the
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
@@ -1041,6 +1063,7 @@ impl UnifiedRuntime {
             mob_runtime.implicit_delegate_retirement_overrides(),
             mob_runtime.private_owners().clone(),
             mob_runtime.speaks_for_composition(),
+            mob_runtime.work_order_host_slot(),
         );
         // The probe starts at construction while the error hook is installed
         // later (`set_error_hook`), so it holds the late-bound slot and reads
@@ -1097,7 +1120,33 @@ impl UnifiedRuntime {
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
+        // The host's record of the register's host facts: a candidate
+        // launch declares nothing and writes nothing. The record keeps the
+        // handle of the launch's mob and reads through it, in every call,
+        // whether the launch speaks; and it reads from the table of the
+        // host's other mobs what stands under a mob's id, without loading
+        // a mob. It holds the table weakly: the table holds the record.
+        let standings: Arc<dyn crate::work_register_declaration::HostedMobStandings> =
+            Arc::clone(&other_mobs) as _;
+        let work_register = Arc::new(
+            crate::work_register_declaration::WorkRegisterDeclarations::over(
+                Arc::clone(&persistent_metadata),
+                mob_runtime.handle(),
+                Arc::downgrade(&standings),
+            ),
+        );
+        drop(standings);
+        let work_order_exchange = work_order_exchange_host::WorkOrderExchangeSlot::default();
+        let work_order_host = work_order_exchange_host::WorkOrderHost::of_launch(
+            work_order_exchange.clone(),
+            Arc::clone(&persistent_metadata),
+            &mob_runtime.handle(),
+            mob_runtime.workgraph_service(),
+            &other_mobs,
+        );
+        mob_runtime.bind_work_order_host(work_order_host.clone());
         other_mobs.bind_host(mob_entries::HostOfEntries {
+            work_order_exchange,
             launch_mob: mob_runtime.clone(),
             persistent_metadata: Arc::clone(&persistent_metadata),
             metadata_table: Arc::clone(&metadata_table),
@@ -1107,10 +1156,19 @@ impl UnifiedRuntime {
             console_log: mob_console_log::HostConsoleLog::new(Arc::clone(&console_log_store)),
             module_runtime: Arc::downgrade(&module_runtime),
             gating_state_writer: std::sync::OnceLock::new(),
+            work_register: Arc::clone(&work_register),
         });
+        // This is the launch mob's load: it is brought to the image of the
+        // host's record before the runtime answers a request. Every other
+        // mob of the host is brought to it when its entry is made. It is
+        // also the first read of the record in this run: the release of
+        // the rows of a mob incarnation that has ended since is asked here,
+        // before this load is brought to the image of that read.
+        work_register.bring_load(&mob_runtime.handle()).await;
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
+                work_order_host,
                 default_mob: mob_entry::MobEntry {
                     mob_runtime,
                     bootstrap_completion: std::sync::Mutex::new(
@@ -1211,6 +1269,7 @@ impl UnifiedRuntime {
                 persistent_metadata,
                 console_audit,
                 console_attention,
+                work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
             },
             public_owner,
@@ -1227,6 +1286,10 @@ impl UnifiedRuntime {
     /// Returns `None` when there is no current tokio runtime (e.g. unit
     /// tests outside an async context); in that case the store is still
     /// usable via direct projection.
+    ///
+    /// `work_orders` is the slot the launch binds its part of work orders
+    /// in. The task reads it at each event that ends a member's seat, not
+    /// when it is made: the launch mob's task is made before the bind.
     fn spawn_mob_events_subscriber(
         handle: MobHandle,
         store: MobEventsStore,
@@ -1236,15 +1299,17 @@ impl UnifiedRuntime {
         >,
         private_owners: crate::private_owners::PrivateOwners,
         speaks_for_composition: bool,
+        work_orders: work_order_exchange_host::WorkOrderHostSlot,
     ) -> Option<JoinHandle<()>> {
         let runtime_handle = tokio::runtime::Handle::try_current().ok()?;
-        Some(runtime_handle.spawn(run_mob_events_subscription(
+        Some(runtime_handle.spawn(run_mob_events_subscription_of_a_host(
             handle,
             store,
             persistent_metadata,
             idle_retire_overrides,
             private_owners,
             speaks_for_composition,
+            work_orders,
         )))
     }
 
@@ -1481,10 +1546,18 @@ impl UnifiedRuntime {
         // `prepare`, not `bootstrap`: an identity-first resume of a persistent
         // log must stay Stopped until its continuity owners are registered,
         // because the lift is what triggers session revival.
-        let (mob_runtime, pending_mob_activation) =
-            crate::boxed_future::boxed(|| MobRuntime::prepare(mob_spec))
-                .await
-                .map_err(UnifiedRuntimeBootstrapError::Mob)?;
+        //
+        // Stated where the mob is prepared: this unified runtime binds its
+        // part of work orders to the mob runtime it builds here, so until
+        // it has, the answers the mob's members ask are not known.
+        let (mob_runtime, pending_mob_activation) = crate::boxed_future::boxed(|| {
+            MobRuntime::prepare(
+                mob_spec,
+                work_order_exchange_host::WorkOrderHostPart::WillBeBound,
+            )
+        })
+        .await
+        .map_err(UnifiedRuntimeBootstrapError::Mob)?;
         let runtime_options = options.clone();
         let module_start_result = std::thread::spawn(move || {
             start_meta_runtime_with_options(module_config, module_agent_events, timeout, options)
@@ -2810,6 +2883,16 @@ impl UnifiedRuntime {
         &self,
     ) -> Option<Arc<crate::console_replies::ConsoleAttention>> {
         self.console_attention.clone()
+    }
+
+    /// The host's record of the host facts of the responsibility register:
+    /// the decision grants and the successions its operator declared, one
+    /// record for all the mobs the host serves. The host's doors change
+    /// and read it for the mob a request names.
+    pub(crate) fn work_register_declarations(
+        &self,
+    ) -> Arc<crate::work_register_declaration::WorkRegisterDeclarations> {
+        Arc::clone(&self.work_register)
     }
 
     /// Person-addressed delivery of replies to console requests
@@ -5691,6 +5774,10 @@ async fn subscribe_agent_events_for_console_forwarder(
 /// holds its id now, and a row this task shows after a create was admitted
 /// under that id is an earlier mob's
 /// ([`crate::private_owners::PrivateOwners::observe_mob_event_since`]).
+///
+/// This form is given no part of work orders and is what rows of the
+/// reader call; a launch calls the form that takes that part.
+#[cfg(test)]
 pub(crate) fn run_mob_events_subscription(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5698,6 +5785,33 @@ pub(crate) fn run_mob_events_subscription(
     idle_retire_overrides: Option<crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
+) -> impl std::future::Future<Output = ()> + Send {
+    // No part of work orders is given: the end of a member's seat asks
+    // no carrier for a pass.
+    run_mob_events_subscription_of_a_host(
+        handle,
+        store,
+        persistent_metadata,
+        idle_retire_overrides,
+        private_owners,
+        speaks_for_composition,
+        work_order_exchange_host::WorkOrderHostSlot::default(),
+    )
+}
+
+/// The reader of a mob's events for a mob of a launch, which has a part of
+/// work orders, bound in the slot `work_orders` now or later: the end of a
+/// member's seat also asks that part's carrier for a pass
+/// ([`carry_for_an_ended_seat`]). The creates admitted so far are noted
+/// here, when the task is made and before it runs.
+fn run_mob_events_subscription_of_a_host(
+    handle: MobHandle,
+    store: MobEventsStore,
+    persistent_metadata: Arc<dyn PersistentMetadataStore>,
+    idle_retire_overrides: Option<crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
+    private_owners: crate::private_owners::PrivateOwners,
+    speaks_for_composition: bool,
+    work_orders: work_order_exchange_host::WorkOrderHostSlot,
 ) -> impl std::future::Future<Output = ()> + Send {
     let admitted_at_start = private_owners.creates_admitted();
     run_mob_events_subscription_since(
@@ -5708,11 +5822,13 @@ pub(crate) fn run_mob_events_subscription(
         private_owners,
         speaks_for_composition,
         admitted_at_start,
+        work_orders,
     )
 }
 
-/// [`run_mob_events_subscription`], with the creates noted when the task
-/// was made.
+/// [`run_mob_events_subscription_of_a_host`], with the creates noted when
+/// the task was made.
+#[allow(clippy::too_many_arguments)]
 async fn run_mob_events_subscription_since(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5721,6 +5837,7 @@ async fn run_mob_events_subscription_since(
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
     admitted_at_start: crate::private_owners::CreatesAdmitted,
+    work_orders: work_order_exchange_host::WorkOrderHostSlot,
 ) {
     let mob_id = handle.mob_id().as_str().to_string();
     let resume_cursor = match persistent_metadata.get_subscription_cursor(&mob_id).await {
@@ -5796,6 +5913,10 @@ async fn run_mob_events_subscription_since(
         if let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
+        // The end of a member's seat asks the carrier of work orders
+        // between two mobs for a pass: an order that names the seat ends
+        // then, and no timer looks for it.
+        carry_for_an_ended_seat(&handle, &work_orders, &event);
         // What follows the end of a member private to a person is done, or
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
@@ -5826,6 +5947,124 @@ async fn run_mob_events_subscription_since(
                 error = %err,
                 "mob_events subscription: failed to persist cursor; continuing"
             );
+        }
+    }
+}
+
+/// How long the pass asked for at a seat's end waits for the mob to say
+/// that the seat ended. A mob writes the event of a seat's end first, then
+/// publishes its machine's state, and takes the member off its roster (or
+/// puts the next placement on it) after that; until its roster shows the
+/// end, the mob's own answer about the seat is that it stands, or nothing
+/// while the roster is being written. The wait is woken by each state the
+/// mob publishes, which it also does after a change of its roster, and
+/// polls nothing; a pass asked for at this bound is asked for all the same.
+const SEAT_END_PUBLICATION_WAIT: Duration = Duration::from_secs(30);
+
+/// Ask the carrier of work orders between two mobs for a pass where
+/// `event` says that a seat of `handle`'s mob ended: a member's retirement
+/// reached the mob's record (a plain retirement, that of the incarnation a
+/// new placement replaces, and that of a spawn that was undone), a member
+/// was reset to a new generation, or the mob was reset. Every other event
+/// asks for nothing: the start of a retirement ends no seat, and a new
+/// placement follows the retirement that did.
+///
+/// `work_orders` is read now: the launch binds its part of work orders
+/// after the launch mob's reader of events is made. A launch with no such
+/// part asks nobody. The pass is asked for off this call, once the mob
+/// itself says that the seat its event names ended
+/// ([`the_mob_says_the_seat_ended`]), and reads the seat's end itself from
+/// the host's answers: an event that is shown again after a restart, and
+/// one for a seat no order names, end nothing. A reset of the mob names no
+/// seat and is asked for at once: the mob retires each of its members
+/// first, each with an event of its own, so that pass is one more prompt.
+fn carry_for_an_ended_seat(
+    handle: &MobHandle,
+    work_orders: &work_order_exchange_host::WorkOrderHostSlot,
+    event: &meerkat_mob::MobEvent,
+) {
+    // The seat that ended: the member, and the generation it held (for a
+    // reset, the one it left).
+    let seat = match &event.kind {
+        meerkat_mob::MobEventKind::MemberRetired {
+            agent_identity,
+            generation,
+            ..
+        } => Some((agent_identity.clone(), *generation)),
+        meerkat_mob::MobEventKind::MemberReset {
+            agent_identity,
+            previous_generation,
+            ..
+        } => Some((agent_identity.clone(), *previous_generation)),
+        meerkat_mob::MobEventKind::MobReset => None,
+        _ => return,
+    };
+    let Some(host) = work_orders.get().cloned() else {
+        return;
+    };
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        if let Some((member, generation)) = seat {
+            the_mob_says_the_seat_ended(&handle, &host, &member, generation).await;
+        }
+        host.carry_soon_for_an_ended_seat();
+    });
+}
+
+/// Wait until the mob of `handle` says that the seat `member` held at
+/// `generation` ended, for at most [`SEAT_END_PUBLICATION_WAIT`].
+///
+/// What is read is the mob's own answer for that seat
+/// ([`MobHandle::member_generation_ended`]), the one the host's answer to
+/// a pass is made of. It is read when this starts and again after each
+/// state the mob publishes: the answer turns to "ended" when the mob's
+/// roster shows the end, and the mob publishes after it changed its
+/// roster. The publications are watched from before the first read, so
+/// one that falls between a read and the wait wakes the wait. Nothing is
+/// polled, and no timer looks for a seat that ended.
+///
+/// It returns, and the pass is then asked for, where the seat ended; where
+/// the mob's record does not say, which a later read would answer the
+/// same; where the mob is gone; and at the bound. An answer of a kind this
+/// host does not know ends the wait no sooner than a seat that still
+/// stands: the next publication is waited for. A pass asked for at the
+/// bound that reads no end writes nothing, and the next pass any moved
+/// order or the operator's apply starts makes up for it.
+async fn the_mob_says_the_seat_ended(
+    handle: &MobHandle,
+    host: &work_order_exchange_host::WorkOrderHost,
+    member: &AgentIdentity,
+    generation: meerkat_mob::ids::Generation,
+) {
+    let mut published = handle.machine_state_changes();
+    let bound = tokio::time::Instant::now() + SEAT_END_PUBLICATION_WAIT;
+    loop {
+        match handle.member_generation_ended(member, generation) {
+            // Ended; or the mob's record does not say, which a later read
+            // would answer the same.
+            meerkat_mob::MemberGenerationEnd::Ended
+            | meerkat_mob::MemberGenerationEnd::CannotTell => return,
+            // The roster still holds the member in that seat, or is being
+            // written at this moment: wait for what the mob publishes next.
+            meerkat_mob::MemberGenerationEnd::Stands
+            | meerkat_mob::MemberGenerationEnd::RosterChanging => {
+                host.waits_for_a_seats_end();
+            }
+            // An answer of a kind this host does not know says neither
+            // that the seat ended nor that the mob's record does not say:
+            // wait for what the mob publishes next and read again, up to
+            // the bound.
+            _ => {
+                host.waits_for_a_seats_end();
+            }
+        }
+        tokio::select! {
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep_until(bound) => return,
         }
     }
 }

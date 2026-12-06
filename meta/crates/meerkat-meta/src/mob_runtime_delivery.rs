@@ -809,7 +809,11 @@ mod tests {
         let storage = spec.storage.clone();
         let spec = spec.with_runtime_delivery(MobRuntimeDelivery::new(store, fixture.jobs));
         assert!(matches!(
-            MobRuntime::prepare(spec).await,
+            MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone
+            )
+            .await,
             Err(MobRuntimeError::Delivery(
                 MobRuntimeDeliveryError::CompositionChanged
             ))
@@ -885,9 +889,12 @@ mod tests {
         let spec = spec
             .with_host_job_source(host)
             .expect("a selected delivery");
-        let (runtime, pending) = MobRuntime::prepare(spec)
-            .await
-            .expect("prepare with the host's job source");
+        let (runtime, pending) = MobRuntime::prepare(
+            spec,
+            crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+        )
+        .await
+        .expect("prepare with the host's job source");
         assert!(pending.is_none());
         let state = runtime
             .process
@@ -976,9 +983,12 @@ mod tests {
         let spec = spec.with_child_application_tool_policy(
             meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         );
-        let (runtime, pending) = MobRuntime::prepare(spec)
-            .await
-            .expect("prepare after policy replacement");
+        let (runtime, pending) = MobRuntime::prepare(
+            spec,
+            crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+        )
+        .await
+        .expect("prepare after policy replacement");
         assert!(pending.is_none());
         let current = runtime
             .process
@@ -1028,7 +1038,11 @@ mod tests {
             .expect("owner")
             .with_runtime_delivery(fixture.delivery.clone());
         assert!(matches!(
-            MobRuntime::prepare(spec).await,
+            MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone
+            )
+            .await,
             Err(MobRuntimeError::Delivery(
                 MobRuntimeDeliveryError::AlreadyArmed(_)
             ))
@@ -1176,7 +1190,12 @@ mod tests {
             if !identity_first {
                 spec.identity_runtime_slot = None;
             }
-            let (runtime, pending) = MobRuntime::prepare(spec).await.expect("prepare restore");
+            let (runtime, pending) = MobRuntime::prepare(
+                spec,
+                crate::unified_runtime::work_order_exchange_host::WorkOrderHostPart::StandsAlone,
+            )
+            .await
+            .expect("prepare restore");
             assert!(fixture.delivery.is_running(), "owner is armed on return");
             let state = runtime
                 .process

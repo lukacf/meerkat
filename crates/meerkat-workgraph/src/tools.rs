@@ -15,12 +15,36 @@ use crate::{WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 
 mod evidence_page;
 mod links;
+#[cfg(test)]
+mod order_rows;
+mod orders;
 mod receipt;
+mod register;
+#[cfg(test)]
+mod register_rows;
+#[cfg(test)]
+mod register_surface_rows;
 mod summary;
 
 pub(crate) use links::LinkScope;
 use receipt::view_mutation_answer;
 pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
+
+pub use orders::{
+    WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
+    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
+    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
+    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
+    handle_work_order_tools_call, work_order_tool_names, work_order_tools_list,
+};
+pub use register::{
+    WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,
+    WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs, WorkRegisterProposeArgs,
+    WorkRegisterReadArgs, WorkRegisterRuleArgs, WorkRegisterSuccessionArgs,
+    WorkRegisterTakeOverArgs, WorkRegisterToolContract, WorkRegisterToolError,
+    WorkRegisterWriteAnswer, handle_work_register_tools_call, work_register_tool_names,
+    work_register_tools_list,
+};
 
 /// Typed tool-facing error class for WorkGraph operations.
 ///
@@ -370,11 +394,19 @@ pub fn workgraph_platform_capability_manifest(
 }
 
 /// The names of every tool of the released WorkGraph catalog, including the
-/// attention-scoped ones only a runtime-scoped surface advertises. The
-/// hosted tools are named by [`workgraph_hosted_tool_names`].
+/// attention-scoped ones only a runtime-scoped surface advertises, followed
+/// by the work order tools ([`work_order_tool_names`]) and the
+/// responsibility register's tools ([`work_register_tool_names`]), each of
+/// which only a surface whose host asked for them advertises. A tool
+/// restriction may name any of them whether or not a given build offers it.
+/// The list only grows at its end: the item tools, then the order tools,
+/// then the register tools. The hosted tools are named by
+/// [`workgraph_hosted_tool_names`].
 pub fn workgraph_tool_names() -> Vec<&'static str> {
     WorkGraphToolContract::iter()
         .map(|contract| contract.name())
+        .chain(work_order_tool_names())
+        .chain(work_register_tool_names())
         .collect()
 }
 
@@ -409,10 +441,8 @@ pub fn offered_workgraph_tools_list(service: &WorkGraphService) -> Vec<Value> {
     tools
 }
 
-/// Every tool definition this crate has, whether or not it is offered: the
-/// released catalog followed by the hosted tools. A surface builds its
-/// definitions from this once and names what a scope blocks with it; what
-/// it offers is asked of the service each time.
+/// Definitions for the default surface: the item catalog and the hosted
+/// tools. Order and register tools are mounted separately by the host.
 pub(crate) fn all_workgraph_tool_definitions() -> Vec<Value> {
     let mut tools = workgraph_tools_list();
     tools.extend(WorkGraphHostedToolContract::iter().map(WorkGraphHostedToolContract::definition));
@@ -1602,10 +1632,15 @@ mod tests {
 
     use super::*;
 
+    /// The family's vocabulary is the item tools' definitions followed by
+    /// the work order tools' definitions and then the register tools'
+    /// definitions, name for name.
     #[test]
     fn tool_names_match_the_tool_definitions() {
         let defined: Vec<String> = workgraph_tools_list()
             .iter()
+            .chain(work_order_tools_list().iter())
+            .chain(work_register_tools_list().iter())
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(defined, workgraph_tool_names());
@@ -2063,7 +2098,16 @@ mod tests {
             hosted_names,
             vec!["workgraph_wait", "workgraph_wait_status"]
         );
-        let catalog_names = workgraph_tool_names();
+        // The released catalog's own names. `workgraph_tool_names()` holds
+        // them first and ends with the work order and register tools, which
+        // no catalog list and no hosted contract defines.
+        let catalog_names: Vec<&str> = WorkGraphToolContract::iter()
+            .map(|contract| contract.name())
+            .collect();
+        assert_eq!(
+            workgraph_tool_names()[..catalog_names.len()],
+            catalog_names[..]
+        );
         let every_definition: Vec<String> = all_workgraph_tool_definitions()
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
@@ -2078,6 +2122,10 @@ mod tests {
         for contract in WorkGraphHostedToolContract::iter() {
             let name = contract.name();
             assert!(!catalog_names.contains(&name), "{name} is a catalog name");
+            assert!(
+                !workgraph_tool_names().contains(&name),
+                "{name} is a name of the family's own list"
+            );
             assert!(
                 WorkGraphToolContract::parse(name).is_err(),
                 "{name} is not of the released catalog"

@@ -638,13 +638,13 @@ machine-codegen: xtask-build
 # Verify all machine/composition authority artifacts through the canonical
 # TLC lane (crates/xtask/tests/machine_verify_all_tlc_test.sh). That script owns the
 # documented over-budget composition skips (meerkat_mob_seam,
-# adaptive_mob_bundle full ci.cfg sweeps) plus the bounded adaptive witness
+# adaptive_mob_bundle and work_order_item_bundle full ci.cfg sweeps) plus the bounded adaptive witness
 # proof; a bare `machine-verify --all` runs the full mob-seam sweep, which
 # does not fit any local or CI budget. MACHINE_VERIFY_PART runs one part of
 # the lane: machine-verify (the bounded adaptive witness, then
 # `machine-verify --all` with those skips) or one audit shard
-# (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at,
-# audits-av, audits-ax..audits-az, audits-ba..audits-bd);
+# (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-aq, audits-as..audits-av,
+# audits-ax..audits-az, audits-ba..audits-bd);
 # without it every part runs.
 # Nightly runs the machine-verify part, and ci.yml's tlc-audits job runs the
 # audit shards on every machine-authority change.

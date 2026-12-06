@@ -45,6 +45,9 @@ use crate::runtime::{PersistentMetadataStore, RuntimeMetadataTable};
 /// What every entry of this table is built from: the launch's shared
 /// services, known once the launch's own mob is built.
 pub(super) struct HostOfEntries {
+    /// The host's work order exchange, once it was opened: a mob's load
+    /// forgets the seats an apply pinned for that mob's members.
+    pub(super) work_order_exchange: super::work_order_exchange_host::WorkOrderExchangeSlot,
     /// The default mob's wrapper, observer side. Its process part is the
     /// same for every mob of the launch, and it carries the launch's mob
     /// set.
@@ -74,6 +77,10 @@ pub(super) struct HostOfEntries {
     /// written before the create goes on.
     pub(super) gating_state_writer:
         OnceLock<Arc<crate::gating_persistence::GatingStatePersistence>>,
+    /// The host's record of the host facts of the responsibility register:
+    /// what it holds for a mob of this table is declared on that mob when
+    /// its entry is made, at every load of it.
+    pub(super) work_register: Arc<crate::work_register_declaration::WorkRegisterDeclarations>,
 }
 
 /// What becomes of the agent memory of a mob the host served beside its
@@ -340,6 +347,25 @@ impl Drop for EntryBeingMade<'_> {
     }
 }
 
+/// What the table holds of one mob, read from the table alone
+/// ([`MobEntries::read_of`]).
+pub(super) enum TableRead {
+    /// The set manages the mob now and its entry is built.
+    Loaded(Arc<MobEntry>),
+    /// A build of the mob began and its entry does not stand yet: the mob
+    /// is being loaded. A build that began and failed reads so as well,
+    /// until a later pass makes the mob's entry, a mob is created under
+    /// the id, or the table closes: the table keeps the build's wiring
+    /// until then.
+    BeingLoaded,
+    /// The table answered and holds nothing of the mob: it is not loaded.
+    NotLoaded,
+    /// The table was not read for the mob: it answers no request, or the
+    /// entry it holds is of an actor that has closed and no build of the
+    /// mob is under way.
+    NotRead,
+}
+
 /// One mob a host serves beside its default mob, as the mob set's records
 /// know it at one read: what a door that lists the host's mobs shows of it.
 /// It is a reading, kept nowhere: the mob set owns every fact in it.
@@ -598,6 +624,30 @@ impl MobEntries {
         })
     }
 
+    /// Take the rows of the ended mob `mob_id` out of the host's record of
+    /// the responsibility register's host facts: the rows of the
+    /// incarnation `incarnation`, or every row under the id where the
+    /// caller does not know which incarnation ended (`None`), except the
+    /// rows of an incarnation that stands under the id now. The record
+    /// reads what stands under the id itself, from this table
+    /// ([`crate::work_register_declaration::HostedMobStandings`]): where
+    /// that cannot be read no row leaves and the release is owed. A
+    /// runtime that is not bound to this table has no record: no row
+    /// leaves.
+    pub(super) async fn release_register_rows(
+        &self,
+        mob_id: &MobId,
+        incarnation: Option<meerkat_core::service::MobIncarnationId>,
+    ) -> Result<crate::work_register_declaration::ReleasedRows, String> {
+        let Some(host) = self.host.get() else {
+            return Ok(crate::work_register_declaration::ReleasedRows::Kept);
+        };
+        host.work_register
+            .release_rows_of_ended_mob(mob_id.as_str(), incarnation)
+            .await
+            .map_err(|refusal| refusal.to_string())
+    }
+
     /// Release the agent memory the launch keeps for the mob `mob_id` after
     /// the mob set destroyed it
     /// ([`MobResolver::release_memory_of_a_destroyed_mob`](super::mob_entry::MobResolver::release_memory_of_a_destroyed_mob)).
@@ -824,8 +874,9 @@ impl MobEntries {
 
     /// The launch's mob set, when the launch declared its default mob to
     /// it: only then are the mobs the set builds for the host this host's
-    /// mobs.
-    fn set(&self) -> Option<Arc<meerkat_mob_mcp::MobMcpState>> {
+    /// mobs. The host's part of work orders reads the number of a mob's
+    /// latest begin through it.
+    pub(super) fn set(&self) -> Option<Arc<meerkat_mob_mcp::MobMcpState>> {
         let host = self.host.get()?;
         let set = host.launch_mob.agent_mob_mcp_state()?;
         (set.default_mob_id() == Some(host.launch_mob.mob_id())).then_some(set)
@@ -1145,11 +1196,35 @@ impl MobEntries {
             // The mob's attention bindings onto a member of it private to a
             // person are held paused, before the entry answers a request.
             entry.hold_bindings_onto_private_members(host).await;
+            // This load of the mob is brought to the host's record of the
+            // responsibility register's host facts before the entry answers
+            // a request: the host takes the writer of the load's table and
+            // hands it the image of the record. A load begins with no
+            // image and answers "not known" until then; a member placed
+            // again since a row was written holds nothing by it.
+            host.work_register.bring_load(&handle).await;
             // The mob's console events are frames of the host's console log
             // from here on, when the runtime built its console projection.
             host.console_projection
                 .register(&host.console_events, &entry);
+            // The mob is loaded: a seat an apply pinned for a member of it
+            // in an earlier load is forgotten before its entry answers.
+            host.work_order_exchange.mob_loaded(&mob_id);
             locked(&self.entries).insert(mob_id, entry);
+            // The entry stands: the carrier of work orders between two
+            // mobs of the host is asked for a pass, which tries what
+            // waited for this mob. A load begins with no member of the
+            // mob marked: where it is a row's accepting mob the pass
+            // carries no offer to it by itself, and says that the offer
+            // is refused until the operator applies; where it is the
+            // row's offering mob and the accepting member stands applied,
+            // the pass carries what waited. A table that is closing asks
+            // for none.
+            if self.answers_requests()
+                && let Some(orders) = host.launch_mob.work_order_host()
+            {
+                orders.carry_soon_where_rows_are_carried();
+            }
             #[cfg(test)]
             self.standstill_in_tests
                 .put_in
@@ -1183,6 +1258,89 @@ impl MobEntries {
         } else {
             host.console_events.end_of_mob(entry.mob_id());
         }
+        // A mob that left the table may be one the host destroyed: the
+        // carrier of work orders between two mobs of the host is asked
+        // for a pass, which ends what is still open under a pair with a
+        // destroyed mob. A table that is closing asks for none.
+        if self.answers_requests()
+            && let Some(orders) = host.launch_mob.work_order_host()
+        {
+            orders.carry_soon_where_rows_are_carried();
+        }
+    }
+
+    /// The seat the stored mob `named`, which is not loaded, holds its
+    /// member `member` at: the incarnation the mob was created at and the
+    /// generation of the member's latest binding, where that binding is
+    /// live. Read through the mob set's read of a mob that is not loaded
+    /// (`MobMcpState::unloaded_mob_member`): one open of that one dormant
+    /// store, no actor built, no member restored, and the mob stays not
+    /// loaded.
+    ///
+    /// The outer `None` is "not known": no dormant store is known under
+    /// the id (a loaded mob answers through its handle), its idle unload
+    /// is admitted and not answered yet, the store is quarantined, its
+    /// load is in flight, it holds another mob, or its history could not
+    /// be read. The inner `None` is a read: the stored mob holds no live
+    /// binding of the member.
+    pub(super) async fn stored_member_seat(
+        &self,
+        named: &MobId,
+        member: &meerkat_mob::AgentIdentity,
+    ) -> Option<Option<meerkat::WorkMemberSeat>> {
+        let stored = self
+            .set()?
+            .unloaded_mob_member(named)
+            .await
+            .ok()
+            .flatten()?;
+        let history = stored.history?;
+        Some(
+            history
+                .last_binding(member)
+                .filter(|binding| binding.is_live())
+                .map(|binding| {
+                    meerkat::WorkMemberSeat::new(stored.incarnation, binding.generation().get())
+                }),
+        )
+    }
+
+    /// Whether the launch's mob set destroyed the mob `named` and hosts no
+    /// mob under the id since (`MobMcpState::mob_destroyed_here`): its own
+    /// record, kept in memory, read without loading a mob. `false` for
+    /// everything else: a mob that is not loaded, a mob an earlier process
+    /// destroyed, a mob created under the id since, a read that failed, a
+    /// launch with no mob set of its own.
+    pub(super) async fn destroyed_here(&self, named: &MobId) -> bool {
+        match self.set() {
+            Some(set) => set.mob_destroyed_here(named).await.unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Whether the launch's mob set hosts no mob under `named`, as its own
+    /// records say, with no mob loaded and no store opened: it destroyed
+    /// the mob in this run and hosts none under the id since
+    /// ([`Self::destroyed_here`]), or its inventory lists the id in none of
+    /// its sets (managed, held, quarantined, not loaded). `false` for a
+    /// mob it hosts in any state (one whose store is set aside, one whose
+    /// load or unload is under way), for a read that failed and for a
+    /// launch with no mob set of its own: none of them says that no mob is
+    /// there.
+    pub(super) async fn hosts_no_mob_under(&self, named: &MobId) -> bool {
+        let Some(set) = self.set() else {
+            return false;
+        };
+        if set.mob_destroyed_here(named).await.unwrap_or(false) {
+            return true;
+        }
+        let Ok(inventory) = set.mob_inventory().await else {
+            return false;
+        };
+        !(inventory.managed.iter().any(|(id, _)| id == named)
+            || inventory.held.iter().any(|(id, _)| id == named)
+            || inventory.quarantined.iter().any(|row| &row.mob_id == named)
+            || inventory.dormant.contains(named))
     }
 
     /// The runtime holds another console log store from here on.
@@ -1741,6 +1899,45 @@ impl MobEntries {
             .get(named)
             .filter(|entry| !entry.actor_closed())
             .cloned()
+    }
+
+    /// What the table holds of the mob `named`, read from the table alone
+    /// as [`Self::loaded`] reads it, with the cases in which that read
+    /// answers nothing told apart ([`TableRead`]). It asks the set
+    /// nothing, so it loads no mob, waits behind no load and builds no
+    /// entry.
+    ///
+    /// Whether the table answers requests is asked before the read and
+    /// again after it: a table that began to close during the read is
+    /// answered as not read, never as holding nothing of the mob.
+    pub(super) fn read_of(&self, named: &MobId) -> TableRead {
+        if !self.answers_requests() {
+            return TableRead::NotRead;
+        }
+        // The record of the builds, then the entries being made, then the
+        // entries. A pass moves a mob from the first to the second under
+        // the first's lock, and puts the mob's entry in before the mob
+        // leaves the second: a mob that is being loaded is found in one of
+        // the two, and a mob whose entry was put in meanwhile is found
+        // loaded.
+        let building = locked(&self.building).contains_key(named);
+        let being_made = locked(&self.making).contains(named);
+        let entry = locked(&self.entries).get(named).cloned();
+        // Asked again after the three reads. The table's close says that it
+        // is closing before it takes the entries out and clears the builds:
+        // a read that began before the close and ended after it finds
+        // nothing in all three, which is no reading of a mob that was
+        // loaded when it began. Where the table still answers here, no
+        // close had touched what was read.
+        if !self.answers_requests() {
+            return TableRead::NotRead;
+        }
+        match entry {
+            Some(entry) if !entry.actor_closed() => TableRead::Loaded(entry),
+            _ if building || being_made => TableRead::BeingLoaded,
+            Some(_) => TableRead::NotRead,
+            None => TableRead::NotLoaded,
+        }
     }
 
     /// The incarnation of the mob `named`, a mob [`Self::serves`] answers,
@@ -2573,6 +2770,11 @@ impl HostMobEntryWiring for MobEntries {
         let answer = wiring.host_mob_member_wiring();
         if let Some(host) = self.host.get() {
             let _named = host.console_events.of_mob(Some(mob_id));
+            // A build of the mob begins: an answer about work orders that
+            // was read from what the mob stored is behind it from here on.
+            // Counted before the mob exists for the set, so no member is
+            // placed again in a load that was not counted.
+            host.work_order_exchange.mob_load_began(mob_id);
         }
         locked(&self.building).insert(mob_id.clone(), wiring);
         self.hosted_another_mob.store(true, Ordering::SeqCst);
@@ -2636,6 +2838,74 @@ impl HostMobEntryWiring for MobEntries {
     }
 }
 
+/// What stands under a mob's id, for the host's record of the
+/// responsibility register's host facts: the fact a release of an ended
+/// mob's rows rests on
+/// ([`crate::work_register_declaration::WorkRegisterDeclarations`]).
+///
+/// Read from the launch's own mob, the mob set's records and this table's
+/// entries. No mob is loaded and no store is opened for it. Where the
+/// incarnation of the mob that stands was not read (a stored mob whose
+/// creation record the set has not read, a mob held before activation, a
+/// quarantined store, a mob the set manages and this table has no entry of
+/// yet) the answer is "not known": a release that rests on it keeps the
+/// rows and is asked again.
+///
+/// It takes no pass and holds none: a load that is brought to the record
+/// inside a pass asks it too.
+#[async_trait]
+impl crate::work_register_declaration::HostedMobStandings for MobEntries {
+    async fn standing_of(&self, mob_id: &str) -> meerkat::WorkDeclaredMobStanding {
+        use meerkat::WorkDeclaredMobStanding as Standing;
+
+        let named = MobId::from(mob_id);
+        if let Some(host) = self.host.get() {
+            let launch = host.launch_mob.handle();
+            if launch.mob_id() == &named {
+                return Standing::Stands(launch.work_register_host_facts().incarnation());
+            }
+        }
+        let Some(set) = self.set() else {
+            return Standing::NotKnown;
+        };
+        let Ok(inventory) = set.mob_inventory().await else {
+            return Standing::NotKnown;
+        };
+        if inventory.managed.iter().any(|(id, _)| id == &named) {
+            // A loaded mob: the handle of its entry gives its incarnation.
+            return match locked(&self.entries).get(&named) {
+                Some(entry) => Standing::Stands(
+                    entry
+                        .mob_runtime
+                        .handle()
+                        .work_register_host_facts()
+                        .incarnation(),
+                ),
+                None => Standing::NotKnown,
+            };
+        }
+        if inventory.dormant.contains(&named) {
+            // A stored mob: its incarnation as far as the set has read it.
+            return match inventory.dormant_incarnation.get(&named) {
+                Some(incarnation) => Standing::Stands(*incarnation),
+                None => Standing::NotKnown,
+            };
+        }
+        if inventory.held.iter().any(|(id, _)| id == &named)
+            || inventory
+                .quarantined
+                .iter()
+                .any(|quarantined| quarantined.mob_id == named)
+            || locked(&self.entries).contains_key(&named)
+        {
+            // A mob stands, or an entry of one this table has not let go
+            // of yet, and nothing here reads its incarnation.
+            return Standing::NotKnown;
+        }
+        Standing::NoMob
+    }
+}
+
 /// Follow the set's changes for as long as the table lives: one pass at the
 /// start, and one after each change of the mobs the set manages.
 async fn follow(entries: Weak<MobEntries>, mut changes: tokio::sync::watch::Receiver<u64>) {
@@ -2692,6 +2962,7 @@ fn entry_of_hosted_mob(
         mob_runtime.implicit_delegate_retirement_overrides(),
         mob_runtime.private_owners().clone(),
         mob_runtime.speaks_for_composition(),
+        mob_runtime.work_order_host_slot(),
     );
     let actor_loop_health = crate::actor_loop_health::ActorLoopHealth::shared();
     let actor_loop_probe_task = UnifiedRuntime::spawn_actor_loop_probe(

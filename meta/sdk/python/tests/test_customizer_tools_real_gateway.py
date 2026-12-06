@@ -16,19 +16,23 @@ import pytest
 from meerkat_meta.builder import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec, IdentityBootstrapMode
 
+from .test_wire_cross_mob_real_gateways import _LOCAL_MODEL_FIELDS
+
 _GATEWAY_BIN = os.environ.get("META_GATEWAY_BIN", "").strip()
 _MOB = "customizer-tools-restart"
 _IDENTITY = "domain:research"
 _TOOL = "lookup_workspace"
 
-_MOB_TOML = f"""\
+
+def _mob_toml(model_fields: str) -> str:
+    return f"""\
 [mob]
 id = "{_MOB}"
 
 # Turn-driven: the member owes no first turn, so nothing builds it until a
 # wake (an autonomous member's fresh seat is built at start).
 [profiles.domain]
-model = "gpt-5.5"
+{model_fields}
 external_addressable = true
 runtime_mode = "turn_driven"
 
@@ -60,10 +64,9 @@ class _ToolCustomizer:
         )
 
 
-async def _build(mob_toml: Path, state_dir: Path, customizer: _ToolCustomizer):
+async def _build(mob_toml: Path, state_dir: Path, customizer: _ToolCustomizer, gateway):
     return await (
-        Meta.builder()
-        .gateway(_GATEWAY_BIN)
+        gateway(_GATEWAY_BIN)
         .mob(str(mob_toml))
         .persistent_state(str(state_dir))
         .roster(_Roster())
@@ -86,16 +89,16 @@ def _live_scope_serves_the_tool(runtime) -> bool:
     reason="META_GATEWAY_BIN not set to a built rpc_gateway",
 )
 @pytest.mark.asyncio
-async def test_customizer_tools_are_still_advertised_after_a_restart(tmp_path):
+async def test_customizer_tools_are_still_advertised_after_a_restart(tmp_path, keyless_member_gateway):
     """R121 and R109: the first boot seats the identity without building it,
     a warm builds it with its tools and records them, and after a restart the
     record answers them without a wake; the next build publishes them again."""
     mob_toml = tmp_path / "mob.toml"
-    mob_toml.write_text(_MOB_TOML)
+    mob_toml.write_text(_mob_toml(_LOCAL_MODEL_FIELDS))
     state_dir = tmp_path / "state"
 
     first_customizer = _ToolCustomizer()
-    first = await _build(mob_toml, state_dir, first_customizer)
+    first = await _build(mob_toml, state_dir, first_customizer, keyless_member_gateway)
     try:
         # The seat of the new identity built its draft with the host.
         assert first_customizer.builds >= 1
@@ -120,7 +123,7 @@ async def test_customizer_tools_are_still_advertised_after_a_restart(tmp_path):
     # Same persistent state, new process: the member holds no work, so the
     # start materializes nothing and asks the host for no build.
     second_customizer = _ToolCustomizer()
-    second = await _build(mob_toml, state_dir, second_customizer)
+    second = await _build(mob_toml, state_dir, second_customizer, keyless_member_gateway)
     try:
         assert second_customizer.builds == 0, "no member was built at start"
         handle = second.mob_handle()
@@ -176,7 +179,7 @@ async def test_the_member_callbacks_of_a_gateway_name_its_launch_mob(tmp_path):
     created, ``compute_edges`` when the roster's edges are asked. Nothing is
     built for it (no wake), so the row needs no provider."""
     mob_toml = tmp_path / "mob.toml"
-    mob_toml.write_text(_MOB_TOML)
+    mob_toml.write_text(_mob_toml('model = "gpt-5.5"'))
     customizer = _RecordingCustomizer()
     topology = _RecordingTopology()
     runtime = await (

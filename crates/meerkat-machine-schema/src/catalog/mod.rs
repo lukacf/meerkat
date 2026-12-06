@@ -11,7 +11,8 @@ pub use compositions::{
     adaptive_mob_bundle_composition, auth_lease_bundle_composition,
     job_runtime_delivery_composition, meerkat_mob_seam_composition, schedule_bundle_composition,
     schedule_mob_bundle_composition, schedule_runtime_bundle_composition,
-    workgraph_attention_bundle_composition, workgraph_flow_bundle_composition,
+    work_order_item_bundle_composition, workgraph_attention_bundle_composition,
+    workgraph_flow_bundle_composition,
 };
 pub use coverage::{
     CompositionCoverageManifest, CoverageAnchor, CoverageClaims, CoverageSchemaTarget,
@@ -70,6 +71,11 @@ pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
         dsl::dsl_host_store_writer_fence_machine(),
         dsl::dsl_work_wait_lifecycle_machine(),
         dsl::dsl_work_attention_continuity_witness_machine(),
+        dsl::dsl_work_order_lifecycle_machine(),
+        dsl::dsl_work_ruling_lifecycle_machine(),
+        dsl::dsl_work_responsibility_lifecycle_machine(),
+        dsl::dsl_work_exchange_lifecycle_machine(),
+        dsl::dsl_work_declared_rows_lifecycle_machine(),
     ]
 }
 
@@ -84,6 +90,7 @@ pub fn canonical_composition_schemas() -> Vec<CompositionSchema> {
         auth_lease_bundle_composition(),
         workgraph_attention_bundle_composition(),
         workgraph_flow_bundle_composition(),
+        work_order_item_bundle_composition(),
     ]
 }
 
@@ -208,6 +215,31 @@ pub fn canonical_machine_production_owner_relations() -> Vec<MachineProductionOw
             "WorkAttentionContinuityWitnessMachine",
             dsl::WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_CRATE,
             dsl::WORK_ATTENTION_CONTINUITY_WITNESS_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkOrderLifecycleMachine",
+            dsl::WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::WORK_ORDER_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkRulingLifecycleMachine",
+            dsl::WORK_RULING_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::WORK_RULING_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkResponsibilityLifecycleMachine",
+            dsl::WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::WORK_RESPONSIBILITY_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkExchangeLifecycleMachine",
+            dsl::WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::WORK_EXCHANGE_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "WorkDeclaredRowsLifecycleMachine",
+            dsl::WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::WORK_DECLARED_ROWS_LIFECYCLE_PRODUCTION_RUST_MODULE,
         ),
     ]
 }

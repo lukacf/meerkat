@@ -292,13 +292,35 @@ settings before the turn, so REST can change build settings that RPC refuses.
   (`InstructionSetErrorCode`, on the wire `error.data.instruction_set_code`).
   A governed runtime refuses every write `prepared_authorization_required`.
   A model that lowers System rows only in its
-  leading prompt defers them (`leading_prefix_only`), and a backend whose
-  wire carries one leading System row keeps them pending
+  leading prompt (`leading_prefix_only`) takes them at its next fresh run
+  start too: its request carries the session's own entries ahead of the
+  conversation, and the transcript keeps each entry where its run started
+  (earlier releases deferred them on such a model until a compaction). A backend
+  whose wire carries one leading System row keeps them pending
   (`lowering_unavailable`). A mob member's session belongs to its mob
   (`MobHandle::set_operator_instruction`, `mob/set_instruction`), and its own
   host's writes are refused `owned_by_mob`. Instruction activations
   (`session/activate_instruction`) are deprecated since 0.9.11 in favour of
   operator instructions.
+- Product guidance: the product itself tells an agent how to use
+  work orders. The agent factory matches the builtin skill `work-orders` to
+  a build whose tools include `workgraph_order_offer`; no host or caller
+  passes it. A new session reads the text in its first prompt, or, when
+  that prompt is pinned to a member's portable spec, at its first fresh
+  run, on a governed runtime too; a session that already exists is given it once, at
+  its next fresh run, as one typed skill-context block (`skills_resolved`
+  names it); a compaction that folds the block away, and a new version of
+  the text, give it once more. Where a
+  session stands is typed state in its document
+  (`Session::guidance_state()`), read without waking anything by JSON-RPC
+  `session/guidance_status`
+  (`SessionServiceGuidanceExt::read_session_guidance`, Python
+  `session.guidance_status()`, TypeScript `session.guidanceStatus()`): per
+  guidance a `version`, a `content_sha256` and a `status` (`given` with a
+  `road`, `deferred` or `unavailable` with a `reason`, `not_applicable`). A
+  governed runtime gives nothing to a session that already exists
+  (`unavailable`, `governed_host`), also after a fold or a replaced first
+  prompt; a session it creates is given the text.
 - System-row prune (0.9.9, Rust API):
   `SessionServiceTranscriptEditExt::prune_system_rows` removes ordinary
   System rows a host names (each by its 0-based index and the `sha256:`

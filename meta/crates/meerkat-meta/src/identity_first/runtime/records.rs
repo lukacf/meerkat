@@ -360,6 +360,106 @@ impl IdentityRuntime {
         ))
     }
 
+    /// What `identity`'s member has mounted, for the read of an agent's
+    /// tools: the tools of its session in this process, each with whether
+    /// the model can reach it and whether it can be called; or, for a
+    /// member that is not materialized here, the tools of its last recorded
+    /// build on its session with that build's time; or nothing, for an
+    /// agent with no session, with no recorded build, or whose state could
+    /// not be read. It wakes no member and calls no customizer.
+    pub(crate) async fn mounted_tools(
+        &self,
+        identity: &AgentIdentity,
+    ) -> crate::identity_creation::Mounted {
+        use crate::identity_creation::{LiveCallable, LiveTool, Mounted};
+        let session_id = match self.status(identity).await {
+            Ok(status) => match status.session_id {
+                Some(session_id) => session_id,
+                None => return Mounted::None,
+            },
+            Err(error) => {
+                tracing::debug!(
+                    %identity,
+                    %error,
+                    "an agent's status could not be read for the read of its tools"
+                );
+                return Mounted::None;
+            }
+        };
+        let sessions = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.member_session_service());
+        if let Some(sessions) = sessions.as_ref() {
+            match sessions.tool_catalog_view(&session_id).await {
+                Ok(Some(view)) => {
+                    return Mounted::Live(
+                        view.entries
+                            .into_iter()
+                            .map(|entry| LiveTool {
+                                reached: entry.visibility
+                                    != meerkat_core::ToolCatalogVisibility::Hidden,
+                                callable: match entry.callability {
+                                    meerkat_core::ToolCallability::Callable => LiveCallable::Yes,
+                                    meerkat_core::ToolCallability::Unavailable(reason) => {
+                                        LiveCallable::No(
+                                            serde_json::to_value(reason)
+                                                .ok()
+                                                .and_then(|token| token.as_str().map(str::to_owned))
+                                                .unwrap_or_else(|| reason.to_string()),
+                                        )
+                                    }
+                                },
+                                name: entry.name.into_string(),
+                            })
+                            .collect(),
+                    );
+                }
+                // A service that reports no catalog view answers the names
+                // its session shows; whether each can be called is not
+                // known.
+                Ok(None) => {
+                    if let Ok(Some(snapshot)) =
+                        crate::mob_handle_runtime::live_resolved_tools_for_session(
+                            Some(sessions),
+                            identity.as_str(),
+                            session_id.clone(),
+                        )
+                        .await
+                    {
+                        return Mounted::Live(
+                            snapshot
+                                .tools
+                                .into_iter()
+                                .map(|name| LiveTool {
+                                    name,
+                                    reached: true,
+                                    callable: LiveCallable::NotKnown,
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                // The session is not live in this process.
+                Err(meerkat_core::service::SessionError::NotFound { .. }) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        %identity,
+                        %error,
+                        "a member's live tools could not be read for the read of its tools"
+                    );
+                }
+            }
+        }
+        match self.last_built_tools(identity).await {
+            Ok(Some(record)) if record.session_id == session_id => Mounted::Recorded {
+                names: record.tools,
+                as_of_ms: record.published_at_ms,
+            },
+            _ => Mounted::None,
+        }
+    }
+
     /// `identity`'s last-published tool record, if a build of it was ever
     /// recorded. Read-only: no wake, no customizer call.
     pub(crate) async fn last_built_tools(

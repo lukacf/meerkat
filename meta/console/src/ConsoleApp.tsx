@@ -58,7 +58,7 @@ import {
   useConsoleDockController,
 } from "@console-components";
 import type { AgentDirectory, ConversationBlobReader, MarkdownUrlPolicy, WorkGraphCardActions } from "@console-components";
-import { AgentDirectoryProvider, EmptyState, LoadingState, PanelDensityDefaultProvider, PanelHeader, PanelShell, SelectField, agentDisplayName, createAgentDirectory } from "@console-components";
+import { AgentDirectoryProvider, EmptyState, LoadingState, PanelBody, PanelDensityDefaultProvider, PanelHeader, PanelShell, SelectField, agentDisplayName, createAgentDirectory } from "@console-components";
 import { forgetOwnSends, rememberOwnCallerScope, rememberOwnSend } from "./lib/turn-origin";
 import type {
   ConsoleDockState,
@@ -229,6 +229,8 @@ import type {
   MemoryPanelRecordsResult,
   MemoryPendingPromotion,
   MemoryProposalEntry,
+  MemoryForgetInScopeResult,
+  MemoryPurgeResult,
   MemoryQuarantineDecideResult,
   MemoryQuarantineVerdict,
   WorkGraphEventsResult,
@@ -254,6 +256,7 @@ import {
   memoryFramePivot,
   memoryListingOutcome,
   memoryNotSetUp,
+  memoryScopeParam,
   memorySectionOutcome,
   teamName,
   type MemoryRecordDetail,
@@ -268,6 +271,26 @@ import { HealthPanel } from "./panels/HealthPanel";
 import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
+import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
+import {
+  NO_CONSOLE_WORK_ORDERS,
+  consoleWorkOrderDoor,
+  consoleWorkOrdersApi,
+  consoleWorkOrdersOffer,
+  workOrderHeldItems,
+  workOrderItemTitles,
+  workOrderMembers,
+  workOrderOwnerTitle,
+  workOrderTeamItems,
+  workOrderTeamOption,
+  workOrderTeams,
+  workOrderTeamsNote,
+  workOrderRunTelling,
+  choosableWorkOrderTeam,
+  chosenWorkOrderTeam,
+  WorkOrdersTeamMount,
+  type ConsoleWorkOrdersOffer,
+} from "./lib/work-orders-door";
 import { topologyLineage } from "./lib/agent-lineage";
 import {
   WORKGRAPH_EVENTS_LIMIT,
@@ -417,6 +440,11 @@ type MemoryPanelData = {
   /// grant, mutable console). Per-identity grants are still enforced per
   /// call.
   canDecideQuarantine: boolean;
+  /// The caller is advertised meta/agent_memory/forget_in_scope and
+  /// meta/agent_memory/purge (mutable console). The grants are enforced per
+  /// call.
+  canRemoveSharedMemory: boolean;
+  canPurgeMemory: boolean;
 };
 type DockPresetId = "single" | "two_columns" | "two_rows" | "grid";
 
@@ -987,6 +1015,8 @@ function emptyMemoryPanelData(): MemoryPanelData {
     auditVerdicts: [],
     auditVerdictsDenied: false,
     canDecideQuarantine: false,
+    canRemoveSharedMemory: false,
+    canPurgeMemory: false,
   };
 }
 
@@ -1534,11 +1564,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Whether the gateway serves the read of an agent's inbox
   // (`meta/member_inbox` in `meta/capabilities`).
   const [inboxOffered, setInboxOffered] = React.useState(false);
+  // Work orders: whether this gateway serves them to this caller (the
+  // feature `work_orders.v1` in `meta/capabilities`), and which of their
+  // methods it lists.
+  const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
   // lists the archived agents, whether or not any change is offered.
   const [agentRecordOffered, setAgentRecordOffered] = React.useState(false);
   const [agentListOffered, setAgentListOffered] = React.useState(false);
+  // Whether the gateway serves the read of an agent's tools. Until it says
+  // so, and for a gateway that does not, nothing of tools is read or shown.
+  const [agentToolsOffered, setAgentToolsOffered] = React.useState(false);
   // The agents whose record, as the details pane last read it, says that
   // the host's configuration lists their name too: the pane says it at the
   // agent's status.
@@ -2050,6 +2087,30 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       ...(by?.about ? { about: by.about } : {}),
       // A command on a value of the launch mob's door that names no row.
       ...(by?.launchDoor ? { launchDoor: true } : {}),
+    })).result;
+  }
+
+  /**
+   * A command of the work order doors, for the team its params name. The
+   * doors are served for the mob a request names: a hosted team's command
+   * carries its mob (`mob_id`), and the launch team's carries none and
+   * goes to the launch door, as a WorkGraph item command that names no row
+   * does. The params are sent exactly as given (the panel's door module
+   * names the team in them): the door reads every member of its params,
+   * and refuses one it does not know. `launchDoor` is the transport's word
+   * for a command that names no row: it is the launch door's where its
+   * params name no mob, and goes to the mob they name otherwise. Its error
+   * is the command path's own.
+   */
+  async function executeWorkOrderCommand(
+    command: typeof CONSOLE_COMMAND_NAMES[keyof typeof CONSOLE_COMMAND_NAMES],
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    return (await consoleController.commands.execute({
+      command,
+      target: controlWorkbenchTarget("workgraph"),
+      params,
+      launchDoor: true,
     })).result;
   }
 
@@ -3726,11 +3787,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         );
         setScheduleOffer(consoleScheduleOffer(capabilities.methods));
         setInboxOffered(memberInboxOffered(capabilities.methods));
+        setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
         setAgentListOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.listAgentRecords)),
+        );
+        setAgentToolsOffered(
+          capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentTools)),
         );
       })
       .catch(() => {
@@ -3739,8 +3804,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setSideChatsOffered(false);
         setScheduleOffer(NO_CONSOLE_SCHEDULES);
         setInboxOffered(false);
+        setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
+        setAgentToolsOffered(false);
       });
     return () => {
       active = false;
@@ -3754,6 +3821,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const identityChanges = useIdentityChanges({
     flags: identityChangeFlags(consoleReadOnly ? null : experience),
     readable: agentListOffered,
+    toolsReadable: agentToolsOffered,
     // A command of an agent's change is sent for the agent the person acted on.
     run: (command: IdentityCommand, params, about, by) =>
       executeHeadlessCommand(
@@ -3900,6 +3968,114 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const workGraphClaimant = caller && caller.actorKind !== "anonymous" ? caller.principal : undefined;
   const workGraphAdmin = caller?.canAdminister === true;
+  // Work orders are shown where the gateway serves them to this caller.
+  const workOrdersShown = workOrdersOffer.panel;
+  // The teams whose work orders can be asked for: the launch team and the
+  // hosted teams (each a mob with a door of its own, loaded or not), or
+  // the team runtimes of a shared console. The team is chosen in the
+  // panel. On a shared console it is the team runtime the Memory and
+  // WorkGraph panels show: one choice for the team panels, kept as theirs
+  // is. On a console of one launch it is the launch team until a person
+  // chooses another.
+  //
+  // The rule of the Work orders view:
+  // Nothing wakes a sleeping team on its own; after a person chooses a
+  // sleeping team in the picker, the panel may read that team again while
+  // it is waking (a second pane, or the view opened again), and nothing
+  // else does; a person's own act on a sleeping team that is shown
+  // (reading its work orders again, or sending anything to it) may wake
+  // it.
+  //
+  // Listing the teams asks nothing of them. `workOrderTeamAct` is the team
+  // a person chose in the picker, for as long as that team is the one
+  // shown. It is forgotten once another team is shown, and a mount of the
+  // panel that finds the chosen team asleep and not waking forgets the
+  // whole choice (`WorkOrdersTeamMount`). So a choice that is only
+  // remembered never asks a team that has gone to sleep: the launch team
+  // is asked, and nobody is woken. The line under the picker says which
+  // act of the person wakes a team.
+  const [workOrderTeamKey, setWorkOrderTeamKey] = React.useState<string | null>(null);
+  const [workOrderTeamAct, setWorkOrderTeamAct] = React.useState<string | null>(null);
+  // The team a person chose while it was asleep, from that choice until
+  // the app has read its lists again after the team's first answer (or
+  // until a command of it was not answered): the choice is waking it.
+  const [workOrderTeamWaking, setWorkOrderTeamWaking] = React.useState<{ key: string } | null>(null);
+  const workOrderTeamList = workOrderTeams({
+    runtimes: experience?.panel_runtimes,
+    addressing: consoleTransport.mobAddressing?.enabled === true,
+    doors: consoleTransport.mobAddressing?.table.doors ?? new Map<string, string | null>(),
+    notLoaded: consoleTransport.mobAddressing?.table.notLoaded ?? new Set<string>(),
+    // Each mob's state and marker of identity are read from the list that
+    // the table of doors was built from: the connection's newest (the
+    // roster the page shows can be an older one).
+    listedMobs: consoleTransport.mobAddressing?.listedMobs,
+    launchMobId: consoleTransport.mobAddressing?.table.launchMobId ?? null,
+    mobName: (mobId) => {
+      const node = mobTree.find((mob) => mob.mobId === mobId);
+      return node ? mobFullName(node) : null;
+    },
+  });
+  const workOrderTeam = chosenWorkOrderTeam(workOrderTeamList, experience?.panel_runtimes ? `runtime:${panelRuntimeKey}` : workOrderTeamKey, workOrderTeamAct);
+  const chooseWorkOrderTeam = (key: string) => {
+    const chosen = choosableWorkOrderTeam(workOrderTeamList, key);
+    // A team that is not listed, or is unavailable, is no choice: nothing is kept of it.
+    if (!chosen) return;
+    if (chosen.runtimeKey) setPanelRuntimeSelection({ scope: persistentSendScope, key: chosen.runtimeKey });
+    else {
+      setWorkOrderTeamKey(key);
+      setWorkOrderTeamAct(key);
+      setWorkOrderTeamWaking(chosen.standing === "asleep" ? { key } : null);
+    }
+  };
+  // A person's choice of a team is their act while that team is the one
+  // shown, and no longer once another is: the act and the waking end
+  // together. The effect also runs when the act itself changes: a click
+  // judges the list of the last render, and the next render may already
+  // read a newer list that does not show the chosen team (it is
+  // unavailable there, or gone). That choice is no act either, so it is
+  // not kept for a later time when the team is listed asleep.
+  const workOrderTeamActHolds = workOrderTeam?.key === workOrderTeamAct;
+  React.useEffect(() => {
+    if (workOrderTeamActHolds) return;
+    setWorkOrderTeamAct(null);
+    setWorkOrderTeamWaking(null);
+  }, [workOrderTeamActHolds, workOrderTeamAct]);
+  // A command of the team that is waking was answered, or was not. The
+  // first answer (a result, or an answered refusal) is taken as the sign
+  // that the team is awake: the app reads its own lists again once, by its
+  // ordinary refresh, and the lists say how the team stands; the waking
+  // ends when that read has ended. A command that got no answer at all
+  // ends the waking at once: nothing says the team woke, and no later
+  // mount asks it again.
+  const workOrderWakeListsAsked = React.useRef<{ key: string } | null>(null);
+  const workOrderWakeAnswered = (waking: { key: string }, answered: boolean) => {
+    const ended = () => setWorkOrderTeamWaking(null);
+    if (!answered) return ended();
+    if (workOrderWakeListsAsked.current === waking) return;
+    workOrderWakeListsAsked.current = waking;
+    void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {})).then(ended, ended);
+  };
+  // A mount of the panel found the chosen team asleep: it was not the
+  // person's choice, so the choice is forgotten whole. The launch team is
+  // then the one shown, and the act goes with it (above).
+  const forgetWorkOrderTeamChoice = React.useCallback(() => {
+    setWorkOrderTeamKey(null);
+  }, []);
+  // The keys of the unanswered acts, one store per signed-in caller and
+  // per team: a key kept for one person's act is never sent as another's,
+  // and an act on one team's order never reuses another team's key.
+  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys> }>({ principal: undefined, byTeam: new Map() });
+  if (workOrderKeys.current.principal !== workGraphClaimant) {
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map() };
+  }
+  const workOrderKeysOf = (teamKey: string): WorkOrderActKeys => {
+    let keys = workOrderKeys.current.byTeam.get(teamKey);
+    if (!keys) {
+      keys = new Map();
+      workOrderKeys.current.byTeam.set(teamKey, keys);
+    }
+    return keys;
+  };
   // Signing out: this browser forgets what this user queued and drafted
   // here, the console's other tabs leave at once, then the browser goes to
   // the host's sign-out.
@@ -4159,6 +4335,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workgraph: experience?.workgraph,
     emptyPanelRegistry,
     schedulesListed: scheduleOffer.list,
+    workOrdersOffered: workOrdersShown,
   }), [
     experience?.console_config?.sidebar,
     experience?.access,
@@ -4167,6 +4344,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     emptyPanelRegistry,
     hasMobControlSurface,
     scheduleOffer.list,
+    workOrdersShown,
   ]);
 
   // =========================================================================
@@ -4403,18 +4581,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 
       let quarantineRecords: MemoryPanelRecord[] = [];
       let pendingPromotions: MemoryPendingPromotion[] = [];
+      // The removal of a shared record, the purge of a retired record's
+      // content and the quarantine decision are offered only where the
+      // console advertises their methods; a capabilities failure leaves the
+      // records and the queue read-only. One read serves the three.
+      let advertisedMethods: readonly string[] = [];
+      try {
+        advertisedMethods = (await consoleTransport.capabilities()).methods;
+      } catch {
+        advertisedMethods = [];
+      }
+      const canRemoveSharedMemory = advertisedMethods.includes(
+        consoleCommandMethod(CONSOLE_COMMAND_NAMES.forgetMemoryInScope),
+      );
+      const canPurgeMemory = advertisedMethods.includes(
+        consoleCommandMethod(CONSOLE_COMMAND_NAMES.purgeMemoryRecord),
+      );
       let canDecideQuarantine = false;
       if (experience?.memory?.can_review_quarantine === true) {
-        // The decision is advertised only to reviewers on a mutable console;
-        // a capabilities failure leaves the queue read-only.
-        try {
-          const capabilities = await consoleTransport.capabilities();
-          canDecideQuarantine = capabilities.methods.includes(
-            consoleCommandMethod(CONSOLE_COMMAND_NAMES.decideMemoryQuarantine),
-          );
-        } catch {
-          canDecideQuarantine = false;
-        }
+        // The decision is advertised only to reviewers on a mutable console.
+        canDecideQuarantine = advertisedMethods.includes(
+          consoleCommandMethod(CONSOLE_COMMAND_NAMES.decideMemoryQuarantine),
+        );
         try {
           const quarantineResult = (await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES.listMemoryQuarantine,
@@ -4528,6 +4716,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         auditVerdicts: auditVerdicts.value,
         auditVerdictsDenied: auditVerdicts.denied,
         canDecideQuarantine,
+        canRemoveSharedMemory,
+        canPurgeMemory,
         unavailable: false,
         error: null,
         loaded: true,
@@ -4747,6 +4937,56 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       )) as MemoryQuarantineDecideResult;
       void refreshMemoryData();
       return result;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseUrl, refreshMemoryData],
+  );
+
+  /// Retire one record of a shared scope (meta/agent_memory/forget_in_scope).
+  /// Rejects with the transport's typed error; a record the store did not
+  /// retire (already retired, or no longer there) is reported as such. The
+  /// panel's data is re-read afterwards.
+  const removeSharedMemoryRecord = React.useCallback(
+    async (realm: string, record: MemoryFullRecord): Promise<void> => {
+      const scope = memoryScopeParam(record);
+      if (scope === null || scope.kind === "identity") {
+        throw new Error("This record is not in shared memory.");
+      }
+      const result = (await executeHeadlessCommand(
+        CONSOLE_COMMAND_NAMES.forgetMemoryInScope,
+        controlWorkbenchTarget("memory"),
+        { realm, scope, memory_id: record.id },
+      )) as MemoryForgetInScopeResult;
+      void refreshMemoryData();
+      if (!result.deleted) {
+        throw new Error("Nothing was removed: the record is already retired or no longer exists.");
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseUrl, refreshMemoryData],
+  );
+
+  /// Blank the content of one retired record (meta/agent_memory/purge), with
+  /// the same error and refresh behaviour.
+  const purgeMemoryRecord = React.useCallback(
+    async (realm: string, record: MemoryFullRecord): Promise<void> => {
+      const scope = memoryScopeParam(record);
+      if (scope === null) {
+        throw new Error("This record's content cannot be purged here.");
+      }
+      // An identity's record is named as forget names it; a shared record
+      // by its scope.
+      const result = (await executeHeadlessCommand(
+        CONSOLE_COMMAND_NAMES.purgeMemoryRecord,
+        controlWorkbenchTarget("memory"),
+        scope.kind === "identity"
+          ? { realm, identity: scope.key, memory_id: record.id }
+          : { realm, scope, memory_id: record.id },
+      )) as MemoryPurgeResult;
+      void refreshMemoryData();
+      if (!result.purged) {
+        throw new Error("Nothing was purged: the record's content is already gone.");
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData],
@@ -7771,6 +8011,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
               ? decideMemoryQuarantine
               : undefined
           }
+          onRemoveSharedRecord={
+            memoryData.canRemoveSharedMemory &&
+            !frontendReadOnly &&
+            experience?.console_policy?.read_only !== true
+              ? removeSharedMemoryRecord
+              : undefined
+          }
+          onPurgeRecord={
+            memoryData.canPurgeMemory &&
+            !frontendReadOnly &&
+            experience?.console_policy?.read_only !== true
+              ? purgeMemoryRecord
+              : undefined
+          }
           onOpenGating={
             // Only offered where the nav itself offers gating — on runtimes
             // without a mob control surface (or with gating hidden) the
@@ -7810,6 +8064,73 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onAttentionResume={workGraphPanelHandlers.onAttentionResume}
           onAttentionReassign={workGraphPanelHandlers.onAttentionReassign}
         />
+      );
+    }
+    // Work orders: only where the gateway serves them to this caller. A
+    // pane kept from an earlier visit shows nothing of them otherwise.
+    if (target.kind === "workorders" && workOrdersShown) {
+      const door = consoleWorkOrderDoor({
+        readOnly: consoleReadOnly,
+        offer: workOrdersOffer,
+        accessEnforced: experience ? accessEnforcing : undefined,
+        callerCanAdminister: caller?.canAdminister,
+      });
+      const team = workOrderTeam;
+      // A shared console whose registry lists no team runtime has no team
+      // to ask.
+      if (!team) return (
+        <PanelShell className="work-orders-panel" testId="work-orders-panel">
+          <PanelHeader title="Work orders" />
+          <EmptyState kind="not-configured" role="status" title="No teams are running." body="Finish setting up a team to see its work orders." />
+        </PanelShell>
+      );
+      // While a listed team is asleep, a line under the picker says that
+      // orders may wait there and what choosing it does.
+      const teamsNote = workOrderTeamsNote(workOrderTeamList, team);
+      // The person's latest choice in the picker, while it is waking its team.
+      const waking = workOrderTeamWaking;
+      // The work items the app holds are the launch door's (on a shared
+      // console, one runtime's): another team's are not read here.
+      const teamItems = workOrderTeamItems(team, { items: workGraphData.items, runtimeKey: workGraphDataRuntimeKey });
+      const teamControl = workOrderTeamList.length > 1 ? (
+        <SelectField
+          className="runtime-panel-control"
+          label="Team"
+          ariaLabel="Work orders team"
+          testId="work-orders-team"
+          value={team.key}
+          options={workOrderTeamList.map((listed) => workOrderTeamOption(listed))}
+          onChange={chooseWorkOrderTeam}
+        />
+      ) : null;
+      return (
+        <PanelShell className="work-orders-panel" testId="work-orders-panel">
+          <PanelHeader title="Work orders" actions={teamControl} />
+          <PanelBody>
+            {teamsNote ? <p className="work-orders__line work-orders__line--quiet" data-testid="work-orders-team-note">{teamsNote}</p> : null}
+            <WorkOrdersTeamMount asleep={team.standing === "asleep" && !waking} onNotTheChoice={forgetWorkOrderTeamChoice}>
+            <WorkOrdersPanel
+              // One panel per team: its lists, its drafts and what it said are that team's.
+              key={team.key}
+              api={consoleWorkOrdersApi({
+                door,
+                offer: workOrdersOffer,
+                run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+                team,
+              })}
+              // The members a team's order door can name are the agents
+              // behind that team's door, each as that door knows it.
+              members={workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId)}
+              heldItems={workOrderHeldItems(teamItems, workGraphClaimant)}
+              // An owner's key names its mob: the roster reads it as the
+              // member of that mob, whichever team is shown.
+              memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+              itemTitle={workOrderItemTitles(teamItems)}
+              actKeys={workOrderKeysOf(team.key)}
+            />
+            </WorkOrdersTeamMount>
+          </PanelBody>
+        </PanelShell>
       );
     }
     if (target.kind === "schedules")

@@ -994,23 +994,58 @@ function rust(name: string): string {
   );
 }
 
+const TOKEN_ROW = /^\s*[A-Z][A-Za-z]+ => "([a-z_]+)",$/gm;
+
 /**
  * The wire tokens of a closed vocabulary, as the family lists them once:
  * `closed_tokens!(<typeName> { Variant => "token", ... });`.
+ *
+ * The listing may have a second list, `} also { Variant => "token", ... }`:
+ * values of the type that write a token the first list holds already. They
+ * add nothing to the vocabulary, so the first list alone is returned, and a
+ * token of the second list that the first does not hold fails here.
  */
 function closedTokens(source: string, typeName: string): string[] {
   const listed = source.split(`closed_tokens!(${typeName} {`);
   assert.equal(listed.length, 2, `closed_tokens!(${typeName}) is not listed exactly once`);
-  const body = listed[1].split("});")[0];
-  const tokens = [...body.matchAll(/^\s*[A-Z][A-Za-z]+ => "([a-z_]+)",$/gm)].map(
-    (match) => match[1],
-  );
+  const lists = listed[1].split("});")[0].split("} also {");
+  assert.ok(lists.length <= 2, `closed_tokens!(${typeName}) has more than one second list`);
+  const tokens = [...lists[0].matchAll(TOKEN_ROW)].map((match) => match[1]);
   assert.ok(tokens.length > 0, `closed_tokens!(${typeName}) lists no token`);
   assert.equal(new Set(tokens).size, tokens.length, `${typeName}: a token is listed twice`);
+  for (const match of (lists[1] ?? "").matchAll(TOKEN_ROW)) {
+    assert.ok(
+      tokens.includes(match[1]),
+      `${typeName}: the second list adds the token ${match[1]}`,
+    );
+  }
   return tokens;
 }
 
 describe("identity family: the closed vocabularies are the gateway's", () => {
+  it("the reader of a closed vocabulary takes the second list as no new token", () => {
+    // The reader's own row: a second list repeats tokens of the first and
+    // adds none, and a second list that names a new token fails.
+    const listing =
+      "closed_tokens!(Kind {\n" +
+      '    One => "one",\n' +
+      '    Two => "two",\n' +
+      "} also {\n" +
+      '    Second => "TOKEN",\n' +
+      "});\n";
+    assert.deepEqual(closedTokens(listing.replace("TOKEN", "two"), "Kind"), ["one", "two"]);
+    assert.throws(
+      () => closedTokens(listing.replace("TOKEN", "three"), "Kind"),
+      /the second list adds the token three/,
+    );
+    const plain = 'closed_tokens!(Kind {\n    One => "one",\n    Two => "two",\n});\n';
+    assert.deepEqual(closedTokens(plain, "Kind"), ["one", "two"]);
+    assert.throws(
+      () => closedTokens(plain.replace('"two"', '"one"'), "Kind"),
+      /a token is listed twice/,
+    );
+  });
+
   it("the refusal kinds are the gateway's closed vocabulary", () => {
     const tokens = closedTokens(rust("refusal.rs"), "IdentityRefusalKind");
     assert.equal(tokens.length, 58);

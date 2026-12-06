@@ -1,0 +1,1584 @@
+# WorkOrderLifecycleMachine Mapping Note
+
+<!-- GENERATED_COVERAGE_START -->
+## Generated Coverage
+This section is generated from the Rust machine catalog. Do not edit it by hand.
+
+### Machine
+- `WorkOrderLifecycleMachine`
+
+### Code Anchors
+- `work_order_lifecycle` (machine `WorkOrderLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_order_lifecycle.rs` — WorkOrderLifecycleMachine owns one work order: who may offer, accept, decline, withdraw, replace, close and sever it, at which version and in which phase; the expiry of an offer at its stated time; the lapse of a holder that holds the subject no longer; the sever of a holder whose seat the host knows to have ended; and how a read classifies the order against the present. Every input carries the clock reading, the subject as read and the host's answers as raw facts, and a fact of a later stage that was not read is asked for by name
+
+### Scenarios
+- `work_order_offer` — work_order_lifecycle_machine.rs::an_offer_stands_on_the_offerers_standing_and_the_acceptors_answers refuses an unbound offer, an offer whose stated time already ran out and an offer to itself, asks for the offerer's standing before anything about the acceptor, pins an owner that is no mob member as it is named, admits a mob member on a seat and an apply to exactly that seat (or on no declaration, for an offerer of this graph only), admits an exchange on its declaration, answers every other shape of the acceptor's side as the one refusal, and refuses an offer on an order that exists in every phase
+- `work_order_decision` — work_order_lifecycle_machine.rs::one_decision_ends_an_offer_and_an_offer_past_its_time_expires_at_the_input_that_meets_it lets the intended acceptor accept or decline and the offerer withdraw or replace an offered order at its version, refuses the other party, a stranger, a stale version and every other phase, asks for the acceptor's standing and then a counterpart offerer's, leaves an offer to the other side of an exchange to that side, and records the expiry of an offer whose time ran out at the accept, decline or withdrawal that meets it, which it refuses; an expiry reported before the time is no input
+- `work_order_closure` — work_order_lifecycle_machine.rs::an_accepted_order_ends_by_its_holders_closure_a_hand_over_a_lapse_or_a_sever closes an accepted order for its holder while the holder holds the subject and its standing holds, records the lapse and refuses the closure of a holder that holds no longer, hands an order over only to a successor its holder offered, lapses it only on a subject the holder holds no longer, and severs it for the offerer or a marked principal of the host only where the host knows the pinned seat to have ended: a lapse where the holder holds no longer, refused against a seat that stands and a holder with no seat, nothing ended where the host cannot tell
+- `work_order_read_standing` — work_order_lifecycle_machine.rs::a_read_classifies_an_order_against_the_present_and_moves_nothing reads an offer past its stated time, an accepted order whose subject ended outside it and one whose holder holds the subject no longer as such while the stored phase stands, reads every other order as current, and changes no state
+- `work_order_subject_acts` — work_order_lifecycle_machine.rs::a_move_names_what_it_does_to_the_subject_item_and_its_attention states what each move carries for the subject item of this graph and the attention bound to it: an accepted assignment creates the item and claims it at the created item's first revision; an accepted transfer releases it at the revision the order pinned, claims it at the next and stops its attention; a holder's closure closes it with the outcome it states at the revision read (and names no stop: the item's close stops its attention); a sever at a seat end releases it and stops its attention; nothing is carried where the holder is the other side of an exchange, by a lapse, or by any other move; a transfer with a party on the other side of an exchange is refused (custody_stays_local) before any host answer and moves nothing; every_input_in_every_phase_is_total_and_only_moves_where_intended checks the same for every input in every admitted state
+- `work_order_item_preconditions` — work_order_lifecycle_machine.rs::the_items_own_preconditions_are_asked_where_they_run asks for the order service's own checks of the subject item where they run: at an offer after everything about the offerer, its own standing with the host included (a member whose seat was replaced is answered authority_not_live whatever the item), and before anything about the acceptor, whatever its kind and with or without a host and a holding store; at an accept after the party, the version, the state, the offer's time and the item's custody and before the acceptor's own standing and the offerer's; at a closure by a holder of this graph after the subject was read and the holder found holding it (a lapse answers first) and before the holder's own standing; a closure mirrored from the other side of an exchange is not asked; behind the fact the host's stage answers as before; and no input moves an order to offered, accepted or (for a holder of this graph) closed while the fact was not asked, in any admitted state
+- `work_order_party_of_this_graph` — work_order_lifecycle_machine.rs::an_order_has_a_party_of_this_graph answers an offer by the other side of an exchange to the other side of an exchange (its own or another, itself included) as no input, whatever the host installs, the store holds, the offerer's standing, the acceptor's answers and the item's preconditions are, so before the offerer's standing is asked; an unbound offer and a stated time already out answer before it; an offer with one party of this graph on either side is decided as before; and no state with the other side of an exchange on both sides is a state of the machine outside the absent one
+- `work_order_host_sever` — work_order_lifecycle_machine.rs::the_hosts_sever_ends_a_half_of_a_withdrawn_exchange severs an offered half (second version, the decision step) and an accepted half (third version, the closure step) of a withdrawn exchange, sending or receiving, names the cause beside the move and names no act on a subject item (the receiving item, its claim and its attention are untouched by the sever); refuses a half that has ended, one that is severed already included, as a state mismatch and moves nothing; answers no order, an order the exchange does not carry and an order of this graph alone as an order that does not exist; and answers the input as no input in every admitted state when it is asked without the host's origin, with a party bound, or for another cause
+- `work_order_mirrored_sever` — work_order_lifecycle_machine.rs::the_other_side_severs_its_sending_half_for_its_holders_ended_seat severs an accepted sending half for the acceptor on the other side of the exchange, which reports its holder's ended seat: on the version, a host that answers, a store that holds and the acceptor's own standing, asked in that order; the move names the cause party_seat_ended and no act on an item, whatever the subject facts and the seat-end answer are; a half that is not accepted is refused as a state mismatch; an acceptor of this graph is answered not_offerer and the offerer's or an operator's sever of such an order stays counterpart_decides
+- `work_order_sever_across_a_pair` — work_order_lifecycle_machine.rs::the_other_side_severs_a_receiving_half_for_its_holders_ended_seat_and_names_no_act severs an accepted receiving half for the other side of the exchange, asking as the order's offerer, where the host of the holder's graph knows the holder's seat to have ended: the move names the cause party_seat_ended and no act on the item, so the holder's claim and the item's attention stay; an operator of the host and a local offerer still release the claim and stop the attention; a seat that stands, a seat the host cannot tell of and a standing that changed are answered as before
+- `work_order_take_back_across_a_pair` — work_order_lifecycle_machine.rs::an_offerer_asks_to_take_an_offer_back_and_only_the_other_side_ends_it admits the offerer's withdraw of an offer to the other side of an exchange, at the version read and once, as a request: the order stays offered one version on, holds the request, and the move names the step take_back and no act on an item; a second request is counterpart_decides; the acceptor on the other side honours a standing request by its own withdraw at the version it read (the order ends withdrawn, the decision step), is refused at a stale version and on a half that is no longer offered, and without a request is answered not_offerer as before; an accept, a decline and the host's sever of a half that holds a request are admitted as ever, one version on; the other side's report of an ended seat on a half it took back is answered stale or as a state mismatch; an order between two parties of this graph is withdrawn by its offerer as before; every_input_in_every_phase_is_total_and_only_moves_where_intended checks that a request is the only move that stays in its phase and that no input clears one
+
+### Transitions
+- `OfferUnbound`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferTimeAlreadyOut`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOffererNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOffererFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferNeedsOffererStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOffererNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferToItself`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferNeedsItemPreconditions`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_item_preconditions`
+- `OfferToPrincipal`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferAcceptorNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferAcceptorFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferNeedsMemberAnswers`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferNeedsExchangeAnswer`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferMemberNotSeated`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferMemberNotApplied`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferMemberAppliedElsewhere`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferMemberUndeclaredFromExchange`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferToAppliedMember`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferToUndeclaredMember`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferExchangeNotDeclared`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferToCounterpart`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `OfferOnExistingOrderSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `AcceptUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNotAcceptorSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptOfferExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptTransferAcrossExchange`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `AcceptNeedsItemPreconditions`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_item_preconditions`
+- `AcceptNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNeedsAcceptorStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptAcceptorNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptNeedsOffererStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptOffererNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `AcceptMirrored`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`, `work_order_subject_acts`
+- `AcceptAssignHeld`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`, `work_order_subject_acts`
+- `AcceptTransferHeld`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `AcceptAssignUnheld`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`, `work_order_subject_acts`
+- `AcceptTransferUnheld`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `DeclineUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineNotAcceptorSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `DeclineOfferExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `Decline`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawNotOffererSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawCounterpartDecides`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `WithdrawOfferExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `Withdraw`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeNotOffererSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `SupersedeCounterpartDecides`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `Supersede`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `CloseUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotAcceptorSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseMirroredNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseMirroredFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseMirroredNeedsStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseMirroredNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseMirrored`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `CloseNeedsSubject`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseLapsedItemEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseLapsedClaimEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `CloseNeedsItemPreconditions`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_item_preconditions`
+- `CloseUnheldCompleted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `CloseUnheldFailed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseUnheldCancelled`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNeedsStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `CloseHeldCompleted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `CloseHeldFailed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseHeldCancelled`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `HandOverNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOverNotFromHolder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `HandOver`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `ExpireNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireCounterpartDecides`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireNotDue`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ExpireDue`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `LapseNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseCounterpartDecides`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseNeedsSubject`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseItemEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseClaimEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `LapseHolderStillHolds`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverUnboundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartySuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartyLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoPartySevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNotOffererSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverCounterpartDecides`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNeedsSubject`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverLapsedItemEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverLapsedClaimEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `SeverLiveHolderWithoutSeat`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNeedsSeatEnd`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverSeatStands`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverCannotTell`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverNeedsAskerStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverAskerNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `SeverSeatEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`, `work_order_subject_acts`
+- `ClassifyStandingNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingOfferRanOut`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingHeldElsewhere`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingNothingRead`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingItemEnded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingHolderLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingHeld`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `ClassifyStandingEndedSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `HostSeverWithoutTheHostsOriginAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithoutTheHostsOriginSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverWithAPartyBoundSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseAbsent`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverForAnotherCauseSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverNoOrder`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfAnotherExchangeSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOfNoHalfSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedSuperseded`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedExpired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedLapsed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `HostSeverEndedSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `OfferNoPartyOfThisGraph`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_party_of_this_graph`
+- `SeverMirroredStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredWrongStateOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredNoHost`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredFenceUnsupported`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredNeedsAskerStanding`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirroredAskerNotLive`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverMirrored`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_mirrored_sever`
+- `SeverSeatEndedAcross`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_sever_across_a_pair`
+- `WithdrawRequestedAcross`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleOffered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredStaleSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredWrongStateAccepted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredWrongStateDeclined`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredWrongStateWithdrawn`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredWrongStateClosed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonouredWrongStateSevered`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `WithdrawHonoured`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `SeverMirroredStaleTakenBack`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `SeverMirroredWrongStateTakenBack`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+
+### Effects
+- `OrderMoved`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`, `work_order_decision`, `work_order_closure`, `work_order_take_back_across_a_pair`
+- `LapseObserved`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `InputRefused`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`, `work_order_decision`, `work_order_closure`, `work_order_take_back_across_a_pair`
+- `InputInvalid`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`, `work_order_decision`, `work_order_closure`, `work_order_party_of_this_graph`
+- `FactsRequired`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`, `work_order_decision`, `work_order_closure`, `work_order_item_preconditions`
+- `StandingClassified`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_read_standing`
+- `CreateSubjectItem`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `ClaimSubjectItem`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `ReleaseSubjectItem`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseSubjectItemCompleted`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseSubjectItemFailed`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `CloseSubjectItemCancelled`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `StopSubjectAttention`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_subject_acts`
+- `SeverObserved`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`, `work_order_mirrored_sever`, `work_order_sever_across_a_pair`
+
+### Invariants
+- `absent_holds_nothing`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `offered_is_the_first_version`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_offer`
+- `decided_is_the_second_version`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `ended_after_acceptance_is_the_third_version`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `expired_offer_stated_a_time`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `counterpart_offer_ends_only_by_its_decision`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_decision`
+- `take_back_is_asked_of_the_other_side`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_take_back_across_a_pair`
+- `lapsed_holder_is_of_this_graph`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `severed_holder_had_a_seat_or_the_order_is_a_half`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_closure`
+- `severed_is_the_second_or_third_version`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `severed_before_acceptance_is_a_half_of_a_pair`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_host_sever`
+- `an_order_has_a_party_of_this_graph`
+  - anchors: `work_order_lifecycle`
+  - scenarios: `work_order_party_of_this_graph`
+
+
+<!-- GENERATED_COVERAGE_END -->

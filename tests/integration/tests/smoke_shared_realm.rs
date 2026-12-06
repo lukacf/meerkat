@@ -3707,6 +3707,23 @@ async fn wait_for_process_exit(pid: u32, timeout_secs: u64) -> Result<(), String
     }
 }
 
+#[path = "support/smoke_instruction_delivery.rs"]
+mod smoke_instruction_delivery;
+#[path = "support/smoke_order_evidence.rs"]
+mod smoke_order_evidence;
+
+#[tokio::test]
+#[ignore = "lane:e2e-smoke"]
+async fn e2e_smoke_work_order_evidence_and_register() -> Result<(), Box<dyn std::error::Error>> {
+    smoke_order_evidence::run().await
+}
+
+#[tokio::test]
+#[ignore = "lane:e2e-smoke"]
+async fn e2e_smoke_instruction_edit_fresh_run() -> Result<(), Box<dyn std::error::Error>> {
+    smoke_instruction_delivery::run().await
+}
+
 #[tokio::test]
 #[ignore = "lane:e2e-smoke"]
 async fn e2e_smoke_durable_jobs_workgraph_feed() -> Result<(), Box<dyn std::error::Error>> {

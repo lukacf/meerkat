@@ -17,17 +17,11 @@
 //! a member placed on another host before the restriction was declared is
 //! not compiled again by the declaration.
 //!
-//! Why this form. The entry holds whitespace, and a release that does not
-//! know the form reads an entry with whitespace as a malformed tool name
-//! and refuses the definition that holds it: at a create, at a definition
-//! update, and at every resume of a mob whose current definition holds it.
-//! So a release that cannot enforce the restriction does not serve the mob
-//! while the restriction stands, and says why (the diagnostic names the
-//! profile and the entry). The log decodes on every release, since the
-//! entry is a string in a list of strings, and only the current definition
-//! is validated: once a definition update drops the entry, a release that
-//! does not know the form resumes the mob again, with the earlier
-//! definitions in its history.
+//! Releases 0.9.18 and 0.9.19 reject this entry as a malformed tool name
+//! because it contains whitespace. They validate the current definition on
+//! create, update and resume; an earlier definition left in the mob's history
+//! does not prevent resume once the current definition drops the entry.
+//! A release that ignores `tools.deny` cannot be relied on to refuse it.
 
 use std::collections::BTreeSet;
 
@@ -184,8 +178,7 @@ pub(crate) fn member_record_of(profile: &Profile) -> Profile {
 /// A restriction is read from the definition of the convener's own mob.
 /// A profile that leaves it (compiled for another host, or the profile a
 /// fork of a member runs on in another mob) has no such definition behind
-/// it, so it carries the one deny every release enforces there: no council
-/// at all. Narrower than the restriction, never wider.
+/// it, so it carries the ordinary deny for the entire `council` tool.
 pub(crate) fn hand_out_of_definition(profile: &mut Profile) {
     hand_tools_out_of_definition(&mut profile.tools);
 }
@@ -351,9 +344,8 @@ mod tests {
         assert_eq!(sources("council outside beta alpha"), ["alpha", "beta"]);
     }
 
-    /// The property a release that does not know the form refuses the
-    /// definition by: every restriction holds whitespace, and its released
-    /// validators call an entry with whitespace no tool name.
+    /// The whitespace that makes these entries invalid tool names for the
+    /// 0.9.18 and 0.9.19 validators.
     #[test]
     fn every_restriction_holds_whitespace() {
         for entry in ["council outside alpha", "council outside alpha beta"] {
@@ -470,10 +462,8 @@ comms = true
         );
     }
 
-    /// The recorded form of a definition holds a restriction as one string
-    /// of the profile's deny list and nothing else: no member is added
-    /// anywhere, so every release decodes the record, and the definition
-    /// reads back equal.
+    /// The recorded form differs by one deny-list string. The current reader
+    /// round-trips the definition; this is not an older-reader test.
     #[test]
     fn a_recorded_definition_holds_the_restriction_as_one_string_of_the_deny_list() {
         let restricted = definition(r#""mob_wire", "council outside syn-b syn-a""#);

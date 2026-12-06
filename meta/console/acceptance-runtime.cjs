@@ -36,7 +36,7 @@ async function stop(child) {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
-async function startFixture({ mode = "member", stateDir, liveImages = false, liveModel = false, routineTools = false, diagnoseStreams = false, sharedAssets = path.join(__dirname, ".tmp/acceptance"), allowExtraMembers = false, person = false, identityPolicy = false, identityPreparation = false } = {}) {
+async function startFixture({ mode = "member", stateDir, liveImages = false, liveModel = false, routineTools = false, diagnoseStreams = false, sharedAssets = path.join(__dirname, ".tmp/acceptance"), allowExtraMembers = false, person = false, identityPolicy = false, identityToolChoices = false, identityPreparation = false } = {}) {
   // Freeze the built production UI for this fixture lifetime. UI-only iterations
   // reuse the real Rust backend without recompiling its embedded asset bytes.
   const consoleAssets = new Map(await Promise.all([
@@ -53,6 +53,7 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       // The fixture's identity policy (identity mode only): the runtime
       // serves the changes of its long-term agents to the console.
       META_FIXTURE_IDENTITY_POLICY: identityPolicy ? "1" : "0",
+      META_FIXTURE_IDENTITY_TOOL_CHOICES: identityToolChoices ? "1" : "0",
       // A second profile, `prepared`, whose new agents the host prepares
       // before their first use (the policy's `preparation`): a new one
       // waits until the fixture's host settles it.
@@ -63,6 +64,8 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
   let logs = "";
   for (const output of [child.stdout, child.stderr]) output.on("data", chunk => { logs = (logs + chunk).slice(-30_000); });
   let backendUrl;
+  let personToken;
+  let personPrincipal;
   try {
     ({ baseUrl: backendUrl } = await awaitFixtureReady(child, {
       label: `acceptance fixture (${mode})`, timeoutMs: spec.prebuilt ? 30_000 : 300_000,
@@ -72,8 +75,17 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       return (await fetch(`${backendUrl}/healthz`)).ok;
     }, `fixture readiness (${mode})`, spec.prebuilt ? 30_000 : 300_000);
     if (child.exitCode !== null) throw new Error(`fixture exited ${child.exitCode}: ${logs}`);
+    // Readiness is filtered by agent.view. A signed-in story must wait as
+    // its person, not as an anonymous visitor who may see no members.
+    if (person) {
+      const response = await fetch(`${backendUrl}/__fixture/person-token`);
+      if (!response.ok) throw new Error(`fixture person login returned HTTP ${response.status}`);
+      const body = await response.json();
+      if (!body.token) throw new Error("fixture person login returned no token");
+      personToken = body.token; personPrincipal = body.principal;
+    }
     const ready = await eventually(async () => {
-      const { status, body } = await rpc(backendUrl, "meta/wait_ready", { timeout_ms: 1000 });
+      const { status, body } = await rpc(backendUrl, "meta/wait_ready", { timeout_ms: 1000 }, "", personToken);
       assert.equal(status, 200);
       if (body.error) throw new Error(JSON.stringify(body.error));
       // A restart over a state directory that holds members a scenario
@@ -85,19 +97,6 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
     if (allowExtraMembers) assert(readyIdentities >= 2, `fixture members ready: ${readyIdentities}`);
     else assert.equal(readyIdentities, 2);
   } catch (error) { await stop(child); throw new Error(`${error.message}\n${logs}`); }
-
-  // Console approvals are decided only by a signed-in person. With `person`,
-  // every request through the proxy (the browser's and `rpc`'s) carries the
-  // fixture person's token unless it brings its own; the backend URL stays
-  // anonymous.
-  let personToken;
-  let personPrincipal;
-  if (person) {
-    const response = await fetch(`${backendUrl}/__fixture/person-token`);
-    const body = await response.json();
-    if (!response.ok || !body.token) { await stop(child); throw new Error(`fixture person token: ${JSON.stringify(body)}`); }
-    personToken = body.token; personPrincipal = body.principal;
-  }
 
   const observations = [];
   const streamDiagnostics = [];
@@ -213,9 +212,11 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
   };
 }
 
-async function rpc(baseUrl, method, params = {}, prefix = "") {
+async function rpc(baseUrl, method, params = {}, prefix = "", personToken) {
+  const headers = { "content-type": "application/json" };
+  if (personToken) headers.authorization = `Bearer ${personToken}`;
   const response = await fetch(`${baseUrl}${prefix}/console/rpc`, {
-    method: "POST", headers: { "content-type": "application/json" },
+    method: "POST", headers,
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   return { status: response.status, body: await response.json() };

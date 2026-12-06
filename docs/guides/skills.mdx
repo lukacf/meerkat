@@ -291,8 +291,15 @@ see the
 | `session-management` | Session Management | `meerkat-session` | `session_store` |
 | `schedule-workflow` | Schedule Workflow | `meerkat-schedule` | `schedule` |
 | `workgraph-workflow` | WorkGraph Workflow | `meerkat-workgraph` | `work_graph` |
+| `work-orders` | Work Orders | `meerkat-workgraph` | `work_graph` |
 | `multi-agent-comms` | Multi-Agent Comms | `meerkat-comms` | `comms` |
 | `mob-communication` | Mob Communication | `meerkat-comms` | `comms` |
+
+`work-orders` is product guidance: the agent factory gives it to a session
+whose tools include the work order tools, without a preload or a reference
+from the caller. See
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders),
+which also says which sessions are not given it.
 
 ## Configuration reference
 

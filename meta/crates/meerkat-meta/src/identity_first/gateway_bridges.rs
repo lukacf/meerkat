@@ -435,9 +435,52 @@ impl RosterProvider for GatewayRosterProvider {
             .await
             .map_err(RosterError::Io)?;
 
+        refuse_roster_rows_naming_tool_overrides(&result)?;
         serde_json::from_value(result)
             .map_err(|e| RosterError::Io(format!("deserialize roster: {e}")))
     }
+}
+
+/// Refuses the roster `rows`, as a host wrote it in JSON, when one of its
+/// rows names tool overrides with any value but null. Every place that
+/// reads roster rows from JSON asks this first: the gateway's roster
+/// callback and a gateway's launch option.
+///
+/// A roster row carries no tool overrides in this release: the row type
+/// has no such member, and reading the JSON into it would drop the member
+/// without a word, so an agent its host meant to hold short of its profile
+/// would be built on the whole profile. The roster is refused instead, and
+/// nothing falls back to a stored spec.
+///
+/// # Errors
+/// [`RosterError::Refused`], naming the first such row.
+pub fn refuse_roster_rows_naming_tool_overrides(rows: &Value) -> Result<(), RosterError> {
+    match roster_row_naming_tool_overrides(rows) {
+        Some(identity) => Err(RosterError::Refused(format!(
+            "roster row '{identity}' names `tool_overrides`: a host's roster row carries no \
+             tool overrides in this release. Remove the member: tool overrides are set on an \
+             agent created at run time, through `meta/identity/create` or \
+             `meta/identity/update`"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The identity of the first row of the roster `rows`, as its host wrote it
+/// in JSON, that names tool overrides with any value but null; `None` when
+/// no row does. A row that names them without an identity answers an empty
+/// name.
+fn roster_row_naming_tool_overrides(rows: &Value) -> Option<String> {
+    rows.as_array()?.iter().find_map(|row| {
+        row.get(crate::rpc::identity_methods::TOOL_OVERRIDES_MEMBER)
+            .filter(|overrides| !overrides.is_null())
+            .map(|_| {
+                row.get("identity")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,6 +1193,71 @@ mod tests {
         };
         let result = provider.roster(&ctx).await;
         assert!(result.is_err());
+    }
+
+    /// A roster row written in JSON that names tool overrides refuses the
+    /// whole roster, typed (`RosterError::Refused`, which no caller answers
+    /// with a stored spec), naming the row: the row type has no such member
+    /// and would drop it, building the agent on its whole profile. A null
+    /// member and a row without one are read as before.
+    #[tokio::test]
+    async fn a_roster_row_that_names_tool_overrides_refuses_the_roster() {
+        async fn roster_of(rows: Value) -> Result<Vec<DurableAgentSpec>, RosterError> {
+            let mock = Arc::new(MockBridge::new());
+            mock.set_response("callback/roster_provider/roster", Ok(rows))
+                .await;
+            let ctx = RosterContext {
+                mob_definition: None,
+                previous_identities: vec![],
+            };
+            GatewayRosterProvider::new(mock).roster(&ctx).await
+        }
+        let row = |identity: &str| json!({ "identity": identity, "profile": "worker" });
+
+        let mut overridden = row("desk:two");
+        overridden["tool_overrides"] = json!({ "families": { "memory": "disable" } });
+        match roster_of(json!([row("desk:one"), overridden])).await {
+            Err(RosterError::Refused(message)) => {
+                assert!(
+                    message.contains("roster row 'desk:two' names `tool_overrides`"),
+                    "{message}"
+                );
+            }
+            other => panic!("the roster is refused, got {other:?}"),
+        }
+        // An empty value still names the member: it is refused too.
+        let mut reset = row("desk:two");
+        reset["tool_overrides"] = json!({});
+        assert!(matches!(
+            roster_of(json!([reset])).await,
+            Err(RosterError::Refused(_))
+        ));
+
+        let mut null_member = row("desk:two");
+        null_member["tool_overrides"] = Value::Null;
+        let read = roster_of(json!([row("desk:one"), null_member]))
+            .await
+            .expect("a null member names nothing");
+        let identities: Vec<&str> = read.iter().map(|spec| spec.identity.as_str()).collect();
+        assert_eq!(identities, ["desk:one", "desk:two"]);
+
+        // The one refusal every JSON ingress of roster rows asks, the
+        // launch option of a gateway included: the same rows, the same
+        // answer.
+        let mut overridden = row("desk:two");
+        overridden["tool_overrides"] = json!({ "families": { "memory": "disable" } });
+        let by_the_callback = roster_of(json!([row("desk:one"), overridden]))
+            .await
+            .expect_err("refused");
+        let by_the_shared_check =
+            refuse_roster_rows_naming_tool_overrides(&json!([row("desk:one"), overridden]))
+                .expect_err("refused");
+        assert_eq!(by_the_callback.to_string(), by_the_shared_check.to_string());
+        assert!(matches!(by_the_shared_check, RosterError::Refused(_)));
+        assert!(
+            refuse_roster_rows_naming_tool_overrides(&json!([row("desk:one")])).is_ok(),
+            "rows that name none are read as before"
+        );
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { createScriptedIdentityFamily } from "../../fixtures/scripted-identity-family.cjs";
 import { accessActionLabel, isKnownAccessAction } from "./access-actions";
 import { agentDisplayTitle } from "./agents";
+import { parseToolOverrides } from "./agent-tools";
 import { familiesFor } from "../panels/access-model";
 import {
   IDENTITY_REFUSED_CODE,
@@ -22,6 +23,8 @@ import {
   refusalDetail,
   agentChangeConfirmWords,
   agentIdentityControls,
+  endedRequestWords,
+  labelNeedsDecisionWords,
   agentRefRequest,
   agentShownName,
   archivedAgentControls,
@@ -45,6 +48,7 @@ import {
   readRefusalSentence,
   refusalFormField,
   refusalSentence,
+  refusedWhenCarriedOut,
   requestIdFor,
   requesterWords,
   runModeWords,
@@ -53,6 +57,7 @@ import {
   updateAgentRequest,
   verdictWords,
   type AgentRecord,
+  type IdentityRefusal,
   type RequestIdSlot,
 } from "./identity-changes";
 
@@ -72,6 +77,8 @@ function record(overrides: Partial<AgentRecord> = {}): AgentRecord {
     context: { desk: "archive" },
     labels: { team: "records", shift: "night" },
     peers: ["helper"],
+    // A record without the member: the agent has no tool choice of its own.
+    toolOverrides: parseToolOverrides(undefined),
     ...overrides,
   };
 }
@@ -144,6 +151,15 @@ describe("the requests a form writes", () => {
         peers: ["warden", "helper"],
       }],
     });
+  });
+
+  it("writes the new agent's tool choices into the create only where it is handed any", () => {
+    const draft = { profile: "worker", name: "scout", displayName: "", instructions: "", firstMessage: "", peers: [], addressability: "addressable", runtimeMode: "" };
+    expect(createAgentsRequest(draft, { families: { shell: "enable" } }))
+      .toEqual({ agents: [{ name: "scout", profile: "worker", tool_overrides: { families: { shell: "enable" } } }] });
+    // Handed none, the agent carries no member: not an empty one either.
+    expect(createAgentsRequest(draft, undefined)).toEqual({ agents: [{ name: "scout", profile: "worker" }] });
+    expect("tool_overrides" in (createAgentsRequest(draft).agents as Record<string, unknown>[])[0]).toBe(false);
   });
 
   it("writes an update with only what changed, at the record's spec digest", () => {
@@ -256,7 +272,8 @@ describe("reading the family's answers", () => {
       request_id: "r-2",
       agents: [{ name: "auditor", profile: "reviewer" }],
     }).result);
-    expect(held).toMatchObject({ outcome: "pending_decision", decisionId: "decision-1", deadlineMs: 3_601_000 });
+    // The decision of a new agent is open a day, as a gateway's is where the host's rules name no time of their own.
+    expect(held).toMatchObject({ outcome: "pending_decision", decisionId: "decision-1", deadlineMs: 86_401_000 });
 
     const preparing = parseIdentityOutcome(family.handle("meta/identity/create", {
       request_id: "r-3",
@@ -343,7 +360,7 @@ describe("reading the family's answers", () => {
     expect(directory.peers.map((peer) => [peer.name, peer.displayName, peer.verdict])).toEqual([["helper", "Helper", "allowed"], ["warden", "The warden", "allowed"]]);
     expect(directory.profiles.map((profile) => verdictWords(profile))).toEqual([
       { label: "Allowed", tone: "ok", detail: [], pickable: true },
-      { label: "Needs a decision", tone: "warn", detail: ["A person decides each new reviewer."], pickable: true },
+      { label: "Needs approval", tone: "warn", detail: ["A person decides each new reviewer."], pickable: true },
       { label: "Not allowed", tone: "neutral", detail: ["The host's rules keep operators to its configuration."], pickable: false },
     ]);
     // A verdict this console does not know is shown as it is and stays pickable.
@@ -367,7 +384,7 @@ describe("reading the family's answers", () => {
     // A change its host is only told about is made like an allowed one.
     expect(planWords({ outcome: "notify" })).toEqual(planWords({ outcome: "allow" }));
     expect(planWords({ outcome: "require_approval" }))
-      .toEqual({ tone: "warn", label: "Needs a decision", line: "A person must decide this change before it is made." });
+      .toEqual({ tone: "warn", label: "Needs approval", line: "A person must approve this change before it is made." });
     // An outcome this console does not know says nothing: no raw token.
     expect(planWords({ outcome: "probation" })).toBeNull();
     // A plan writes nothing and holds nothing.
@@ -424,10 +441,12 @@ describe("where a refusal belongs", () => {
 
   it("says each refusal in the console's own sentence, and keeps the gateway's for the details", () => {
     // The gateway's vocabulary of refusal kinds is closed: the console has
-    // a sentence of its own for every kind of it.
+    // a sentence of its own for every kind of it. The list may close with
+    // a second block (`also`) for a kind that is said in another kind's
+    // token: its tokens are read too.
     const source = readFileSync(resolve(__dirname, "../../../crates/meerkat-meta/src/identity_creation/refusal.rs"), "utf8");
-    const vocabulary = /closed_tokens!\(IdentityRefusalKind \{([^}]*)\}\);/.exec(source);
-    const kinds = Array.from((vocabulary?.[1] ?? "").matchAll(/=> "([a-z_]+)"/g)).map((match) => match[1]!);
+    const vocabulary = /closed_tokens!\(IdentityRefusalKind \{([^}]*)\}(?: also \{([^}]*)\})?\);/.exec(source);
+    const kinds = Array.from(`${vocabulary?.[1] ?? ""}${vocabulary?.[2] ?? ""}`.matchAll(/=> "([a-z_]+)"/g)).map((match) => match[1]!);
     expect(kinds.length).toBeGreaterThan(50);
     expect(kinds.filter((kind) => !REFUSAL_KINDS_WITH_A_SENTENCE.includes(kind))).toEqual([]);
     // Beside them only the gateway's other answers and the console's own.
@@ -461,6 +480,58 @@ describe("where a refusal belongs", () => {
     // gave none.
     expect(refusalDetail(refusal("name_taken", "The name is taken: choose another."))).toBe("The name is taken: choose another.");
     expect(refusalDetail(refusal("not_offered"))).toBeNull();
+  });
+
+  it("tells a change that was approved and then refused when it was carried out from every other ended decision", () => {
+    const closed = (state?: unknown, kind = "decision_closed"): IdentityRefusal => ({ kind, retryable: false, detail: "", data: state === undefined ? {} : { state } });
+    // The operation's read of such a change: the decision is closed, in the state of a refusal when it was carried out.
+    expect(refusedWhenCarriedOut(closed("execution_refused"))).toBe(true);
+    // A closed decision of another state, or of none, is not one: nothing says that it was approved.
+    for (const state of ["rejected", "expired", "withdrawn", "approved", "", undefined, true]) expect(refusedWhenCarriedOut(closed(state)), String(state)).toBe(false);
+    // Nor is another refusal that happens to carry the state.
+    expect(refusedWhenCarriedOut(closed("execution_refused", "unsupported"))).toBe(false);
+    expect(refusedWhenCarriedOut(closed("execution_refused", "decision_open"))).toBe(false);
+  });
+
+  it("says of a change of labels that only a person's decision makes the label the gateway named, as one the agent would carry, in one sentence that gives no advice", () => {
+    const needs = (key?: unknown, kind = "authority_field_needs_approval", field?: string): IdentityRefusal =>
+      ({ kind, retryable: false, detail: "", data: key === undefined ? {} : { key }, ...(field ? { field } : {}) });
+    // One sentence, whatever the save did: the label the gateway names is one the agent would carry after the save,
+    // which is not always one the person touched, so the sentence says that and no more.
+    const named = labelNeedsDecisionWords(needs("team"));
+    expect(named).toBe("This save changes labels that are set only with a person's approval: after it the agent would carry \"team\". Nothing was changed.");
+    // It never says to leave a label out, carries no token of the kind, and says that nothing was changed.
+    expect(named).not.toMatch(/[Ll]eave it out/);
+    expect(named).not.toMatch(/authority_field|needs_approval/);
+    expect(named).toMatch(/Nothing was changed\.$/);
+    // The key is said as the gateway gave it, in quotes.
+    expect(labelNeedsDecisionWords(needs("Tier"))).toBe("This save changes labels that are set only with a person's approval: after it the agent would carry \"Tier\". Nothing was changed.");
+    // No key, an empty one, one that is no text: nothing is said by it, and the kind's own sentence stands.
+    for (const key of [undefined, "", "  ", 3, null, ["team"]]) expect(labelNeedsDecisionWords(needs(key)), String(key)).toBeNull();
+    // Another kind that carries a key, and a refusal at a field, are not this refusal.
+    expect(labelNeedsDecisionWords(needs("team", "reserved_key"))).toBeNull();
+    expect(labelNeedsDecisionWords(needs("team", "authority_field_needs_approval", "set.labels"))).toBeNull();
+  });
+
+  it("says what became of a request whose decision ended without the change, by the state the decision closed in", () => {
+    const closed = (state?: unknown, kind = "decision_closed"): IdentityRefusal => ({ kind, retryable: false, detail: "", data: state === undefined ? {} : { state } });
+    expect(endedRequestWords(closed("execution_refused")))
+      .toEqual({ state: "refused_when_carried_out", tone: "crit", alert: true, title: "This change was approved, and then refused when it was carried out", line: "Nothing was changed." });
+    expect(endedRequestWords(closed("rejected")))
+      .toEqual({ state: "rejected", tone: "warn", alert: false, title: "This change was declined", line: "Nothing was changed." });
+    expect(endedRequestWords(closed("expired")))
+      .toEqual({ state: "expired", tone: "warn", alert: false, title: "Nobody approved or declined this change before its deadline", line: "Nothing was changed. Ask again if the change is still wanted." });
+    expect(endedRequestWords(closed("withdrawn")))
+      .toEqual({ state: "withdrawn", tone: "neutral", alert: false, title: "The request is withdrawn", line: "Nothing changed." });
+    // A state this console has no words for, no state, and another refusal that carries one: nothing is said by it.
+    for (const state of ["approved", "open", "", undefined, 3]) expect(endedRequestWords(closed(state)), String(state)).toBeNull();
+    for (const state of ["rejected", "expired", "withdrawn", "execution_refused"]) expect(endedRequestWords(closed(state, "decision_open")), state).toBeNull();
+    // No sentence names the state's token, and each says that nothing changed.
+    for (const state of ["rejected", "expired", "withdrawn", "execution_refused"]) {
+      const words = endedRequestWords(closed(state))!;
+      expect(`${words.title} ${words.line}`).not.toMatch(/_|decision_closed/);
+      expect(words.line).toMatch(/^Nothing (was )?changed\./);
+    }
   });
 });
 
@@ -514,7 +585,7 @@ describe("an outcome in words", () => {
     expect(outcomeWords("create", parseIdentityOutcome({ outcome: "pending_preparation", operation_id: "x", agents: [{ name: "scout", state: "pending_preparation" }] })!, "Scout"))
       .toMatchObject({ tone: "warn", title: "Scout is being prepared" });
     const pending = outcomeWords("create", parseIdentityOutcome({ outcome: "pending_decision", operation_id: "x", decision_id: "d", deadline_ms: 9 })!, "Scout");
-    expect(pending.title).toBe("A person must decide this change");
+    expect(pending.title).toBe("This change is waiting for approval");
     expect(pending.lines.join(" ")).toContain("cannot approve your own request");
   });
 
@@ -527,7 +598,7 @@ describe("an outcome in words", () => {
     expect(requesterWords({ requesterKind: "host", requester: "console", atMs: 1, consentForm: "allowed" }, name)).toEqual({ kind: "host", words: "This console" });
     expect(requesterWords({ requesterKind: "host", requester: "ops", atMs: 1, consentForm: "allowed" }, name)).toEqual({ kind: "host", words: "The host (ops)" });
     expect(consentWords("allowed")).toBe("Allowed by the host's rules");
-    expect(consentWords("decided")).toBe("Decided by a person");
+    expect(consentWords("decided")).toBe("Approved by a person");
     expect(consentWords("later_form")).toBe("later_form");
   });
 
@@ -1024,9 +1095,12 @@ describe("what a host's preparation of its agents refuses", () => {
     const unread = refusal("approval_unavailable", {}, "The mob's held changes could not be read now, so what is open for its agents is not known: read again later.");
     const said = readRefusalSentence(unread);
     expect(said).toBe("The team's open requests could not be read just now, so the console cannot say what waits for its agents. Try again shortly.");
-    expect(said).not.toMatch(/decision|nobody|Nothing was made|\bmob\b|_/);
+    expect(said).not.toMatch(/decision|approval|nobody|Nothing was made|\bmob\b|_/);
     // A change refused with that kind keeps the change's sentence.
-    expect(refusalSentence(unread)).toBe("This change needs a person's decision, and this team has nobody who can be asked. Nothing was made.");
+    expect(refusalSentence(unread)).toBe("This host's rules need a person to approve this change, or to be told of it, and that could not be arranged. Nothing was made.");
+    // It says neither that nobody can be asked nor that an approval is what is missing: the same kind is given where
+    // a rule only has a person told, and where the request could not be recorded just now.
+    expect(refusalSentence(unread)).not.toMatch(/nobody|needs a person's approval/);
     // Every other refusal of a read reads as it does anywhere.
     for (const kind of ["identity_unknown", "access_denied", "mob_not_running", "a_kind_of_a_later_gateway"]) {
       expect(readRefusalSentence(refusal(kind))).toBe(refusalSentence(refusal(kind)));
@@ -1061,5 +1135,25 @@ describe("a reserved label refused by an edit", () => {
     // Another kind at that position reads as it does anywhere.
     expect(refusalSentence({ ...reserved("set.labels_remove"), kind: "invalid_request" }))
       .toBe(refusalSentence({ ...reserved("set.labels"), kind: "invalid_request" }));
+  });
+});
+
+describe("a person's part in a change, in one word", () => {
+  // A request that waits is sent for approval, or is waiting for approval; what came of it is approved or declined.
+  // The sentences below are the ones no other row holds.
+  const refused = (kind: string) => ({ kind, retryable: false, detail: "", data: {} });
+
+  it("says approval of a request that waits, and approved or declined of what came of it", () => {
+    expect(refusalSentence(refused("decision_open"))).toBe("A request about this agent is already waiting for approval. Wait for its outcome.");
+    expect(refusalSentence(refused("decision_not_found"))).toBe("There is no open request to act on. It may have been approved, declined or withdrawn already.");
+    expect(consentWords("decided")).toBe("Approved by a person");
+    expect(consentWords("imported")).toBe("Approved outside this team and carried in by its host");
+    const waits = outcomeWords("update", { outcome: "pending_decision", operationId: "op-1", decisionId: "decision-1", deadlineMs: 1 }, "Scout");
+    expect(waits.title).toBe("This change is waiting for approval");
+    expect(waits.lines).toEqual(["Nothing has changed yet. The request is waiting for approval, and you cannot approve your own request."]);
+    // None of them says "decision", "decide" or "decided" of a person.
+    for (const sentence of [refusalSentence(refused("decision_open")), refusalSentence(refused("decision_not_found")), consentWords("decided"), consentWords("imported"), waits.title, ...waits.lines]) {
+      expect(sentence).not.toMatch(/decision|decide/i);
+    }
   });
 });

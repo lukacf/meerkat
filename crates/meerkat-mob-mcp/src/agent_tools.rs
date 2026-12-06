@@ -416,6 +416,60 @@ struct DelegateRoute {
     auth_binding: Option<meerkat_core::AuthBindingRef>,
 }
 
+/// A member whose seat was read again on the handle for the same incarnation.
+struct ToolCallerMember {
+    handle: MobHandle,
+    seat: crate::SessionMemberMatch,
+    role: ProfileName,
+}
+
+/// A standalone answer requires both a complete hosted lookup and the mint
+/// the session's current actor still holds. Unknown has no permissive arm.
+enum ToolCaller {
+    Member(ToolCallerMember),
+    Standalone,
+}
+
+/// The hosted set can prove a member, not the ownership of a session outside it.
+#[derive(Debug, thiserror::Error)]
+enum ToolCallerLookupError {
+    #[error("the session owner or current member seat could not be verified")]
+    Unverified,
+    #[error("the retained session metadata could not be read: {0}")]
+    Metadata(SessionError),
+    #[error("the hosted member lookup failed: {0}")]
+    Lookup(MobError),
+    #[error("the member's mob could not be bound: {0:?}")]
+    Bind(crate::AgentMobLookupRefusal),
+}
+
+/// A binding identifies a member, not the current role. Even a factory
+/// binding cannot make a retained archive, another session or another
+/// owner current. A service without a retained reader supplies no veto.
+fn retained_tool_member_hint<'a>(
+    session: &SessionId,
+    built: Option<&'a meerkat_core::MobMemberBinding>,
+    retained: Option<&'a meerkat_core::PersistedSessionMetadataView>,
+) -> Result<Option<&'a meerkat_core::MobMemberBinding>, ToolCallerLookupError> {
+    let Some(view) = retained else {
+        return Ok(built);
+    };
+    if &view.session_id != session
+        || view
+            .lifecycle_terminal
+            .is_some_and(|fact| fact.is_archived())
+    {
+        return Err(ToolCallerLookupError::Unverified);
+    }
+    let stored = view.mob_member_binding();
+    if let (Some(built), Some(stored)) = (built, stored)
+        && (built.mob_id != stored.mob_id || built.member != stored.member)
+    {
+        return Err(ToolCallerLookupError::Unverified);
+    }
+    Ok(built.or(stored))
+}
+
 /// Agent-internal tool surface for mob delegation and orchestration.
 ///
 /// Composed by `build_agent()` into the tool gateway. Provides 8 tools
@@ -1173,20 +1227,12 @@ impl AgentMobToolSurface {
     /// such entry is admitted as before. A lookup that fails refuses: the
     /// restriction is never skipped because it could not be read.
     ///
-    /// Who is bound, and who is not. The convener is looked up among the
-    /// mobs THIS state manages, by its session. A convener whose mob this
-    /// state manages is bound by the entry of its role's profile. A session
-    /// the lookup does not find is admitted as before, and that is two
-    /// cases: a session that is no member of any mob (no definition speaks
-    /// of it), and a member whose tools are served by another state than
-    /// the one that manages its mob. The second is a member placed on
-    /// another host. Placed after the restriction was declared, its profile
-    /// there carries the plain `council` deny in the restriction's place;
-    /// placed before, it keeps the profile it was placed with until it is
-    /// placed again. The member host this repository ships mounts no agent
-    /// mob tools for it either way. The profile a fork of a restricted
-    /// member runs on in a council carries the plain deny too: the fork
-    /// convenes nothing.
+    /// A hosted roster speaks only for its own mob. An empty lookup leaves
+    /// admission unchanged only if the session service also attests the exact
+    /// live standalone actor. An absent member binding is not that evidence.
+    /// A member must resolve to one current seat, even if its tools are served
+    /// by another host. The binding identifies the owner, not the current role;
+    /// the role is always read from that seat.
     ///
     /// The restriction is read when a council is convened. A council
     /// admitted before the mob's definition changed keeps running, and its
@@ -1203,39 +1249,115 @@ impl AgentMobToolSurface {
         call: ToolCallView<'_>,
         sources: &[MobId],
     ) -> Result<(), ToolError> {
-        let Some((mob_id, handle, identity)) = self
-            .state
-            .member_handle_for_bridge_session(&self.owner_bridge_session_id)
-            .await
-            .map_err(|error| Self::map_seat_lookup_error(call, error))?
-        else {
-            return Ok(());
-        };
-        let Some(profile) = handle
-            .roster()
-            .await
-            .get(&identity)
-            .map(|entry| entry.role.clone())
-        else {
-            // The seat went between the two reads: nothing says under which
-            // profile the restriction is to be read.
-            return Err(ToolError::access_denied(call.name));
+        let caller = self.tool_caller().await.map_err(|error| match error {
+            ToolCallerLookupError::Lookup(error) => Self::map_seat_lookup_error(call, error),
+            _ => ToolError::access_denied(call.name),
+        })?;
+        let ToolCaller::Member(ToolCallerMember { handle, seat, role }) = caller else {
+            return Ok(()); // A verified standalone actor has no member profile.
         };
         let outside = handle
             .definition()
-            .council_sources_outside_restriction(&profile, sources);
+            .council_sources_outside_restriction(&role, sources);
         if outside.is_empty() {
             return Ok(());
         }
         tracing::warn!(
             tool = call.name,
-            mob_id = mob_id.as_str(),
-            profile = profile.as_str(),
+            mob_id = seat.mob_id.as_str(),
+            profile = role.as_str(),
             sources = ?outside,
             "a council is refused: the council source restriction of the convener's profile \
              does not name these source mobs"
         );
         Err(ToolError::access_denied(call.name))
+    }
+
+    /// Never queue a metadata export on the caller: it can be waiting for this
+    /// tool. A factory binding identifies the mob to look for. Without one,
+    /// the retained reader may still name it, for instance after seating.
+    async fn tool_caller(&self) -> Result<ToolCaller, ToolCallerLookupError> {
+        use crate::MemberLookupBinding;
+        use meerkat_core::service::{MobToolSnapshotContext, SessionBuildIntent};
+
+        let session = &self.owner_bridge_session_id;
+        let (built_member, may_read_mint) = match &self.snapshot_context {
+            MobToolSnapshotContext::ParentOwned(authority) => {
+                let (built_session, intent, binding) = authority.session_member_binding();
+                if built_session != session {
+                    return Err(ToolCallerLookupError::Unverified);
+                }
+                (binding, matches!(intent, SessionBuildIntent::Mint))
+            }
+            _ => (None, true),
+        };
+        let service = self.state.session_service();
+        let retained = match service.load_retained_session_metadata(session).await {
+            Ok(view) => view,
+            Err(SessionError::Unsupported(_)) => None,
+            Err(error) => return Err(ToolCallerLookupError::Metadata(error)),
+        };
+        let owner = retained_tool_member_hint(session, built_member, retained.as_ref())?.map_or(
+            MemberLookupBinding::Unavailable,
+            MemberLookupBinding::Member,
+        );
+        if !matches!(owner, MemberLookupBinding::Unavailable) || !may_read_mint {
+            return self.verify_tool_caller(owner).await;
+        }
+        let mint = service.standalone_tool_caller_actor(session).await;
+        self.verify_tool_caller(mint.as_ref().map_or(owner, MemberLookupBinding::Standalone))
+            .await
+    }
+
+    async fn verify_tool_caller(
+        &self,
+        owner: crate::MemberLookupBinding<'_>,
+    ) -> Result<ToolCaller, ToolCallerLookupError> {
+        let session = &self.owner_bridge_session_id;
+        let matches = self
+            .state
+            .session_member_matches_with_binding(session, owner)
+            .await
+            .map_err(ToolCallerLookupError::Lookup)?;
+        if matches.is_empty()
+            && let crate::MemberLookupBinding::Standalone(actor) = owner
+            && actor.session_id() == session
+            && self
+                .state
+                .session_service()
+                .standalone_tool_caller_actor(session)
+                .await
+                .as_ref()
+                == Some(actor)
+            && actor.is_current_standalone_mint()
+        {
+            return Ok(ToolCaller::Standalone);
+        }
+        let [seat] = <[_; 1]>::try_from(matches).map_err(|_| ToolCallerLookupError::Unverified)?;
+        if let crate::MemberLookupBinding::Member(binding) = owner
+            && (binding.mob_id != seat.mob_id.as_str() || binding.member != seat.identity.as_str())
+        {
+            return Err(ToolCallerLookupError::Unverified);
+        }
+        #[cfg(test)]
+        self.state.park_at("spawn ceiling: the seat is read").await;
+        let handle = self
+            .bound_own_handle(&seat.mob_id)
+            .await
+            .map_err(ToolCallerLookupError::Bind)?;
+        if handle.incarnation() != seat.incarnation {
+            return Err(ToolCallerLookupError::Unverified);
+        }
+        let role = handle
+            .roster()
+            .await
+            .find_by_bridge_session_id(session)
+            .filter(|entry| {
+                entry.agent_identity == seat.identity && entry.generation == seat.generation
+            })
+            .map(|entry| entry.role.clone())
+            .ok_or(ToolCallerLookupError::Unverified)?;
+        Ok(ToolCaller::Member(ToolCallerMember { handle, seat, role }))
     }
 
     /// The member this surface's session is bound to in the mob `handle`
@@ -1453,6 +1575,75 @@ impl AgentMobToolSurface {
         }
     }
 
+    /// The names kept from a child this session spawns under a ceiling of
+    /// its own visible tools: every tool a row of the identity store could
+    /// give the session's member beyond its profile, whatever the row
+    /// names at the spawn ([`MobHandle::tool_names_kept_from_a_child_of`]).
+    /// A tool choice is the one identity's: the ceiling of a child it
+    /// spawns is what its profile gives, also where the row handed a tool
+    /// back and the member still runs on its earlier build. None for a
+    /// session that is no mob member's, and for a member whose identity
+    /// has no row in the identity store.
+    ///
+    /// Refused, typed (`spawn_tool_ceiling_not_known`), when the session's
+    /// seat, its mob, its row or its profile cannot be read: what a row
+    /// could give beyond the profile is then not known, and a child is not
+    /// given the session's whole visible set in its place. The cause is
+    /// logged whole and the caller is answered a fixed text.
+    async fn tool_names_beyond_own_profile(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, ToolError> {
+        let not_known = |cause: &dyn std::fmt::Display| {
+            tracing::warn!(
+                session = %self.owner_bridge_session_id,
+                cause = %cause,
+                "a spawn's tool ceiling could not be read: the tools the spawning member has \
+                 beyond its profile are not known; the spawn is refused"
+            );
+            ToolError::execution_failed_with_data(
+                "the spawn was refused: the tools this member has beyond its profile could not \
+                 be read, so the child's tool ceiling is not known. The call can be retried; \
+                 the host's log has the cause.",
+                serde_json::json!({ "kind": "spawn_tool_ceiling_not_known" }),
+            )
+        };
+        let caller = self
+            .tool_caller()
+            .await
+            .map_err(|error| not_known(&error))?;
+        let ToolCaller::Member(ToolCallerMember { handle, seat, .. }) = caller else {
+            // No identity row belongs to a verified standalone actor. The
+            // parent's actual tool scope and the requested overlays still cap the child.
+            return Ok(std::collections::HashSet::new());
+        };
+        let names = handle
+            .tool_names_kept_from_a_child_of(&seat.identity)
+            .await
+            .map_err(|error| not_known(&error))?;
+        // The row and profile reads can yield. Do not hand on a ceiling read
+        // from the next member that took this identity in the meantime.
+        if handle
+            .member_of_session(&self.owner_bridge_session_id)
+            .await
+            != Some((seat.identity, seat.generation))
+        {
+            return Err(not_known(&ToolCallerLookupError::Unverified));
+        }
+        Ok(names.into_iter().map(String::from).collect())
+    }
+
+    /// The deny set of a child's inherited ceiling: the call's own
+    /// `deny_overlay` and `beyond_profile`, the names a row of the identity
+    /// store could give the spawning member beyond its profile.
+    fn ceiling_deny_set(
+        deny_overlay: Option<&Vec<String>>,
+        beyond_profile: std::collections::HashSet<String>,
+    ) -> Option<std::collections::HashSet<String>> {
+        let mut deny = beyond_profile;
+        deny.extend(deny_overlay.into_iter().flatten().cloned());
+        (deny_overlay.is_some() || !deny.is_empty()).then_some(deny)
+    }
+
     /// Resolve spawn tooling into inherited tool filter and optional override profile.
     ///
     /// - `InheritParent`: snapshot parent's visible tools, apply overlays
@@ -1462,6 +1653,12 @@ impl AgentMobToolSurface {
     ///   profile decides what the child mounts, and the parent's visible
     ///   tools (with any overlays) cap what it may dispatch, so a
     ///   profile-sourced child never gains a tool its parent cannot see
+    ///
+    /// The parent's visible tools are a ceiling of what its profile gives:
+    /// a tool only a row of the identity store could give the parent is
+    /// kept out of the snapshot, whatever the row names at the spawn, for
+    /// `InheritParent` and for `Profile`
+    /// alike ([`Self::tool_names_beyond_own_profile`]).
     async fn resolve_spawn_tooling(
         &self,
         tooling: &meerkat_mob::SpawnTooling,
@@ -1485,11 +1682,10 @@ impl AgentMobToolSurface {
                         .cloned()
                         .collect::<std::collections::HashSet<String>>()
                 });
-                let deny_set = deny_overlay.as_ref().map(|v| {
-                    v.iter()
-                        .cloned()
-                        .collect::<std::collections::HashSet<String>>()
-                });
+                let deny_set = Self::ceiling_deny_set(
+                    deny_overlay.as_ref(),
+                    self.tool_names_beyond_own_profile().await?,
+                );
                 let filter = provider
                     .authorize_inherited_tool_visibility_with_overlays(
                         allow_set.as_ref(),
@@ -1597,11 +1793,10 @@ impl AgentMobToolSurface {
                         .cloned()
                         .collect::<std::collections::HashSet<String>>()
                 });
-                let deny_set = deny_overlay.as_ref().map(|v| {
-                    v.iter()
-                        .cloned()
-                        .collect::<std::collections::HashSet<String>>()
-                });
+                let deny_set = Self::ceiling_deny_set(
+                    deny_overlay.as_ref(),
+                    self.tool_names_beyond_own_profile().await?,
+                );
                 let inherited_tool_filter = provider
                     .authorize_inherited_tool_visibility_with_overlays(
                         allow_set.as_ref(),
@@ -9686,6 +9881,7 @@ mod tests {
     }
 
     async fn parent_snapshot_context_for_tools_with_filter(
+        session: &SessionId,
         tools: Vec<Arc<ToolDef>>,
         initial_filter: Option<meerkat_core::ToolFilter>,
     ) -> MobToolSnapshotContext {
@@ -9704,6 +9900,8 @@ mod tests {
         build.override_mob = meerkat_core::ToolCategoryOverride::Enable;
         build.mob_tool_authority_context = Some(create_only_authority());
         build.mob_tools = Some(mob_factory);
+        build.resume_session = Some(meerkat_core::Session::with_id(session.clone()));
+        build.resume_session_intent = meerkat_core::SessionBuildIntent::Mint;
         build.tool_dispatcher_override = Some(Arc::new(TestVisibilityToolDispatcher {
             tools: Arc::from(tools),
         }));
@@ -9724,8 +9922,11 @@ mod tests {
         context
     }
 
-    async fn parent_snapshot_context_for_tools(tools: Vec<Arc<ToolDef>>) -> MobToolSnapshotContext {
-        parent_snapshot_context_for_tools_with_filter(tools, None).await
+    async fn parent_snapshot_context_for_tools(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+    ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_tools_with_filter(session, tools, None).await
     }
 
     fn sample_definition(mob_id: &str) -> MobDefinition {
@@ -10666,6 +10867,154 @@ mod tests {
         assert!(
             required.iter().any(|v| v.as_str() == Some("definition")),
             "mob_create schema must require the typed definition field"
+        );
+    }
+
+    #[test]
+    fn retained_archive_and_wrong_session_veto_a_factory_member_hint() {
+        use meerkat_core::{PersistedSessionMetadataView, SessionLifecycleTerminal};
+
+        let id = SessionId::new();
+        let built = meerkat_core::MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let mut view = PersistedSessionMetadataView {
+            session_id: id.clone(),
+            session_metadata: None,
+            lifecycle_terminal: None,
+        };
+        for fact in [None, Some(SessionLifecycleTerminal::Active)] {
+            view.lifecycle_terminal = fact;
+            assert_eq!(
+                retained_tool_member_hint(&id, Some(&built), Some(&view)).unwrap(),
+                Some(&built)
+            );
+        }
+        view.lifecycle_terminal = Some(SessionLifecycleTerminal::Archived);
+        for hint in [None, Some(&built)] {
+            assert!(matches!(
+                retained_tool_member_hint(&id, hint, Some(&view)),
+                Err(ToolCallerLookupError::Unverified)
+            ));
+        }
+        view.lifecycle_terminal = None;
+        assert!(matches!(
+            retained_tool_member_hint(&SessionId::new(), Some(&built), Some(&view)),
+            Err(ToolCallerLookupError::Unverified)
+        ));
+    }
+
+    #[test]
+    fn retained_member_identity_must_agree_but_a_recorded_role_is_only_a_hint() {
+        use meerkat_core::{MobMemberBinding, PersistedSessionMetadataView, SessionMetadata};
+
+        let id = SessionId::new();
+        let built = MobMemberBinding {
+            mob_id: "team".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        let stored = MobMemberBinding {
+            role: "previous-role".into(),
+            ..built.clone()
+        };
+        let view = PersistedSessionMetadataView {
+            session_id: id.clone(),
+            lifecycle_terminal: None,
+            session_metadata: Some(SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "claude-haiku-5-5".into(),
+                max_tokens: 4096,
+                structured_output_retries: meerkat_core::config::default_structured_output_retries(
+                ),
+                provider: Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: Some(stored.clone()),
+            }),
+        };
+        assert_eq!(
+            retained_tool_member_hint(&id, None, Some(&view)).unwrap(),
+            Some(&stored)
+        );
+        assert_eq!(
+            retained_tool_member_hint(&id, Some(&built), Some(&view)).unwrap(),
+            Some(&built)
+        );
+        for different in [
+            MobMemberBinding {
+                mob_id: "another-team".into(),
+                ..built.clone()
+            },
+            MobMemberBinding {
+                member: "two".into(),
+                ..built
+            },
+        ] {
+            assert!(matches!(
+                retained_tool_member_hint(&id, Some(&different), Some(&view)),
+                Err(ToolCallerLookupError::Unverified)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_hosted_roster_does_not_establish_the_tool_callers_owner() {
+        use crate::MemberLookupBinding;
+
+        let surface = AgentMobToolSurface::new(
+            MobMcpState::new_in_memory(),
+            None,
+            create_only_authority(),
+            "claude-haiku-5-5".into(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let raw = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+        let call = ToolCallView {
+            id: "c",
+            name: "council",
+            args: &raw,
+        };
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "elsewhere".into(),
+            role: "reviewer".into(),
+            member: "one".into(),
+        };
+        for hint in [
+            MemberLookupBinding::Unavailable,
+            MemberLookupBinding::Member(&member),
+        ] {
+            assert!(matches!(
+                surface.verify_tool_caller(hint).await,
+                Err(ToolCallerLookupError::Unverified)
+            ));
+        }
+        let error = surface.tool_names_beyond_own_profile().await.unwrap_err();
+        assert!(ceiling_not_known(&error), "{error:?}");
+        // A missing session on a public constructor supplied no fact about
+        // membership. In particular its Standalone snapshot context is not one.
+        assert_eq!(
+            surface
+                .ensure_council_source_restriction_admits(call, &[])
+                .await
+                .unwrap_err()
+                .to_error_payload(),
+            ToolError::access_denied("council").to_error_payload()
         );
     }
 
@@ -11861,19 +12210,22 @@ mod tests {
         let parent_name = "parent/lead/l-grant".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "read_file".into(),
-            description: "read_file tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: Some(ToolProvenance {
-                kind: ToolSourceKind::Builtin,
-                source_id: "test-read-file".into(),
-                artifact: None,
-            }),
-        })])
-        .await;
         let session_id = SessionId::new();
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session_id,
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "read_file".into(),
+                description: "read_file tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: Some(ToolProvenance {
+                    kind: ToolSourceKind::Builtin,
+                    source_id: "test-read-file".into(),
+                    artifact: None,
+                }),
+            })],
+        )
+        .await;
         let surface = || {
             AgentMobToolSurface::new_with_effective_authority(
                 Arc::clone(&state),
@@ -15467,19 +15819,22 @@ mod tests {
         let parent_name = "parent/lead/l-1".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "read_file".into(),
-            description: "read_file tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: Some(ToolProvenance {
-                kind: ToolSourceKind::Builtin,
-                source_id: "test-read-file".into(),
-                artifact: None,
-            }),
-        })])
-        .await;
         let session_id = SessionId::new();
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session_id,
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "read_file".into(),
+                description: "read_file tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: Some(ToolProvenance {
+                    kind: ToolSourceKind::Builtin,
+                    source_id: "test-read-file".into(),
+                    artifact: None,
+                }),
+            })],
+        )
+        .await;
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&state),
             None,
@@ -16403,37 +16758,41 @@ mod tests {
     #[tokio::test]
     async fn test_list_sources_with_parent_provider() {
         let state = MobMcpState::new_in_memory();
-        let snapshot_context = parent_snapshot_context_for_tools(vec![
-            Arc::new(ToolDef {
-                audience: Default::default(),
-                name: "tool_a".into(),
-                description: "Tool A".to_string(),
-                input_schema: json!({"type": "object"}),
-                provenance: Some(ToolProvenance {
-                    kind: ToolSourceKind::Builtin,
-                    source_id: "core".into(),
-                    artifact: None,
+        let session = SessionId::new();
+        let snapshot_context = parent_snapshot_context_for_tools(
+            &session,
+            vec![
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: "tool_a".into(),
+                    description: "Tool A".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    provenance: Some(ToolProvenance {
+                        kind: ToolSourceKind::Builtin,
+                        source_id: "core".into(),
+                        artifact: None,
+                    }),
                 }),
-            }),
-            Arc::new(ToolDef {
-                audience: Default::default(),
-                name: "tool_b".into(),
-                description: "Tool B".to_string(),
-                input_schema: json!({"type": "object"}),
-                provenance: Some(ToolProvenance {
-                    kind: ToolSourceKind::Mob,
-                    source_id: "mob".into(),
-                    artifact: None,
+                Arc::new(ToolDef {
+                    audience: Default::default(),
+                    name: "tool_b".into(),
+                    description: "Tool B".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    provenance: Some(ToolProvenance {
+                        kind: ToolSourceKind::Mob,
+                        source_id: "mob".into(),
+                        artifact: None,
+                    }),
                 }),
-            }),
-        ])
+            ],
+        )
         .await;
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&state),
             None,
             Arc::new(std::sync::RwLock::new(create_only_authority())),
             "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
+            session,
             None,
             None,
             None,
@@ -16711,58 +17070,68 @@ mod tests {
         .collect()
     }
 
-    async fn surface_with_parent_tools() -> AgentMobToolSurface {
-        let snapshot_context = parent_snapshot_context_for_tools(tooling_test_tools()).await;
+    // These are tool projection rows. Give their caller a real hosted seat;
+    // a separate session's factory snapshot proves nothing about its tools.
+    async fn member_surface_with_tools(
+        tools: Vec<Arc<ToolDef>>,
+        filter: Option<meerkat_core::ToolFilter>,
+    ) -> AgentMobToolSurface {
+        let state = MobMcpState::new_in_memory();
+        let mob = state
+            .mob_create_definition(sample_definition("tool-projection"))
+            .await
+            .expect("create the caller's mob");
+        let parent = AgentIdentity::from("parent");
+        state
+            .mob_spawn_spec(
+                &mob,
+                SpawnMemberSpec::new(ProfileName::from("worker"), parent.clone()),
+            )
+            .await
+            .expect("seat the caller");
+        let session = state
+            .handle_for(&mob)
+            .await
+            .expect("the caller's mob")
+            .resolve_bridge_session_id(&parent)
+            .await
+            .expect("the caller's session");
+        let snapshot_context =
+            parent_snapshot_context_for_tools_with_filter(&session, tools, filter).await;
         AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
+            state,
             None,
             Arc::new(std::sync::RwLock::new(create_only_authority())),
             "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
+            session,
             None,
             None,
             None,
             snapshot_context,
         )
+    }
+
+    async fn surface_with_parent_tools() -> AgentMobToolSurface {
+        member_surface_with_tools(tooling_test_tools(), None).await
     }
 
     async fn surface_with_filtered_parent_tools() -> AgentMobToolSurface {
         let filter = meerkat_core::ToolFilter::Deny(["bash".to_string()].into_iter().collect());
-        let snapshot_context =
-            parent_snapshot_context_for_tools_with_filter(tooling_test_tools(), Some(filter)).await;
-        AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
-            None,
-            Arc::new(std::sync::RwLock::new(create_only_authority())),
-            "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
-            None,
-            None,
-            None,
-            snapshot_context,
-        )
+        member_surface_with_tools(tooling_test_tools(), Some(filter)).await
     }
 
     async fn surface_with_unprovenanced_parent_tool() -> AgentMobToolSurface {
-        let snapshot_context = parent_snapshot_context_for_tools(vec![Arc::new(ToolDef {
-            audience: Default::default(),
-            name: "external_ops_tool".into(),
-            description: "external ops tool".to_string(),
-            input_schema: json!({"type": "object"}),
-            provenance: None,
-        })])
-        .await;
-        AgentMobToolSurface::new_with_effective_authority(
-            MobMcpState::new_in_memory(),
+        member_surface_with_tools(
+            vec![Arc::new(ToolDef {
+                audience: Default::default(),
+                name: "external_ops_tool".into(),
+                description: "external ops tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                provenance: None,
+            })],
             None,
-            Arc::new(std::sync::RwLock::new(create_only_authority())),
-            "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
-            None,
-            None,
-            None,
-            snapshot_context,
         )
+        .await
     }
 
     fn surface_standalone() -> AgentMobToolSurface {
@@ -16877,6 +17246,146 @@ mod tests {
             other => {
                 panic!("expected ExecutionFailed for unprovenanced parent tool, got {other:?}")
             }
+        }
+    }
+
+    /// Whether `refused` is the refusal of a spawn whose tool ceiling is
+    /// not known.
+    fn ceiling_not_known(refused: &ToolError) -> bool {
+        refused.structured_data() == Some(json!({"kind": "spawn_tool_ceiling_not_known"}))
+    }
+
+    /// The two toolings whose ceiling is the spawning session's own
+    /// visible tools: the inherited one, and a profile's.
+    fn toolings_under_the_parents_ceiling() -> [meerkat_mob::SpawnTooling; 2] {
+        let profile: meerkat_mob::Profile =
+            serde_json::from_value(json!({ "model": "claude-sonnet-4-6" }))
+                .expect("a profile with a model alone reads");
+        [
+            meerkat_mob::SpawnTooling::InheritParent {
+                allow_overlay: None,
+                deny_overlay: None,
+            },
+            meerkat_mob::SpawnTooling::Profile {
+                source: Box::new(meerkat_mob::ProfileSource::Inline(Box::new(profile))),
+                allow_overlay: None,
+                deny_overlay: None,
+            },
+        ]
+    }
+
+    /// Row: a spawn's tool ceiling is refused, not guessed, when the
+    /// spawning session's seat cannot be read. The host's mob state cannot
+    /// be read at all (its store root could not be set up), so whether the
+    /// session is a member, and what its row gives it, is not known: the
+    /// inherited tooling and a profile's are both refused with the kind
+    /// that says so, where a session that is no member's is answered its
+    /// whole visible set.
+    #[tokio::test]
+    async fn a_spawn_ceiling_is_refused_when_the_sessions_seat_cannot_be_read() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let not_a_directory = root.path().join("not-a-directory");
+        std::fs::write(&not_a_directory, b"a file where the root should be")
+            .expect("write a file where the root should be");
+        let service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(crate::LocalSessionService::new());
+        let state = Arc::new(
+            MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                .expect("construct runtime authority")
+                .with_persistent_storage_root(Some(not_a_directory)),
+        );
+        let session = SessionId::new();
+        let context = parent_snapshot_context_for_tools(&session, tooling_test_tools()).await;
+        let surface = AgentMobToolSurface::new_with_effective_authority(
+            state,
+            None,
+            Arc::new(std::sync::RwLock::new(create_only_authority())),
+            "claude-sonnet-4-5".to_string(),
+            session,
+            None,
+            None,
+            None,
+            context,
+        );
+        assert!(matches!(
+            surface.tool_caller().await,
+            Err(ToolCallerLookupError::Lookup(_))
+        ));
+        for tooling in toolings_under_the_parents_ceiling() {
+            let refused = surface
+                .resolve_spawn_tooling(&tooling)
+                .await
+                .expect_err("a ceiling that cannot be read is refused");
+            assert!(ceiling_not_known(&refused), "{refused:?}");
+        }
+    }
+
+    /// Row: a spawn's tool ceiling is refused, not guessed, when the mob
+    /// of the spawning session's seat cannot be bound. The session is a
+    /// member's; between the read of its seat and the binding of its mob
+    /// the mob is destroyed. The inherited tooling and a profile's are
+    /// both refused with the kind that says the ceiling is not known.
+    #[tokio::test]
+    async fn a_spawn_ceiling_is_refused_when_the_sessions_mob_cannot_be_bound() {
+        const AFTER_THE_SEAT: &str = "spawn ceiling: the seat is read";
+        let state = MobMcpState::new_in_memory();
+        for (index, tooling) in toolings_under_the_parents_ceiling().into_iter().enumerate() {
+            let mob_id = state
+                .mob_create_definition(sample_definition(&format!("ceiling-mob-gone-{index}")))
+                .await
+                .expect("create mob");
+            let parent = AgentIdentity::from("parent");
+            state
+                .mob_spawn_spec(
+                    &mob_id,
+                    SpawnMemberSpec::new(ProfileName::from("worker"), parent.clone()),
+                )
+                .await
+                .expect("spawn parent");
+            let session = state
+                .handle_for(&mob_id)
+                .await
+                .expect("handle")
+                .resolve_bridge_session_id(&parent)
+                .await
+                .expect("parent bridge session");
+            let context = parent_snapshot_context_for_tools(&session, tooling_test_tools()).await;
+            let surface = Arc::new(AgentMobToolSurface::new_with_effective_authority(
+                Arc::clone(&state),
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            ));
+            let hold = Arc::new(crate::InsertHold::default());
+            state
+                .test_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(AFTER_THE_SEAT, Arc::clone(&hold));
+            let resolving = tokio::spawn({
+                let surface = Arc::clone(&surface);
+                async move { surface.resolve_spawn_tooling(&tooling).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the ceiling's read reaches the point after the seat");
+            state.mob_destroy(&mob_id).await.expect("destroy the mob");
+            hold.release.notify_one();
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(30), resolving)
+                .await
+                .expect("the ceiling's read answers")
+                .expect("the ceiling's task")
+                .expect_err("a ceiling whose mob cannot be bound is refused");
+            assert!(ceiling_not_known(&refused), "{refused:?}");
         }
     }
 
@@ -17335,6 +17844,7 @@ mod tests {
         let parent_name = format!("parent/lead/{helper}");
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
+        let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
         let surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(state),
             None,
@@ -17344,7 +17854,7 @@ mod tests {
             Some(parent_name),
             Some(parent_peer_id),
             Some(parent_comms as Arc<dyn CoreCommsRuntime>),
-            parent_snapshot_context_for_tools(Vec::new()).await,
+            context,
         );
         let args = serde_json::value::RawValue::from_string(
             json!({
@@ -17883,16 +18393,18 @@ mod tests {
         let parent_name = "parent/caller/marked-helper".to_string();
         let parent_comms = delegate_service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
+        let session = SessionId::new();
+        let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
         let delegate_surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&delegating),
             None,
             Arc::new(std::sync::RwLock::new(create_only_authority())),
             "claude-sonnet-4-5".to_string(),
-            SessionId::new(),
+            session,
             Some(parent_name),
             Some(parent_peer_id),
             Some(parent_comms as Arc<dyn CoreCommsRuntime>),
-            parent_snapshot_context_for_tools(Vec::new()).await,
+            context,
         );
         let delegate_args = serde_json::value::RawValue::from_string(
             marked(json!({

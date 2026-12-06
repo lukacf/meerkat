@@ -8,7 +8,7 @@ import type {
   ConsoleAccessStatus,
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
-import { accessActionLabel, isAccessActionPattern, isKnownAccessAction } from "../lib/access-actions";
+import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
   AgentAvatar,
   Button,
@@ -55,6 +55,9 @@ import {
   familiesFor,
   matrixRows,
   ruleCoverage,
+  ruleNamesToolsAssign,
+  rulePermissions,
+  ruleUnits,
   type AccessFamily,
   type AccessPrincipal,
   type ActionVerdict,
@@ -156,6 +159,8 @@ interface RuleDraft {
   effect: "allow" | "deny";
   subjects: string;
   groups: string;
+  /** The permissions and patterns the rule names. A tool is no entry here:
+   * the tools are `units`, and the save writes each as an entry. */
   actions: string[];
   agents: string;
   roles: string;
@@ -163,7 +168,67 @@ interface RuleDraft {
   /** The mobs the stored rule lists. The editor shows them and saves them
    * as they are; a new rule lists none (the default mob's). */
   mobs: string[];
+  /** The tools a rule for adding single tools is about, as typed. */
+  units: string;
 }
+
+/** What a rule that is about adding single tools says of the tools it
+ * lists, by its effect: an allow rule gives the tools it lists and no
+ * other, so one that lists none gives no tool; a deny rule denies the
+ * tools it lists, and every tool where it names the permission without a
+ * tool (by name or by a pattern), whatever it lists beside it. A name is
+ * written as it is stored ({@link toolNameShown}). */
+export function ruleUnitsWords(rule: Pick<ConsoleAccessRule, "effect" | "actions">): string {
+  const units = ruleUnits(rule).map(toolNameShown);
+  if (rule.effect === "deny") {
+    if (units.length === 0) return "Lists no tool: it denies adding every tool.";
+    return ruleNamesToolsAssign(rule)
+      ? `Denies adding every tool, not only ${units.join(", ")}: it also covers the permission without a tool.`
+      : `Denies adding ${units.join(", ")}.`;
+  }
+  return units.length ? `Gives ${units.join(", ")} to add.` : "Lists no tool: it gives no tool to add.";
+}
+
+/** What the rule editor says where a save would write a tool entry
+ * otherwise than the stored rule holds it. A stored entry with space
+ * around the name names no tool, and the editor writes the name a person
+ * sees in the list, so the saved rule gives (or denies) a tool the stored
+ * one did not: the line says that before the save. A stored entry that
+ * holds only space is not kept at all, and the line says that too. Null
+ * where the save writes every stored name as it stands, or drops it
+ * because the person took it out of the list. */
+export function ruleUnitsRewrittenWords(stored: Pick<ConsoleAccessRule, "actions"> | undefined, saved: Pick<ConsoleAccessRule, "effect" | "actions">): string | null {
+  if (!stored) return null;
+  const padded = ruleUnits(stored).filter((name) => name !== name.trim());
+  const written = ruleUnits(saved);
+  const rewritten = padded.filter((name) => name.trim().length > 0 && written.includes(name.trim()));
+  const dropped = padded.filter((name) => name.trim().length === 0);
+  const said: string[] = [];
+  if (rewritten.length) {
+    const one = rewritten.length === 1;
+    const then = saved.effect === "deny" ? `denies adding ${one ? "it" : "them"}` : `gives ${one ? "it" : "them"} to add`;
+    said.push(`As stored, ${rewritten.map(toolNameShown).join(", ")} ${one ? "has space around the name and names" : "have space around the name and name"} no tool. A save writes ${[...new Set(rewritten.map((name) => name.trim()))].join(", ")} instead, so the rule then ${then}.`);
+  }
+  if (dropped.length) {
+    said.push(`${dropped.length === 1 ? "A stored entry holds" : `${dropped.length} stored entries hold`} only space where the tool's name stands; a save does not keep ${dropped.length === 1 ? "it" : "them"}.`);
+  }
+  return said.length ? said.join(" ") : null;
+}
+
+/** What the rule editor says under the tools of such a rule. What else a
+ * person needs to add a tool, and what a hand-back needs, is the note's
+ * ({@link TOOL_HAND_BACK_NOTE}). */
+export function ruleUnitsHint(effect: "allow" | "deny"): string {
+  return effect === "deny"
+    ? "Tool names, separated by commas. A deny rule that lists no tool denies adding every tool."
+    : "Tool names, separated by commas. An allow rule gives only the tools it lists: with none listed it gives no tool.";
+}
+
+/** What the access screen says wherever it says which tools a rule gives:
+ * a tool listed in an allow rule is not enough to add it. The person also
+ * needs the permission a hand-back needs, on the agent; and a hand-back
+ * needs only that. */
+export const TOOL_HAND_BACK_NOTE = `Adding a tool needs the tool listed in an allow rule here and "${accessActionLabel(TOOL_HAND_BACK_ACTION)}" on the agent. Handing an added tool back needs only "${accessActionLabel(TOOL_HAND_BACK_ACTION)}", and no tool.`;
 
 function emptyRuleDraft(): RuleDraft {
   return {
@@ -177,29 +242,68 @@ function emptyRuleDraft(): RuleDraft {
     roles: "",
     matchLabels: "",
     mobs: [],
+    units: "",
   };
 }
 
+/** A stored rule as the editor holds it. The tools it lists are read from
+ * its action entries into the one list a person edits, and the permission
+ * they are of stands among the permissions once. A deny rule that names
+ * the permission without a tool by its name denies every tool, whatever it
+ * lists beside it: it is held as what it is, a deny that lists no tool, so
+ * that a save changes nothing of what it denies. What a person types in
+ * that list is read without the space around each name
+ * ({@link parseListInput}); a stored name is read as it stands. So a
+ * stored entry with space around its name, which names no tool, is saved
+ * as the tool the person sees in the list: the editor's line of what the
+ * rule would say as saved says so before the save. */
 function draftFromRule(rule: ConsoleAccessRule): RuleDraft {
+  const deniesEveryTool = rule.effect === "deny" && rule.actions.includes(TOOLS_ASSIGN_ACTION);
   return {
     id: rule.id,
     description: rule.description || "",
     effect: rule.effect === "deny" ? "deny" : "allow",
     subjects: formatListInput(rule.subjects),
     groups: formatListInput(rule.groups),
-    actions: [...rule.actions],
+    actions: rulePermissions(rule),
     agents: formatListInput(rule.agents),
     roles: formatListInput(rule.roles),
     matchLabels: formatLabelSelectorInput(rule.match_labels),
     mobs: [...(rule.mobs ?? [])],
+    units: deniesEveryTool ? "" : formatListInput(ruleUnits(rule)),
   };
+}
+
+/** The action entries a draft saves. Each tool the person listed is an
+ * entry of its own (`agent.tools.assign:<tool name>`, once), where the
+ * permission stands among the draft's permissions (at the end where it
+ * does not). A rule that lists tools does not also name the permission
+ * without a tool: in an allow rule that entry gives nothing, and in a deny
+ * rule it would deny every tool, not the ones listed. Where the person
+ * chose the permission and listed no tool it is kept as it is. */
+function draftActions(draft: Pick<RuleDraft, "actions" | "units">): string[] {
+  const entries = [...new Set(parseListInput(draft.units))].map(toolsAssignEntry);
+  const actions: string[] = [];
+  let placed = entries.length === 0;
+  for (const action of draft.actions) {
+    // A tool is the list's to write, never an entry of the draft's own.
+    if (toolsAssignEntryTool(action) !== null) continue;
+    if (action === TOOLS_ASSIGN_ACTION && entries.length) {
+      if (!placed) actions.push(...entries);
+      placed = true;
+      continue;
+    }
+    actions.push(action);
+  }
+  if (!placed) actions.push(...entries);
+  return actions;
 }
 
 export function ruleFromDraft(draft: RuleDraft): ConsoleAccessRule {
   const rule: ConsoleAccessRule = {
     id: draft.id.trim(),
     effect: draft.effect,
-    actions: draft.actions,
+    actions: draftActions(draft),
   };
   const description = draft.description.trim();
   if (description) rule.description = description;
@@ -236,6 +340,9 @@ export const __accessTest = {
   emptyRuleDraft,
   ruleTitle,
   ruleDeleteConfirmText,
+  ruleUnitsWords,
+  ruleUnitsHint,
+  partialWords,
 };
 
 const TAB_LABELS: Record<Tab, string> = {
@@ -370,9 +477,13 @@ function RuleCard({
       {subjects.map((subject) => <Chip key={`subject:${subject}`} title={subject}>{subject === "*" ? "Anyone signed in" : subject}</Chip>)}
     </span>
   ) : "Everyone";
-  const what = rule.actions.length ? (
+  // The permissions the rule names, in words. A tool the rule lists is no
+  // permission of its own: the permission it is of is said once, and the
+  // Tools row says the tools.
+  const permissions = rulePermissions(rule);
+  const what = permissions.length ? (
     <span className="cc-chips">
-      {rule.actions.map((action) => (
+      {permissions.map((action) => (
         <Chip key={action} mono={!isKnownAccessAction(action)} title={action}>{accessActionLabel(action)}</Chip>
       ))}
     </span>
@@ -397,13 +508,18 @@ function RuleCard({
           { label: "Who", value: who },
           { label: "What", value: what },
           { label: "On", value: on },
+          // What the rule says of adding single tools, where it lists tools, or names that permission and the runtime
+          // lists it. What else adding a tool needs is the row's hint.
+          ...(ruleUnits(rule).length || (catalog.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(rule))
+            ? [{ label: "Tools", value: <span data-testid={`access-rule-units:${rule.id}`} title={TOOL_HAND_BACK_NOTE}>{ruleUnitsWords(rule)}</span> }]
+            : []),
         ]}
       />
       <RuleCoverageLine rule={rule} rules={rules} catalog={catalog} />
       <TechnicalDetails
         className="access-panel__rule-tech"
         items={[
-          rule.actions.length ? { label: "Permission keys", value: rule.actions.join(", "), plain: true } : null,
+          permissions.length ? { label: "Permission keys", value: permissions.join(", "), plain: true } : null,
         ]}
       />
       {actions ? <div className="access-panel__rule-actions">{actions}</div> : null}
@@ -446,12 +562,31 @@ function actionWords(verdict: ActionVerdict): string {
     case "all": return rule ? `On every agent, by ${rule}` : "Admins can do everything";
     case "some": {
       const except = verdict.except?.length ? `, except where ${verdict.except.map((deny) => `"${ruleTitle(deny)}"`).join(" and ")} denies it` : "";
+      // Adding single tools: a rule gives the tools it lists, and no other; and the tool alone is not enough.
+      if (verdict.units) return `Only the tools the rules list (${verdict.units.map(toolNameShown).join(", ")}), by ${rule}${except}; adding one also needs "${accessActionLabel(TOOL_HAND_BACK_ACTION)}" on the agent`;
       return `On some agents, by ${rule}${except}`;
     }
     case "denied": return `Denied by ${rule}`;
-    default: return "No rule allows it";
+    default: return verdict.action === TOOLS_ASSIGN_ACTION ? "No rule lists a tool to add" : "No rule allows it";
   }
 }
+
+/** What a partly allowed cell says of its partial permissions: one that
+ * holds on some agents only, and the one for adding single tools, which is
+ * partial by the tools the rules list and not by the agents. */
+export function partialWords(actions: readonly ActionVerdict[]): string {
+  const partial = actions.filter((action) => action.state === "some");
+  const someAgents = partial.some((action) => !action.units);
+  const someTools = partial.some((action) => action.units);
+  return `${someAgents ? ", some on some agents only" : ""}${someTools ? ", adding only the tools the rules list" : ""}`;
+}
+
+/** What the check of a cell says of adding single tools: the runtime is
+ * asked about a permission and an agent, and this permission is about a
+ * tool. A check that names no tool would be an answer about no tool, so
+ * none is asked and nothing is called verified. */
+export const TOOLS_ASSIGN_NOT_CHECKED = "Not checked per tool";
+export const TOOLS_ASSIGN_NOT_CHECKED_WHY = "A check of this permission needs a tool, and this check names none. The line beside it is computed from the rules.";
 
 /** Who can do what (spec B13): a row per admin, group, person a rule names
  * and everyone; a column per family of permissions; a mark per cell. One
@@ -530,7 +665,7 @@ function AccessMatrix({
                     const verdict = cellVerdict(rules, row, family);
                     const key = `${row.id}:${family.id}`;
                     const words = verdict.state === "some"
-                      ? `${CELL_WORDS.some}: ${verdict.actions.filter((action) => action.state === "all" || action.state === "some").length} of ${verdict.actions.length} permissions${verdict.actions.some((action) => action.state === "some") ? ", some on some agents only" : ""}`
+                      ? `${CELL_WORDS.some}: ${verdict.actions.filter((action) => action.state === "all" || action.state === "some").length} of ${verdict.actions.length} permissions${partialWords(verdict.actions)}`
                       : CELL_WORDS[verdict.state];
                     const label = `${row.kind === "group" ? `${row.label} group` : row.label}, ${family.label}: ${words}`;
                     return (
@@ -579,6 +714,8 @@ interface CheckAnswer {
   allowed?: boolean;
   reason?: string | null;
   error?: boolean;
+  /** The runtime was not asked: a check of this permission needs a tool. */
+  notChecked?: boolean;
 }
 
 /** The checked answer for one cell (spec B13): the cell's permissions as the
@@ -616,6 +753,8 @@ function AccessCheckDrawer({
     setChecking(true);
     setAnswers(null);
     const results = await Promise.all(family.actions.map(async (action): Promise<CheckAnswer> => {
+      // Adding single tools is about a tool, and this check names none.
+      if (action === TOOLS_ASSIGN_ACTION) return { action, notChecked: true };
       try {
         const result = await onPreview(as.subject ?? "", action, identity || undefined);
         if (result?.allowed === true || result?.allowed === false) return { action, allowed: result.allowed, reason: result.reason };
@@ -686,7 +825,7 @@ function AccessCheckDrawer({
         <ul className="access-check__list" data-testid="access-check-answers" aria-busy={checking}>
           {verdict.actions.map((action, index) => {
             const answer = answers?.[index];
-            const tone: Tone = !answer ? "neutral" : answer.error ? "warn" : answer.allowed ? "ok" : "crit";
+            const tone: Tone = !answer || answer.notChecked ? "neutral" : answer.error ? "warn" : answer.allowed ? "ok" : "crit";
             return (
               <li
                 key={action.action}
@@ -694,6 +833,7 @@ function AccessCheckDrawer({
                 data-state={action.state}
                 data-testid={`access-check-answer:${action.action}`}
                 data-allowed={answer?.allowed === undefined ? undefined : String(answer.allowed)}
+                data-checked={answer?.notChecked ? "false" : undefined}
               >
                 <CellMark state={action.state} />
                 <span className="access-check__main">
@@ -704,8 +844,9 @@ function AccessCheckDrawer({
                   ) : null}
                 </span>
                 {as ? (
-                  <span className="access-check__answer" data-tone={tone} title={answer && !answer.error ? "Checked with the runtime just now" : undefined}>
+                  <span className="access-check__answer" data-tone={tone} title={answer?.notChecked ? TOOLS_ASSIGN_NOT_CHECKED_WHY : answer && !answer.error ? "Checked with the runtime just now" : undefined}>
                     {!answer ? (checking ? "Checking" : "Not checked")
+                      : answer.notChecked ? TOOLS_ASSIGN_NOT_CHECKED
                       : answer.error ? "No answer"
                         : (
                           <>
@@ -973,6 +1114,10 @@ export function AccessPanel({
   const groupFormShown = canEdit || groupBase !== null;
   const groupEditedInPlace = editingGroup !== null && groups.some(([name]) => name === editingGroup);
   const ruleEditedInPlace = ruleDraft !== null && editingRuleId !== null && rules.some((rule) => rule.id === editingRuleId);
+  // The rule the editor was opened on, as it is stored: what a save's tool entries are compared with.
+  const ruleUnitsRewritten = ruleDraft !== null && editingRuleId !== null
+    ? ruleUnitsRewrittenWords((ruleBase?.config.rules ?? rules).find((rule) => rule.id === editingRuleId), ruleFromDraft(ruleDraft))
+    : null;
   // Rules that name each group, for its card.
   const groupRules = (name: string) => rules.filter((rule) => (rule.groups ?? []).includes(name));
 
@@ -1017,8 +1162,17 @@ export function AccessPanel({
   // A rule saved with patterns ("*", "agent.*") or with permissions this
   // runtime no longer lists can be edited: each such entry shows as a
   // removable choice, and only an entry the runtime would refuse blocks Save.
+  // A tool a rule lists is none of them: the draft holds the tools in their
+  // own list, and the permission they are of among the permissions.
   const extraActions = ruleDraft ? ruleDraft.actions.filter((action) => !actions.includes(action)) : [];
   const unknownActions = extraActions.filter((action) => !actionPatternIsKnown(action, actions));
+  // The draft without one of its permissions. The tools a person listed go
+  // with the permission they are of: they are listed for it.
+  const withoutAction = (draft: RuleDraft, action: string): RuleDraft => ({
+    ...draft,
+    actions: draft.actions.filter((candidate) => candidate !== action),
+    ...(action === TOOLS_ASSIGN_ACTION ? { units: "" } : {}),
+  });
   // A new rule never takes the ID of an existing rule. The runtime replaces
   // a rule whole under its ID, so that save would drop what this form does
   // not show: the teams the existing rule lists. The rules on screen count,
@@ -1094,7 +1248,7 @@ export function AccessPanel({
               data-selected="true"
               data-testid={`access-rule-action:${action}`}
               title={unknown ? `${action}: this runtime does not list it` : action}
-              onClick={() => setRuleDraft({ ...ruleDraft, actions: ruleDraft.actions.filter((candidate) => candidate !== action) })}
+              onClick={() => setRuleDraft(withoutAction(ruleDraft, action))}
             >
               {unknown ? <StatusMark tone="warn" /> : null}
               {isAccessActionPattern(action) || !unknown ? accessActionLabel(action) : action}
@@ -1114,12 +1268,7 @@ export function AccessPanel({
               data-testid={`access-rule-action:${action}`}
               title={action}
               onClick={() =>
-                setRuleDraft({
-                  ...ruleDraft,
-                  actions: selected
-                    ? ruleDraft.actions.filter((candidate) => candidate !== action)
-                    : [...ruleDraft.actions, action],
-                })
+                setRuleDraft(selected ? withoutAction(ruleDraft, action) : { ...ruleDraft, actions: [...ruleDraft.actions, action] })
               }
             >
               {selected ? <KitGlyph name="check" className="access-panel__action-mark" /> : null}
@@ -1159,6 +1308,30 @@ export function AccessPanel({
         />
       </div>
       <p className="access-panel__form-note">Leave agents, roles and labels empty to cover every agent.</p>
+      {(actions.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(ruleDraft)) || ruleDraft.units.trim() ? (
+        <>
+          <SectionHeader as="h4" label="Tools" className="access-panel__form-head" />
+          <div className="access-panel__form">
+            <TextField
+              label={`Tools for "${accessActionLabel(TOOLS_ASSIGN_ACTION)}"`}
+              hint={ruleUnitsHint(ruleDraft.effect)}
+              testId="access-rule-units"
+              value={ruleDraft.units}
+              onChange={(value) => setRuleDraft({ ...ruleDraft, units: value })}
+              placeholder="web_search, read_file"
+              wide
+            />
+          </div>
+          {/* What the rule would say of tools as it would be saved, then what else adding a tool needs. */}
+          <p className="access-panel__form-note" data-testid="access-rule-units-says">
+            {`${ruleUnitsWords(ruleFromDraft(ruleDraft))} ${TOOL_HAND_BACK_NOTE}`}
+          </p>
+          {/* Where the save would write a tool entry otherwise than it is stored: said before the save. */}
+          {ruleUnitsRewritten ? (
+            <p className="access-panel__form-note" role="status" data-testid="access-rule-units-rewritten">{ruleUnitsRewritten}</p>
+          ) : null}
+        </>
+      ) : null}
       {ruleDraft.mobs.length ? (
         <p className="access-panel__form-note" data-testid="access-rule-mobs">
           {`Teams: ${ruleDraft.mobs.map((mob) => (mob === "*" ? "every team" : mob)).join(", ")}. This rule keeps the teams it lists; they are set in the access file, not here.`}

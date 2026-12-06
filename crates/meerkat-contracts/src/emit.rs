@@ -482,6 +482,26 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "UpdateWorkItemWithTargets": schema_for!(meerkat_workgraph::UpdateWorkItemWithTargets),
         "GoalCreateWithTargets": schema_for!(meerkat_workgraph::GoalCreateWithTargets),
         "PublicGoalCreateWithTargets": schema_for!(meerkat_workgraph::PublicGoalCreateWithTargets),
+        // Work orders: what a party reads of an order
+        // (`workgraph/orders/get`), the page `workgraph/orders/list`
+        // answers, the refusal a caller may see with the error data that
+        // carries it, and the ledger entry's kind (the one order vocabulary
+        // the SDKs read tolerantly). The stored order record and its ledger
+        // entry have no schema here: neither has a wire form.
+        "WorkOrderRead": schema_for!(meerkat_workgraph::WorkOrderRead),
+        "WorkOrdersResult": schema_for!(crate::wire::WorkOrdersResult),
+        "WireWorkOrderRefusal": schema_for!(crate::wire::WireWorkOrderRefusal),
+        "WorkOrderErrorData": schema_for!(crate::wire::WorkOrderErrorData),
+        "WorkOrderEventKind": schema_for!(meerkat_workgraph::WorkOrderEventKind),
+        // The responsibility register: what a party reads of a
+        // responsibility (`workgraph/register/read`, the document the tool
+        // `workgraph_register_read` answers), and the refusal a caller may
+        // see with the error data that carries it. A register input, its
+        // receipt and the ledger entry have no schema here: the RPC makes
+        // no register input.
+        "WorkRegisterReadback": schema_for!(meerkat_workgraph::WorkRegisterReadback),
+        "WireWorkRegisterRefusal": schema_for!(crate::wire::WireWorkRegisterRefusal),
+        "WorkRegisterErrorData": schema_for!(crate::wire::WorkRegisterErrorData),
         // Phase 4c — auth-binding wire types.
         "WireAuthBindingRef": schema_for!(crate::wire::WireAuthBindingRef),
         "WireBackendProfile": schema_for!(crate::wire::WireBackendProfile),
@@ -769,6 +789,11 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "SessionInstructionStatusResult": schema_for!(crate::wire::SessionInstructionStatusResult),
         "WireNoActionRecord": schema_for!(crate::wire::WireNoActionRecord),
         "SessionNoActionRecordResult": schema_for!(crate::wire::SessionNoActionRecordResult),
+        "WireGuidanceStatus": schema_for!(crate::wire::WireGuidanceStatus),
+        "WireGuidanceRoad": schema_for!(crate::wire::WireGuidanceRoad),
+        "WireGuidanceReason": schema_for!(crate::wire::WireGuidanceReason),
+        "WireSessionGuidance": schema_for!(crate::wire::WireSessionGuidance),
+        "SessionGuidanceStatusResult": schema_for!(crate::wire::SessionGuidanceStatusResult),
         "MobInstructionWriteResult": schema_for!(crate::wire::MobInstructionWriteResult),
         "MobInstructionStatusResult": schema_for!(crate::wire::MobInstructionStatusResult),
         "WireDecisionPhase": schema_for!(crate::wire::WireDecisionPhase),
@@ -897,6 +922,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "RevokeSessionInstructionParams": schema_for!(crate::wire::RevokeSessionInstructionParams),
         "SessionInstructionStatusParams": schema_for!(crate::wire::SessionInstructionStatusParams),
         "SessionNoActionRecordParams": schema_for!(crate::wire::SessionNoActionRecordParams),
+        "SessionGuidanceStatusParams": schema_for!(crate::wire::SessionGuidanceStatusParams),
         "MobSetInstructionParams": schema_for!(crate::wire::MobSetInstructionParams),
         "MobRevokeInstructionParams": schema_for!(crate::wire::MobRevokeInstructionParams),
         "MobInstructionStatusParams": schema_for!(crate::wire::MobInstructionStatusParams),
@@ -962,6 +988,9 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "ReadyWorkFilter": schema_for!(meerkat_workgraph::ReadyWorkFilter),
         "WorkGraphSnapshotFilter": schema_for!(meerkat_workgraph::WorkGraphSnapshotFilter),
         "WorkGraphEventFilter": schema_for!(meerkat_workgraph::WorkGraphEventFilter),
+        "WorkOrderIdParams": schema_for!(crate::wire::WorkOrderIdParams),
+        "WorkOrderFilter": schema_for!(meerkat_workgraph::WorkOrderFilter),
+        "WorkRegisterReadParams": schema_for!(crate::wire::WorkRegisterReadParams),
     });
     write_pretty_json(output_dir.join("params.json"), &params)?;
 
@@ -3282,7 +3311,10 @@ mod tests {
             let Some(name) = method["name"].as_str() else {
                 continue;
             };
-            if !(name.starts_with("workgraph/goal/") || name.starts_with("workgraph/attention/")) {
+            if !(name.starts_with("workgraph/goal/")
+                || name.starts_with("workgraph/attention/")
+                || name.starts_with("workgraph/orders/"))
+            {
                 continue;
             }
             for field in ["params_type", "result_type"] {
@@ -3293,6 +3325,215 @@ mod tests {
                 assert!(
                     exported_contracts.contains(contract_name),
                     "{name} advertises {field}={contract_name}, but no emitted schema exports that contract"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The contracts the two work order reads name are exported; the
+    /// refusal union is tagged by exactly the caller-visible codes; neither
+    /// the stored order record nor the host's own refusal code is in any
+    /// emitted schema; and the read that takes an id takes nothing else: no
+    /// request field names a party.
+    #[test]
+    fn emitted_work_order_contracts_are_exported_with_their_closed_codes() {
+        let output_dir = temp_output_dir("work-order-contracts");
+        emit_all_schemas(&output_dir).expect("emit schemas");
+        let read_text = |file: &str| fs::read_to_string(output_dir.join(file)).unwrap();
+        let read =
+            |file: &str| -> serde_json::Value { serde_json::from_str(&read_text(file)).unwrap() };
+        let wire_types = read("wire-types.json");
+        let params = read("params.json");
+
+        for expected in [
+            "WorkOrderRead",
+            "WorkOrdersResult",
+            "WireWorkOrderRefusal",
+            "WorkOrderErrorData",
+            "WorkOrderEventKind",
+        ] {
+            assert!(
+                wire_types.get(expected).is_some(),
+                "missing work order wire schema {expected}"
+            );
+        }
+        for expected in ["WorkOrderIdParams", "WorkOrderFilter"] {
+            assert!(
+                params.get(expected).is_some(),
+                "missing work order params schema {expected}"
+            );
+        }
+
+        // A read is made for its reader: the stored record, its decision
+        // and its ledger entry are no emitted contract and no definition of
+        // one.
+        let named = |document: &serde_json::Value, name: &str| {
+            document.get(name).is_some()
+                || document
+                    .as_object()
+                    .expect("schema artifact is an object")
+                    .values()
+                    .any(|schema| schema.pointer(&format!("/$defs/{name}")).is_some())
+        };
+        for stored in [
+            "WorkOrder",
+            "WorkOrderDecision",
+            "WorkOrderEvent",
+            "WorkOrderRefusal",
+        ] {
+            for (file, document) in [("wire-types.json", &wire_types), ("params.json", &params)] {
+                assert!(
+                    !named(document, stored),
+                    "{stored} must have no schema in {file}"
+                );
+            }
+        }
+        assert_eq!(
+            wire_types["WorkOrdersResult"]["properties"]["orders"]["items"]["$ref"],
+            serde_json::json!("#/$defs/WorkOrderRead"),
+            "the page holds reads"
+        );
+
+        let codes = wire_types["WireWorkOrderRefusal"]["oneOf"]
+            .as_array()
+            .expect("the refusal is a tagged union")
+            .iter()
+            .map(|variant| {
+                variant["properties"]["code"]["const"]
+                    .as_str()
+                    .expect("every refusal variant is tagged by a `code` const")
+            })
+            .collect::<Vec<_>>();
+        let host_only = "authority_not_installed";
+        let visible = meerkat_workgraph::WORK_ORDER_REFUSAL_CODES
+            .iter()
+            .copied()
+            .filter(|code| *code != host_only)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes, visible,
+            "the emitted refusal codes are the caller-visible vocabulary, in its order"
+        );
+        for file in [
+            "wire-types.json",
+            "params.json",
+            "rpc-methods.json",
+            "errors.json",
+        ] {
+            assert!(
+                !read_text(file).contains(host_only),
+                "{file} must not name the host's own refusal code"
+            );
+        }
+
+        let id_params = &params["WorkOrderIdParams"];
+        assert_eq!(
+            id_params["properties"]
+                .as_object()
+                .expect("properties")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["order_id"],
+            "workgraph/orders/get takes the order id and nothing else"
+        );
+        assert_eq!(id_params["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            params["WorkOrderFilter"]["additionalProperties"],
+            serde_json::json!(false),
+            "an order filter refuses a field it does not know"
+        );
+
+        fs::remove_dir_all(&output_dir).unwrap();
+    }
+
+    /// The contracts the register's readback names are exported; the
+    /// refusal union is tagged by exactly the register's refusal codes, in
+    /// their order; the request takes the two ways to name a responsibility
+    /// and nothing else, so no request field names a party; and nothing of
+    /// a register input has a schema, because the RPC makes none.
+    #[test]
+    fn emitted_work_register_read_contracts_are_exported_with_their_closed_codes() {
+        let output_dir = temp_output_dir("work-register-read-contracts");
+        emit_all_schemas(&output_dir).expect("emit schemas");
+        let read = |file: &str| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(output_dir.join(file)).unwrap()).unwrap()
+        };
+        let wire_types = read("wire-types.json");
+        let params = read("params.json");
+
+        for expected in [
+            "WorkRegisterReadback",
+            "WireWorkRegisterRefusal",
+            "WorkRegisterErrorData",
+        ] {
+            assert!(
+                wire_types.get(expected).is_some(),
+                "missing register wire schema {expected}"
+            );
+        }
+        let read_params = &params["WorkRegisterReadParams"];
+        assert_eq!(
+            read_params["properties"]
+                .as_object()
+                .expect("the register read's params schema has properties")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["responsibility_id", "work_id"],
+            "workgraph/register/read takes the two ways to name a responsibility and nothing else"
+        );
+        assert_eq!(
+            read_params["additionalProperties"],
+            serde_json::json!(false)
+        );
+
+        let codes = wire_types["WireWorkRegisterRefusal"]["oneOf"]
+            .as_array()
+            .expect("the refusal is a tagged union")
+            .iter()
+            .map(|variant| {
+                variant["properties"]["code"]["const"]
+                    .as_str()
+                    .expect("every refusal variant is tagged by a `code` const")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            meerkat_workgraph::WORK_REGISTER_REFUSAL_CODES,
+            "the emitted refusal codes are the register's vocabulary, in its order"
+        );
+        assert_eq!(
+            wire_types["WorkRegisterErrorData"]["properties"]["work_register_refusal"]["$ref"],
+            serde_json::json!("#/$defs/WireWorkRegisterRefusal"),
+            "the error data carries the refusal"
+        );
+
+        // The RPC reads and makes no input: an input, its request, its
+        // receipt and outcome, the ledger entry, the service's own refusal
+        // type and the succession read are no emitted contract and no
+        // definition of one.
+        let named = |document: &serde_json::Value, name: &str| {
+            document.get(name).is_some()
+                || document
+                    .as_object()
+                    .expect("schema artifact is an object")
+                    .values()
+                    .any(|schema| schema.pointer(&format!("/$defs/{name}")).is_some())
+        };
+        for unserved in [
+            "WorkRegisterInput",
+            "WorkRegisterRequest",
+            "WorkRegisterReceipt",
+            "WorkRegisterOutcome",
+            "WorkRegisterEvent",
+            "WorkRegisterRefusal",
+            "WorkSuccessionRead",
+        ] {
+            for (file, document) in [("wire-types.json", &wire_types), ("params.json", &params)] {
+                assert!(
+                    !named(document, unserved),
+                    "{unserved} must have no schema in {file}"
                 );
             }
         }

@@ -701,11 +701,20 @@ mod scenario_07_session_resume {
         let temp_dir = TempDir::new().unwrap();
         let store_path = temp_dir.path().join("sessions");
 
+        // These are two fresh, tool-free runs, not one interrupted run. With no
+        // retries or fallback, each successful turn makes one inference request.
+        let mut config = Config::default();
+        config.retry.max_retries = 0;
+        let build = || {
+            let mut build = AgentBuildConfig::new(smoke_model());
+            build.tool_dispatcher_override = Some(Arc::new(EmptyToolDispatcher));
+            build
+        };
+
         // Phase 1: Create agent, establish context, save session
         let session_id = {
             let factory = AgentFactory::new(store_path.clone());
-            let config = Config::default();
-            let mut build_config = AgentBuildConfig::new(smoke_model());
+            let mut build_config = build();
             build_config.system_prompt = meerkat::SystemPromptOverride::Set(
                 "You are a helpful assistant. Remember everything the user tells you.".to_string(),
             );
@@ -715,13 +724,14 @@ mod scenario_07_session_resume {
                 .await
                 .expect("Phase 1 agent should build");
 
-            let result = agent
-                .run("My secret code is ALPHA-7. Remember it.".into())
+            let counted = agent
+                .run_counted("My secret code is ALPHA-7. Remember it.".into())
                 .await
                 .expect("Phase 1 turn should succeed");
+            assert_eq!(counted.model_request_count, Some(1), "first fresh run");
 
-            eprintln!("[scenario 7] Phase 1: {}", result.text.trim());
-            result.session_id
+            eprintln!("[scenario 7] Phase 1: {}", counted.result.text.trim());
+            counted.result.session_id
         };
 
         // Phase 2: Create a NEW agent, resume the session, verify context
@@ -744,9 +754,8 @@ mod scenario_07_session_resume {
                 );
             }
 
-            let factory = AgentFactory::new(store_path.clone());
-            let config = Config::default();
-            let mut build_config = AgentBuildConfig::new(smoke_model());
+            let factory = AgentFactory::new(store_path);
+            let mut build_config = build();
             build_config.resume_session = Some(saved_session);
 
             let mut agent = factory
@@ -754,10 +763,17 @@ mod scenario_07_session_resume {
                 .await
                 .expect("Phase 2 agent should build");
 
-            let result = agent
-                .run("What was my secret code?".into())
+            let counted = agent
+                .run_counted("What was my secret code?".into())
                 .await
                 .expect("Phase 2 turn should succeed");
+            assert_eq!(
+                counted.model_request_count,
+                Some(1),
+                "fresh run after reopen"
+            );
+            let result = counted.result;
+            assert_eq!(result.session_id, session_id);
 
             eprintln!("[scenario 7] Phase 2: {}", result.text.trim());
             assert!(

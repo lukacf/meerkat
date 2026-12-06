@@ -31,36 +31,45 @@ use crate::identity::{
 };
 use crate::ids::{AgentIdentity, MobId, ProfileName};
 use crate::portable_profile::{project_portable_profile, wire_runtime_mode};
-use crate::profile::Profile;
+use crate::profile::{Profile, ToolConfig};
 
 pub(crate) fn apply_tool_category_overrides(
     profile: &mut Profile,
     overrides: meerkat_core::ToolCategoryOverrides,
 ) {
-    profile.tools.builtins = overrides.builtins.resolve(profile.tools.builtins);
-    profile.tools.shell = overrides.shell.resolve(profile.tools.shell);
-    profile.tools.comms = overrides.comms.resolve(profile.tools.comms);
-    profile.tools.mob = overrides.mob.resolve(profile.tools.mob);
-    profile.tools.memory = overrides.memory.resolve(profile.tools.memory);
-    profile.tools.schedule = overrides.schedule.resolve(profile.tools.schedule);
-    profile.tools.workgraph = overrides.workgraph.resolve(profile.tools.workgraph);
-    profile.tools.image_generation = overrides
-        .image_generation
-        .resolve(profile.tools.image_generation);
+    apply_tool_category_overrides_to_tools(&mut profile.tools, overrides);
+}
+
+/// The one rule that switches the tool families of a tool configuration by
+/// category overrides: each family's override where there is one, its own
+/// switch otherwise, and a disabled family out of the configuration's own
+/// grant gate. A spawn's category overrides and a store-owned identity's
+/// tool overrides ([`crate::identity::IdentityToolOverrides`]) both apply
+/// through it, and so does the public read of what a build of such an
+/// identity runs on.
+pub(crate) fn apply_tool_category_overrides_to_tools(
+    tools: &mut ToolConfig,
+    overrides: meerkat_core::ToolCategoryOverrides,
+) {
+    tools.builtins = overrides.builtins.resolve(tools.builtins);
+    tools.shell = overrides.shell.resolve(tools.shell);
+    tools.comms = overrides.comms.resolve(tools.comms);
+    tools.mob = overrides.mob.resolve(tools.mob);
+    tools.memory = overrides.memory.resolve(tools.memory);
+    tools.schedule = overrides.schedule.resolve(tools.schedule);
+    tools.workgraph = overrides.workgraph.resolve(tools.workgraph);
+    tools.image_generation = overrides.image_generation.resolve(tools.image_generation);
     // Web search may be unset on a profile: a spawn's choice replaces the
     // profile's, and `Inherit` keeps it, unset included. The resolved value
     // rides the member's stored profile override, so the spawn's choice
     // holds at every later build of the member. (A placed member's choice
     // rides its spec's overlay instead: its resolver keeps the profile's
     // own value.)
-    profile.tools.web_search = overrides
-        .web_search
-        .to_override()
-        .or(profile.tools.web_search);
+    tools.web_search = overrides.web_search.to_override().or(tools.web_search);
     // A spawn that disables a category also drops its families from the
     // member's own grant gate: an explicit disable still means no such
     // tools, where the gate would mount a gated family closed.
-    drop_disabled_families(&mut profile.tools.grant_gated, overrides);
+    drop_disabled_families(&mut tools.grant_gated, overrides);
 }
 
 /// Take out of `gate` the built-in tool families whose category `overrides`

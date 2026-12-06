@@ -1753,6 +1753,36 @@ impl MobResolver {
         }
     }
 
+    /// Take the rows of the mob `mob_id`, a mob this host served beside its
+    /// default mob and its mob set destroyed, out of the host's record of
+    /// the responsibility register's host facts: the decision grants and
+    /// the successions an operator declared for it. What destroys a mob of
+    /// the host calls it after the mob set's destroy answered, beside
+    /// [`Self::release_topology_state_of_a_destroyed_mob`].
+    ///
+    /// `incarnation` is the incarnation the destroy ended: only its rows
+    /// go, so a mob created under the id since keeps what was declared for
+    /// it. `None` where the caller does not know which incarnation ended
+    /// (a repeat that continued a destroy's cleanup): every row under the
+    /// id goes, except the rows of an incarnation that stands under it.
+    /// The host's record reads what stands under the id itself, from the
+    /// mob set's records: where that cannot be read no row leaves and the
+    /// release is owed
+    /// ([`ReleasedRows::Owed`](crate::work_register_declaration::ReleasedRows::Owed)),
+    /// asked again at the mob's next load and at the gateway's next start.
+    /// A runtime that is gone has no record to take a row out of. It loads
+    /// no mob.
+    pub(crate) async fn release_register_rows_of_a_destroyed_mob(
+        &self,
+        mob_id: &MobId,
+        incarnation: Option<meerkat_core::service::MobIncarnationId>,
+    ) -> Result<crate::work_register_declaration::ReleasedRows, String> {
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.release_register_rows(mob_id, incarnation).await,
+            None => Ok(crate::work_register_declaration::ReleasedRows::Kept),
+        }
+    }
+
     /// Release the agent memory of the mob `mob_id`, a mob this host served
     /// beside its default mob and its mob set destroyed: the one directory
     /// of that mob below the launch's memory root, with every file in it.

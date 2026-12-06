@@ -57,7 +57,7 @@ const REFUSED: i64 = -32058;
 const LINE_WAIT: Duration = Duration::from_mins(3);
 
 /// The family's methods, in the order `meta/capabilities` lists them.
-const METHODS: [&str; 14] = [
+const METHODS: [&str; 15] = [
     "meta/identity/adopt",
     "meta/identity/get",
     "meta/identity/list",
@@ -72,6 +72,7 @@ const METHODS: [&str; 14] = [
     "meta/identity/directory",
     "meta/identity/plan",
     "meta/identity/settle_preparation",
+    "meta/identity/tools",
 ];
 
 /// The rows' policy: the stdio host may make every change of an agent of
@@ -92,6 +93,19 @@ fn worker_policy() -> Value {
     })
 }
 
+/// `policy`, with a rule for a change of an agent's tools
+/// (`approval.tools`) that selects whom and what its first approval rule
+/// selects, as the row has left that rule, and gives the same outcome. A
+/// change of tools is no change class: no approval rule names it, and
+/// without this rule it is refused.
+fn tools_ruled_as_the_first_rule(policy: &mut Value) {
+    let mut rule = policy["approval"]["rules"][0].clone();
+    rule.as_object_mut()
+        .expect("the first approval rule")
+        .remove("change");
+    policy["approval"]["tools"] = json!({"rules": [rule]});
+}
+
 /// One `rpc_gateway` process on a pipe. Requests go to its stdin; a reader
 /// thread hands every stdout line to the row, and the row answers the
 /// gateway's roster callback as the SDK host.
@@ -100,10 +114,31 @@ struct Gateway {
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next_id: u64,
+    /// Roster entries the row answers the roster callback after the three
+    /// every row has. Empty unless a row adds some.
+    more_roster: Vec<Value>,
 }
 
 impl Gateway {
     fn start(scratch: &Path) -> Self {
+        Self::start_with(scratch, Some("sk-regression-test"))
+    }
+
+    /// [`Self::start`] of a child that holds no provider key at all: its
+    /// environment is cleared and given only a fixed minimal search path, a
+    /// home inside `scratch` and the two state directories, so nothing of
+    /// the host's environment or home reaches it.
+    ///
+    /// Not closed by this start: a file at a fixed path outside the home
+    /// (a system-wide configuration, were the host to hold one), and an
+    /// authorizer that asks a cloud metadata address for a token with no
+    /// variable at all, which only a profile bound to it would use. No row
+    /// that starts this way binds such a profile.
+    fn start_keyless(scratch: &Path) -> Self {
+        Self::start_with(scratch, None)
+    }
+
+    fn start_with(scratch: &Path, placeholder_key: Option<&str>) -> Self {
         let stderr = File::create(scratch.join(format!(
             "gateway-{}.stderr",
             SystemTime::now()
@@ -112,9 +147,22 @@ impl Gateway {
                 .as_nanos()
         )))
         .expect("gateway stderr file");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"))
-            .arg("--persistent")
-            .env("OPENAI_API_KEY", "sk-regression-test")
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"));
+        command.arg("--persistent");
+        match placeholder_key {
+            Some(key) => {
+                command.env("OPENAI_API_KEY", key);
+            }
+            None => {
+                let home = scratch.join("home");
+                std::fs::create_dir_all(&home).expect("the child's home");
+                command
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("PATH", "/usr/bin:/bin");
+            }
+        }
+        let mut child = command
             .env("XDG_STATE_HOME", scratch.join("xdg-state"))
             .env("XDG_CONFIG_HOME", scratch.join("xdg-config"))
             .current_dir(scratch)
@@ -139,12 +187,41 @@ impl Gateway {
             stdin,
             lines,
             next_id: 0,
+            more_roster: Vec::new(),
         }
     }
 
     fn send(&mut self, message: &Value) {
         writeln!(self.stdin, "{message}").expect("write");
         self.stdin.flush().expect("flush");
+    }
+
+    /// The NAMES of the variables in the child's environment, sorted; never
+    /// a value. The read waits, within a bound, for the child's program to
+    /// be in place: between a spawn and the end of the child's exec the
+    /// kernel answers an empty environment for it, which is no environment
+    /// of the gateway's.
+    #[cfg(target_os = "linux")]
+    fn environment_names(&self) -> Vec<String> {
+        let path = format!("/proc/{}/environ", self.child.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let raw = loop {
+            let raw = std::fs::read(&path).expect("the child's environment");
+            if !raw.is_empty() || std::time::Instant::now() >= deadline {
+                break raw;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut names: Vec<String> = raw
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let name = entry.split(|byte| *byte == b'=').next().unwrap_or_default();
+                String::from_utf8_lossy(name).into_owned()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     /// Send `method` and read stdout until its answer, answering the
@@ -172,20 +249,20 @@ impl Gateway {
                 message.get("id").cloned(),
             ) {
                 let reply = match callback {
-                    "callback/roster_provider/roster" => json!({
-                        "jsonrpc": "2.0",
-                        "id": callback_id,
-                        "result": [
-                            {"identity": HOST_A, "profile": "worker",
-                             "display_name": "Host A",
-                             "additional_instructions": ["Keep the ledger."],
-                             "labels": {"desk": "east"}},
-                            {"identity": DESK, "profile": "worker",
-                             "labels": {"team": "core", "shift": "day", "floor": "2",
-                                        "zone": "b"}},
-                            {"identity": REVIEWER, "profile": "reviewer"},
-                        ],
-                    }),
+                    "callback/roster_provider/roster" => {
+                        let mut roster = vec![
+                            json!({"identity": HOST_A, "profile": "worker",
+                                   "display_name": "Host A",
+                                   "additional_instructions": ["Keep the ledger."],
+                                   "labels": {"desk": "east"}}),
+                            json!({"identity": DESK, "profile": "worker",
+                                   "labels": {"team": "core", "shift": "day", "floor": "2",
+                                              "zone": "b"}}),
+                            json!({"identity": REVIEWER, "profile": "reviewer"}),
+                        ];
+                        roster.extend(self.more_roster.iter().cloned());
+                        json!({"jsonrpc": "2.0", "id": callback_id, "result": roster})
+                    }
                     other => json!({
                         "jsonrpc": "2.0",
                         "id": callback_id,
@@ -209,6 +286,13 @@ impl Gateway {
         if let Some(policy) = policy {
             runtime_options["identity_creation"] = policy;
         }
+        self.init_with(state, mob_config, runtime_options)
+    }
+
+    /// `meta/init` on `state` with the identity roster, the mob
+    /// configuration `mob_config` and the runtime options `runtime_options`
+    /// as they are.
+    fn init_with(&mut self, state: &Path, mob_config: &str, runtime_options: Value) -> Value {
         self.rpc(
             "meta/init",
             json!({
@@ -228,6 +312,13 @@ impl Gateway {
             init["error"].is_null() && init["result"]["contract_version"].is_string(),
             "the launch is accepted: {init:#}"
         );
+        gateway
+    }
+
+    fn launched_keyless(scratch: &Path, policy: Option<Value>) -> Self {
+        let mut gateway = Self::start_keyless(scratch);
+        let init = gateway.init(&scratch.join("state"), policy);
+        assert!(init["error"].is_null() && init["result"]["contract_version"].is_string());
         gateway
     }
 
@@ -2291,12 +2382,6 @@ impl Gateway {
     }
 }
 
-/// The state of a slot whose change waits on a model that takes a system
-/// instruction only ahead of the conversation.
-fn pending_for_the_prefix() -> Value {
-    json!({"state": "pending", "reason": "leading_prefix_only_lowering"})
-}
-
 /// The state of a slot whose change the agent's next run puts in effect.
 fn pending_for_the_next_run() -> Value {
     json!({"state": "pending", "reason": "awaiting_run_start"})
@@ -2309,11 +2394,13 @@ fn in_effect() -> Value {
 
 /// An agent on a model that takes a system instruction only ahead of the
 /// conversation, with a conversation: an update of its instructions through
-/// `meta/identity/update` answers `applies_after_compaction`, which is what
+/// `meta/identity/update` answers `applies_at_next_run`, which is what
 /// `meta/instruction_status` says of the same agent's slot (`pending`,
-/// `leading_prefix_only_lowering`), and a further run leaves the slot so.
+/// `awaiting_run_start`), and the agent's next run puts the change in
+/// effect, on the same conversation and with no compaction: the gateway's
+/// own request for that model carries the entry ahead of the conversation.
 #[test]
-fn an_instructions_update_of_a_prefix_only_agent_with_a_conversation_answers_after_compaction_as_its_status_reads()
+fn an_instructions_update_of_a_prefix_only_agent_with_a_conversation_answers_next_run_and_its_next_run_applies_it()
  {
     let scratch = tempfile::tempdir().unwrap();
     let mut gateway = Gateway::launched_with_keeper_on(scratch.path(), "prefix");
@@ -2323,17 +2410,17 @@ fn an_instructions_update_of_a_prefix_only_agent_with_a_conversation_answers_aft
     assert_eq!(
         (answered, slot),
         (
-            json!({"kind": "applies_after_compaction"}),
-            pending_for_the_prefix(),
+            json!({"kind": "applies_at_next_run"}),
+            pending_for_the_next_run(),
         ),
         "the update's answer and the status read's slot state agree: the change is recorded \
-         and waits for a compaction"
+         and waits for the agent's next run"
     );
     gateway.turn(KEEPER, "SECOND-TURN");
     assert_eq!(
         gateway.keeper_slot_state_once_recorded(),
-        pending_for_the_prefix(),
-        "a further run does not put the change in effect"
+        in_effect(),
+        "the agent's next run put the change in effect"
     );
 }
 
@@ -2341,21 +2428,22 @@ fn an_instructions_update_of_a_prefix_only_agent_with_a_conversation_answers_aft
 /// depend on how the agent's runs start. An autonomous agent starts itself,
 /// so its create answered once its session existed and it has a
 /// conversation when the update arrives. The status read never contradicts
-/// the answer: the slot waits for the prefix, or is in effect already when
-/// the record reached the session before the agent's first run started.
+/// the answer: the slot waits for the agent's next run, or is in effect
+/// already when a run of the agent started after the record reached its
+/// session.
 #[test]
-fn an_instructions_update_of_an_autonomous_prefix_only_agent_answers_after_compaction() {
+fn an_instructions_update_of_an_autonomous_prefix_only_agent_answers_next_run() {
     let scratch = tempfile::tempdir().unwrap();
     let mut gateway = Gateway::launched_with_keeper_on(scratch.path(), "prefix_autonomous");
     let answered = gateway.update_keeper_instructions();
     let slot = gateway.keeper_slot_state_once_recorded();
     assert_eq!(
         answered,
-        json!({"kind": "applies_after_compaction"}),
+        json!({"kind": "applies_at_next_run"}),
         "the update's answer for an autonomous agent on such a model; its slot reads {slot}"
     );
     assert!(
-        slot == pending_for_the_prefix() || slot == in_effect(),
+        slot == pending_for_the_next_run() || slot == in_effect(),
         "the status read does not contradict the answer: {slot}"
     );
 }
@@ -2364,19 +2452,15 @@ fn an_instructions_update_of_an_autonomous_prefix_only_agent_answers_after_compa
 /// first message and updated at once. A create with a first message answers
 /// once the agent's session exists, so the agent has a conversation when
 /// the update arrives, and the update answers by its model: on a model that
-/// takes a system instruction only ahead of the conversation
-/// `applies_after_compaction`, on one that takes it after conversation rows
-/// `applies_at_next_run`. The status read never contradicts the answer: the
-/// slot waits as the answer says, or is in effect already when the record
-/// reached the session before the first run started.
+/// takes a system instruction only ahead of the conversation and on one
+/// that takes it after conversation rows alike, `applies_at_next_run`. The
+/// status read never contradicts the answer: the slot waits as the answer
+/// says, or is in effect already when the record reached the session before
+/// the first run started.
 #[test]
 fn an_instructions_update_right_after_a_create_with_a_first_message_answers_by_the_agents_model() {
     for (profile, expected, waiting) in [
-        (
-            "prefix",
-            "applies_after_compaction",
-            pending_for_the_prefix(),
-        ),
+        ("prefix", "applies_at_next_run", pending_for_the_next_run()),
         ("worker", "applies_at_next_run", pending_for_the_next_run()),
     ] {
         let scratch = tempfile::tempdir().unwrap();
@@ -2396,31 +2480,32 @@ fn an_instructions_update_right_after_a_create_with_a_first_message_answers_by_t
     }
 }
 
-/// What brings a waiting change into effect on a model that takes a system
-/// instruction only ahead of the conversation. A respawn does not: it keeps
-/// the agent's conversation, and the slot still waits after the next run. A
-/// reset does: the agent starts a new conversation, and after its next run
-/// the slot is in effect.
+/// A change on a model that takes a system instruction only ahead of the
+/// conversation needs nothing but the agent's next run. A respawn keeps the
+/// agent's conversation: the run after it puts the change in effect, as any
+/// next run does. A reset starts a new conversation, built from the current
+/// text, and the slot is in effect after its first run too.
 #[test]
-fn an_instructions_update_that_waits_takes_effect_after_a_reset_and_not_after_a_respawn() {
+fn an_instructions_update_takes_effect_at_the_next_run_after_a_respawn_and_after_a_reset() {
     let scratch = tempfile::tempdir().unwrap();
     let mut gateway = Gateway::launched_with_keeper_on(scratch.path(), "prefix");
     gateway.turn(KEEPER, "FIRST-TURN");
     assert_eq!(
         gateway.update_keeper_instructions(),
-        json!({"kind": "applies_after_compaction"})
+        json!({"kind": "applies_at_next_run"})
     );
     assert_eq!(
         gateway.keeper_slot_state_once_recorded(),
-        pending_for_the_prefix()
+        pending_for_the_next_run()
     );
 
     let respawned = gateway.ok("meta/respawn", json!({"identity": KEEPER}));
     gateway.turn(KEEPER, "AFTER-THE-RESPAWN");
     assert_eq!(
         gateway.keeper_slot_state_once_recorded(),
-        pending_for_the_prefix(),
-        "a respawn keeps the conversation, and the change still waits: {respawned:#}"
+        in_effect(),
+        "a respawn keeps the conversation, and its next run puts the change in effect: \
+         {respawned:#}"
     );
 
     let reset = gateway.ok("meta/reset", json!({"identity": KEEPER}));
@@ -11538,4 +11623,1738 @@ async fn an_archive_or_removal_is_not_made_when_the_hosted_mobs_cannot_be_read()
     let record = rig.agent("scout").await.expect("the agent stands");
     assert!(!record.agent.archived, "the agent is not archived");
     rig.shutdown().await;
+}
+
+/// The stdio host reads an agent's tools: every family once, with what
+/// the profile says, what is stored, what the next build mounts and which
+/// switches a change may store. An agent its host configures is changed
+/// in configuration, and the read says so; a profile alone is read for a
+/// new agent, and the read says what the host's policy gives a change of
+/// its tools: nothing while no rule names the tools class, and, where a
+/// rule names it, that the host may change them, with no refusal. The
+/// profiles of this mob switch on neither the shell nor image generation,
+/// so its host composes neither and the read says they are not offered. No
+/// read of the first launch wakes an agent.
+///
+/// Each unit also lists its family's tools as entries, which the row
+/// asserts for themselves beside the unit's own members. Where the host's
+/// policy gives the host no change of tools, every entry refuses its
+/// adding and its handing back as the page refuses the whole
+/// (`access_denied`, the token for a refusal that is no reason token of
+/// its own). Where a rule names the tools class, each entry answers for
+/// its own tool: one the profile gives has nothing to add, one of a family
+/// with no table is not added by itself, a built-in tool can be added, and
+/// each can be handed back.
+#[test]
+fn the_host_reads_an_agents_tools_and_wakes_nothing() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(worker_policy()));
+    let by_id = |page: &Value| -> serde_json::Map<String, Value> {
+        page["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .map(|unit| (unit["id"].as_str().expect("id").to_owned(), unit.clone()))
+            .collect()
+    };
+    // A unit's own members, with its entries set apart: the entries are
+    // asserted for themselves.
+    let own_members = |unit: &Value| -> Value {
+        let mut unit = unit.clone();
+        unit.as_object_mut().expect("a unit").remove("entries");
+        unit
+    };
+    // The entries of a unit: every tool of the family, one entry each.
+    let entries_of = |unit: &Value| -> Vec<Value> {
+        unit["entries"]
+            .as_array()
+            .expect("the unit's entries")
+            .clone()
+    };
+    // The entry of the tool `tool` in a page, whichever unit lists it.
+    let entry_in = |page: &Value, tool: &str| -> Value {
+        page["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .flat_map(|unit| unit["entries"].as_array().expect("entries").iter())
+            .find(|entry| entry["name"] == json!(tool))
+            .unwrap_or_else(|| panic!("no entry of {tool}: {page:#}"))
+            .clone()
+    };
+    let refused = json!({"allowed": false, "reason": "access_denied"});
+    let allowed = json!({"allowed": true});
+
+    let of_the_profile = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_eq!(of_the_profile["profile"], json!("worker"));
+    assert!(
+        of_the_profile.get("spec_digest").is_none(),
+        "{of_the_profile:#}"
+    );
+    assert_eq!(of_the_profile["can_change"], json!(false));
+    assert_eq!(
+        of_the_profile["change_refusal"],
+        json!({"kind": "change_denied", "change": "tools"}),
+        "no rule of the policy names the tools class: {of_the_profile:#}"
+    );
+    let units = by_id(&of_the_profile);
+    assert_eq!(units.len(), 8, "{of_the_profile:#}");
+    assert_eq!(
+        of_the_profile["units"].as_array().map(Vec::len),
+        Some(units.len()),
+        "every family once: {of_the_profile:#}"
+    );
+    assert_eq!(
+        own_members(&units["comms"]),
+        json!({
+            "kind": "family",
+            "id": "comms",
+            "preset": "on",
+            "resolved": {"state": "on"},
+            "switchable": {"enable": false, "disable": false, "reason": "always_on"},
+        })
+    );
+    assert_eq!(
+        own_members(&units["memory"]),
+        json!({
+            "kind": "family",
+            "id": "memory",
+            "preset": "off",
+            "resolved": {"state": "off"},
+            "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
+        })
+    );
+    for family in ["shell", "image_generation"] {
+        assert_eq!(
+            own_members(&units[family]),
+            json!({
+                "kind": "family",
+                "id": family,
+                "preset": "off",
+                "resolved": {"state": "off", "lock": "not_offered_by_host"},
+                "switchable": {"enable": false, "disable": false, "reason": "not_offered_by_host"},
+            }),
+            "{family}"
+        );
+    }
+    for (family, grant) in [
+        ("workgraph", "workgraph_namespace"),
+        ("mob", "spawn_profiles"),
+    ] {
+        assert_eq!(
+            units[family]["switchable"],
+            json!({"enable": false, "disable": false, "reason": "grants_authority"}),
+            "{family}"
+        );
+        assert_eq!(units[family]["grants"], json!([grant]), "{family}");
+    }
+    // No unit's disable is storable.
+    for (family, unit) in &units {
+        assert_eq!(
+            unit["switchable"]["disable"],
+            json!(false),
+            "{family}: {unit:#}"
+        );
+    }
+    // Every unit lists its family's tools as entries: the tool's name as
+    // its title, what the profile gives for it, and nothing stored, since
+    // a profile alone names no agent. No rule of this policy gives the
+    // host a change of tools, so each entry refuses its adding and its
+    // handing back as the page refuses the whole.
+    for (family, unit) in &units {
+        for entry in entries_of(unit) {
+            assert_eq!(entry["title"], entry["name"], "{family}: {entry:#}");
+            assert_eq!(entry["profile"], unit["preset"], "{family}: {entry:#}");
+            assert!(entry.get("stored").is_none(), "{family}: {entry:#}");
+            assert!(entry.get("description").is_none(), "{family}: {entry:#}");
+            assert_eq!(entry["add"], refused, "{family}: {entry:#}");
+            assert_eq!(entry["hand_back"], refused, "{family}: {entry:#}");
+        }
+    }
+    assert_eq!(
+        entry_in(&of_the_profile, "send_message"),
+        json!({
+            "name": "send_message",
+            "title": "send_message",
+            "profile": "on",
+            "add": refused,
+            "hand_back": refused,
+        }),
+        "a tool of the comms family: {of_the_profile:#}"
+    );
+    assert!(
+        entries_of(&units["comms"])
+            .iter()
+            .any(|entry| entry["name"] == json!("send_message")),
+        "the comms unit lists its own tools: {of_the_profile:#}"
+    );
+    assert!(
+        entries_of(&units["builtins"])
+            .iter()
+            .any(|entry| entry["name"] == json!("datetime")),
+        "the built-in unit lists its own tools: {of_the_profile:#}"
+    );
+
+    // An agent its host configures.
+    let record = gateway.get(HOST_A);
+    let of_the_agent = gateway.ok("meta/identity/tools", json!({"name": HOST_A}));
+    assert_eq!(of_the_agent["profile"], json!("worker"));
+    assert_eq!(
+        of_the_agent["spec_digest"], record["spec_digest"],
+        "one digest"
+    );
+    assert!(
+        of_the_agent.get("spec_revision").is_none(),
+        "{of_the_agent:#}"
+    );
+    assert_eq!(of_the_agent["can_change"], json!(false));
+    assert_eq!(
+        of_the_agent["change_refusal"],
+        json!({"kind": "owner_read_only"}),
+        "{of_the_agent:#}"
+    );
+    for (family, unit) in by_id(&of_the_agent) {
+        assert_eq!(unit["override"], json!("inherit"), "{family}: {unit:#}");
+        assert_ne!(
+            unit["active"]["source"],
+            json!("live"),
+            "{family}: {unit:#}"
+        );
+        assert_ne!(unit["usable"]["state"], json!("yes"), "{family}: {unit:#}");
+        assert_eq!(unit["preset"], units[&family]["preset"], "{family}");
+        assert_eq!(unit["resolved"], units[&family]["resolved"], "{family}");
+        assert_eq!(unit["switchable"], units[&family]["switchable"], "{family}");
+        // An agent its host configures is changed in configuration: no
+        // entry of it can be added or handed back here.
+        for entry in entries_of(&unit) {
+            assert!(entry.get("stored").is_none(), "{family}: {entry:#}");
+            assert_eq!(entry["add"], refused, "{family}: {entry:#}");
+            assert_eq!(entry["hand_back"], refused, "{family}: {entry:#}");
+        }
+    }
+    assert!(
+        !of_the_agent.to_string().contains("null"),
+        "{of_the_agent:#}"
+    );
+
+    // The read's own refusals.
+    let nobody = gateway.refused("meta/identity/tools", json!({"name": "nobody"}));
+    assert_eq!(nobody["kind"], json!("identity_unknown"), "{nobody:#}");
+    assert_eq!(nobody["field"], json!("name"), "{nobody:#}");
+    let no_profile = gateway.refused("meta/identity/tools", json!({"profile": "nope"}));
+    assert_eq!(
+        no_profile["kind"],
+        json!("profile_unknown"),
+        "{no_profile:#}"
+    );
+    assert_eq!(no_profile["field"], json!("profile"), "{no_profile:#}");
+    let neither = gateway.refused("meta/identity/tools", json!({}));
+    assert_eq!(neither["kind"], json!("invalid_request"), "{neither:#}");
+    assert_eq!(neither["field"], json!("name"), "{neither:#}");
+    let unknown_member = gateway.refused("meta/identity/tools", json!({"identity": HOST_A}));
+    assert_eq!(
+        unknown_member["kind"],
+        json!("invalid_request"),
+        "{unknown_member:#}"
+    );
+
+    let after = gateway.listed(json!({}));
+    for name in [HOST_A, DESK, REVIEWER] {
+        assert_eq!(
+            named(&after, name)["readiness"],
+            json!("dormant"),
+            "no read woke {name}: {after:?}"
+        );
+    }
+    drop(gateway);
+
+    // Under a policy whose rule names the tools class, the host's change
+    // is admitted by the rules, and nothing else stands in its way: the
+    // read says the host may change them, and carries no refusal.
+    let mut policy = worker_policy();
+    tools_ruled_as_the_first_rule(&mut policy);
+    let second = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(second.path(), Some(policy));
+    let admitted = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_eq!(admitted["can_change"], json!(true), "{admitted:#}");
+    assert!(admitted.get("change_refusal").is_none(), "{admitted:#}");
+    assert_eq!(admitted["access_configured"], json!(true), "{admitted:#}");
+    assert_eq!(admitted["removal"], json!("not_supported"), "{admitted:#}");
+    // The host may change these tools, and each entry answers for its own
+    // tool: one the profile gives has nothing to add; one of a family
+    // with no table is not added by itself; a built-in tool can be added;
+    // each can be handed back.
+    assert_eq!(
+        entry_in(&admitted, "send_message"),
+        json!({
+            "name": "send_message",
+            "title": "send_message",
+            "profile": "on",
+            "add": {"allowed": false, "reason": "tool_given_by_profile"},
+            "hand_back": allowed,
+        }),
+        "{admitted:#}"
+    );
+    assert_eq!(
+        entry_in(&admitted, "memory_search")["add"],
+        json!({"allowed": false, "reason": "tool_family_has_no_table"}),
+        "{admitted:#}"
+    );
+    assert_eq!(
+        entry_in(&admitted, "datetime")["add"],
+        allowed,
+        "{admitted:#}"
+    );
+    for tool in ["memory_search", "datetime"] {
+        assert_eq!(
+            entry_in(&admitted, tool)["hand_back"],
+            allowed,
+            "{tool}: {admitted:#}"
+        );
+    }
+    // The profile no rule names keeps the denial, on the page and on
+    // every entry.
+    let denied = gateway.ok("meta/identity/tools", json!({"profile": "reviewer"}));
+    assert_eq!(
+        denied["change_refusal"]["kind"],
+        json!("change_denied"),
+        "{denied:#}"
+    );
+    for (family, unit) in by_id(&denied) {
+        for entry in entries_of(&unit) {
+            assert_eq!(entry["add"], refused, "{family}: {entry:#}");
+            assert_eq!(entry["hand_back"], refused, "{family}: {entry:#}");
+        }
+    }
+}
+
+/// One agent's single added tool reaches that agent's next build without
+/// the rest of its family, and never its sibling, through the real gateway
+/// process with no provider key. Two agents of one profile that has no
+/// built-in tools, a target and a sibling. One tool of the built-in family
+/// is added to the target: stored at once as that tool alone (the family's
+/// own switch stays as the profile has it), its running member unchanged;
+/// after an archive, an unarchive and a turn its new member has that tool
+/// and no other tool of the family. The sibling is then built anew too:
+/// its new member has none of the family, the added tool included. The
+/// tool is handed back: stored at once, the target's running member still
+/// with it; after the same again its member has none of the family, as
+/// before. The sibling's record and the family's read of it are the same
+/// at every step.
+///
+/// The reads are those of the row before this one: READBACK, the family's
+/// read of each agent's tools (`meta/identity/tools`), here with the
+/// family's entries, one per tool; and THE SESSION'S OWN LIST, the tools
+/// the member's next model request carries
+/// (`meta/identity/resolved_tools`). The family's tools are named by the
+/// read's own entries, so "no other tool of the family" is judged against
+/// every tool the read lists. Neither read is a call of a tool. This row
+/// opens no socket and hands its child no address; it prints whether it
+/// found the loopback interface alone, and refuses to run otherwise when
+/// [`REQUIRE_LOOPBACK_ONLY`] is set.
+#[test]
+fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_never_the_sibling() {
+    const FAMILY: &str = "builtins";
+    const TARGET: &str = "target";
+    const SIBLING: &str = "sibling";
+    /// The tool added: a harmless tool of the family. It reads the clock.
+    const ADDED: &str = "datetime";
+    // The doctor's count is of stored agent choices, not of tools active in a session.
+    fn assert_saved_choices(gateway: &mut Gateway, state: &Path, expected: usize) {
+        use meerkat_core::storage_diagnostics::{FindingSeverity, StorageDiagnosis};
+        let answer = gateway.ok("meta/storage/doctor", json!({"state_dir": state}));
+        let diagnosis: StorageDiagnosis = serde_json::from_value(answer["diagnosis"].clone())
+            .expect("storage doctor returned a diagnosis");
+        let own = state.join("event_log.sqlite3");
+        let mut findings = diagnosis.findings.iter().filter(|f| {
+            f.code == meerkat_store::doctor::FINDING_IDENTITY_TOOL_CHOICES
+                && f.path.as_deref() == Some(own.as_path())
+        });
+        let finding = findings.next().expect("a census for the launch mob store");
+        assert!(findings.next().is_none(), "one census for that store");
+        assert_eq!(finding.severity, FindingSeverity::Info);
+        assert_eq!(
+            finding.message,
+            format!(
+                "{expected} identity-store row(s) of this mob store hold a tool choice of their own (0 unreadable, for which that is not known)"
+            )
+        );
+    }
+    // READBACK: the family's unit of an agent's tools.
+    fn unit(gateway: &mut Gateway, name: &str) -> Value {
+        gateway.ok("meta/identity/tools", json!({"name": name}))["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|unit| unit["id"] == json!(FAMILY))
+            .expect("the family's unit")
+            .clone()
+    }
+    // The entry of one tool in a unit.
+    fn entry(unit: &Value, tool: &str) -> Value {
+        unit["entries"]
+            .as_array()
+            .expect("the unit's entries")
+            .iter()
+            .find(|entry| entry["name"] == json!(tool))
+            .expect("the tool's entry")
+            .clone()
+    }
+    // The family's tools the member has mounted, as the unit names them.
+    fn mounted(unit: &Value) -> Vec<String> {
+        unit.get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool.as_str().expect("a tool name").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    // THE SESSION'S OWN LIST: the names the next model request carries.
+    fn offered(gateway: &mut Gateway, name: &str) -> Vec<String> {
+        let answer = gateway.ok("meta/identity/resolved_tools", json!({"identity": name}));
+        assert_eq!(answer["tools_source"], json!("live"), "{name}: {answer:#}");
+        answer["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool.as_str().expect("a tool name").to_owned())
+            .collect()
+    }
+    // What stays the same for the sibling whether or not it is built anew:
+    // its record, the family's unit and every other family's stored and
+    // resolved members.
+    fn sibling_record(gateway: &mut Gateway) -> Value {
+        let units = gateway.ok("meta/identity/tools", json!({"name": SIBLING}))["units"].clone();
+        let stored: Vec<Value> = units
+            .as_array()
+            .expect("units")
+            .iter()
+            .map(|unit| {
+                json!({
+                    "id": unit["id"],
+                    "override": unit["override"],
+                    "resolved": unit["resolved"],
+                    "entries": unit["entries"],
+                })
+            })
+            .collect();
+        json!({
+            "spec_digest": gateway.get(SIBLING)["spec_digest"],
+            "tool_overrides": gateway.get(SIBLING).get("tool_overrides"),
+            "units": stored,
+        })
+    }
+    // One change of the agent `name` at the digest its record has.
+    fn change(
+        gateway: &mut Gateway,
+        name: &str,
+        method: &str,
+        request_id: &str,
+        set: Option<Value>,
+    ) {
+        let mut params = json!({
+            "request_id": request_id,
+            "name": name,
+            "expected_spec_digest": gateway.digest(name),
+        });
+        if let Some(set) = set {
+            params["set"] = set;
+        }
+        let answer = gateway.ok(method, params);
+        let outcome = answer["outcome"].clone();
+        assert_eq!(outcome, json!("done"), "{method} {request_id}: {answer:#}");
+    }
+    // The next build of `name`: archived, unarchived, and given a turn.
+    fn built_anew(gateway: &mut Gateway, name: &str, step: &str) {
+        change(
+            gateway,
+            name,
+            "meta/identity/archive",
+            &format!("{step}-archive"),
+            None,
+        );
+        change(
+            gateway,
+            name,
+            "meta/identity/unarchive",
+            &format!("{step}-unarchive"),
+            None,
+        );
+        gateway.turn(name, "a word after the rebuild");
+    }
+    observe_isolation("single-tool");
+    let scratch = tempfile::tempdir().unwrap();
+    let mob_config = format!(
+        "{MOB_CONFIG}\n[profiles.kit]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n\
+         runtime_mode = \"turn_driven\"\n\n[profiles.kit.tools]\ncomms = true\n"
+    );
+    let mut policy = worker_policy();
+    policy["approval"]["rules"][0]["target"]["profile"]
+        .as_array_mut()
+        .expect("the rule's profiles")
+        .push(json!("kit"));
+    tools_ruled_as_the_first_rule(&mut policy);
+
+    // The child holds no provider key: its environment is these names.
+    let mut gateway = Gateway::start_keyless(scratch.path());
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        gateway.environment_names(),
+        ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+        "the child's environment, by name"
+    );
+    let init = gateway.init_mob(&scratch.path().join("state"), &mob_config, Some(policy));
+    assert!(
+        init["error"].is_null() && init["result"]["contract_version"].is_string(),
+        "a gateway with no provider key is launched: {init:#}"
+    );
+    let live = |state: &str| json!({"state": state, "source": "live"});
+
+    gateway.create(
+        "create-1",
+        json!([
+            {"name": TARGET, "profile": "kit"},
+            {"name": SIBLING, "profile": "kit"},
+        ]),
+    );
+    gateway.turn(TARGET, "a first word");
+    gateway.turn(SIBLING, "a first word");
+
+    // Before any change: neither agent has a tool of the family. The
+    // family's tools are the read's own entries.
+    let before = unit(&mut gateway, TARGET);
+    let family: Vec<String> = before["entries"]
+        .as_array()
+        .expect("the family's entries")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("a tool name").to_owned())
+        .collect();
+    assert!(
+        family.iter().any(|tool| tool == ADDED) && family.len() > 1,
+        "the family holds the added tool and others beside it: {family:?}"
+    );
+    let others_of = |offered: &[String]| -> Vec<String> {
+        family
+            .iter()
+            .filter(|tool| tool.as_str() != ADDED && offered.contains(tool))
+            .cloned()
+            .collect()
+    };
+    let none_of_the_family = |offered: &[String]| !family.iter().any(|tool| offered.contains(tool));
+    assert_eq!(before["override"], json!("inherit"), "{before:#}");
+    assert_eq!(before["active"], live("off"), "{before:#}");
+    assert!(before.get("tools").is_none(), "{before:#}");
+    assert_eq!(
+        entry(&before, ADDED),
+        json!({
+            "name": ADDED,
+            "title": ADDED,
+            "profile": "off",
+            "add": {"allowed": true},
+            "hand_back": {"allowed": true},
+        }),
+        "the host may add the tool, and nothing is stored: {before:#}"
+    );
+    assert_eq!(
+        unit(&mut gateway, SIBLING),
+        before,
+        "the two agents start alike"
+    );
+    assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
+    assert!(none_of_the_family(&offered(&mut gateway, SIBLING)));
+    let sibling = sibling_record(&mut gateway);
+    let sibling_session = gateway.status(SIBLING)["session_id"].clone();
+    let state = scratch.path().join("state");
+    assert_saved_choices(&mut gateway, &state, 0);
+
+    // ADD: stored at once, as that tool alone; the running member keeps
+    // what it has.
+    change(
+        &mut gateway,
+        TARGET,
+        "meta/identity/update",
+        "add-1",
+        Some(json!({"tool_overrides": {"tools": [ADDED]}})),
+    );
+    assert_eq!(
+        gateway.get(TARGET)["tool_overrides"],
+        json!({"tools": [ADDED]}),
+        "the record holds the one tool and no family"
+    );
+    let added = unit(&mut gateway, TARGET);
+    assert_eq!(added["override"], json!("inherit"), "{added:#}");
+    assert_eq!(entry(&added, ADDED)["stored"], json!("add"), "{added:#}");
+    assert_eq!(
+        entry(&added, ADDED)["add"],
+        json!({"allowed": false}),
+        "a tool the record holds is not added again: {added:#}"
+    );
+    for tool in family.iter().filter(|tool| tool.as_str() != ADDED) {
+        assert!(
+            entry(&added, tool).get("stored").is_none(),
+            "{tool} is not stored: {added:#}"
+        );
+    }
+    assert_eq!(added["active"], live("off"), "{added:#}");
+    assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
+    assert_eq!(sibling_record(&mut gateway), sibling, "after the add");
+    assert_saved_choices(&mut gateway, &state, 1);
+
+    // THE NEXT BUILD: the target's new member has the added tool, and no
+    // other tool of its family.
+    built_anew(&mut gateway, TARGET, "after-add");
+    let on = unit(&mut gateway, TARGET);
+    assert_eq!(on["active"], live("on"), "{on:#}");
+    assert_eq!(on["usable"]["state"], json!("yes"), "{on:#}");
+    assert_eq!(
+        mounted(&on),
+        [ADDED],
+        "the member has mounted the added tool alone: {on:#}"
+    );
+    let target_offered = offered(&mut gateway, TARGET);
+    assert!(
+        target_offered.iter().any(|tool| tool == ADDED),
+        "the added tool reaches the target's next build: {target_offered:?}"
+    );
+    assert_eq!(
+        others_of(&target_offered),
+        Vec::<String>::new(),
+        "no other tool of the family reaches it: {target_offered:?}"
+    );
+    // The sibling, never built since: none of the family, the same
+    // session.
+    assert!(none_of_the_family(&offered(&mut gateway, SIBLING)));
+    assert_eq!(gateway.status(SIBLING)["session_id"], sibling_session);
+    assert_eq!(
+        sibling_record(&mut gateway),
+        sibling,
+        "after the target's rebuild"
+    );
+
+    // THE SIBLING'S NEXT BUILD: it never gets the tool.
+    built_anew(&mut gateway, SIBLING, "sibling");
+    let sibling_built = unit(&mut gateway, SIBLING);
+    assert_eq!(sibling_built["active"], live("off"), "{sibling_built:#}");
+    assert!(sibling_built.get("tools").is_none(), "{sibling_built:#}");
+    assert!(
+        entry(&sibling_built, ADDED).get("stored").is_none(),
+        "{sibling_built:#}"
+    );
+    assert!(none_of_the_family(&offered(&mut gateway, SIBLING)));
+    assert!(
+        gateway.get(SIBLING).get("tool_overrides").is_none(),
+        "the sibling's record holds no tool"
+    );
+    // The target keeps its tool while the sibling is built.
+    assert!(
+        offered(&mut gateway, TARGET)
+            .iter()
+            .any(|tool| tool == ADDED)
+    );
+
+    // HAND BACK: stored at once; the running member still has the tool.
+    change(
+        &mut gateway,
+        TARGET,
+        "meta/identity/update",
+        "hand-back-1",
+        Some(json!({"tool_overrides": {}})),
+    );
+    assert!(
+        gateway.get(TARGET).get("tool_overrides").is_none(),
+        "the record holds no tool again"
+    );
+    let handed_back = unit(&mut gateway, TARGET);
+    assert!(
+        entry(&handed_back, ADDED).get("stored").is_none(),
+        "{handed_back:#}"
+    );
+    assert_eq!(handed_back["active"], live("on"), "{handed_back:#}");
+    assert!(
+        offered(&mut gateway, TARGET)
+            .iter()
+            .any(|tool| tool == ADDED)
+    );
+
+    assert_saved_choices(&mut gateway, &state, 0);
+
+    // THE NEXT BUILD AGAIN: the target has none of the family, as before.
+    built_anew(&mut gateway, TARGET, "after-hand-back");
+    let back = unit(&mut gateway, TARGET);
+    assert_eq!(back, before, "the target is as it was before the add");
+    assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
+    assert!(none_of_the_family(&offered(&mut gateway, SIBLING)));
+}
+
+// ---- A scripted loopback model, for the outcome of a real tool call ----
+
+/// The model alias the outcome row's profiles run on.
+const OUTCOME_MODEL: &str = "identity-methods-outcome";
+/// The tool the scripted model calls: of the built-in family, read-only,
+/// and for an agent with no tasks its answer is the empty list, which
+/// depends on neither the clock nor the host.
+const OUTCOME_TOOL: &str = "task_list";
+/// A second tool of the built-in family, which the scripted model calls
+/// in a marked turn whose tag starts with [`OUTCOME_OTHER_PREFIX`]: it
+/// reads the clock.
+const OUTCOME_OTHER_TOOL: &str = "datetime";
+/// The start of the tag of a marked turn in which the scripted model
+/// calls [`OUTCOME_OTHER_TOOL`] in place of [`OUTCOME_TOOL`].
+const OUTCOME_OTHER_PREFIX: &str = "other-";
+/// The mark of a turn in which the scripted model makes its one call.
+const OUTCOME_MARK: &str = "OUTCOME-";
+
+/// The tool the scripted model calls in the marked turn tagged `tag`.
+fn outcome_tool(tag: &str) -> &'static str {
+    if tag.starts_with(OUTCOME_OTHER_PREFIX) {
+        OUTCOME_OTHER_TOOL
+    } else {
+        OUTCOME_TOOL
+    }
+}
+
+/// One request the loopback model was sent: its target, the names of
+/// its headers, lower case and sorted, and its body.
+#[derive(Clone)]
+struct ModelRequest {
+    target: String,
+    header_names: Vec<String>,
+    body: Value,
+}
+
+/// The header names this client is expected to send the model, sorted: a
+/// header beyond them, a credential among them, fails the outcome row.
+const MODEL_REQUEST_HEADERS: [&str; 4] = ["accept", "content-length", "content-type", "host"];
+
+fn chat_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Where the newest marked turn of a request starts among its messages,
+/// and that turn's tag.
+fn outcome_turn(body: &Value) -> Option<(usize, String)> {
+    let messages = body["messages"].as_array()?;
+    let at = messages
+        .iter()
+        .rposition(|message| chat_text(message).contains(OUTCOME_MARK))?;
+    let text = chat_text(&messages[at]);
+    let tag: String = text[text.rfind(OUTCOME_MARK)? + OUTCOME_MARK.len()..]
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .collect();
+    (!tag.is_empty()).then_some((at, tag))
+}
+
+/// The answers the tool calls of a request's newest marked turn got, as
+/// the model is sent them.
+fn outcome_answers(body: &Value) -> Vec<String> {
+    let Some((at, _)) = outcome_turn(body) else {
+        return Vec::new();
+    };
+    body["messages"]
+        .as_array()
+        .map(|messages| {
+            messages[at + 1..]
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .map(chat_text)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The scripted model: in a marked turn it calls one tool once (the tool
+/// its tag names, [`outcome_tool`]: [`OUTCOME_TOOL`] unless the tag says
+/// the other one), whether or not the request offers that tool, and
+/// answers in text once the call's answer came back; any other request it
+/// answers in text.
+async fn outcome_chat(
+    axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<ModelRequest>>>>,
+    target: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> impl axum::response::IntoResponse {
+    let turn = outcome_turn(&body);
+    let calls_now = turn.is_some() && outcome_answers(&body).is_empty();
+    let tool = turn.map_or(OUTCOME_TOOL, |(_, tag)| outcome_tool(&tag));
+    let step = {
+        let mut requests = requests.lock().expect("the model's requests");
+        let mut header_names: Vec<String> = headers
+            .keys()
+            .map(|name| name.as_str().to_ascii_lowercase())
+            .collect();
+        header_names.sort();
+        header_names.dedup();
+        requests.push(ModelRequest {
+            target: target.to_string(),
+            header_names,
+            body,
+        });
+        requests.len()
+    };
+    let usage = json!({"prompt_tokens": 10, "completion_tokens": 1});
+    let (delta, finish) = if calls_now {
+        (
+            json!({"tool_calls": [{
+                "index": 0,
+                "id": format!("call-outcome-{step}"),
+                "type": "function",
+                "function": {"name": tool, "arguments": "{}"},
+            }]}),
+            "tool_calls",
+        )
+    } else {
+        (json!({"content": "answered"}), "stop")
+    };
+    let first = json!({"choices": [{"delta": delta}]});
+    let done = json!({"choices": [{"finish_reason": finish}], "usage": usage});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {first}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+/// The loopback model and every request it was sent.
+struct LoopbackModel {
+    base_url: String,
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+/// What one scripted call came to, told apart by what the process sent
+/// the model, never by inference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallOutcome {
+    /// The tool ran and answered: its answer, as the model was sent it.
+    Result { offered: bool, answer: String },
+    /// The tool was not available to the agent: the typed answer the model
+    /// was sent in the tool's place, by its error code.
+    Unavailable { offered: bool, code: String },
+    /// The model was sent no request of the turn, so it issued no call.
+    NoCallAttempted,
+}
+
+impl LoopbackModel {
+    fn start() -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::clone(&requests);
+        let (sender, address) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("the model's runtime");
+            runtime.block_on(async move {
+                let app = axum::Router::new()
+                    .route("/v1/chat/completions", axum::routing::post(outcome_chat))
+                    .route("/chat/completions", axum::routing::post(outcome_chat))
+                    .with_state(state);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind the loopback model");
+                sender
+                    .send(listener.local_addr().expect("the model's address"))
+                    .expect("report the model's address");
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve the loopback model");
+            });
+        });
+        let address = address
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the loopback model's address");
+        Self {
+            base_url: format!("http://{address}"),
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("the model's requests").clone()
+    }
+
+    /// The names of the tools the request that asked the turn `tag` offered
+    /// its model, sorted; none when the model was sent no request of it.
+    fn offered(&self, tag: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .requests()
+            .iter()
+            .find(|request| {
+                outcome_turn(&request.body).is_some_and(|(_, found)| found == tag)
+                    && outcome_answers(&request.body).is_empty()
+            })
+            .and_then(|asked| asked.body["tools"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What the call of the turn `tag` came to.
+    fn outcome(&self, tag: &str) -> CallOutcome {
+        let of_turn: Vec<ModelRequest> = self
+            .requests()
+            .into_iter()
+            .filter(|request| outcome_turn(&request.body).is_some_and(|(_, found)| found == tag))
+            .collect();
+        let Some(asked) = of_turn
+            .iter()
+            .find(|request| outcome_answers(&request.body).is_empty())
+        else {
+            return CallOutcome::NoCallAttempted;
+        };
+        let called = outcome_tool(tag);
+        let offered = asked.body["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == json!(called))
+        });
+        let Some(answer) = of_turn
+            .iter()
+            .find_map(|request| outcome_answers(&request.body).into_iter().next())
+        else {
+            return CallOutcome::NoCallAttempted;
+        };
+        // A tool's error reaches the model as a typed payload that names
+        // its code; anything else is the tool's own answer.
+        match serde_json::from_str::<Value>(&answer)
+            .ok()
+            .and_then(|payload| payload["error"].as_str().map(str::to_owned))
+        {
+            Some(code) => CallOutcome::Unavailable { offered, code },
+            None => CallOutcome::Result { offered, answer },
+        }
+    }
+}
+
+/// The test-only switch of the two process rows: a variable of the test
+/// process (never handed to the gateway child). Set, to any value and the
+/// empty one included, it makes each of them refuse to run unless its
+/// network namespace has the loopback interface alone and no route; a
+/// namespace whose devices cannot be read is refused too. Unset, a row
+/// runs anywhere and claims no isolation: it prints what it found.
+const REQUIRE_LOOPBACK_ONLY: &str = "META_IDENTITY_ROWS_REQUIRE_LOOPBACK_ONLY";
+
+/// Print whether the network namespace of the row `row` has the loopback
+/// interface alone and no route, as the row itself reads it, and refuse to
+/// run when [`REQUIRE_LOOPBACK_ONLY`] is set and it has not.
+fn observe_isolation(row: &str) {
+    // `/proc/net` is the calling process's own network namespace; the
+    // interfaces are the names before the colon, after two heading lines.
+    let found = std::fs::read_to_string("/proc/net/dev")
+        .ok()
+        .map(|devices| {
+            let mut interfaces: Vec<String> = devices
+                .lines()
+                .skip(2)
+                .filter_map(|line| line.split(':').next())
+                .map(|name| name.trim().to_owned())
+                .collect();
+            interfaces.sort();
+            let routes = std::fs::read_to_string("/proc/net/route")
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            let routes_v6_off_loopback = std::fs::read_to_string("/proc/net/ipv6_route")
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .is_some_and(|device| device != "lo")
+                })
+                .count();
+            (interfaces, routes, routes_v6_off_loopback)
+        });
+    let loopback_only = found
+        .as_ref()
+        .is_some_and(|(interfaces, routes, routes_v6)| {
+            *interfaces == ["lo"] && *routes == 0 && *routes_v6 == 0
+        });
+    let said = match (&found, loopback_only) {
+        (None, _) => "not observed on this platform",
+        (Some(_), true) => "yes",
+        (Some(_), false) => "no",
+    };
+    println!("ISOLATION {row}: the loopback interface alone and no route: {said}");
+    if std::env::var_os(REQUIRE_LOOPBACK_ONLY).is_some() {
+        assert!(
+            loopback_only,
+            "{REQUIRE_LOOPBACK_ONLY} is set and this row's network namespace is not the \
+             loopback interface alone with no route (start it inside one, for example \
+             `bwrap --unshare-net`): found {found:?}"
+        );
+    }
+}
+
+/// A member calls a single tool that was added for it, and the call runs
+/// the tool; its call of another tool of the same family is refused, and
+/// its sibling's call of the added tool is answered as a tool the sibling
+/// does not have: the real gateway process, no provider key, on the rig
+/// of the row before this one (the scripted model on 127.0.0.1, the same
+/// isolation preflight, the same three outcomes told apart by what the
+/// process sent the model).
+///
+/// Target and sibling of one profile, which has no built-in tools. One
+/// tool of the built-in family ([`OUTCOME_TOOL`], read-only) is added to
+/// the target's record, and the target is built anew. Then, a marked turn
+/// each: the target calls the added tool, which is offered and answers
+/// with its own result; the target calls another tool of the family
+/// ([`OUTCOME_OTHER_TOOL`]), which is not offered, and the call is refused
+/// with the typed code `access_denied` (the build holds the rest of the
+/// family back from the member); the sibling calls the added tool and the
+/// other one, neither offered, both answered `tool_not_found` (it has
+/// none of the family). The tool is handed back and the target built
+/// anew: its call of the tool is answered as not there again, as before
+/// the add. Beside the outcomes stands the family's read of the same
+/// agent.
+#[test]
+fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_does_its_sibling() {
+    const FAMILY: &str = "builtins";
+    const TARGET: &str = "target";
+    const SIBLING: &str = "sibling";
+    // The family's unit of an agent's tools, as the family's read has it.
+    fn unit(gateway: &mut Gateway, name: &str) -> Value {
+        gateway.ok("meta/identity/tools", json!({"name": name}))["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|unit| unit["id"] == json!(FAMILY))
+            .expect("the family's unit")
+            .clone()
+    }
+    // One change of the target at the digest its record has.
+    fn change(gateway: &mut Gateway, method: &str, request_id: &str, set: Option<Value>) {
+        let mut params = json!({
+            "request_id": request_id,
+            "name": TARGET,
+            "expected_spec_digest": gateway.digest(TARGET),
+        });
+        if let Some(set) = set {
+            params["set"] = set;
+        }
+        let answer = gateway.ok(method, params);
+        let outcome = answer["outcome"].clone();
+        assert_eq!(outcome, json!("done"), "{method} {request_id}: {answer:#}");
+    }
+    // The target's next build: archived and unarchived; its next turn
+    // builds its member.
+    fn rebuilt(gateway: &mut Gateway, step: &str) {
+        change(
+            gateway,
+            "meta/identity/archive",
+            &format!("{step}-archive"),
+            None,
+        );
+        change(
+            gateway,
+            "meta/identity/unarchive",
+            &format!("{step}-unarchive"),
+            None,
+        );
+    }
+    // One marked turn of an agent, and what its call came to. The tag
+    // says which tool the scripted model calls ([`outcome_tool`]).
+    fn called(gateway: &mut Gateway, model: &LoopbackModel, name: &str, tag: &str) -> CallOutcome {
+        gateway.turn(name, &format!("{OUTCOME_MARK}{tag} call the tool"));
+        model.outcome(tag)
+    }
+    observe_isolation("single-tool-outcome");
+
+    let scratch = tempfile::tempdir().unwrap();
+    let model = LoopbackModel::start();
+    let profile = |name: &str| {
+        format!(
+            "\n[profiles.{name}]\nmodel = \"{OUTCOME_MODEL}\"\nprovider = \"self_hosted\"\n\
+             external_addressable = true\nruntime_mode = \"turn_driven\"\n\n\
+             [profiles.{name}.tools]\ncomms = true\n"
+        )
+    };
+    let mob_id = "meta-identity-methods-single-tool-outcome";
+    let mob_config = format!(
+        "[mob]\nid = \"{mob_id}\"\n{}{}{}",
+        profile("worker"),
+        profile("reviewer"),
+        profile("kit"),
+    );
+    // The host's configuration: the model alias is served by a self-hosted
+    // server at the loopback address, bound with no credential.
+    let mut host_config = format!(
+        "[self_hosted]\ndefault_model = \"{OUTCOME_MODEL}\"\n\n[self_hosted.servers.loop]\n\
+         base_url = \"{}\"\n\n[self_hosted.models.\"{OUTCOME_MODEL}\"]\nserver = \"loop\"\n\
+         remote_model = \"{OUTCOME_MODEL}\"\ndisplay_name = \"Outcome row model\"\n\
+         family = \"{OUTCOME_MODEL}\"\n",
+        model.base_url
+    );
+    for realm in ["global".to_owned(), format!("mob.{mob_id}")] {
+        host_config.push_str(&format!(
+            "\n[realm.\"{realm}\"]\ndefault_binding = \"loop\"\n\n\
+             [realm.\"{realm}\".backend.loop]\nprovider = \"self_hosted\"\n\
+             backend_kind = \"self_hosted\"\n\n[realm.\"{realm}\".auth.loop]\n\
+             provider = \"self_hosted\"\nauth_method = \"none\"\n\
+             source = {{ kind = \"platform_default\" }}\n\n\
+             [realm.\"{realm}\".binding.loop]\nbackend_profile = \"loop\"\n\
+             auth_profile = \"loop\"\ndefault_model = \"{OUTCOME_MODEL}\"\n\
+             provider_default = true\n"
+        ));
+    }
+    let host_config_path = scratch.path().join("meerkat-config.toml");
+    std::fs::write(&host_config_path, host_config).expect("the host's configuration");
+    let mut policy = worker_policy();
+    policy["approval"]["rules"][0]["target"]["profile"]
+        .as_array_mut()
+        .expect("the rule's profiles")
+        .push(json!("kit"));
+    tools_ruled_as_the_first_rule(&mut policy);
+
+    let mut gateway = Gateway::start_keyless(scratch.path());
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        gateway.environment_names(),
+        ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+        "the child's environment, by name"
+    );
+    let init = gateway.init_with(
+        &scratch.path().join("state"),
+        &mob_config,
+        json!({"meerkat_config_path": host_config_path, "identity_creation": policy}),
+    );
+    assert!(
+        init["error"].is_null() && init["result"]["contract_version"].is_string(),
+        "a gateway with no provider key is launched on the loopback model: {init:#}"
+    );
+    let live = |state: &str| json!({"state": state, "source": "live"});
+    // The added tool's own answer: offered, and the empty list of an agent
+    // that has no tasks.
+    let answered = CallOutcome::Result {
+        offered: true,
+        answer: "[]".to_owned(),
+    };
+    // A tool the member does not have: not offered, and the typed answer
+    // the model is sent in the tool's place.
+    let not_there = CallOutcome::Unavailable {
+        offered: false,
+        code: "tool_not_found".to_owned(),
+    };
+    // A tool of the family that the record does not add, for a member
+    // that has one tool of that family: not offered, and a call of it is
+    // refused with the typed code of a tool the member may not call.
+    let held_back = CallOutcome::Unavailable {
+        offered: false,
+        code: "access_denied".to_owned(),
+    };
+
+    gateway.create(
+        "create-1",
+        json!([
+            {"name": TARGET, "profile": "kit"},
+            {"name": SIBLING, "profile": "kit"},
+        ]),
+    );
+
+    // BEFORE THE ADD: neither agent has the tool.
+    let target_before = called(&mut gateway, &model, TARGET, "before-target");
+    let sibling_before = called(&mut gateway, &model, SIBLING, "before-sibling");
+    assert_eq!(target_before, not_there);
+    assert_eq!(sibling_before, not_there);
+    assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
+
+    // THE ADD AND THE TARGET'S NEXT BUILD: the record holds the one tool
+    // and no family.
+    change(
+        &mut gateway,
+        "meta/identity/update",
+        "add-1",
+        Some(json!({"tool_overrides": {"tools": [OUTCOME_TOOL]}})),
+    );
+    assert_eq!(
+        gateway.get(TARGET)["tool_overrides"],
+        json!({"tools": [OUTCOME_TOOL]}),
+        "the record holds the one tool and no family"
+    );
+    rebuilt(&mut gateway, "add");
+    // The target calls the added tool: it runs and answers.
+    let target_added = called(&mut gateway, &model, TARGET, "added-target");
+    // The target calls another tool of the same family: refused.
+    let target_other = called(&mut gateway, &model, TARGET, "other-target");
+    // The sibling calls the added tool, and the other one: not there.
+    let sibling_added = called(&mut gateway, &model, SIBLING, "added-sibling");
+    let sibling_other = called(&mut gateway, &model, SIBLING, "other-sibling");
+    assert_eq!(target_added, answered, "the added tool runs for the target");
+    assert_eq!(
+        target_other, held_back,
+        "another tool of the family is not offered to the target, and its call is refused"
+    );
+    assert_eq!(
+        sibling_added, not_there,
+        "the added tool is no tool of the sibling's"
+    );
+    assert_eq!(sibling_other, not_there);
+    let on = unit(&mut gateway, TARGET);
+    assert_eq!(on["active"], live("on"), "{on:#}");
+    assert_eq!(
+        on["tools"],
+        json!([OUTCOME_TOOL]),
+        "the member has mounted the added tool alone: {on:#}"
+    );
+    assert_eq!(unit(&mut gateway, SIBLING)["active"], live("off"));
+    assert!(
+        gateway.get(SIBLING).get("tool_overrides").is_none(),
+        "the sibling's record holds no tool"
+    );
+
+    // THE HAND-BACK AND THE TARGET'S NEXT BUILD: not there again.
+    change(
+        &mut gateway,
+        "meta/identity/update",
+        "hand-back-1",
+        Some(json!({"tool_overrides": {}})),
+    );
+    rebuilt(&mut gateway, "hand-back");
+    let target_back = called(&mut gateway, &model, TARGET, "back-target");
+    assert_eq!(target_back, not_there);
+    assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
+
+    // Two requests a call, seven calls. Each carries exactly the headers
+    // this client is expected to send, so none is a credential, and its
+    // target is the one path with no query.
+    let requests = model.requests();
+    assert_eq!(requests.len(), 14);
+    for request in &requests {
+        assert_eq!(
+            request.header_names, MODEL_REQUEST_HEADERS,
+            "the header names of a request to the model"
+        );
+        assert_eq!(request.target, "/v1/chat/completions");
+    }
+    // The table of the seven calls, for the record of a run.
+    println!(
+        "OUTCOMES\n before the add: target {target_before:?}, sibling {sibling_before:?}\n \
+         after the add and the target's build: target calls the added tool {target_added:?}\n \
+         target calls another tool of the family {target_other:?}\n sibling calls the added \
+         tool {sibling_added:?}, the other {sibling_other:?}\n after the hand-back and the \
+         target's build: {target_back:?}\n model requests: {}",
+        requests.len()
+    );
+}
+
+/// The tool family the added tool belongs to.
+const MEMBER_CALL_FAMILY: &str = "builtins";
+
+/// The added tool's own answer: offered, and the empty list of an agent
+/// that has no tasks.
+fn outcome_answered() -> CallOutcome {
+    CallOutcome::Result {
+        offered: true,
+        answer: "[]".to_owned(),
+    }
+}
+
+/// A tool the member does not have: not offered, and the typed answer the
+/// model is sent in the tool's place.
+fn outcome_not_there() -> CallOutcome {
+    CallOutcome::Unavailable {
+        offered: false,
+        code: "tool_not_found".to_owned(),
+    }
+}
+
+/// A tool of the family that the record does not add, for a member that
+/// has one tool of that family: not offered, and a call of it is refused
+/// with the typed code of a tool the member may not call.
+fn outcome_held_back() -> CallOutcome {
+    CallOutcome::Unavailable {
+        offered: false,
+        code: "access_denied".to_owned(),
+    }
+}
+
+/// What the family's read answers of a unit a built member has in the
+/// state `state`.
+fn live_state(state: &str) -> Value {
+    json!({"state": state, "source": "live"})
+}
+
+/// The scene of the single tool's rows: a gateway process with no provider
+/// key on a persistent state directory, the scripted model on 127.0.0.1, a
+/// mob whose profile `kit` has no built-in tools, and a policy that lets
+/// the stdio host create and adopt an agent of that profile and change its
+/// tools. The scene keeps what its launch was given, so a row can end the
+/// process and start another on the same state.
+struct MemberCallScene {
+    scratch: tempfile::TempDir,
+    model: LoopbackModel,
+    mob_config: String,
+    runtime_options: Value,
+    gateway: Gateway,
+    /// The address of the gateway's own HTTP listener, as its launch
+    /// answered it.
+    http_base_url: String,
+}
+
+impl MemberCallScene {
+    /// The scene of the row `row`, launched. `more_options` are runtime
+    /// options beside the scene's own; `more_roster` are roster entries the
+    /// row answers beside the three every row has.
+    fn launch(row: &str, more_options: &Value, more_roster: Vec<Value>) -> Self {
+        observe_isolation(row);
+        let scratch = tempfile::tempdir().unwrap();
+        let model = LoopbackModel::start();
+        let profile = |name: &str| {
+            format!(
+                "\n[profiles.{name}]\nmodel = \"{OUTCOME_MODEL}\"\nprovider = \"self_hosted\"\n\
+                 external_addressable = true\nruntime_mode = \"turn_driven\"\n\n\
+                 [profiles.{name}.tools]\ncomms = true\n"
+            )
+        };
+        let mob_id = format!("meta-identity-methods-{row}");
+        let mob_config = format!(
+            "[mob]\nid = \"{mob_id}\"\n{}{}{}",
+            profile("worker"),
+            profile("reviewer"),
+            profile("kit"),
+        );
+        // The host's configuration: the model alias is served by a
+        // self-hosted server at the loopback address, bound with no
+        // credential.
+        let mut host_config = format!(
+            "[self_hosted]\ndefault_model = \"{OUTCOME_MODEL}\"\n\n[self_hosted.servers.loop]\n\
+             base_url = \"{}\"\n\n[self_hosted.models.\"{OUTCOME_MODEL}\"]\nserver = \"loop\"\n\
+             remote_model = \"{OUTCOME_MODEL}\"\ndisplay_name = \"Outcome row model\"\n\
+             family = \"{OUTCOME_MODEL}\"\n",
+            model.base_url
+        );
+        for realm in ["global".to_owned(), format!("mob.{mob_id}")] {
+            host_config.push_str(&format!(
+                "\n[realm.\"{realm}\"]\ndefault_binding = \"loop\"\n\n\
+                 [realm.\"{realm}\".backend.loop]\nprovider = \"self_hosted\"\n\
+                 backend_kind = \"self_hosted\"\n\n[realm.\"{realm}\".auth.loop]\n\
+                 provider = \"self_hosted\"\nauth_method = \"none\"\n\
+                 source = {{ kind = \"platform_default\" }}\n\n\
+                 [realm.\"{realm}\".binding.loop]\nbackend_profile = \"loop\"\n\
+                 auth_profile = \"loop\"\ndefault_model = \"{OUTCOME_MODEL}\"\n\
+                 provider_default = true\n"
+            ));
+        }
+        let host_config_path = scratch.path().join("meerkat-config.toml");
+        std::fs::write(&host_config_path, host_config).expect("the host's configuration");
+        let mut policy = worker_policy();
+        policy["approval"]["rules"][0]["target"]["profile"]
+            .as_array_mut()
+            .expect("the rule's profiles")
+            .push(json!("kit"));
+        tools_ruled_as_the_first_rule(&mut policy);
+        let mut runtime_options =
+            json!({"meerkat_config_path": host_config_path, "identity_creation": policy});
+        if let (Some(options), Some(more)) =
+            (runtime_options.as_object_mut(), more_options.as_object())
+        {
+            options.extend(more.clone());
+        }
+        let (gateway, http_base_url) =
+            Self::started(scratch.path(), &mob_config, &runtime_options, more_roster);
+        Self {
+            scratch,
+            model,
+            mob_config,
+            runtime_options,
+            gateway,
+            http_base_url,
+        }
+    }
+
+    /// A gateway process with no provider key, launched on the state under
+    /// `scratch`, and the address of its HTTP listener.
+    fn started(
+        scratch: &Path,
+        mob_config: &str,
+        runtime_options: &Value,
+        more_roster: Vec<Value>,
+    ) -> (Gateway, String) {
+        let mut gateway = Gateway::start_keyless(scratch);
+        gateway.more_roster = more_roster;
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            gateway.environment_names(),
+            ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"],
+            "the child's environment, by name"
+        );
+        let init = gateway.init_with(&scratch.join("state"), mob_config, runtime_options.clone());
+        assert!(
+            init["error"].is_null() && init["result"]["contract_version"].is_string(),
+            "a gateway with no provider key is launched on the loopback model: {init:#}"
+        );
+        let http_base_url = init["result"]["http_base_url"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_owned();
+        (gateway, http_base_url)
+    }
+
+    /// A restart of the gateway: its process is ended, and another is
+    /// launched on the same state with what the first launch was given.
+    /// Nothing of the first process is left but what it stored.
+    fn restart(&mut self) {
+        // The first process is gone before another opens its state.
+        let _ = self.gateway.child.kill();
+        let _ = self.gateway.child.wait();
+        let more_roster = std::mem::take(&mut self.gateway.more_roster);
+        let (gateway, http_base_url) = Self::started(
+            self.scratch.path(),
+            &self.mob_config,
+            &self.runtime_options,
+            more_roster,
+        );
+        self.gateway = gateway;
+        self.http_base_url = http_base_url;
+    }
+
+    /// The built-in family's unit of an agent's tools, as the family's read
+    /// has it.
+    fn unit(&mut self, name: &str) -> Value {
+        self.gateway
+            .ok("meta/identity/tools", json!({"name": name}))["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|unit| unit["id"] == json!(MEMBER_CALL_FAMILY))
+            .expect("the family's unit")
+            .clone()
+    }
+
+    /// One change of the agent `name` at the digest its record has.
+    fn change(&mut self, name: &str, method: &str, request_id: &str, set: Option<Value>) {
+        let mut params = json!({
+            "request_id": request_id,
+            "name": name,
+            "expected_spec_digest": self.gateway.digest(name),
+        });
+        if let Some(set) = set {
+            params["set"] = set;
+        }
+        let answer = self.gateway.ok(method, params);
+        let outcome = answer["outcome"].clone();
+        assert_eq!(outcome, json!("done"), "{method} {request_id}: {answer:#}");
+    }
+
+    /// The one tool ([`OUTCOME_TOOL`]) is added to the record of `name`,
+    /// which then holds that tool and no family.
+    fn add(&mut self, name: &str, request_id: &str) {
+        self.change(
+            name,
+            "meta/identity/update",
+            request_id,
+            Some(json!({"tool_overrides": {"tools": [OUTCOME_TOOL]}})),
+        );
+        assert_eq!(
+            self.gateway.get(name)["tool_overrides"],
+            json!({"tools": [OUTCOME_TOOL]}),
+            "the record of {name} holds the one tool and no family"
+        );
+    }
+
+    /// The next build of `name`: archived and unarchived; its next turn
+    /// builds its member.
+    fn rebuilt(&mut self, name: &str, step: &str) {
+        self.change(
+            name,
+            "meta/identity/archive",
+            &format!("{step}-archive"),
+            None,
+        );
+        self.change(
+            name,
+            "meta/identity/unarchive",
+            &format!("{step}-unarchive"),
+            None,
+        );
+    }
+
+    /// One marked turn of the agent `name`, and what its call came to. The
+    /// tag says which tool the scripted model calls ([`outcome_tool`]).
+    fn called(&mut self, name: &str, tag: &str) -> CallOutcome {
+        self.gateway
+            .turn(name, &format!("{OUTCOME_MARK}{tag} call the tool"));
+        self.model.outcome(tag)
+    }
+
+    /// One marked turn of the member `member`, which is no agent of the
+    /// family (a side chat), and what its call came to. The message is sent
+    /// to the member as the host sends one to a member by its id; the row
+    /// then waits, within a bound, until the model was sent the call's
+    /// answer.
+    fn called_by_message(&mut self, member: &str, tag: &str) -> CallOutcome {
+        self.gateway.ok(
+            "meta/send_message",
+            json!({"member_id": member,
+                   "message": format!("{OUTCOME_MARK}{tag} call the tool")}),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let outcome = self.model.outcome(tag);
+            if outcome != CallOutcome::NoCallAttempted || std::time::Instant::now() >= deadline {
+                return outcome;
+            }
+            // A request of the row's own keeps it reading the gateway's
+            // lines, so a callback the gateway makes meanwhile is answered.
+            self.gateway.ok("meta/capabilities", json!({}));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// One marked turn of a fork of `source`, and what its call came to:
+    /// the host forks `source` into the helper `fork`, built on the profile
+    /// `profile` its call names, with the marked turn as its task, and the
+    /// answer comes when the fork's run ended.
+    fn called_by_a_fork(
+        &mut self,
+        source: &str,
+        profile: &str,
+        fork: &str,
+        tag: &str,
+    ) -> CallOutcome {
+        self.gateway.ok(
+            "meta/fork_helper",
+            json!({
+                "source_member_id": source,
+                "agent_identity": fork,
+                "task": format!("{OUTCOME_MARK}{tag} call the tool"),
+                "result_label": "answer",
+                "max_text_bytes": 4096,
+                "options": {"role": profile},
+            }),
+        );
+        self.model.outcome(tag)
+    }
+
+    /// One request of the Console's own door on the gateway's HTTP
+    /// listener, which is on the loopback address: the whole answer.
+    fn console(&self, method: &str, params: &Value) -> Value {
+        assert!(
+            self.http_base_url.starts_with("http://127.0.0.1:"),
+            "the gateway's HTTP listener is on the loopback address: {:?}",
+            self.http_base_url
+        );
+        // No proxy: the request goes to the address it names and nowhere
+        // else.
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_mins(1))
+            .build()
+            .expect("an HTTP client");
+        let response = client
+            .post(format!("{}/console/rpc", self.http_base_url))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .expect("the Console answers the request");
+        response.json().expect("the Console answers in JSON")
+    }
+
+    /// A side chat `side` of `source`, forked on the Console as a person
+    /// forks one. A fork that is answered while the source's last run is
+    /// still ending is asked again, within a bound.
+    fn side_chat_of(&mut self, source: &str, side: &str) {
+        let params = json!({"source_member_id": source, "agent_identity": side});
+        let mut forked = Value::Null;
+        for _ in 0..100 {
+            forked = self.console("meta/fork_member", &params);
+            let data = &forked["error"]["data"];
+            let not_yet = data["cause"] == json!("running")
+                || data["kind"] == json!("fork_source_unavailable");
+            if !not_yet {
+                break;
+            }
+            self.gateway.ok("meta/capabilities", json!({}));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            forked["error"].is_null() && forked["result"].is_object(),
+            "the side chat {side} of {source} is forked on the Console: {forked:#}"
+        );
+    }
+
+    /// Every request the model was sent is one of the two of a call the
+    /// row made, and each call made its two: `tags` are the row's calls.
+    /// Each request carries exactly the headers this client is expected to
+    /// send, so none is a credential, and its target is the one path with
+    /// no query.
+    fn every_request_is_of_a_call(&self, tags: &[&str]) {
+        let requests = self.model.requests();
+        let mut by_call: BTreeMap<String, usize> = BTreeMap::new();
+        for request in &requests {
+            assert_eq!(
+                request.header_names, MODEL_REQUEST_HEADERS,
+                "the header names of a request to the model"
+            );
+            assert_eq!(request.target, "/v1/chat/completions");
+            let tag = outcome_turn(&request.body).map_or_else(String::new, |(_, tag)| tag);
+            *by_call.entry(tag).or_default() += 1;
+        }
+        let expected: BTreeMap<String, usize> =
+            tags.iter().map(|tag| ((*tag).to_owned(), 2)).collect();
+        assert_eq!(
+            by_call, expected,
+            "two requests a call, and no request beside the row's calls"
+        );
+    }
+}
+
+/// The single tool added for one agent is still that agent's after a
+/// restart of the gateway: the real gateway process, no provider key, on
+/// the scene of the single tool's call row, ended and launched again on the
+/// same state.
+///
+/// Three agents of one profile, which has no built-in tools. The tool
+/// ([`OUTCOME_TOOL`]) is added to the record of two of them. `target` is
+/// built anew before the restart and calls the tool once, so the process
+/// that ends had mounted it. `late` ran once before its add and is not
+/// built anew: the restart is its next build. `sibling` is given nothing.
+/// After the restart, a marked turn each: `target` and `late` call the
+/// added tool, which is offered and answers with its own result; each calls
+/// another tool of the family ([`OUTCOME_OTHER_TOOL`]), which is not
+/// offered and is refused `access_denied`; `sibling` calls both, neither
+/// offered, both answered `tool_not_found`. The records read as before the
+/// restart. Then the tool is handed back by `target` and the gateway is
+/// restarted again, with no build between: its call is answered as not
+/// there.
+#[test]
+fn a_restart_of_the_gateway_keeps_the_single_added_tool_with_the_agents_it_was_added_for() {
+    const TARGET: &str = "target";
+    const LATE: &str = "late";
+    const SIBLING: &str = "sibling";
+    let mut scene = MemberCallScene::launch("single-tool-restart", &json!({}), Vec::new());
+    scene.gateway.create(
+        "create-1",
+        json!([
+            {"name": TARGET, "profile": "kit"},
+            {"name": LATE, "profile": "kit"},
+            {"name": SIBLING, "profile": "kit"},
+        ]),
+    );
+
+    // BEFORE THE ADD: `late` runs once, so its member is built without the
+    // tool.
+    let late_before = scene.called(LATE, "before-late");
+    assert_eq!(late_before, outcome_not_there());
+
+    // THE ADD, for two agents. The target is built anew and calls the
+    // tool; `late` is not built anew.
+    scene.add(TARGET, "add-target");
+    scene.rebuilt(TARGET, "add-target");
+    scene.add(LATE, "add-late");
+    let target_built = scene.called(TARGET, "built-target");
+    assert_eq!(
+        target_built,
+        outcome_answered(),
+        "the added tool runs for the target before the restart"
+    );
+
+    // THE RESTART: another process, on what the first one stored.
+    scene.restart();
+    for name in [TARGET, LATE] {
+        assert_eq!(
+            scene.gateway.get(name)["tool_overrides"],
+            json!({"tools": [OUTCOME_TOOL]}),
+            "the record of {name} holds the one tool after the restart"
+        );
+    }
+    assert!(
+        scene.gateway.get(SIBLING).get("tool_overrides").is_none(),
+        "the sibling's record holds no tool after the restart"
+    );
+    let target_added = scene.called(TARGET, "added-target");
+    let target_other = scene.called(TARGET, "other-target");
+    let late_added = scene.called(LATE, "added-late");
+    let late_other = scene.called(LATE, "other-late");
+    let sibling_added = scene.called(SIBLING, "added-sibling");
+    let sibling_other = scene.called(SIBLING, "other-sibling");
+    assert_eq!(
+        target_added,
+        outcome_answered(),
+        "the added tool runs for the target after the restart"
+    );
+    assert_eq!(
+        target_other,
+        outcome_held_back(),
+        "another tool of the family is still not offered to the target, and its call is refused"
+    );
+    assert_eq!(
+        late_added,
+        outcome_answered(),
+        "the restart is the next build of an agent whose add was not built before it"
+    );
+    assert_eq!(late_other, outcome_held_back());
+    assert_eq!(
+        sibling_added,
+        outcome_not_there(),
+        "the added tool is no tool of the sibling's after the restart"
+    );
+    assert_eq!(sibling_other, outcome_not_there());
+    for name in [TARGET, LATE] {
+        let on = scene.unit(name);
+        assert_eq!(on["active"], live_state("on"), "{name}: {on:#}");
+        assert_eq!(
+            on["tools"],
+            json!([OUTCOME_TOOL]),
+            "the member of {name} has mounted the added tool alone: {on:#}"
+        );
+    }
+    assert_eq!(scene.unit(SIBLING)["active"], live_state("off"));
+
+    // THE HAND-BACK AND A SECOND RESTART, with no build between: the
+    // restart is the target's next build, and the tool is not there.
+    scene.change(
+        TARGET,
+        "meta/identity/update",
+        "hand-back-1",
+        Some(json!({"tool_overrides": {}})),
+    );
+    scene.restart();
+    let target_back = scene.called(TARGET, "back-target");
+    let late_kept = scene.called(LATE, "kept-late");
+    assert_eq!(target_back, outcome_not_there());
+    assert_eq!(
+        late_kept,
+        outcome_answered(),
+        "the hand-back of one agent takes nothing from the other"
+    );
+    assert_eq!(scene.unit(TARGET)["active"], live_state("off"));
+
+    scene.every_request_is_of_a_call(&[
+        "before-late",
+        "built-target",
+        "added-target",
+        "other-target",
+        "added-late",
+        "other-late",
+        "added-sibling",
+        "other-sibling",
+        "back-target",
+        "kept-late",
+    ]);
+    // The table of the calls, for the record of a run.
+    println!(
+        "OUTCOMES\n before the restart: late before its add {late_before:?}, target built with \
+         the add {target_built:?}\n after the restart: target calls the added tool \
+         {target_added:?}, another of the family {target_other:?}\n late calls the added tool \
+         {late_added:?}, another of the family {late_other:?}\n sibling calls the added tool \
+         {sibling_added:?}, the other {sibling_other:?}\n after the hand-back and a second \
+         restart: target {target_back:?}, late {late_kept:?}"
+    );
 }

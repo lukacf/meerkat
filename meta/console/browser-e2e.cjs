@@ -6324,7 +6324,7 @@ async function runIdentityChangesStoryProof() {
     await form.getByTestId("identity-profile:reviewer").check();
     await form.getByTestId("identity-field:name").fill("auditor");
     await form.getByTestId("identity-submit").click();
-    await notice.getByText("A person must decide this change").waitFor();
+    await notice.getByText("This change is waiting for approval").waitFor();
     await notice.getByTestId("identity-deadline").waitFor();
     await page.screenshot({ path: path.join(evidenceDir, "identity-changes-pending.png"), fullPage: true });
     await notice.getByTestId("identity-withdraw").click();

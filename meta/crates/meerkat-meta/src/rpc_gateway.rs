@@ -144,10 +144,22 @@ struct GatewayRuntimeOptions {
     /// Scoped caller grants for the cross-mob control listener. The empty
     /// default is deny-all, never an implicit open listener.
     control_grants: ControlGrantTable,
+    /// `runtime_options.work_order_exchange_toml`: the host's work order
+    /// exchange declaration for this launch. A newer one than the applied
+    /// declaration is applied before the launch serves anything. It names
+    /// the pairs of the run and marks no member: with it or without it,
+    /// each load of a mob waits for `meta/workgraph/exchanges/apply` before
+    /// a member a row names takes or sends work under it. Absent, what
+    /// was applied before stands.
+    work_order_exchange: Option<crate::work_order_exchange::ExchangeDeclaration>,
     agent_memory: Option<GatewayAgentMemoryOptions>,
     /// WorkGraph service construction switch (default on). `false` disables
     /// the store, member tools, overlays, and the meta/workgraph/* RPCs.
     workgraph: GatewayWorkgraphOption,
+    /// Whether the launch offers its mobs' members the responsibility
+    /// register's tools (`workgraph_register_*`), over the register store
+    /// of its own WorkGraph store (default off). It needs the WorkGraph.
+    work_register_tools: bool,
     /// Live (realtime) transport opt-in (default off). Persistent mode only.
     live: GatewayLiveOption,
     /// DEPRECATED strict experimental GPT Live registration (private
@@ -379,6 +391,7 @@ struct GatewayAgentMemoryOptions {
     /// default; enablement is the application's call (mechanism from
     /// Meta, policy from the app).
     steward: crate::memory::steward::StewardConfig,
+    steward_write_scopes: crate::memory::StewardWriteScopes,
     /// `agent_memory.own_memory_only_profiles`: the profiles whose agents
     /// are listed their own memory only
     /// ([`crate::memory::own_memory_only`]), as the host wrote them. None
@@ -522,8 +535,10 @@ impl Default for GatewayRuntimeOptions {
             member_comms_address: None,
             contacts: None,
             control_grants: ControlGrantTable::new(),
+            work_order_exchange: None,
             agent_memory: None,
             workgraph: GatewayWorkgraphOption::Enabled,
+            work_register_tools: false,
             live: GatewayLiveOption::Disabled,
             #[cfg(feature = "experimental-gpt-live")]
             experimental_live: None,
@@ -1727,6 +1742,86 @@ mod tests {
         };
         assert!(
             err.contains("unsupported runtime_options fields: blob_storage"),
+            "{err}"
+        );
+    }
+
+    /// `runtime_options.work_order_exchange_toml` carries the host's work
+    /// order exchange declaration: a TOML document with a
+    /// `[work_order_exchange]` section, read at parse and refused as a
+    /// whole when it is no declaration, or when it holds a row of another
+    /// gateway. No other key carries one.
+    #[test]
+    fn gateway_runtime_options_read_a_work_order_exchange_declaration() {
+        let absent = parse_gateway_runtime_options(&json!({ "runtime_options": {} }), None)
+            .expect("runtime options");
+        assert!(absent.work_order_exchange.is_none());
+
+        let declared = parse_gateway_runtime_options(
+            &json!({
+                "runtime_options": {
+                    "work_order_exchange_toml": "[work_order_exchange]\nrevision = 3\n"
+                }
+            }),
+            None,
+        )
+        .expect("runtime options");
+        assert_eq!(
+            declared
+                .work_order_exchange
+                .as_ref()
+                .map(crate::work_order_exchange::ExchangeDeclaration::revision),
+            Some(3)
+        );
+
+        for (value, expected) in [
+            (json!(7), "must be a TOML string"),
+            (json!("[mobs]\nremote = \"inproc\"\n"), "is invalid"),
+            (json!("[work_order_exchange]\nrevision = 0\n"), "is invalid"),
+        ] {
+            let err = match parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "work_order_exchange_toml": value } }),
+                None,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("{value} must be refused"),
+            };
+            assert!(
+                err.contains("runtime_options.work_order_exchange_toml") && err.contains(expected),
+                "{err}"
+            );
+        }
+
+        // A declaration that holds a row of another gateway is refused
+        // here too, before anything is built, in the words meta_gateway's
+        // init parameter is refused with.
+        let across_gateways = "[work_order_exchange]\nrevision = 1\n\n\
+            [[work_order_exchange.pair]]\nid = \"desk-to-finance\"\n\
+            offerer_mob = \"desk\"\nofferer_members = [\"liaison\"]\n\
+            acceptor_mob = \"finance\"\nacceptor_member = \"clerk\"\n\
+            to_gateway = \"finance-gateway\"\n";
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_order_exchange_toml": across_gateways } }),
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("a row of another gateway must be refused"),
+        };
+        assert!(
+            err.contains("runtime_options.work_order_exchange_toml is refused: route_not_served")
+                && err.contains("desk-to-finance"),
+            "{err}"
+        );
+
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_order_exchange": "[work_order_exchange]\nrevision = 1\n" } }),
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("the key without _toml is no option"),
+        };
+        assert!(
+            err.contains("unsupported runtime_options fields: work_order_exchange"),
             "{err}"
         );
     }
@@ -8433,6 +8528,57 @@ comms = true
     }
 
     #[test]
+    fn gateway_steward_write_scopes_parses_each_value_and_refuses_an_unknown_one() {
+        use crate::memory::steward::StewardWriteScopes;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parse = |steward| {
+            parse_gateway_runtime_options(
+                &json!({
+                    "runtime_options": { "agent_memory": { "steward": steward } }
+                }),
+                Some(tmp.path()),
+            )
+            .map(|options| {
+                let memory = options.agent_memory.expect("agent memory");
+                (memory.steward.enabled, memory.steward_write_scopes)
+            })
+        };
+
+        for enabled in [false, true] {
+            for steward in [json!(enabled), json!({ "enabled": enabled })] {
+                assert_eq!(
+                    parse(steward).expect("parses"),
+                    (enabled, StewardWriteScopes::All)
+                );
+            }
+        }
+        for (value, expected) in [
+            ("all", StewardWriteScopes::All),
+            ("identity", StewardWriteScopes::Identity),
+            ("own_identity", StewardWriteScopes::OwnIdentity),
+        ] {
+            assert_eq!(
+                parse(json!({ "write_scopes": value })).expect("parses"),
+                (true, expected)
+            );
+        }
+        // A disabled steward does not make an invalid policy valid.
+        for bad in [
+            json!("mob"),
+            json!("Identity"),
+            json!(["identity"]),
+            json!(true),
+            Value::Null,
+        ] {
+            for enabled in [false, true] {
+                let err = parse(json!({ "enabled": enabled, "write_scopes": bad }))
+                    .expect_err("invalid write_scopes must fail at the host boundary");
+                assert!(err.contains("write_scopes must be one of"), "{bad}: {err}");
+            }
+        }
+    }
+
+    #[test]
     fn gateway_steward_max_output_tokens_reaches_effective_memory_profile() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let parse = |steward| {
@@ -9026,6 +9172,71 @@ comms = true
                 "{error}"
             );
         }
+    }
+
+    /// The register's member tools are off unless the host turns them on,
+    /// by a boolean alone, and they need the WorkGraph: an option that
+    /// could do nothing is refused at init.
+    #[test]
+    fn gateway_runtime_options_work_register_tools_is_off_by_default_and_needs_the_workgraph() {
+        let defaults = parse_gateway_runtime_options(&json!({}), None).expect("defaults parse");
+        assert!(!defaults.work_register_tools, "off by default");
+        let unnamed = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "workgraph": true } }),
+            None,
+        )
+        .expect("other options parse");
+        assert!(!unnamed.work_register_tools, "off where it is not named");
+
+        let on = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": true } }),
+            None,
+        )
+        .expect("true parses");
+        assert!(on.work_register_tools);
+        let on_a_durable_graph = parse_gateway_runtime_options(
+            &json!({ "runtime_options": {
+                "work_register_tools": true,
+                "workgraph": "/var/lib/meta/workgraph",
+            } }),
+            None,
+        )
+        .expect("true parses beside a durable WorkGraph directory");
+        assert!(on_a_durable_graph.work_register_tools);
+        let off = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": false, "workgraph": false } }),
+            None,
+        )
+        .expect("false parses, also without a WorkGraph");
+        assert!(!off.work_register_tools);
+
+        for invalid in [
+            json!(1),
+            json!("true"),
+            json!(null),
+            json!({ "enabled": true }),
+        ] {
+            let err = match parse_gateway_runtime_options(
+                &json!({ "runtime_options": { "work_register_tools": invalid } }),
+                None,
+            ) {
+                Ok(_) => panic!("a value that is no boolean should fail: {invalid}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("runtime_options.work_register_tools"), "{err}");
+        }
+        let err = match parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "work_register_tools": true, "workgraph": false } }),
+            None,
+        ) {
+            Ok(_) => panic!("the register tools without a WorkGraph should fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("runtime_options.work_register_tools")
+                && err.contains("runtime_options.workgraph"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -11409,6 +11620,7 @@ fn parse_gateway_runtime_options(
         "member_comms_address",
         "contacts_toml",
         "control_grants_toml",
+        "work_order_exchange_toml",
         "max_sessions",
         "installed_artifacts",
         "event_log",
@@ -11416,6 +11628,7 @@ fn parse_gateway_runtime_options(
         "implicit_delegate_idle_retire_secs",
         "implicit_delegate_idle_sweep_interval_ms",
         "workgraph",
+        "work_register_tools",
         "live",
         #[cfg(feature = "experimental-gpt-live")]
         "experimental_live",
@@ -11709,6 +11922,21 @@ fn parse_gateway_runtime_options(
             }
         };
     }
+    if let Some(value) = runtime_options.get("work_register_tools") {
+        parsed.work_register_tools = value
+            .as_bool()
+            .ok_or_else(|| "runtime_options.work_register_tools must be a boolean".to_string())?;
+    }
+    // The register is kept in the launch's WorkGraph: a launch without one
+    // has no register to offer tools of, and says so at init instead of
+    // starting with an option that does nothing.
+    if parsed.work_register_tools && parsed.workgraph == GatewayWorkgraphOption::Disabled {
+        return Err(
+            "runtime_options.work_register_tools needs the WorkGraph, and \
+             runtime_options.workgraph is false"
+                .to_string(),
+        );
+    }
     if let Some(value) = runtime_options.get("live") {
         parsed.live = match value {
             Value::Bool(true) => GatewayLiveOption::Enabled {
@@ -11857,6 +12085,19 @@ fn parse_gateway_runtime_options(
                 "runtime_options.control_grants_toml must contain a [control_grants] section"
                     .to_string()
             })?;
+    }
+    if let Some(value) = runtime_options.get("work_order_exchange_toml") {
+        let text = value.as_str().ok_or_else(|| {
+            "runtime_options.work_order_exchange_toml must be a TOML string".to_string()
+        })?;
+        // The check meta_gateway's init parameter passes, with its words:
+        // a document that is no declaration, and a declaration that holds
+        // a row of another gateway, refuse the launch here, before
+        // anything is built.
+        parsed.work_order_exchange = Some(
+            crate::UnifiedRuntime::work_order_exchange_of_a_launch(text)
+                .map_err(|error| format!("runtime_options.work_order_exchange_toml {error}"))?,
+        );
     }
     if let Some(value) = runtime_options.get("max_sessions") {
         let max_sessions = value
@@ -12572,6 +12813,7 @@ fn parse_gateway_agent_memory_config(
             store: GatewayAgentMemoryStoreKind::default(),
             distiller: crate::memory::distiller::DistillerConfig::default(),
             steward: crate::memory::steward::StewardConfig::default(),
+            steward_write_scopes: crate::memory::StewardWriteScopes::All,
             own_memory_only_profiles: Vec::new(),
         }));
     }
@@ -12868,8 +13110,11 @@ fn parse_gateway_agent_memory_config(
         Some(value) => parse_gateway_distiller_config(value)?,
     };
     // §8.5 steward block: fail-loud parse; enabled defaults false.
-    let steward = match object.get("steward") {
-        None => crate::memory::steward::StewardConfig::default(),
+    let (steward, steward_write_scopes) = match object.get("steward") {
+        None => (
+            crate::memory::StewardConfig::default(),
+            crate::memory::StewardWriteScopes::All,
+        ),
         Some(value) => parse_gateway_steward_config(value)?,
     };
     // §8.6 Hygienist is parked. Keep only the disabled compatibility forms;
@@ -12965,6 +13210,7 @@ fn parse_gateway_agent_memory_config(
         store,
         distiller,
         steward,
+        steward_write_scopes,
         own_memory_only_profiles,
     }))
 }
@@ -13070,11 +13316,18 @@ fn parse_gateway_distiller_config(
 /// cadence uses the scheduling subsystem's interval-marker grammar.
 fn parse_gateway_steward_config(
     value: &Value,
-) -> Result<crate::memory::steward::StewardConfig, String> {
-    let mut config = crate::memory::steward::StewardConfig::default();
+) -> Result<
+    (
+        crate::memory::StewardConfig,
+        crate::memory::StewardWriteScopes,
+    ),
+    String,
+> {
+    let mut config = crate::memory::StewardConfig::default();
+    let mut write_scopes = crate::memory::StewardWriteScopes::All;
     if let Some(enabled) = value.as_bool() {
         config.enabled = enabled;
-        return Ok(config);
+        return Ok((config, write_scopes));
     }
     let object = value.as_object().ok_or_else(|| {
         "runtime_options.agent_memory.steward must be a boolean or object".to_string()
@@ -13087,6 +13340,7 @@ fn parse_gateway_steward_config(
         "runs_per_day",
         "min_signals",
         "max_output_tokens",
+        "write_scopes",
     ];
     let unsupported = object
         .keys()
@@ -13098,6 +13352,18 @@ fn parse_gateway_steward_config(
             "unsupported runtime_options.agent_memory.steward fields: {}",
             unsupported.join(", ")
         ));
+    }
+    // Where the steward may write. A closed set: an unknown value is an
+    // error, never read as "no limit".
+    if let Some(value) = object.get("write_scopes") {
+        write_scopes = value
+            .as_str()
+            .and_then(crate::memory::steward::StewardWriteScopes::parse)
+            .ok_or_else(|| {
+                "runtime_options.agent_memory.steward.write_scopes must be one of \"all\", \
+                 \"identity\", \"own_identity\""
+                    .to_string()
+            })?;
     }
     if let Some(enabled) = object.get("enabled") {
         config.enabled = enabled.as_bool().ok_or_else(|| {
@@ -13179,7 +13445,7 @@ fn parse_gateway_steward_config(
         }
         config.min_signals = min as u32;
     }
-    Ok(config)
+    Ok((config, write_scopes))
 }
 
 /// Compatibility parser for a parked public surface. Missing is handled by
@@ -21285,8 +21551,12 @@ external_addressable = true
         // bootstrap spec (mob-executor attention overlays + child-mob
         // inheritance), the schedule host, and the RPC surface. The
         // state dir travels along for the cross-process admission
-        // sidecar (a durable store is shareable across processes).
-        let (mut workgraph, workgraph_slot) = match &gateway_options.workgraph {
+        // sidecar (a durable store is shareable across processes). The
+        // register's store is the same store: the launch keeps it for the
+        // members' register tools, which it offers only where
+        // runtime_options.work_register_tools says so.
+        let mut work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>> = None;
+        let (opened_workgraph, workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
                 None,
                 crate::storage_health::StorageSlotSummary::declared_ephemeral(
@@ -21296,19 +21566,22 @@ external_addressable = true
                 ),
             ),
             GatewayWorkgraphOption::Enabled => {
-                match crate::workgraph_wiring::attach_workgraph_tools_for_host(
-                    &inner_builder,
-                    storage_layout.state_dir(),
-                    &schedule_owner_id,
-                    &gateway_options.host_workgraph_attention,
-                ) {
-                    Ok((service, slot)) => (
-                        Some((service, slot, storage_layout.state_dir().to_path_buf())),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(storage_layout.state_dir()) {
+                    Ok(stores) => {
+                        let service = stores.service_for_host(
+                            &schedule_owner_id,
+                            Some(storage_layout.state_dir()),
+                            &gateway_options.host_workgraph_attention,
+                        );
+                        work_register_store = Some(stores.register());
+                        (
+                            Some((service, storage_layout.state_dir().to_path_buf())),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -21323,19 +21596,22 @@ external_addressable = true
                 // Open failure keeps the boot-without-workgraph posture
                 // (health-visible as a degraded slot).
                 let _ = std::fs::create_dir_all(dir);
-                match crate::workgraph_wiring::attach_workgraph_tools_for_host(
-                    &inner_builder,
-                    dir,
-                    &schedule_owner_id,
-                    &gateway_options.host_workgraph_attention,
-                ) {
-                    Ok((service, slot)) => (
-                        Some((service, slot, dir.clone())),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(dir) {
+                    Ok(stores) => {
+                        let service = stores.service_for_host(
+                            &schedule_owner_id,
+                            Some(dir),
+                            &gateway_options.host_workgraph_attention,
+                        );
+                        work_register_store = Some(stores.register());
+                        (
+                            Some((service, dir.clone())),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -21355,15 +21631,15 @@ external_addressable = true
         // reads from the service; a launch that does not speak for its
         // mob's composition opens and attaches nothing (it acts
         // nowhere).
-        let workgraph_pursuit = if let Some((service, _, workgraph_state_dir)) = workgraph.take() {
-            let pursuit = crate::workgraph_pursuit::launch_pursuit(service);
-            let told = pursuit.workgraph_service().clone();
-            let slot = crate::workgraph_wiring::install_workgraph_tools(&inner_builder, &told);
-            workgraph = Some((told, slot, workgraph_state_dir));
-            Some(pursuit)
-        } else {
-            None
-        };
+        let (workgraph, workgraph_pursuit) =
+            if let Some((service, workgraph_state_dir)) = opened_workgraph {
+                let pursuit = crate::workgraph_pursuit::launch_pursuit(service);
+                let told = pursuit.workgraph_service().clone();
+                let slot = crate::workgraph_wiring::install_workgraph_tools(&inner_builder, &told);
+                (Some((told, slot, workgraph_state_dir)), Some(pursuit))
+            } else {
+                (None, None)
+            };
         let workgraph_service = workgraph.as_ref().map(|(service, _, _)| service.clone());
         let agent_mob_tools_slot = Arc::clone(&inner_builder.default_mob_tools);
         let detached_jobs = callback_job_store.as_ref().map(|store| {
@@ -21524,6 +21800,12 @@ external_addressable = true
             // Order matters: workgraph before agent mob tools so child mobs
             // inherit the service at mob-state install time.
             .with_workgraph_service(workgraph_service.clone())
+            // The register's tools on the members' surfaces, only where the
+            // host turned them on.
+            .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
+                gateway_options.work_register_tools,
+                work_register_store,
+            ))
             // Agent mob tools + the schedule host's mob authority (a downstream app
             // 0.7.26 last-link fix): without this, agent-authored schedules
             // can't rewrite to mob-member targets or deliver them.
@@ -21800,6 +22082,10 @@ external_addressable = true
         // durable store instead — and, being cross-process shareable, a
         // cross-process admission sidecar beside it.
         let mut workgraph_sidecar_dir: Option<PathBuf> = None;
+        // The register's store is the WorkGraph's own: the launch keeps it
+        // for the members' register tools, offered only where
+        // runtime_options.work_register_tools says so.
+        let mut work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>> = None;
         let (workgraph_service, ephemeral_workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
                 None,
@@ -21812,18 +22098,21 @@ external_addressable = true
             GatewayWorkgraphOption::DurableDir(dir) => {
                 let _ = std::fs::create_dir_all(dir);
                 workgraph_sidecar_dir = Some(dir.clone());
-                match crate::workgraph_wiring::open_workgraph_service_for_host(
-                    dir,
-                    &schedule_owner_id,
-                    &gateway_options.host_workgraph_attention,
-                ) {
-                    Ok(service) => (
-                        Some(service),
-                        crate::storage_health::StorageSlotSummary::persistent(
-                            "workgraph",
-                            "SqliteWorkGraphStore",
-                        ),
-                    ),
+                match crate::workgraph_wiring::WorkGraphStores::open(dir) {
+                    Ok(stores) => {
+                        work_register_store = Some(stores.register());
+                        (
+                            Some(stores.service_for_host(
+                                &schedule_owner_id,
+                                Some(dir),
+                                &gateway_options.host_workgraph_attention,
+                            )),
+                            crate::storage_health::StorageSlotSummary::persistent(
+                                "workgraph",
+                                "SqliteWorkGraphStore",
+                            ),
+                        )
+                    }
                     Err(error) => (
                         None,
                         crate::storage_health::StorageSlotSummary::degraded(
@@ -21837,18 +22126,22 @@ external_addressable = true
             // ledger. The host's statement goes with its service all the
             // same, as with every WorkGraph service of a gateway: an
             // opted-in host's start then answers `not_taken` for it.
-            GatewayWorkgraphOption::Enabled => (
-                Some(crate::workgraph_wiring::with_host_workgraph_attention(
-                    crate::workgraph_wiring::ephemeral_workgraph_service(&schedule_owner_id),
-                    None,
-                    &gateway_options.host_workgraph_attention,
-                )),
-                crate::storage_health::StorageSlotSummary::declared_ephemeral(
-                    "workgraph",
-                    "MemoryWorkGraphStore",
-                    "declared by the ephemeral launch mode",
-                ),
-            ),
+            GatewayWorkgraphOption::Enabled => {
+                let stores = crate::workgraph_wiring::WorkGraphStores::ephemeral();
+                work_register_store = Some(stores.register());
+                (
+                    Some(stores.service_for_host(
+                        &schedule_owner_id,
+                        None,
+                        &gateway_options.host_workgraph_attention,
+                    )),
+                    crate::storage_health::StorageSlotSummary::declared_ephemeral(
+                        "workgraph",
+                        "MemoryWorkGraphStore",
+                        "declared by the ephemeral launch mode",
+                    ),
+                )
+            }
         };
         // One admission slot per builder that carries the tool surface;
         // the bootstrap spec registers them all so every dispatcher gets
@@ -21917,6 +22210,12 @@ external_addressable = true
             )
         })?
         .with_workgraph_service(workgraph_service.clone())
+        // The register's tools on the members' surfaces, only where the host
+        // turned them on.
+        .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
+            gateway_options.work_register_tools,
+            work_register_store,
+        ))
         .with_runtime_delivery(runtime_delivery.composition.clone())
         .with_agent_mob_tools(agent_mob_tools_slot)
         .map_err(|error| {
@@ -22758,6 +23057,7 @@ external_addressable = true
                         },
                         provider_auth_persistence.clone(),
                         crate::memory_wiring::MemoryStackOver {
+                            steward_write_scopes: agent_memory.steward_write_scopes,
                             taint: None,
                             transcripts: memory_transcripts,
                             #[cfg(test)]
@@ -23071,7 +23371,12 @@ external_addressable = true
             // notice for a mob that is not loaded is asked again later,
             // and loads nothing).
             let notices_runtime = identity_notices_runtime.clone();
+            // The launch takes tool choices as far as each caller's right
+            // goes: the family judges the caller of every change, and the
+            // executor hands Core each write under a gate no wider than
+            // that write needs.
             let mut options = crate::identity_creation::IdentityFamilyOptions::new()
+                .with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::whole())
                 .with_decision_notices(Arc::new(
                     crate::identity_creation::KeyedSendNotices::per_mob(move |mob_id: &str| {
                         let runtime = notices_runtime.get().and_then(std::sync::Weak::upgrade)?;
@@ -23202,6 +23507,7 @@ external_addressable = true
                                 state,
                                 sessions,
                             )
+                            .with_steward_write_scopes(agent_memory.steward_write_scopes)
                             .with_provider_auth(provider_auth_persistence.clone())
                         });
                     crate::gateway_wiring::HostMobMemory::new(
@@ -23437,6 +23743,20 @@ external_addressable = true
 
     resources.schedule_host = schedule_host;
     resources.schedule_watchdog = _schedule_watchdog;
+
+    // The work order exchange declaration the launch carries is taken
+    // before the launch serves anything: a newer one than the applied
+    // declaration is recorded now, and a launch whose declaration could not
+    // be recorded does not go on as if it were in force.
+    if let Some(declaration) = gateway_options.work_order_exchange.take() {
+        if let Err(error) = runtime.declare_work_order_exchange(declaration).await {
+            return Err(fail_init(
+                &request_id,
+                -32603,
+                format!("runtime_options.work_order_exchange_toml could not be applied: {error}"),
+            ));
+        }
+    }
 
     // Cross-mob surfaces: install the inline contact directory (while the
     // runtime is still exclusively owned), the gateway signing identity,

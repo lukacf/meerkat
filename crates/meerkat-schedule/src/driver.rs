@@ -11098,11 +11098,13 @@ mod tests {
             }
             // The second driver's first claim is a late one.
             let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
-            let window_closes = deferred
+            let deadline_ms = deferred
                 .misfire_policy
                 .misfire_deadline_utc(deferred.due_at_utc)
-                .expect("a skip policy has a misfire deadline");
-            while store.get_store_time_utc().await? <= window_closes {
+                .expect("a skip policy has a misfire deadline")
+                .timestamp_millis();
+            // The occurrence machine accepts the entire deadline millisecond.
+            while store.get_store_time_utc().await?.timestamp_millis() <= deadline_ms {
                 sleep(FACT_POLL).await;
             }
             driver = new_driver();

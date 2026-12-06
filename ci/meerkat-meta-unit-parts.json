@@ -75,6 +75,7 @@
       "identity_first::runtime::lifecycle_projection::tests",
       "identity_first::runtime::reset_reprofile_tests",
       "identity_first::runtime::roster_pass_tests",
+      "identity_first::runtime::scoped_memory::tests",
       "live_wiring::owner::tests",
       "mcp_apps_sandbox::tests",
       "member_identity_guard_tests",
@@ -146,7 +147,9 @@
       "unified_runtime::mob_topology_unload_tests",
       "unified_runtime::mob_workgraph_tests",
       "unified_runtime::retired_member_hook_tests",
-      "unified_runtime::second_mob_member_guards_tests"
+      "unified_runtime::second_mob_member_guards_tests",
+      "unified_runtime::work_order_console_door_tests",
+      "unified_runtime::work_order_door_tests"
     ],
     "2": [
       "access::model::tests",
@@ -268,6 +271,8 @@
       "unified_runtime::mob_schedules_tests",
       "unified_runtime::mob_stop::tests",
       "unified_runtime::shutdown_settlement_tests",
+      "unified_runtime::work_register_host_tests",
+      "work_register_declaration::tests",
       "workgraph_wiring::tests"
     ],
     "3": [

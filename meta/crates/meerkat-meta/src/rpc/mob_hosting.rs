@@ -1433,10 +1433,12 @@ impl HostOfMobs {
                 // The mob set continued a destroy the host's caller made:
                 // that destroy ended its mob. The record of whom each
                 // member is private to is told so for the incarnation this
-                // host asked the destroy for.
-                self.owners.asked_destroy_continued(mob_id.as_str());
+                // host asked the destroy for. That incarnation is also the
+                // one whose rows leave the register's record; `None` where
+                // an earlier launch of the host asked the destroy.
+                let ended = self.owners.asked_destroy_continued(mob_id.as_str());
                 let failed_release = if continued.is_ok() {
-                    self.release_what_the_host_kept_of(&mob_id).await
+                    self.release_what_the_host_kept_of(&mob_id, ended).await
                 } else {
                     None
                 };
@@ -1466,7 +1468,8 @@ impl HostOfMobs {
             if self.holds_no_mob_under(&mob_id).await {
                 self.owners.mob_ended(mob_id.as_str(), incarnation);
             }
-            self.release_what_the_host_kept_of(&mob_id).await
+            self.release_what_the_host_kept_of(&mob_id, Some(incarnation))
+                .await
         } else {
             None
         };
@@ -1486,24 +1489,45 @@ impl HostOfMobs {
     /// What the host keeps for the mob `mob_id` beside the mob set's own
     /// storage goes once the mob set finished the mob's destroy, by the
     /// destroy itself or by a repeat that continued its storage cleanup:
-    /// the mob's topology state, and the memory the host kept for the mob.
-    /// A destroy that did not finish or was refused asks for no release.
-    /// Both releases are asked for, whatever the first answered.
+    /// the mob's topology state, the rows the host's record of the
+    /// responsibility register holds for the mob, and the memory the host
+    /// kept for the mob. A destroy that did not finish or was refused asks
+    /// for no release. Every release is asked for, whatever the one before
+    /// it answered. `ended` is the incarnation the destroy ended, or `None`
+    /// where this launch does not know it (a repeat that continued a
+    /// cleanup an earlier launch of the host left owed).
+    ///
+    /// The register's rows go by the incarnation the destroy ended, so a
+    /// mob created under the id since keeps what was declared for it.
+    /// Where the incarnation is not known, every row under the id goes
+    /// except the rows of an incarnation that stands under it. What stands
+    /// under the id is read by the host's record itself, inside its own
+    /// serialization, from the mob set's records and without loading a
+    /// mob; this door reads nothing for it. Where that cannot be read, no
+    /// row leaves: a read that cannot be made is not a yes. The release is
+    /// then owed: the rows stay in the record, in no load's image, in force
+    /// for nobody and counted against the record's limits, and the release
+    /// is asked again at the mob's next load and at the gateway's next
+    /// start; until then an operator can withdraw them.
     ///
     /// Every release that fails is logged with the mob, the release and
     /// the release's own words. The mob is destroyed either way. A
     /// topology release that fails does not change the destroy's answer
     /// (it refuses, and removes nothing, when the mob set hosts a mob
-    /// under the id again by now). Neither does a release of the mob's
-    /// stores that fails: it is logged with the mob and the path it could
-    /// not remove, and the destroy's answer is what it was, because what
-    /// it left is no other mob's to read: a create under the id releases
-    /// the mob's whole directory first and is refused until that
-    /// succeeds. A memory release that fails is returned
+    /// under the id again by now). A failed release of the mob's stores is
+    /// logged but does not change the answer: a create under the id must
+    /// first release that whole directory. A register release that fails or
+    /// is owed does not change it either: those rows stay counted against
+    /// the record's limits but are in force for no mob. They leave on a
+    /// later release or withdrawal. A memory release that fails is returned
     /// and shown in the destroy's answer: memory that is left would be
     /// another mob's to read, were it not released before a create under
     /// the id, which that create does. Nothing is retried here.
-    async fn release_what_the_host_kept_of(&self, mob_id: &MobId) -> Option<FailedRelease> {
+    async fn release_what_the_host_kept_of(
+        &self,
+        mob_id: &MobId,
+        ended: Option<meerkat_core::service::MobIncarnationId>,
+    ) -> Option<FailedRelease> {
         #[cfg(test)]
         destroy_seam::park("release", mob_id.as_str()).await;
         // The releases run to their end on a task the runtime's shutdown
@@ -1521,6 +1545,30 @@ impl HostOfMobs {
                 error = %error,
                 "a release owed after a mob's destroy failed; the destroy's answer stands"
             );
+        }
+        match self
+            .resolver
+            .release_register_rows_of_a_destroyed_mob(mob_id, ended)
+            .await
+        {
+            Ok(crate::work_register_declaration::ReleasedRows::Owed) => tracing::warn!(
+                mob_id = %mob_id,
+                release = "register declarations",
+                "the release of a destroyed mob's rows in the host's record of the register is \
+                 owed: it could not be read whether a mob stands under the id; the destroy's \
+                 answer stands, the rows stay in force for nobody and counted against the \
+                 record's limits, and the release is asked again at the mob's next load and at \
+                 the gateway's next start"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                mob_id = %mob_id,
+                release = "register declarations",
+                error = %error,
+                "a release owed after a mob's destroy failed; the destroy's answer stands, and \
+                 the mob's rows stay in the host's record of the register, counted against its \
+                 limits, until a later release or a withdrawal takes them out"
+            ),
         }
         // The stores that go with a mob, in the mob's own directory. As the
         // topology state's: a release that fails is logged and does not

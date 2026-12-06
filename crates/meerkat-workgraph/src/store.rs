@@ -16,6 +16,10 @@ use crate::attention_weighing_view::{AttentionIncompleteEndsView, AttentionWeigh
 use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
+use crate::order::{WorkOrder, WorkOrderEvent, WorkOrderId, WorkOrderParty, WorkOrderReceipt};
+use crate::order_store::{
+    WorkOrderEventQuery, WorkOrderQuery, WorkOrderStepCommit, WorkOrderStepOutcome,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::targets::StoredItemRow;
 use crate::targets::{WorkItemTargets, WorkItemTargetsUpdate, event_with_item_targets};
@@ -1353,6 +1357,202 @@ pub trait WorkGraphStore: Send + Sync {
         Err(WorkGraphError::UnsupportedBackend(self.kind().to_string()))
     }
 
+    /// Commit ONE step of a work order, atomically, or write nothing.
+    ///
+    /// This is the only write of the order storage: every order input (an
+    /// offer, an accept, a decline, a withdrawal, a closure, and a step a
+    /// commit observed, such as an expiry) is one call. A store runs the
+    /// whole call inside its one write boundary (Memory: its one write
+    /// lock; SQLite: one IMMEDIATE transaction on the one file), so that a
+    /// crash, an error or a lost race leaves NONE of the step's rows.
+    ///
+    /// The store first refuses a malformed step with
+    /// [`WorkOrderStepCommit::validate`] (invalid input, before the
+    /// boundary). Inside the boundary it checks, in this order, and stops
+    /// at the first check that fails, having written nothing:
+    ///
+    /// 1. **The key.** When `step.input` is `Some` and its caller has
+    ///    already recorded the key `input.receipt.identity.key` in the
+    ///    order's realm and namespace: [`WorkOrderStepOutcome::KeyRecorded`]
+    ///    with the receipt that caller recorded FIRST under that key,
+    ///    unchanged. A key is recorded per caller
+    ///    ([`crate::WorkOrderKeyedInput`]): the same key text recorded by
+    ///    another caller is another row and is not looked at. The store
+    ///    never compares digests and never judges replay against conflict;
+    ///    the caller does.
+    /// 2. **The order's version.** `step.expected_order_version` is `None`
+    ///    for an offer: no order with `step.order.id` may exist. `Some(v)`:
+    ///    the stored order must exist at version `v`. Otherwise
+    ///    [`WorkOrderStepOutcome::OrderMoved`] naming that order, with the
+    ///    stored order as it is (`None` when there is none).
+    /// 3. **The second order**, when `step.second` is `Some`: the stored
+    ///    order `second.order.id` must exist at `second.expected_version`, else
+    ///    [`WorkOrderStepOutcome::OrderMoved`] naming THAT order.
+    /// 4. **The item part** ([`crate::WorkOrderItemPart`]): `Pin` and
+    ///    `Cas` need the item to exist at exactly the stated revision, else
+    ///    [`WorkOrderStepOutcome::ItemMoved`] with the stored revision
+    ///    (`None` when there is no such item). `Insert` needs the item id
+    ///    to be free (`WorkGraphError::Conflict` otherwise) and, with a
+    ///    parent edge, the edge to pass `WorkGraphMachine::validate_link`
+    ///    against the stored graph plus the new item. `Cas` attention
+    ///    updates are checked exactly as
+    ///    [`Self::update_item_and_attention_cas`] checks them (binding
+    ///    present, its revision, target occupancy), with the same errors.
+    ///    Then each of `step.item_conditions`
+    ///    ([`crate::WorkOrderItemCondition`]), in order: the item must
+    ///    exist in the order's realm and namespace at exactly the stated
+    ///    revision, else [`WorkOrderStepOutcome::ItemMoved`] naming it.
+    ///    A condition is read against the stored state, before the step's
+    ///    own writes, and writes nothing.
+    /// 5. **The live slot.** After the step, an item has at most one
+    ///    offered and at most one accepted order
+    ///    ([`crate::WorkOrderLiveSlot`]). For each order the step writes
+    ///    (`second`, then `order`) that is live and has a subject item, no
+    ///    OTHER stored order (one the step does not write) may hold the
+    ///    same slot of the same item, else
+    ///    [`WorkOrderStepOutcome::SlotTaken`] naming the holder. The two
+    ///    orders of one step may not take one slot either (invalid input).
+    ///
+    /// Then it writes, all or nothing: the item part (the item row, its
+    /// events appended to the ITEM ledger in the given order with the
+    /// store's derived facts added to the last one as `insert_item` and
+    /// `update_item_cas` add them, the attention rows with their events,
+    /// the parent edge with its event); the second order row and its event;
+    /// the order row and its event (both events appended to the ORDER
+    /// ledger, the second order's first, each given the next `seq`); and,
+    /// when `step.input` is `Some`, the key row of that caller and key,
+    /// holding that receipt. A
+    /// `Pin` writes nothing of the item. The answer is
+    /// [`WorkOrderStepOutcome::Committed`] with the rows as stored.
+    ///
+    /// The moved/taken/recorded outcomes are answers, not errors: the
+    /// caller maps each to its typed refusal or replay verdict. `Err` is
+    /// for a malformed step, a store failure and the item-side errors named
+    /// above; nothing is written in that case either, with the one
+    /// exception of a commit call that failed, which the next paragraph
+    /// names.
+    ///
+    /// A step that rewrites an existing item (a compare-and-swap item
+    /// part) is an item write, and carries what such a write carries for
+    /// the attention weighing ledger in the part itself
+    /// (`WorkOrderItemCas::written_by`). A store that keeps a ledger makes
+    /// that write's mark after every check passed, with the step's other
+    /// writes, behind the item's row and IN FRONT OF the step's own
+    /// rewrites of the item's attention rows: the mark reads the bindings
+    /// as stored, so a record of another holder takes the mark of the
+    /// step's write though the step stops its binding. The item ledger's
+    /// entries of a part that carries a mark are recorded for the writer
+    /// the mark names. A mark that cannot be made is answered
+    /// [`WorkOrderStepOutcome::AttentionMarkNotMade`] with the store's own
+    /// binding and text, and nothing of the step is written: an answer of
+    /// its own, never a store failure's text, so that the caller answers
+    /// it as it answers every marked write. A part that carries no mark, a
+    /// store with no ledger and a handle that holds no continuity witness
+    /// mark nothing. A step that carries a mark through a handle that
+    /// holds the witness is a marked write in its commit call too: where
+    /// that call fails, whether the step and its mark were committed is
+    /// not known, and the answer is `Err(WorkGraphError::CommitNotKnown)`;
+    /// the step's key answers a repeat. The failed commit call of every
+    /// other step stays a store failure.
+    ///
+    /// This method and the six order methods after it
+    /// ([`Self::holds_order_steps`], [`Self::commit_order_step_while`],
+    /// [`Self::get_order`], [`Self::get_order_input`],
+    /// [`Self::list_orders`], [`Self::list_order_events`]) are provided: a
+    /// store that keeps no orders leaves them and answers "unsupported",
+    /// which is true of it. A store that WRAPS another store must forward
+    /// all seven: one it leaves out answers "unsupported" for a store that
+    /// does keep orders.
+    async fn commit_order_step(
+        &self,
+        _step: WorkOrderStepCommit,
+    ) -> Result<WorkOrderStepOutcome, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// Whether this store can run a host's hold inside its write boundary
+    /// ([`Self::commit_order_step_while`]). A caller asks this BEFORE it
+    /// asks a host for an answer that would need holding, so that a store
+    /// that cannot hold refuses the same way whatever the host would say.
+    fn holds_order_steps(&self) -> bool {
+        false
+    }
+
+    /// [`Self::commit_order_step`] with a host's answer held across it.
+    ///
+    /// The store enters its write boundary first and runs the whole step,
+    /// every check and every write, inside `hold`
+    /// ([`crate::WorkOrderCommitHold`]). A hold that does not invoke the
+    /// step leaves nothing written
+    /// ([`crate::WorkOrderHeldStepOutcome::NotCurrent`]). Once the step
+    /// ran, its own outcome is the answer, whatever the hold returned. A
+    /// store that cannot run a hold inside its write boundary keeps this
+    /// default ([`crate::WorkOrderHeldStepOutcome::Unsupported`]) and
+    /// writes nothing.
+    async fn commit_order_step_while(
+        &self,
+        _step: WorkOrderStepCommit,
+        _hold: &dyn crate::order_hold::WorkOrderCommitHold,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        Ok(crate::order_hold::WorkOrderHeldStepOutcome::Unsupported)
+    }
+
+    /// Read one order by id in one realm and namespace; `None` when there
+    /// is none. A plain read: it checks no party and no authority (the
+    /// service does) and writes nothing.
+    async fn get_order(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _id: &WorkOrderId,
+    ) -> Result<Option<WorkOrder>, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// The input `caller` recorded under `key` in one realm and namespace:
+    /// the receipt [`Self::commit_order_step`] stored with the FIRST step
+    /// of that caller that carried the key, unchanged by anything since.
+    /// `None` when that caller has not recorded the key, whoever else has:
+    /// the row is found by the caller's canonical party key
+    /// (`WorkOrderParty::canonical`, its pinned seat or generation
+    /// included) and the key. The receipt names the order and the step that own
+    /// the key and holds the stored request digest
+    /// (`receipt.identity.request_digest`); the caller classifies a replay
+    /// against a conflict from it.
+    async fn get_order_input(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _caller: &WorkOrderParty,
+        _key: &WorkAdmissionKey,
+    ) -> Result<Option<WorkOrderReceipt>, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// The orders `query` selects, NEWEST FIRST: by `created_at`
+    /// descending, then by `id` descending (the order of
+    /// [`WorkOrderQuery::newest_first`]). With `query.after`, only the
+    /// orders strictly after that position in that order; with
+    /// `query.limit`, at most that many, cut after the order and the
+    /// position are applied. Which orders match is
+    /// [`WorkOrderQuery::matches`] and nothing else, so two stores select
+    /// alike. A plain read: no party check, no write.
+    async fn list_orders(&self, _query: WorkOrderQuery) -> Result<Vec<WorkOrder>, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// The entries of the ORDER ledger that `query` selects, in ledger
+    /// order (`seq` ascending), each with its `seq` set: those of one realm
+    /// and namespace, of one order when `query.order_id` is set, after
+    /// `query.after_seq` when it is set, at most `query.limit`. The order
+    /// ledger is separate from the item ledger and is never pruned.
+    async fn list_order_events(
+        &self,
+        _query: WorkOrderEventQuery,
+    ) -> Result<Vec<WorkOrderEvent>, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
     /// Whether this store keeps the targets of a work item
     /// ([`WorkItemTargets`]) beside it.
     ///
@@ -2083,7 +2283,7 @@ impl WorkGraphStore for DisabledWorkGraphStore {
     }
 }
 
-fn unsupported(kind: WorkGraphStoreKind) -> WorkGraphError {
+pub(crate) fn unsupported(kind: WorkGraphStoreKind) -> WorkGraphError {
     WorkGraphError::UnsupportedBackend(kind.to_string())
 }
 
@@ -2226,7 +2426,7 @@ fn recorded_admission_state(key: String, digest: String) -> WorkItemAdmissionSta
 
 #[derive(Default)]
 pub struct MemoryWorkGraphStore {
-    inner: Arc<RwLock<MemoryWorkGraphState>>,
+    pub(crate) inner: Arc<RwLock<MemoryWorkGraphState>>,
     wait_timer: WorkWaitTimerSlot,
     /// The caller this view of the store writes for: the actor recorded
     /// with every event a write through it appends. `None` on the store
@@ -2236,6 +2436,14 @@ pub struct MemoryWorkGraphStore {
     /// ([`WorkGraphStore::opt_into_named_audiences`]). It is set once and
     /// never cleared, and every view of the store shares it.
     named_audiences: Arc<std::sync::atomic::AtomicBool>,
+    // Rows only: a store that keeps orders and cannot run a host's hold
+    // inside its write boundary. The member exists in test builds alone.
+    #[cfg(test)]
+    order_step_holds_refused: bool,
+    // Rows only: how far this store's time is ahead of the host's clock, in
+    // milliseconds. The member exists in test builds alone.
+    #[cfg(test)]
+    time_ahead_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 /// The memory store's items by key, and the realms and namespaces in which
@@ -2249,13 +2457,13 @@ pub struct MemoryWorkGraphStore {
 /// ([`MemoryWorkGraphStore::require_the_opt_in`]), and the others rewrite a
 /// stored item, whose audience they do not change.
 #[derive(Debug, Default)]
-struct MemoryItems {
+pub(crate) struct MemoryItems {
     rows: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItem>,
     held_an_audience: BTreeSet<(String, WorkNamespace)>,
 }
 
 impl MemoryItems {
-    fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: (String, WorkNamespace, WorkItemId),
         item: WorkItem,
@@ -2291,15 +2499,16 @@ impl std::ops::DerefMut for MemoryItems {
 }
 
 #[derive(Default)]
-struct MemoryWorkGraphState {
-    items: MemoryItems,
+pub(crate) struct MemoryWorkGraphState {
+    pub(crate) items: MemoryItems,
     // The other half of an item's stored row: its targets, under the same key
     // and the same lock. Only an item that has a target has an entry. No item
     // write touches this map, so a rewrite of the item by any verb keeps what
     // it holds; only the with-targets writes change it, in the same guard as
     // the item.
     item_targets: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItemTargets>,
-    attention: BTreeMap<(String, WorkNamespace, WorkAttentionBindingId), WorkAttentionBinding>,
+    pub(crate) attention:
+        BTreeMap<(String, WorkNamespace, WorkAttentionBindingId), WorkAttentionBinding>,
     execution_bindings:
         BTreeMap<(String, WorkNamespace, WorkExecutionBindingId), WorkExecutionBinding>,
     execution_recovery: std::collections::BTreeSet<(String, WorkNamespace, WorkExecutionBindingId)>,
@@ -2344,10 +2553,18 @@ struct MemoryWorkGraphState {
     // The items that existed when the ledger was created: a binding
     // created on one of them that has no ledger row begins unresolved.
     attention_older_items: std::collections::BTreeSet<(String, WorkNamespace, WorkItemId)>,
-    edges: Vec<WorkEdge>,
+    pub(crate) edges: Vec<WorkEdge>,
     events: Vec<WorkGraphEventRecord>,
     next_event_seq: i64,
     waits: BTreeMap<(String, WorkNamespace, WorkWaitId), WorkWait>,
+    // Work orders (order_store.rs): the order projection, the recorded
+    // input of each key (its first receipt), and the order ledger. They
+    // change only inside `commit_order_step`, under this state's one lock.
+    pub(crate) orders: BTreeMap<(String, WorkNamespace, WorkOrderId), WorkOrder>,
+    // Keyed by (realm, namespace, the caller's canonical party key, key).
+    pub(crate) order_keys:
+        BTreeMap<(String, WorkNamespace, String, WorkAdmissionKey), WorkOrderReceipt>,
+    pub(crate) order_events: Vec<WorkOrderEvent>,
 }
 
 impl MemoryWorkGraphStore {
@@ -2403,6 +2620,23 @@ impl MemoryWorkGraphStore {
             .named_audiences
             .store(true, std::sync::atomic::Ordering::SeqCst);
         store
+    }
+
+    /// Move this store's time ahead by `by`, for rows: a row states an
+    /// instant and passes it without waiting for a clock.
+    #[cfg(test)]
+    pub(crate) fn advance_time(&self, by: chrono::Duration) {
+        self.time_ahead_ms
+            .fetch_add(by.num_milliseconds(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A store that keeps orders and refuses to hold a step, for rows.
+    #[cfg(test)]
+    pub(crate) fn refusing_order_step_holds() -> Self {
+        Self {
+            order_step_holds_refused: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -2698,7 +2932,16 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
-        Ok(Utc::now())
+        // Rows move this store's time ahead; outside a test build its time
+        // is the host's clock.
+        #[cfg(test)]
+        let now = Utc::now()
+            + chrono::Duration::milliseconds(
+                self.time_ahead_ms.load(std::sync::atomic::Ordering::SeqCst),
+            );
+        #[cfg(not(test))]
+        let now = Utc::now();
+        Ok(now)
     }
 
     async fn insert_item(
@@ -4594,16 +4837,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         reader: &crate::WorkGraphAudienceGrant,
     ) -> Result<bool, WorkGraphError> {
         let guard = self.inner.read().await;
-        let Ok(given) = crate::audience::ReaderJudgment::new(
-            reader,
-            MemoryNamespace {
-                state: &guard,
-                realm_id,
-                namespace,
-            },
-        )
-        .reads(id);
-        Ok(given)
+        Ok(guard.gives_item(realm_id, namespace, id, reader))
     }
 
     async fn item_audiences(
@@ -4666,6 +4900,103 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect())
     }
 
+    async fn commit_order_step(
+        &self,
+        step: WorkOrderStepCommit,
+    ) -> Result<WorkOrderStepOutcome, WorkGraphError> {
+        step.validate()?;
+        if let Some(item) = step.item.written_item() {
+            self.require_the_opt_in(item)?;
+        }
+        let mut wakes_owed = false;
+        let result = {
+            let mut guard = self.inner.write().await;
+            guard.commit_order_step(step, self.actor.as_ref(), &mut wakes_owed)
+        };
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
+        result
+    }
+
+    fn holds_order_steps(&self) -> bool {
+        // Only a row's store refuses to hold a step.
+        #[cfg(test)]
+        if self.order_step_holds_refused {
+            return false;
+        }
+        true
+    }
+
+    async fn commit_order_step_while(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: &dyn crate::order_hold::WorkOrderCommitHold,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        #[cfg(test)]
+        if self.order_step_holds_refused {
+            return Ok(crate::order_hold::WorkOrderHeldStepOutcome::Unsupported);
+        }
+        step.validate()?;
+        if let Some(item) = step.item.written_item() {
+            self.require_the_opt_in(item)?;
+        }
+        let mut wakes_owed = false;
+        let mut guard = self.inner.write().await;
+        let mut step = Some(step);
+        let mut result = None;
+        let mut commit = || {
+            if let Some(step) = step.take() {
+                result = Some(guard.commit_order_step(step, self.actor.as_ref(), &mut wakes_owed));
+            }
+        };
+        // The step's own result is the answer once it ran; a hold that says
+        // it did not invoke a step it invoked cannot unwrite it.
+        let _ = hold.commit_if_current(&mut commit);
+        drop(guard);
+        if wakes_owed {
+            self.wait_timer.wakes_may_be_owed();
+        }
+        match result {
+            Some(outcome) => Ok(crate::order_hold::WorkOrderHeldStepOutcome::Step(outcome?)),
+            None => Ok(crate::order_hold::WorkOrderHeldStepOutcome::NotCurrent),
+        }
+    }
+
+    async fn get_order(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkOrderId,
+    ) -> Result<Option<WorkOrder>, WorkGraphError> {
+        Ok(self.inner.read().await.order(realm_id, namespace, id))
+    }
+
+    async fn get_order_input(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        caller: &WorkOrderParty,
+        key: &WorkAdmissionKey,
+    ) -> Result<Option<WorkOrderReceipt>, WorkGraphError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .order_input(realm_id, namespace, caller, key))
+    }
+
+    async fn list_orders(&self, query: WorkOrderQuery) -> Result<Vec<WorkOrder>, WorkGraphError> {
+        Ok(self.inner.read().await.list_orders(&query))
+    }
+
+    async fn list_order_events(
+        &self,
+        query: WorkOrderEventQuery,
+    ) -> Result<Vec<WorkOrderEvent>, WorkGraphError> {
+        Ok(self.inner.read().await.list_order_events(&query))
+    }
+
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
         Some(self)
     }
@@ -4691,6 +5022,29 @@ struct MemoryNamespace<'g> {
     state: &'g MemoryWorkGraphState,
     realm_id: &'g str,
     namespace: &'g WorkNamespace,
+}
+
+impl MemoryWorkGraphState {
+    /// Decide over the caller's existing read or write guard, including the
+    /// current parents of an item that inherits its audience.
+    pub(crate) fn gives_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> bool {
+        let Ok(given) = crate::audience::ReaderJudgment::new(
+            reader,
+            MemoryNamespace {
+                state: self,
+                realm_id,
+                namespace,
+            },
+        )
+        .reads(id);
+        given
+    }
 }
 
 impl crate::audience::AudienceObservation for MemoryNamespace<'_> {
@@ -4734,6 +5088,10 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
             // The opt-in is the store's: a view writes under it and takes
             // it for the store.
             named_audiences: Arc::clone(&self.named_audiences),
+            #[cfg(test)]
+            order_step_holds_refused: self.order_step_holds_refused,
+            #[cfg(test)]
+            time_ahead_ms: Arc::clone(&self.time_ahead_ms),
         })
     }
 
@@ -4796,7 +5154,49 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
     }
 }
 
+/// The marks an order step's item write owes the attention weighing ledger
+/// in the Memory store, read before the step changes anything
+/// ([`MemoryWorkGraphState::order_step_item_write_marks`]).
+#[derive(Debug, Default)]
+pub(crate) struct OrderStepItemWriteMarks(attention_weighing::AttentionItemWriteMarks);
+
+/// Who the events of an order step's write of an existing item are recorded
+/// for: the writer the write's mark names, as the events of every other
+/// marked item write are, and `view_actor` (the caller of the store view
+/// the step is made through) where the write carries no mark or its mark
+/// names nobody.
+pub(crate) fn order_step_item_write_actor(
+    written_by: &AttentionItemWriteMark,
+    view_actor: Option<&WorkOwnerKey>,
+) -> Option<WorkOwnerKey> {
+    written_by.event_actor(view_actor)
+}
+
 impl MemoryWorkGraphState {
+    /// The ledger's part of an order step that rewrites an existing item:
+    /// the marks of that item write, as every item write that carries a
+    /// mark owes them, read over the item's bindings AS STORED. The step's
+    /// own stops of those bindings are applied behind the marks, so a
+    /// record of another holder takes the mark of the step's write before
+    /// its binding is stopped. Reads only; a mark that cannot be made is
+    /// the step's refusal, with nothing written, and is answered typed as
+    /// every marked write answers it.
+    pub(crate) fn order_step_item_write_marks(
+        &self,
+        item: &WorkItem,
+        previous_item_revision: u64,
+        written_by: &AttentionItemWriteMark,
+    ) -> Result<OrderStepItemWriteMarks, AttentionMarkedWriteError> {
+        self.item_write_marks(item, previous_item_revision, &[], written_by)
+            .map(OrderStepItemWriteMarks)
+    }
+
+    /// Write the marks [`Self::order_step_item_write_marks`] answered, with
+    /// the step they belong to and in front of its stops.
+    pub(crate) fn apply_order_step_item_write_marks(&mut self, marks: OrderStepItemWriteMarks) {
+        self.apply_item_write_marks(marks.0);
+    }
+
     /// Record `record`. An event that carries its item records the item as
     /// its row holds it: with the targets beside the released members.
     ///
@@ -4805,17 +5205,41 @@ impl MemoryWorkGraphState {
     /// ledger's record of the sequence moves with it, and only from the
     /// sequence just before: a record that is not level stays so until a
     /// declared restore.
-    fn append_event(&mut self, mut record: WorkGraphEventRecord) -> Result<(), WorkGraphError> {
-        if let Some(targets) = record.event.item_id.as_ref().and_then(|id| {
-            self.item_targets.get(&item_key(
-                &record.event.realm_id,
-                &record.event.namespace,
-                id,
-            ))
-        }) {
-            let targets = targets.clone();
-            record.event = event_with_item_targets(record.event, &targets)?;
+    pub(crate) fn append_event(
+        &mut self,
+        mut record: WorkGraphEventRecord,
+    ) -> Result<(), WorkGraphError> {
+        record.event = self.event_with_row_targets(record.event)?;
+        self.push_event_record(record);
+        Ok(())
+    }
+
+    /// `event` as [`Self::append_event`] records it: an event that carries
+    /// its item gets the targets the item's row holds now. The one step of
+    /// an append that can fail, and it reads only, so a write of several
+    /// rows takes it for each of its events before it writes any of them.
+    pub(crate) fn event_with_row_targets(
+        &self,
+        event: WorkGraphEvent,
+    ) -> Result<WorkGraphEvent, WorkGraphError> {
+        match event
+            .item_id
+            .as_ref()
+            .and_then(|id| {
+                self.item_targets
+                    .get(&item_key(&event.realm_id, &event.namespace, id))
+            })
+            .cloned()
+        {
+            Some(targets) => event_with_item_targets(event, &targets),
+            None => Ok(event),
         }
+    }
+
+    /// The half of [`Self::append_event`] that cannot fail: `record` gets
+    /// the next place in the ledger, as it is. For an event that
+    /// [`Self::event_with_row_targets`] has already answered.
+    pub(crate) fn push_event_record(&mut self, mut record: WorkGraphEventRecord) {
         let before = self.store_sequence();
         self.next_event_seq += 1;
         record.event.seq = Some(self.next_event_seq);
@@ -4825,7 +5249,6 @@ impl MemoryWorkGraphState {
         {
             self.attention_ledger_store_seen = Some(self.store_sequence());
         }
-        Ok(())
     }
 
     /// The store's event sequence: the last one given out, 0 before any.
@@ -5079,10 +5502,10 @@ impl MemoryWorkGraphState {
         if let Some(edge) = linked.filter(|edge| is_entry_edge_of(edge, parent)) {
             // The edge this commit adds, and the entry it brings with it, as
             // `wait_checklist` reads them once the edge is added.
-            if let Some(entry) = self
-                .items
-                .get(&item_key(realm_id, namespace, &edge.from_id))
-            {
+            if let Some(entry) = written.filter(|item| item.id == edge.from_id).or_else(|| {
+                self.items
+                    .get(&item_key(realm_id, namespace, &edge.from_id))
+            }) {
                 checklist.entries.push(entry.clone());
             }
             checklist.edges.push(edge.clone());
@@ -5120,6 +5543,28 @@ impl MemoryWorkGraphState {
         )
     }
 
+    /// Judge the waits of an order write before changing any row. If the
+    /// write creates and links a child together, the parent's checklist sees
+    /// both the new child and the new edge in the same step.
+    pub(crate) fn waits_ended_by_order_write(
+        &self,
+        item: &WorkItem,
+        new_parent_edge: Option<&WorkEdge>,
+    ) -> Result<Vec<WorkWait>, WorkGraphError> {
+        let mut ended = self.waits_ended_by(item)?;
+        if let Some(edge) = new_parent_edge {
+            ended.extend(self.checklist_waits_ended_over(
+                &edge.realm_id,
+                &edge.namespace,
+                &edge.to_id,
+                Some(item),
+                Some(edge),
+                edge.created_at,
+            )?);
+        }
+        Ok(ended)
+    }
+
     /// The checklist of `item` as this state holds it: the edges that make
     /// an item its direct entry, and those entries.
     fn wait_checklist(&self, item: &WorkItem) -> WaitChecklistRead {
@@ -5140,7 +5585,7 @@ impl MemoryWorkGraphState {
         WaitChecklistRead { entries, edges }
     }
 
-    fn put_waits(&mut self, waits: Vec<WorkWait>) {
+    pub(crate) fn put_waits(&mut self, waits: Vec<WorkWait>) {
         for wait in waits {
             let key = wait_key(&wait.realm_id, &wait.namespace, &wait.wait_id);
             self.waits.insert(key, wait);
@@ -5148,7 +5593,7 @@ impl MemoryWorkGraphState {
     }
 }
 
-fn item_key(
+pub(crate) fn item_key(
     realm_id: &str,
     namespace: &WorkNamespace,
     id: &WorkItemId,
@@ -5168,7 +5613,7 @@ fn item_refs(items: &[WorkItem]) -> Vec<WorkItemRef> {
         .collect()
 }
 
-fn attention_key(
+pub(crate) fn attention_key(
     realm_id: &str,
     namespace: &WorkNamespace,
     id: &WorkAttentionBindingId,
@@ -5661,7 +6106,7 @@ pub(crate) fn item_matches_filter(item: &WorkItem, filter: &WorkItemFilter) -> b
         .all(|label| item.labels.contains(label))
 }
 
-fn enrich_item_transition_facts<'a>(
+pub(crate) fn enrich_item_transition_facts<'a>(
     previous: Option<&WorkItem>,
     current: &mut WorkItem,
     stored_items: impl Iterator<Item = &'a WorkItem>,
@@ -5805,7 +6250,7 @@ fn item_ready_with_graph(
     )
 }
 
-fn child_join_disposition_with_graph(
+pub(crate) fn child_join_disposition_with_graph(
     item: &WorkItem,
     items: &[WorkItem],
     edges: &[WorkEdge],
@@ -5828,7 +6273,7 @@ fn child_join_disposition_with_graph(
     WorkGraphMachine::classify_child_join(item, active, failed, cancelled)
 }
 
-fn unresolved_blocker_count_with_graph(
+pub(crate) fn unresolved_blocker_count_with_graph(
     item: &WorkItem,
     items: &[WorkItem],
     edges: &[WorkEdge],
@@ -6085,7 +6530,7 @@ impl SqliteWorkGraphStore {
     /// read pins one snapshot before a caller samples its observation time.
     /// Schema validation and every subsequent query share that snapshot.
     /// SQLite may contact WAL sidecars; no logical data or schema is changed.
-    fn with_observation<T>(
+    pub(crate) fn with_observation<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
@@ -6148,7 +6593,7 @@ impl SqliteWorkGraphStore {
         }
     }
 
-    fn with_connection<T>(
+    pub(crate) fn with_connection<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, WorkGraphError>,
     ) -> Result<T, WorkGraphError> {
@@ -6186,7 +6631,7 @@ impl SqliteWorkGraphStore {
     /// After a commit that ended a wait, tell the host's timer, if one is
     /// installed, that wakes may be owed. Called once the connection of the
     /// commit is closed; it cannot fail the commit it follows.
-    fn wakes_may_be_owed_after_commit(&self, ended_waits: &std::cell::Cell<bool>) {
+    pub(crate) fn wakes_may_be_owed_after_commit(&self, ended_waits: &std::cell::Cell<bool>) {
         if ended_waits.get() {
             self.wait_timer.wakes_may_be_owed();
         }
@@ -8786,17 +9231,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         id: &WorkItemId,
         reader: &crate::WorkGraphAudienceGrant,
     ) -> Result<bool, WorkGraphError> {
-        self.with_observation(|conn| {
-            crate::audience::ReaderJudgment::new(
-                reader,
-                SqliteNamespace {
-                    conn,
-                    realm_id,
-                    namespace,
-                },
-            )
-            .reads(id)
-        })
+        self.with_observation(|conn| sqlite_gives_item(conn, realm_id, namespace, id, reader))
     }
 
     async fn item_audiences(
@@ -8836,6 +9271,63 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         item_ids: &[WorkItemId],
     ) -> Result<Vec<WorkEdge>, WorkGraphError> {
         self.with_observation(|conn| sqlite_edges_touching(conn, realm_id, namespace, item_ids))
+    }
+
+    // Work orders: `order_store_sqlite.rs` holds the storage's own schema
+    // domain, the one transaction and the reads.
+    async fn commit_order_step(
+        &self,
+        step: WorkOrderStepCommit,
+    ) -> Result<WorkOrderStepOutcome, WorkGraphError> {
+        self.commit_order_step_sqlite(step)
+    }
+
+    // The hold runs inside the step's IMMEDIATE transaction, whether or
+    // not the file holds the order storage yet.
+    fn holds_order_steps(&self) -> bool {
+        true
+    }
+
+    async fn commit_order_step_while(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: &dyn crate::order_hold::WorkOrderCommitHold,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        self.commit_order_step_while_sqlite(step, hold)
+    }
+
+    async fn get_order(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkOrderId,
+    ) -> Result<Option<WorkOrder>, WorkGraphError> {
+        self.with_observation(|conn| {
+            crate::order_store_sqlite::read_order(conn, realm_id, namespace, id)
+        })
+    }
+
+    async fn get_order_input(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        caller: &WorkOrderParty,
+        key: &WorkAdmissionKey,
+    ) -> Result<Option<WorkOrderReceipt>, WorkGraphError> {
+        self.with_observation(|conn| {
+            crate::order_store_sqlite::read_order_input(conn, realm_id, namespace, caller, key)
+        })
+    }
+
+    async fn list_orders(&self, query: WorkOrderQuery) -> Result<Vec<WorkOrder>, WorkGraphError> {
+        self.with_observation(|conn| crate::order_store_sqlite::read_orders(conn, &query))
+    }
+
+    async fn list_order_events(
+        &self,
+        query: WorkOrderEventQuery,
+    ) -> Result<Vec<WorkOrderEvent>, WorkGraphError> {
+        self.with_observation(|conn| crate::order_store_sqlite::read_order_events(conn, &query))
     }
 
     fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
@@ -9606,7 +10098,7 @@ fn select_item_targets(
 
 /// A new item's row, with the targets it starts with.
 #[cfg(not(target_arch = "wasm32"))]
-fn insert_item_row_tx(
+pub(crate) fn insert_item_row_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
     targets: &WorkItemTargets,
@@ -9633,7 +10125,7 @@ fn insert_item_row_tx(
 /// outside a store's commit: there is no commit whose timer notice it could
 /// owe, so its cell is nobody's. No product code calls it.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-fn update_item_tx(
+pub(crate) fn update_item_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
     expected_previous_revision: u64,
@@ -9652,7 +10144,7 @@ fn update_item_tx(
 /// tell the host's timer after the commit. Every such write passes its
 /// commit's cell: no write that ends a wait is silent to the timer.
 #[cfg(not(target_arch = "wasm32"))]
-fn update_item_noting_waits_tx(
+pub(crate) fn update_item_noting_waits_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
     expected_previous_revision: u64,
@@ -9869,7 +10361,7 @@ fn judge_checklist_waits_of_tx(
 /// `to` item, so the checklist waits of that item are judged. An edge of
 /// another kind, and a file without the waits' domain, judge nothing.
 #[cfg(not(target_arch = "wasm32"))]
-fn judge_checklist_waits_of_linked_parent_tx(
+pub(crate) fn judge_checklist_waits_of_linked_parent_tx(
     tx: &Transaction<'_>,
     edge: &WorkEdge,
     ended_waits: &std::cell::Cell<bool>,
@@ -10221,7 +10713,7 @@ fn sqlite_constraint_violation(err: &Error) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn current_revision_tx(
+pub(crate) fn current_revision_tx(
     tx: &Transaction<'_>,
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -10263,8 +10755,55 @@ fn insert_attention_tx(
     Ok(())
 }
 
+/// The ledger's part of an order step that rewrites an existing item, in
+/// the step's own transaction: the mark of that item write, as every item
+/// write that carries a mark makes it. The step calls it behind its write
+/// of the item and IN FRONT OF its stops of the item's bindings, so a
+/// record of another holder takes the mark of the step's write before its
+/// binding is stopped. A mark that cannot be made is the step's refusal,
+/// answered typed as every marked write answers it: the caller lets the
+/// transaction go.
 #[cfg(not(target_arch = "wasm32"))]
-fn update_attention_tx(
+pub(crate) fn mark_order_step_item_write_tx(
+    tx: &Transaction<'_>,
+    handle_holds_witness: bool,
+    item: &WorkItem,
+    previous_item_revision: u64,
+    written_by: &AttentionItemWriteMark,
+) -> Result<(), AttentionMarkedWriteError> {
+    attention_weighing::mark_in_item_write_transaction(
+        tx,
+        handle_holds_witness,
+        item,
+        previous_item_revision,
+        written_by,
+    )
+}
+
+/// The answer of an order step whose commit call failed. A step that
+/// rewrote an item with a mark, through a handle that holds the host's
+/// continuity witness, is a marked write like every other: whether the
+/// step and its mark were committed is not known, and the answer says so
+/// (`WorkGraphError::CommitNotKnown`). Every other step is answered the
+/// store's failure, as it always was. `detail` is the storage engine's
+/// text.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn order_step_commit_call_failed(
+    handle_holds_witness: bool,
+    item_write_carried_a_mark: bool,
+    detail: String,
+) -> WorkGraphError {
+    match attention_weighing::commit_call_failed(
+        handle_holds_witness && item_write_carried_a_mark,
+        &detail,
+    ) {
+        Some(not_known) => not_known.into(),
+        None => WorkGraphError::Store(detail),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn update_attention_tx(
     tx: &Transaction<'_>,
     attention: &WorkAttentionBinding,
     expected_previous_revision: u64,
@@ -10544,7 +11083,7 @@ fn active_target_occupant_tx(
 
 /// Typed conflict naming the occupant, so hosts get the invariant they were
 /// building by hand (meta admission guards demote to defense-in-depth).
-fn active_target_conflict(
+pub(crate) fn active_target_conflict(
     candidate: &WorkAttentionBinding,
     occupant: &WorkAttentionBindingId,
 ) -> WorkGraphError {
@@ -10558,7 +11097,7 @@ fn active_target_conflict(
 
 /// Memory-store twin of [`active_target_occupant_tx`], run under the store's
 /// write lock.
-fn active_target_occupant_in<'a>(
+pub(crate) fn active_target_occupant_in<'a>(
     bindings: impl Iterator<Item = &'a WorkAttentionBinding>,
     candidate: &WorkAttentionBinding,
 ) -> Option<WorkAttentionBindingId> {
@@ -10636,7 +11175,7 @@ fn edge_kind_key(kind: crate::WorkEdgeKind) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn insert_edge_tx(tx: &Transaction<'_>, edge: &WorkEdge) -> Result<(), WorkGraphError> {
+pub(crate) fn insert_edge_tx(tx: &Transaction<'_>, edge: &WorkEdge) -> Result<(), WorkGraphError> {
     let json = serde_json::to_string(edge).map_err(|err| WorkGraphError::Store(err.to_string()))?;
     tx.execute(
         "INSERT INTO workgraph_edges
@@ -10655,7 +11194,7 @@ fn insert_edge_tx(tx: &Transaction<'_>, edge: &WorkEdge) -> Result<(), WorkGraph
     Ok(())
 }
 
-fn duplicate_edge_error(edge: &WorkEdge) -> WorkGraphError {
+pub(crate) fn duplicate_edge_error(edge: &WorkEdge) -> WorkGraphError {
     WorkGraphError::Conflict(format!(
         "work edge {:?} {} -> {} already exists",
         edge.kind, edge.from_id, edge.to_id
@@ -10743,7 +11282,7 @@ struct StoredEventRecord<'a> {
 /// every write of an item row precedes its event, so the projection rebuilt
 /// from the events holds what the rows held.
 #[cfg(not(target_arch = "wasm32"))]
-fn insert_event_record_tx(
+pub(crate) fn insert_event_record_tx(
     tx: &Transaction<'_>,
     event: &WorkGraphEvent,
     actor: Option<&WorkOwnerKey>,
@@ -10786,7 +11325,7 @@ fn insert_event_record_tx(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn select_item(
+pub(crate) fn select_item(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -10993,7 +11532,7 @@ fn list_sqlite_execution_bindings(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn list_sqlite_items(
+pub(crate) fn list_sqlite_items(
     conn: &Connection,
     filter: &WorkItemFilter,
 ) -> Result<Vec<WorkItem>, WorkGraphError> {
@@ -11117,7 +11656,7 @@ fn list_sqlite_item_rows<R>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn select_attention(
+pub(crate) fn select_attention(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -11234,7 +11773,7 @@ fn list_sqlite_attention(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn list_sqlite_edges(
+pub(crate) fn list_sqlite_edges(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -11412,6 +11951,27 @@ struct SqliteNamespace<'c> {
     conn: &'c Connection,
     realm_id: &'c str,
     namespace: &'c WorkNamespace,
+}
+
+/// Decide on the connection of this observation or transaction. In
+/// particular, do not open a second connection from within a write.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sqlite_gives_item(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    id: &WorkItemId,
+    reader: &crate::WorkGraphAudienceGrant,
+) -> Result<bool, WorkGraphError> {
+    crate::audience::ReaderJudgment::new(
+        reader,
+        SqliteNamespace {
+            conn,
+            realm_id,
+            namespace,
+        },
+    )
+    .reads(id)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -11711,7 +12271,7 @@ fn payload_field<T: serde::de::DeserializeOwned>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn row_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn row_json<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<T> {

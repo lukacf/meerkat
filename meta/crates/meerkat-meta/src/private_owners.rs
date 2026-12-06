@@ -1975,18 +1975,23 @@ impl PrivateOwners {
     /// the host's caller destroyed: that destroy ended its mob, and no mob
     /// is created under the id while such a cleanup is owed. The
     /// incarnation the host asked a destroy for under the id has ended, as
-    /// [`Self::mob_ended`] marks it.
-    pub(crate) fn asked_destroy_continued(&self, mob_id: &str) {
+    /// [`Self::mob_ended`] marks it. That incarnation, where this launch
+    /// asked the destroy; `None` where it did not (the cleanup was left
+    /// owed by an earlier launch of the host).
+    pub(crate) fn asked_destroy_continued(
+        &self,
+        mob_id: &str,
+    ) -> Option<meerkat_core::service::MobIncarnationId> {
         let mut incarnations = self
             .inner
             .incarnations
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(incarnation) = incarnations.destroy_asked.remove(mob_id) {
-            let key = (mob_id.to_string(), incarnation);
-            incarnations.met.remove(&key);
-            incarnations.ended.insert(key);
-        }
+        let incarnation = incarnations.destroy_asked.remove(mob_id)?;
+        let key = (mob_id.to_string(), incarnation);
+        incarnations.met.remove(&key);
+        incarnations.ended.insert(key);
+        Some(incarnation)
     }
 
     /// The mobs the launch composes for its host beside its launch mob, as

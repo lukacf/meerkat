@@ -99,9 +99,9 @@ describe("decision cards of agent changes", () => {
 
     // A refusal shows the console's sentence on the card, and the gateway's
     // own behind Details.
-    withdraw.mockResolvedValueOnce({ sentence: "The decision has ended. Ask again if the change is still wanted.", detail: "The decision is closed: it was approved." });
+    withdraw.mockResolvedValueOnce({ sentence: "The request is no longer waiting for approval. Ask again if the change is still wanted.", detail: "The decision is closed: it was approved." });
     fireEvent.click(within(view.getByTestId("decision-card:decision-own")).getByTestId("decision-card-withdraw"));
-    expect((await view.findByTestId("decision-card-withdraw-refused")).textContent).toBe("The decision has ended. Ask again if the change is still wanted.");
+    expect((await view.findByTestId("decision-card-withdraw-refused")).textContent).toBe("The request is no longer waiting for approval. Ask again if the change is still wanted.");
     const details = view.getByTestId("identity-refusal-details") as HTMLDetailsElement;
     expect(details.open).toBe(false);
     expect(details.querySelector(".identity-refusal__gateway")?.textContent).toBe("The decision is closed: it was approved.");

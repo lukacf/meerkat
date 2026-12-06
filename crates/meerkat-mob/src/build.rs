@@ -1315,7 +1315,7 @@ mod member_grant_gate_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::definition::{BackendConfig, MobDefinition, OrchestratorConfig, WiringRules};
     use crate::profile::{ProfileBinding, ToolConfig};
@@ -1611,7 +1611,10 @@ mod tests {
         })
     }
 
-    async fn witnessed_filter(
+    /// An inherited tool filter over tools of `names`, minted as a parent's
+    /// build mints one. The store-owned identity rows give it to a host's
+    /// held spawn.
+    pub(crate) async fn witnessed_filter(
         filter: meerkat_core::tool_scope::ToolFilter,
         names: &[&str],
     ) -> InheritedToolVisibilityAuthority {

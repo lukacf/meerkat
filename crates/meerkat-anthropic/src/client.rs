@@ -1699,17 +1699,11 @@ impl AnthropicClient {
             }
 
             if let Some(output_schema) = tag.structured_output.as_ref() {
-                let compiled =
-                    self.compile_schema(output_schema)
-                        .map_err(|e| LlmError::InvalidRequest {
-                            message: e.to_string(),
-                        })?;
-                // `compiled.schema` is the validation schema the agent checks
-                // the reply against. The native slot gets the lowering of it
-                // that Anthropic's grammar compiler accepts; see
-                // `output_format_schema`.
-                let slot_schema =
-                    crate::output_format_schema::lower_output_format_schema(&compiled.schema);
+                // The native grammar needs closed objects even when the application
+                // accepts extra properties. Do not feed this copy back to validation.
+                let mut slot_schema = output_schema.schema.as_value().clone();
+                ensure_additional_properties_false(&mut slot_schema);
+                crate::output_format_schema::lower_slot_keywords(&mut slot_schema);
                 if body.get("output_config").is_none() {
                     body["output_config"] = serde_json::json!({});
                 }
@@ -2335,11 +2329,15 @@ impl AnthropicClient {
             })?;
         // Header/auth preparation can await. Recheck the exact retained body
         // and target after it, immediately before the physical logical send.
-        let response =
-            http::execute_with_authorization(http, request, check.as_ref(), diagnostics, |_| {
-                LlmError::NetworkTimeout { duration_ms: 30000 }
-            })
-            .await?;
+        let response = http::execute_with_authorization_counted(
+            http,
+            request,
+            check.as_ref(),
+            diagnostics,
+            prepared.and_then(|request| request.model_request_counter()),
+            |_| LlmError::NetworkTimeout { duration_ms: 30000 },
+        )
+        .await?;
         Ok((response, receipt))
     }
 
@@ -2446,34 +2444,19 @@ impl AnthropicClient {
 ///
 /// This is required by Anthropic's structured output API.
 fn ensure_additional_properties_false(value: &mut Value) {
-    match value {
-        Value::Object(obj) => {
-            let is_object_type = match obj.get("type") {
-                Some(Value::String(t)) => t == "object",
-                Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
-                _ => obj.contains_key("properties"),
-            };
-            if is_object_type
-                && obj.contains_key("properties")
-                && !obj.contains_key("additionalProperties")
-            {
-                obj.insert("additionalProperties".to_string(), Value::Bool(false));
-            }
-
-            let keys: Vec<String> = obj.keys().cloned().collect();
-            for key in keys {
-                if let Some(child) = obj.get_mut(&key) {
-                    ensure_additional_properties_false(child);
-                }
-            }
+    meerkat_core::schema::visit_schema_objects_mut(value, |obj| {
+        let is_object_type = match obj.get("type") {
+            Some(Value::String(t)) => t == "object",
+            Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
+            _ => obj.contains_key("properties"),
+        };
+        if is_object_type
+            && obj.contains_key("properties")
+            && !obj.contains_key("additionalProperties")
+        {
+            obj.insert("additionalProperties".to_string(), Value::Bool(false));
         }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                ensure_additional_properties_false(item);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 fn merge_usage(target: &mut Usage, update: &AnthropicUsage) {
@@ -2580,7 +2563,7 @@ impl AnthropicClient {
                     })?;
             }
             let stream_result = if (200..=299).contains(&status_code) {
-                Ok(response.bytes_stream())
+                Ok(response)
             } else {
                 let headers = response.headers().clone();
                 let text = response.text().await.unwrap_or_default();
@@ -2624,7 +2607,7 @@ impl AnthropicClient {
                         for diagnostic in diagnostics.drain(..) { yield diagnostic; }
                         match resent {
                             Ok((resent_response, _)) if resent_response.status().is_success() => {
-                                Ok(resent_response.bytes_stream())
+                                Ok(resent_response)
                             }
                             Ok((resent_response, resent_receipt)) => {
                                 let resent_status = resent_response.status().as_u16();
@@ -2670,7 +2653,9 @@ impl AnthropicClient {
                     }
                 }
             };
-            let mut stream = stream_result?;
+            let response = stream_result?;
+            let dispatch = http::response_model_request_dispatch(&response);
+            let mut stream = response.bytes_stream();
             let mut lines = meerkat_llm_core::streaming::Utf8LineBuffer::with_capacity(SSE_BUFFER_CAPACITY);
             let mut current_tool_id: Option<String> = None;
             let mut current_tool_name: Option<String> = None;
@@ -2919,6 +2904,7 @@ impl AnthropicClient {
                         }
                         "message_delta" => {
                             if let Some(usage_update) = $event.usage {
+                                usage_update.record_dispatch_usage(dispatch.as_ref());
                                 merge_usage(&mut usage, &usage_update);
                                 attach_normalized_usage(&request.model, &mut usage);
                                 chunk_yielded.set(true);
@@ -2984,6 +2970,7 @@ impl AnthropicClient {
                                 report_input_transformations(&request.model, "message_start", report);
                             }
                             if let Some(usage_update) = message.and_then(|m| m.usage) {
+                                usage_update.record_dispatch_usage(dispatch.as_ref());
                                 merge_usage(&mut usage, &usage_update);
                                 attach_normalized_usage(&request.model, &mut usage);
                                 chunk_yielded.set(true);
@@ -3202,6 +3189,10 @@ impl AnthropicClient {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl LlmClient for AnthropicClient {
+    fn counts_model_requests(&self, _request: &meerkat_llm_core::PreparedLlmRequest) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
     async fn prepare_controller_credential(&self) -> Result<(), meerkat_core::auth::AuthError> {
         let authorizer = self
             .authorizer
@@ -3368,14 +3359,15 @@ impl LlmClient for AnthropicClient {
         Ok(())
     }
 
-    /// The validation schema: the configured schema with
-    /// `additionalProperties: false` on every open object that declares
-    /// `properties`. Every other keyword, including the ones Anthropic's
-    /// native slot rejects, is kept so the agent enforces it. The request
-    /// builder lowers this further for `output_config.format` only.
+    /// The schema the application validates. Non-strict output keeps objects
+    /// open unless the caller closed them; strict output retains the implied
+    /// closure. The native slot's mandatory closure and keyword rewrites are
+    /// applied to a separate copy in the request builder.
     fn compile_schema(&self, output_schema: &OutputSchema) -> Result<CompiledSchema, SchemaError> {
         let mut schema = output_schema.schema.as_value().clone();
-        ensure_additional_properties_false(&mut schema);
+        if output_schema.strict {
+            ensure_additional_properties_false(&mut schema);
+        }
 
         Ok(CompiledSchema {
             schema,
@@ -3425,10 +3417,7 @@ fn normalize_anthropic_tool_input_schema<'a>(
             ),
         ));
     };
-    if !root_needs_projection(root)
-        && !contains_schema_ref(schema)
-        && !contains_stripped_tool_schema_keyword(schema)
-    {
+    if !root_needs_projection(root) && !contains_stripped_tool_schema_keyword(schema) {
         return Ok(Cow::Borrowed(schema));
     }
 
@@ -3462,40 +3451,13 @@ fn normalize_anthropic_tool_input_schema<'a>(
     Ok(Cow::Owned(normalized))
 }
 
-/// Whether any object in `value` carries a string `$ref`, the only thing
-/// [`inline_local_schema_refs`] rewrites or refuses.
-fn contains_schema_ref(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            matches!(obj.get("$ref"), Some(Value::String(_)))
-                || obj.values().any(contains_schema_ref)
-        }
-        Value::Array(items) => items.iter().any(contains_schema_ref),
-        _ => false,
-    }
-}
-
-/// Whether [`strip_anthropic_tool_schema_definition_keywords`] would remove
-/// anything from `value`. Walks exactly the nodes the strip visits.
+/// A genuine `$ref` also needs this pass: it is one of the stripped keys.
 fn contains_stripped_tool_schema_keyword(value: &Value) -> bool {
-    match value {
-        Value::Object(obj) => {
-            STRIPPED_TOOL_SCHEMA_KEYWORDS
-                .iter()
-                .any(|keyword| obj.contains_key(*keyword))
-                || obj.iter().any(|(key, child)| {
-                    if key == "properties" {
-                        child.as_object().is_some_and(|props| {
-                            props.values().any(contains_stripped_tool_schema_keyword)
-                        })
-                    } else {
-                        contains_stripped_tool_schema_keyword(child)
-                    }
-                })
-        }
-        Value::Array(items) => items.iter().any(contains_stripped_tool_schema_keyword),
-        _ => false,
-    }
+    meerkat_core::schema::any_schema_object(value, |obj| {
+        STRIPPED_TOOL_SCHEMA_KEYWORDS
+            .iter()
+            .any(|keyword| obj.contains_key(*keyword))
+    })
 }
 
 fn inline_local_schema_refs(
@@ -3533,12 +3495,18 @@ fn inline_local_schema_refs(
                         }
                         inlined_obj.insert(
                             key.clone(),
-                            inline_local_schema_refs(
+                            meerkat_core::schema::map_schema_keyword_value(
+                                key,
                                 value,
-                                root,
-                                active_refs,
-                                depth + 1,
-                                unresolved_refs,
+                                |child, levels| {
+                                    inline_local_schema_refs(
+                                        child,
+                                        root,
+                                        active_refs,
+                                        depth + levels,
+                                        unresolved_refs,
+                                    )
+                                },
                             ),
                         );
                     }
@@ -3555,19 +3523,19 @@ fn inline_local_schema_refs(
             for (key, value) in obj {
                 mapped.insert(
                     key.clone(),
-                    inline_local_schema_refs(value, root, active_refs, depth + 1, unresolved_refs),
+                    meerkat_core::schema::map_schema_keyword_value(key, value, |child, levels| {
+                        inline_local_schema_refs(
+                            child,
+                            root,
+                            active_refs,
+                            depth + levels,
+                            unresolved_refs,
+                        )
+                    }),
                 );
             }
             Value::Object(mapped)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| {
-                    inline_local_schema_refs(item, root, active_refs, depth + 1, unresolved_refs)
-                })
-                .collect(),
-        ),
         _ => node.clone(),
     }
 }
@@ -3587,31 +3555,11 @@ fn resolve_local_schema_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a 
 }
 
 fn strip_anthropic_tool_schema_definition_keywords(value: &mut Value) {
-    match value {
-        Value::Object(obj) => {
-            for keyword in STRIPPED_TOOL_SCHEMA_KEYWORDS {
-                obj.remove(*keyword);
-            }
-
-            for (key, child) in obj.iter_mut() {
-                if key == "properties" {
-                    if let Value::Object(props) = child {
-                        for prop_schema in props.values_mut() {
-                            strip_anthropic_tool_schema_definition_keywords(prop_schema);
-                        }
-                    }
-                } else {
-                    strip_anthropic_tool_schema_definition_keywords(child);
-                }
-            }
+    meerkat_core::schema::visit_schema_objects_mut(value, |obj| {
+        for keyword in STRIPPED_TOOL_SCHEMA_KEYWORDS {
+            obj.remove(*keyword);
         }
-        Value::Array(items) => {
-            for item in items {
-                strip_anthropic_tool_schema_definition_keywords(item);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -3753,6 +3701,18 @@ struct AnthropicUsage {
     output_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+}
+
+impl AnthropicUsage {
+    fn record_dispatch_usage(&self, dispatch: Option<&meerkat_core::ModelRequestDispatch>) {
+        if let Some(dispatch) = dispatch {
+            let mut report =
+                meerkat_core::ModelRequestTokenUsage::new(self.input_tokens, self.output_tokens);
+            report.cache_read_tokens = self.cache_read_input_tokens;
+            report.cache_creation_tokens = self.cache_creation_input_tokens;
+            dispatch.record_reported_usage(report);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3990,6 +3950,92 @@ mod tests {
                 Err(LlmError::InvalidInputShape { .. })
             ));
             assert_eq!(request.messages, messages);
+        }
+    }
+
+    /// An operator-instruction entry of a session of such a model, on this
+    /// wire. The session appends the entry at its transcript tail and its
+    /// model request places it at the end of the leading System prefix: that
+    /// request lowers, with the entry as a block of `system` after the
+    /// prompt. The rows as the transcript holds them, which is what a
+    /// release that does not place entries sends, are refused before the
+    /// provider is called.
+    #[test]
+    fn a_placed_operator_instruction_entry_lowers_and_the_unplaced_rows_are_refused() {
+        let client = AnthropicClient::new("test-key".to_string()).unwrap();
+        let mut session = meerkat_core::Session::new();
+        session.append_system_message("You are a careful assistant.");
+        session.push(Message::User(UserMessage::text("hello")));
+        session.push(Message::BlockAssistant(
+            meerkat_core::BlockAssistantMessage::new(
+                vec![meerkat_core::AssistantBlock::Text {
+                    text: "hi".to_string(),
+                    meta: None,
+                }],
+                meerkat_core::StopReason::EndTurn,
+            ),
+        ));
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::types::InstructionNamespace::new("app.example")
+                        .unwrap(),
+                    key: meerkat_core::types::InstructionKey::new("tone").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Answer formally.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let applied = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                applied,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "{applied:?}"
+        );
+        session.push(Message::User(UserMessage::text("next")));
+
+        for model in ["claude-sonnet-4-6", "claude-haiku-4-5-20251001"] {
+            let placed = session
+                .messages_for_model_request(meerkat_core::InstructionLowering::LeadingPrefixOnly)
+                .unwrap();
+            let body = client
+                .build_request_body(&LlmRequest::new(model, placed))
+                .expect("the placed request lowers");
+            let system = body["system"].as_array().expect("system blocks");
+            assert_eq!(system.len(), 2, "{model}: the prompt, then the entry");
+            assert_eq!(system[0]["text"], "You are a careful assistant.");
+            assert!(
+                system[1]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Answer formally.")),
+                "{model}: {system:?}"
+            );
+            let conversation = body["messages"].as_array().expect("messages array");
+            assert_eq!(conversation.len(), 3, "{model}: {conversation:?}");
+            assert_eq!(conversation[2]["content"], "next");
+
+            let unplaced = session.messages_for_model_boundary().unwrap();
+            let error = client
+                .build_request_body(&LlmRequest::new(model, unplaced))
+                .expect_err("the rows as the transcript holds them are refused");
+            let LlmError::InvalidInputShape { message } = &error else {
+                panic!("expected an input-shape refusal, got {error:?}");
+            };
+            assert!(
+                message.contains("this model requires System rows to form a leading prefix"),
+                "{model}: {message}"
+            );
         }
     }
 
@@ -5443,7 +5489,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_output_slot_is_the_validation_schema_when_nothing_is_rejected()
+    fn structured_output_slot_matches_a_closed_validation_schema_when_nothing_is_rejected()
     -> Result<(), Box<dyn std::error::Error>> {
         let client = AnthropicClient::new("test-key".to_string())?;
         let output_schema = OutputSchema::new(serde_json::json!({
@@ -5458,7 +5504,8 @@ mod tests {
                 "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 "kind": {"anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}]}
             },
-            "required": ["name"]
+            "required": ["name"],
+            "additionalProperties": false
         }))?;
         let request = LlmRequest::new(
             "claude-sonnet-4-6",
@@ -5582,9 +5629,10 @@ mod tests {
             compiled.schema["properties"]["nested"]["additionalProperties"],
             serde_json::json!({"type": "string"})
         );
-        assert_eq!(
-            compiled.schema["properties"]["auto"]["additionalProperties"],
-            false
+        assert!(
+            compiled.schema["properties"]["auto"]
+                .get("additionalProperties")
+                .is_none()
         );
         Ok(())
     }
@@ -7390,7 +7438,13 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let mut stream = client.stream(&request);
+        let counter = meerkat_core::ModelRequestCounter::default();
+        let replay = client
+            .project_replay_request(&request.messages)
+            .expect("replay");
+        let prepared = meerkat_llm_core::PreparedLlmRequest::from_projection(request, replay)
+            .with_model_request_counter(counter.clone());
+        let mut stream = client.stream_prepared(&prepared);
         let mut usage_updates = Vec::new();
         while let Some(event) = stream.next().await {
             match event.expect("stream event") {
@@ -7410,6 +7464,11 @@ mod tests {
         assert_eq!(last.output_tokens, 5);
         assert_eq!(last.cache_creation_tokens, Some(32));
         assert_eq!(last.cache_read_tokens, Some(16));
+        let mut report = meerkat_core::ModelRequestTokenUsage::new(Some(120), Some(5));
+        report.cache_creation_tokens = Some(32);
+        report.cache_read_tokens = Some(16);
+        assert_eq!(counter.count(), Some(1));
+        assert_eq!(counter.observed_requests()[0].reported_usage, Some(report));
     }
 
     /// Regression: message_delta with stop_reason (no "type" in delta) must yield Done.
@@ -8660,6 +8719,7 @@ mod tests {
             "type": "object",
             "properties": {
                 "$id": {"type": "string", "description": "a property named like a keyword"},
+                "$ref": {"type": "object", "default": {"$ref": "urn:literal", "$defs": {}}},
                 "mode": {"oneOf": [{"const": "fast"}, {"const": "exact"}]}
             },
             "required": ["$id"],

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-ao|audits-ap|audits-aq|audits-as|audits-at|audits-au|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -44,8 +44,12 @@ set -euo pipefail
 #   audits-al       hand-written audit shard AL
 #   audits-am       hand-written audit shard AM
 #   audits-an       hand-written audit shard AN
+#   audits-ao       hand-written audit shard AO
+#   audits-ap       hand-written audit shard AP
+#   audits-aq       hand-written audit shard AQ
 #   audits-as       hand-written audit shard AS
 #   audits-at       hand-written audit shard AT
+#   audits-au       hand-written audit shard AU
 #   audits-av       hand-written audit shard AV
 #   audits-ax       hand-written audit shard AX
 #   audits-ay       hand-written audit shard AY
@@ -57,7 +61,7 @@ set -euo pipefail
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the fifty parts as separate targets
+# Bazel runs the fifty-four parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -78,18 +82,20 @@ set -euo pipefail
 # machine_verify_audits_ai_tlc_test, machine_verify_audits_aj_tlc_test,
 # machine_verify_audits_ak_tlc_test, machine_verify_audits_al_tlc_test,
 # machine_verify_audits_am_tlc_test, machine_verify_audits_an_tlc_test,
-# machine_verify_audits_as_tlc_test, machine_verify_audits_at_tlc_test,
+# machine_verify_audits_ao_tlc_test, machine_verify_audits_ap_tlc_test,
+# machine_verify_audits_aq_tlc_test, machine_verify_audits_as_tlc_test,
+# machine_verify_audits_at_tlc_test, machine_verify_audits_au_tlc_test,
 # machine_verify_audits_av_tlc_test, machine_verify_audits_ax_tlc_test,
 # machine_verify_audits_ay_tlc_test, machine_verify_audits_az_tlc_test,
 # machine_verify_audits_ba_tlc_test, machine_verify_audits_bb_tlc_test,
 # machine_verify_audits_bc_tlc_test, machine_verify_audits_bd_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the forty-nine audit shards, one
+# exactly `all`. CI's tlc-audits job runs the fifty-three audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-as|audits-at|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-an|audits-ao|audits-ap|audits-aq|audits-as|audits-at|audits-au|audits-av|audits-ax|audits-ay|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -98,13 +104,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az or audits-ba..audits-bd may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-aq, audits-as..audits-av, audits-ax..audits-az or audits-ba..audits-bd may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az, audits-ba..audits-bd) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-aq, audits-as..audits-av, audits-ax..audits-az, audits-ba..audits-bd) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-an, audits-as..audits-at, audits-av, audits-ax..audits-az, audits-ba..audits-bd, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-aq, audits-as..audits-av, audits-ax..audits-az, audits-ba..audits-bd, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -2222,6 +2228,63 @@ if run_part audits-am; then
   attention_turn_start_part "${attention_turn_start_audit}" mutants-c
 fi
 
+# One work order's lifecycle (WorkOrderLifecycleMachine: who may offer,
+# accept, decline, withdraw, replace, close and sever an order, at which
+# version and in which phase; on which facts an offer is admitted, an offer
+# runs out, a holder lapses and a holder whose seat ended is severed; what a
+# read is told) is model-checked by a hand-written audit over the generated
+# model: every generated invariant and the audit's own over the whole space
+# within the step bound, then one run per reachability witness, each of which
+# TLC must report violated, so that no property holds because nothing happens.
+# It first checks that the generated model defines every arm it composes and
+# has no moving arm it leaves out. The deepest witness takes 4 steps; the lane
+# runs the audit at 5. The lane runs the plain run only, in three parts cut by
+# the witnesses' position in the runner's list, each run in exactly one of
+# them (sized below; a part's last line gives its witnesses by number): the
+# whole-space run and the first part of the witnesses in shard audits-au
+# (--part 1/3), the second part of the witnesses in shard audits-ao (--part
+# 2/3) and the third part of the witnesses in shard audits-ap (--part 3/3).
+# The runner's seeded defects (--mutants) are in no shard and are run by hand.
+work_order_lifecycle_audit="${workspace_root}/specs/machines/work_order_lifecycle/work_order_lifecycle_audit.sh"
+if [[ ! -x "${work_order_lifecycle_audit}" ]]; then
+  echo "error: work order lifecycle audit runner is missing from workspace runfiles: ${work_order_lifecycle_audit}" >&2
+  exit 1
+fi
+if run_part audits-au; then
+  echo "running bounded work order lifecycle whole-space and witness part 1 of 3 TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${work_order_lifecycle_audit}" "${WORK_ORDER_LIFECYCLE_AUDIT_MAX_STEPS:-5}" --part 1/3
+fi
+if run_part audits-ao; then
+  echo "running bounded work order lifecycle witness part 2 of 3 TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${work_order_lifecycle_audit}" "${WORK_ORDER_LIFECYCLE_AUDIT_MAX_STEPS:-5}" --part 2/3
+fi
+if run_part audits-ap; then
+  echo "running bounded work order lifecycle witness part 3 of 3 TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${work_order_lifecycle_audit}" "${WORK_ORDER_LIFECYCLE_AUDIT_MAX_STEPS:-5}" --part 3/3
+fi
+
+# The product-guidance region of the SessionDocumentMachine (when a session
+# is given a guidance text: at birth by the build that creates it, at a
+# fresh run start whose text resolved and is due on the road, and never on a
+# closed road to a session that existed before; what a fold, a fork, a
+# recovery and a replacement of the birth prompt keep and return to due) is
+# model-checked by a hand-written audit over the generated model, driven as
+# the shell drives it: every generated invariant and the audit's own over
+# the whole space, then one run per reachability witness, each of which TLC
+# must report violated. It first checks that the generated model defines
+# every arm with the parameters the audit passes. --mutants refuses each
+# seeded defect with the invariant it targets, as that run's only invariant.
+# It runs alone in shard audits-aq (sized below).
+guidance_region_audit="${workspace_root}/specs/machines/session_document/guidance_region_audit.sh"
+if [[ ! -x "${guidance_region_audit}" ]]; then
+  echo "error: guidance region audit runner is missing from workspace runfiles: ${guidance_region_audit}" >&2
+  exit 1
+fi
+if run_part audits-aq; then
+  echo "running bounded session guidance region TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${guidance_region_audit}" --mutants
+fi
+
 # Broad composition full-TLC skips are CI-time/memory-budget exceptions, NOT
 # codegen defects. `machine-verify` still validates drift and the generated
 # ci.cfg structural-invariant contract before honoring these skips. The earlier
@@ -2242,6 +2305,18 @@ fi
 # generated driver, checked-in witness config, ci.cfg structural invariant, and
 # the bounded witness TLC proof above. It still composes two full MobMachine
 # instances, so the full composition TLC sweep exceeds the required CI budget.
+#
+# `work_order_item_bundle` declares no entry input, so its ci.cfg state
+# space is its initial state: no arm fires without a pending input, and
+# what the sweep checks there is the structural route invariants, which
+# `machine-verify` validates before honoring the skip. Finding that out
+# costs TLC one pass over the order machine's raw-fact product for each of
+# its arms (its inputs carry every fact a decision reads), which does not
+# fit the per-run cap (killed at 900 s, TLC INCOMPLETE, on a loaded host
+# with 4 workers). Its five scripted witnesses still run with the
+# completion proof: an accepted assignment creates and claims the item, a
+# holder's closure closes it each way and the item's close stops its
+# attention, a sever at a seat end releases it and stops its attention.
 #
 # The live delegation steer and live media health audits above run on their
 # own first (on the main pushes of 2026-11-25 to 2026-11-29 the live
@@ -2264,7 +2339,8 @@ audit_workers=4
 run_machine_verify() {
   "${xtask_bin}" machine-verify --all --skip-cargo-tests \
     --skip-tlc-composition meerkat_mob_seam \
-    --skip-tlc-composition adaptive_mob_bundle
+    --skip-tlc-composition adaptive_mob_bundle \
+    --skip-tlc-composition work_order_item_bundle
 }
 
 # Shard assignment balances measured audit cost on hosted 4-vCPU CI runners
@@ -2401,6 +2477,21 @@ run_machine_verify() {
 # run at the 2.5-3.2x the durable decision audit's whole-space run took
 # hosted (477 s and 607 s against 191 s locally) and the other runs at
 # audits-r's 1.24-1.88x;
+# audits-au, audits-ao and audits-ap = the work order lifecycle audit's
+# plain run at 5 steps in three parts (--part 1/3, 2/3 and 3/3: the
+# whole-space run with the first twenty-two witness runs, then twenty-two
+# and twenty-two), each alone. The whole plain run (sixty-seven TLC runs) took
+# 877 s locally with 4 TLC workers on a loaded host, about 13 s a run; the
+# three parts took 340 s, 339 s and 275 s there, run side by side. None
+# has run on a hosted runner. Estimates, not measurements: about 375-630 s,
+# 375-630 s and 300-510 s at 1.1-1.85x (the instruction boundary audit with
+# --mutants took 38 s on that host and 41-70 s hosted); each shard's first
+# hosted run replaces its estimate, and a part that stays past the 720 s
+# target below is cut again without touching the runner (it cuts any K/N;
+# a new shard's name still goes into every list).
+# The work order lifecycle audit's seeded defects (--mutants) are in no shard;
+# audits-aq = the session guidance audit: the whole space, the reachability
+# witnesses, and each seeded defect with its target invariant (--mutants).
 # audits-as = the completion carry audit with --mutants (seventeen runs
 # of the same model: its whole space, seven witnesses and nine seeded
 # defects), alone: 104-155 s locally with 16 TLC workers on a loaded

@@ -28,6 +28,7 @@ pub mod fork_relink;
 #[cfg(not(target_arch = "wasm32"))]
 mod fork_relink_test_door_rows;
 mod hosted_set;
+pub use hosted_set::{MobBeginGuard, MobBeginRead};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod identity_entry_doors_tests;
 pub mod lineage;
@@ -2050,6 +2051,16 @@ impl OwedStorageCleanup {
 pub(crate) struct CreatedMob {
     pub(crate) mob_id: MobId,
     pub(crate) incarnation: meerkat_core::service::LiveMobIncarnation,
+}
+
+/// Where the hosted lookup gets the owner hint for a dormant mob. A tool
+/// running in the caller's turn must not ask the session task for the hint.
+#[derive(Clone, Copy)]
+enum MemberLookupBinding<'a> {
+    ReadSessionMetadata,
+    Member(&'a meerkat_core::MobMemberBinding),
+    Standalone(&'a meerkat_session::LiveSessionActorWitness),
+    Unavailable,
 }
 
 /// A hosted roster that names a session as one of its members' sessions
@@ -5219,6 +5230,18 @@ impl MobMcpState {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SessionMemberMatch>, MobError> {
+        self.session_member_matches_with_binding(
+            session_id,
+            MemberLookupBinding::ReadSessionMetadata,
+        )
+        .await
+    }
+
+    async fn session_member_matches_with_binding(
+        &self,
+        session_id: &SessionId,
+        owner: MemberLookupBinding<'_>,
+    ) -> Result<Vec<SessionMemberMatch>, MobError> {
         self.ensure_restored().await?;
         if !self.member_lookup_complete().await {
             return Err(MobError::ProvenanceUnavailable { mob_id: None });
@@ -5239,10 +5262,13 @@ impl MobMcpState {
         // The lookup answers only from a read of the set in which the mob
         // the binding names is not waiting to be loaded. It never answers
         // "complete, no member" over a mob whose roster it could not read.
+        // A tool caller's owner hint does not exclude a second mob's dormant
+        // reservation. Take the change witness with the roster snapshot, after
+        // loading the named owner, so that loading it does not veto its own read.
         let mut matches: BTreeMap<MobId, SessionMemberMatch> = BTreeMap::new();
         let mut passes = 0_u8;
         let snapshot = loop {
-            let binding = self.load_mob_of_member_session(session_id).await?;
+            let binding = self.load_mob_of_member_session(session_id, owner).await?;
             #[cfg(test)]
             {
                 let hold = self
@@ -5266,8 +5292,11 @@ impl MobMcpState {
             // across I/O.
             #[cfg(not(target_arch = "wasm32"))]
             let transfer = self.held_child_transfer.lock().await;
-            let (held, quarantined, loaded, undecided) = {
+            let (held, quarantined, loaded, reservation_epoch, undecided) = {
                 let hosted = self.hosted.read().await;
+                let reservation_epoch =
+                    (!matches!(owner, MemberLookupBinding::ReadSessionMetadata))
+                        .then(|| self.hosted.changes());
                 let held = hosted.held_mobs().cloned().collect::<Vec<_>>();
                 let quarantined = hosted
                     .quarantined_stores()
@@ -5295,13 +5324,13 @@ impl MobMcpState {
                         .as_ref()
                         .is_some_and(|mob_id| not_loaded.contains(mob_id)),
                 };
-                (held, quarantined, loaded, undecided)
+                (held, quarantined, loaded, reservation_epoch, undecided)
             };
             if !undecided {
                 #[cfg(not(target_arch = "wasm32"))]
-                break (held, quarantined, loaded, transfer);
+                break (held, quarantined, loaded, reservation_epoch, transfer);
                 #[cfg(target_arch = "wasm32")]
-                break (held, quarantined, loaded);
+                break (held, quarantined, loaded, reservation_epoch);
             }
             #[cfg(not(target_arch = "wasm32"))]
             drop(transfer);
@@ -5311,9 +5340,9 @@ impl MobMcpState {
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let (held, quarantined, loaded, _transfer) = snapshot;
+        let (held, quarantined, loaded, reservation_epoch, _transfer) = snapshot;
         #[cfg(target_arch = "wasm32")]
-        let (held, quarantined, loaded) = snapshot;
+        let (held, quarantined, loaded, reservation_epoch) = snapshot;
         #[cfg(target_arch = "wasm32")]
         let _ = (&held, &quarantined);
         #[cfg(not(target_arch = "wasm32"))]
@@ -5329,6 +5358,15 @@ impl MobMcpState {
             Self::unrestored_member_lookup(&path, &mob_id, session_id).await?;
         }
         for (mob_id, handle) in loaded {
+            // A never-woken seat can remain reserved after retirement. It
+            // is not evidence of a live caller, even if no current seat names it.
+            if !matches!(owner, MemberLookupBinding::ReadSessionMetadata)
+                && handle.session_unborn(session_id)
+            {
+                return Err(MobError::ProvenanceUnavailable {
+                    mob_id: Some(mob_id),
+                });
+            }
             if let Some((identity, generation)) = handle.member_of_session(session_id).await {
                 matches.insert(
                     mob_id.clone(),
@@ -5339,6 +5377,12 @@ impl MobMcpState {
                         generation,
                     },
                 );
+            }
+        }
+        if let Some(changes) = reservation_epoch {
+            self.exclude_dormant_member_reservations(session_id).await?;
+            if changes.has_changed().unwrap_or(true) {
+                return Err(MobError::ProvenanceUnavailable { mob_id: None });
             }
         }
         // A handle inserted while the scan ran may hold a roster the scan did
@@ -8959,16 +9003,25 @@ impl MobMcpState {
             };
             match self
                 .session_service
-                .load_persisted_session_metadata(&session_id)
+                // A tool can trigger first-use restore from inside this
+                // very session's task. Never ask that task to export itself.
+                .load_retained_session_metadata(&session_id)
                 .await
             {
-                Ok(Some(view)) => {
+                Ok(Some(view)) if view.session_id != session_id => {
+                    tracing::warn!(%session_id, "retained metadata named another session; every dormant mob is loaded");
+                    return None;
+                }
+                Ok(Some(view)) if view.lifecycle_terminal.is_none() => {
                     if let Some(mob_id) = persisted_mob_binding(&view) {
                         mobs.insert(mob_id);
+                    } else {
+                        // Older member documents may have no binding field.
+                        return None;
                     }
                 }
-                // Absent or archived: no member of a mob runs on it.
-                Ok(None) => {}
+                // Absent or archived: no member runs on this retained row.
+                Ok(None | Some(_)) => {}
                 Err(error) => {
                     tracing::warn!(
                         %session_id,
@@ -8980,6 +9033,56 @@ impl MobMcpState {
             }
         }
         Some(mobs)
+    }
+
+    /// Before classifying a tool caller, exclude seats in the still dormant
+    /// mobs, including a reservation made before a session body existed. A
+    /// binding can identify one member without ruling out another. Never
+    /// activate a competing mob merely to prove that it has no such seat.
+    async fn exclude_dormant_member_reservations(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), MobError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session_id;
+            if let Some(mob_id) = self.hosted.read().await.not_loaded_ids().into_iter().next() {
+                return Err(MobError::ProvenanceUnavailable {
+                    mob_id: Some(mob_id),
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let stores = {
+                let hosted = self.hosted.read().await;
+                hosted
+                    .not_loaded_ids()
+                    .into_iter()
+                    .map(|mob_id| {
+                        let path = hosted.member_reservation_store(&mob_id).ok_or_else(|| {
+                            MobError::ProvenanceUnavailable {
+                                mob_id: Some(mob_id.clone()),
+                            }
+                        })?;
+                        Ok((mob_id, path.to_path_buf()))
+                    })
+                    .collect::<Result<Vec<_>, MobError>>()?
+            };
+            for (mob_id, path) in stores {
+                match MobStorage::read_member_session_reservation(path, &mob_id, session_id).await {
+                    Ok(Some(false)) => continue,
+                    Err(error) => {
+                        tracing::warn!(%mob_id, %error, "could not read dormant member reservations");
+                    }
+                    Ok(Some(true) | None) => {}
+                }
+                return Err(MobError::ProvenanceUnavailable {
+                    mob_id: Some(mob_id),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Load the mob that `session_id`'s stored member binding names, when
@@ -9000,26 +9103,33 @@ impl MobMcpState {
     async fn load_mob_of_member_session(
         &self,
         session_id: &SessionId,
+        owner: MemberLookupBinding<'_>,
     ) -> Result<Option<Option<MobId>>, MobError> {
         if self.hosted.read().await.not_loaded_ids().is_empty() {
             return Ok(None);
         }
-        let view = match self
-            .session_service
-            .load_persisted_session_metadata(session_id)
-            .await
-        {
-            Ok(view) => view,
-            Err(error) => {
-                tracing::warn!(
-                    %session_id,
-                    %error,
-                    "a session's stored member binding could not be read while a mob is not loaded; the member lookup is refused"
-                );
+        let bound = match owner {
+            MemberLookupBinding::Member(member) => Some(MobId::from(member.mob_id.as_str())),
+            MemberLookupBinding::Standalone(actor)
+                if actor.session_id() == session_id && actor.is_current_standalone_mint() => None,
+            MemberLookupBinding::Standalone(_) | MemberLookupBinding::Unavailable => {
                 return Err(MobError::ProvenanceUnavailable { mob_id: None });
             }
+            MemberLookupBinding::ReadSessionMetadata => self
+                .session_service
+                .load_persisted_session_metadata(session_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        %error,
+                        "a session's stored member binding could not be read while a mob is not loaded; the member lookup is refused"
+                    );
+                    MobError::ProvenanceUnavailable { mob_id: None }
+                })?
+                .as_ref()
+                .and_then(persisted_mob_binding),
         };
-        let bound = view.as_ref().and_then(persisted_mob_binding);
         if let Some(mob_id) = &bound
             && matches!(self.hosted_mob(mob_id).await, HostedMob::Unloaded)
         {
@@ -10998,6 +11108,28 @@ impl MobMcpState {
             })
             .map(hosted_set::HostedStore::quarantine_row)
             .collect())
+    }
+
+    /// Read the number of `mob_id`'s latest begin and hold it still,
+    /// WITHOUT WAITING: the answered guard keeps every begin of the hosted
+    /// set (a load, a re-attempt, a create, a registration of a host's
+    /// handle, a release of a held mob) waiting until it is dropped. For a
+    /// host that read a fact from a mob that was not loaded, with the
+    /// number the mob had then: it reads here, compares the two numbers
+    /// under the guard and keeps the guard across its own commit, and
+    /// nothing else.
+    ///
+    /// It restores nothing and loads nothing. Where an admission of the
+    /// set is under way or waits its turn it answers
+    /// [`MobBeginRead::SetBusy`] at once, with nothing read and nothing
+    /// held: the caller answers that it could not hold. The number starts
+    /// again with the process and is compared only with a number read in
+    /// the same process. It is the one read of the number: a host that
+    /// only wants the number beside a fact it reads takes the guard, reads
+    /// and drops it.
+    #[must_use]
+    pub fn try_guard_mob_begin(&self, mob_id: &MobId) -> MobBeginRead<'_> {
+        self.hosted.try_guard_begin(mob_id)
     }
 
     /// Every mob this state hosts, from one read: the managed mobs (as
@@ -24617,6 +24749,14 @@ mod tests {
                 })
         }
 
+        async fn load_retained_session_metadata(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Option<meerkat_core::PersistedSessionMetadataView>, SessionError> {
+            // This mock's metadata read above reads only its durable map.
+            self.load_persisted_session_metadata(session_id).await
+        }
+
         async fn apply_runtime_turn(
             &self,
             session_id: &SessionId,
@@ -30915,6 +31055,276 @@ mod tests {
         let mut sources = Vec::new();
         walk(&crate_src_dir(), &mut sources);
         sources
+    }
+
+    /// The shipped code of the hosted set module: the code before the rows
+    /// it holds.
+    fn shipped_hosted_set_source() -> String {
+        let source = std::fs::read_to_string(crate_src_dir().join("hosted_set.rs"))
+            .expect("read the hosted set module");
+        source
+            .split("\nmod begin_number_rows {")
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// No take of the hosted set's write side is held across an await: a
+    /// number is read and held still by a read that does not wait
+    /// (`HostedSet::try_guard_begin`), and a holder of the write side that
+    /// waited for something else would make every such read answer "busy"
+    /// for as long as that wait lasts.
+    ///
+    /// Read from the source, for every take spelled `hosted.write().await`
+    /// in this crate and `stores.write().await` in the hosted set module. A
+    /// take bound to a name is followed by no `.await` up to the `drop` of
+    /// that name or the end of its block. A take that is not bound lives to
+    /// the end of its statement: nothing in the rest of that statement
+    /// awaits, and the take is no scrutinee of a `match`, an `if let`, a
+    /// `while let` or a `for`, which would keep it for the whole block. A
+    /// take of the set's write side through another name is not seen by
+    /// this row.
+    #[test]
+    fn no_take_of_the_hosted_sets_write_side_is_held_across_an_await() {
+        const TAKES: [&str; 2] = ["hosted.write().await", "stores.write().await"];
+        fn indent_of(line: &str) -> usize {
+            line.len() - line.trim_start().len()
+        }
+        let hosted_set = crate_src_dir().join("hosted_set.rs");
+        let mut named = 0_usize;
+        let mut unnamed = 0_usize;
+        let mut held_across = Vec::new();
+        for (path, source) in shipped_crate_sources() {
+            let source = if path == hosted_set {
+                shipped_hosted_set_source()
+            } else {
+                source
+            };
+            let lines: Vec<&str> = source.lines().collect();
+            for (number, line) in lines.iter().enumerate() {
+                let Some((at, take)) = TAKES
+                    .iter()
+                    .find_map(|take| line.find(take).map(|at| (at, *take)))
+                else {
+                    continue;
+                };
+                let statement = line.trim();
+                let bound_to = statement
+                    .strip_prefix("let ")
+                    .map(|rest| rest.strip_prefix("mut ").unwrap_or(rest))
+                    .and_then(|rest| rest.split_once(" = "))
+                    .filter(|(_, value)| value.ends_with(&format!("{take};")))
+                    .map(|(name, _)| name);
+                if let Some(name) = bound_to {
+                    named += 1;
+                    let released = format!("drop({name});");
+                    let indent = indent_of(line);
+                    let awaits = lines[number + 1..]
+                        .iter()
+                        .take_while(|later| {
+                            later.trim() != released
+                                && (later.trim().is_empty() || indent_of(later) >= indent)
+                        })
+                        .any(|later| later.contains(".await"));
+                    if awaits {
+                        held_across.push((path.clone(), number + 1, "a named guard"));
+                    }
+                    continue;
+                }
+                unnamed += 1;
+                if ["match ", "if let ", "while let ", "for "]
+                    .iter()
+                    .any(|scrutinee| statement.starts_with(scrutinee))
+                {
+                    held_across.push((path.clone(), number + 1, "a scrutinee"));
+                    continue;
+                }
+                // The rest of the statement: up to its `;`, the `{` of a
+                // block it opens, or the bracket or brace that closes
+                // around it.
+                let rest = std::iter::once(&line[at + take.len()..])
+                    .chain(lines[number + 1..].iter().copied())
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut depth = 0_usize;
+                let mut end = None;
+                for (index, character) in rest.char_indices() {
+                    match character {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' if depth > 0 => depth -= 1,
+                        ')' | ']' => {
+                            end = Some(index);
+                            break;
+                        }
+                        ';' | '{' | '}' if depth == 0 => {
+                            end = Some(index);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match end {
+                    Some(end) if !rest[..end].contains(".await") => {}
+                    Some(_) => held_across.push((path.clone(), number + 1, "a statement")),
+                    None => held_across.push((path.clone(), number + 1, "no end found")),
+                }
+            }
+        }
+        assert!(
+            named > 0 && unnamed > 0,
+            "the row reads the takes it is about: {named} named, {unnamed} not"
+        );
+        assert!(
+            held_across.is_empty(),
+            "a take of the hosted set's write side is held across an await: {held_across:?}"
+        );
+    }
+
+    /// Every number of a begin is taken from the hosted set's ONE sequence,
+    /// under the set's write side, and none is made elsewhere.
+    ///
+    /// Read from the source of the hosted set module: the counter is named
+    /// by `take_begin` alone, which takes the stores exclusively (they are
+    /// reached for a write only through the set's write side); every number
+    /// taken is bound to a name; a number named `begin` is made no other
+    /// way; and each of the nineteen places that give a record one of the
+    /// seven numbered inputs states a number so taken (or the one handed to
+    /// the one helper that takes a number, which both its callers take).
+    /// No other file of the crate names the sequence.
+    #[test]
+    fn every_begin_number_is_taken_from_the_sets_one_sequence() {
+        let hosted = shipped_hosted_set_source();
+        assert!(
+            hosted.contains("    stores: tokio::sync::RwLock<HostedStores>,"),
+            "the stores are behind the set's lock"
+        );
+
+        // The counter is read and written by the one step.
+        let step = {
+            let start = hosted
+                .find("    fn take_begin(&mut self) -> u64 {")
+                .expect("the sequence has one step, which takes the stores exclusively");
+            let end = hosted[start..]
+                .find("\n    }\n")
+                .map(|end| start + end)
+                .expect("the step ends");
+            start..end
+        };
+        let outside: Vec<usize> = hosted
+            .match_indices("self.begins")
+            .map(|(at, _)| at)
+            .filter(|at| !step.contains(at))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "the counter is named outside its one step: {outside:?}"
+        );
+        assert_eq!(
+            hosted.match_indices("begins: u64").count(),
+            1,
+            "the set keeps one sequence"
+        );
+
+        // Every number taken is bound to a name, and a number named `begin`
+        // is made no other way.
+        const TAKEN_AS_BEGIN: &str = "let begin = self.take_begin();";
+        const TAKEN_AS_LISTED: &str = "let listed = self.take_begin();";
+        let takes = hosted.match_indices("self.take_begin()").count();
+        assert_eq!(takes, 12, "a new take is read against this row");
+        assert_eq!(
+            takes,
+            hosted.match_indices(TAKEN_AS_BEGIN).count()
+                + hosted.match_indices(TAKEN_AS_LISTED).count(),
+            "every number taken is bound to a name"
+        );
+        assert_eq!(
+            hosted.match_indices("let begin = ").count()
+                + hosted.match_indices("let mut begin").count(),
+            hosted.match_indices(TAKEN_AS_BEGIN).count(),
+            "a number named `begin` is a taken one"
+        );
+        // One helper is handed a number, and both its callers hand it the
+        // one they took.
+        const HANDED: &str = "begin: u64";
+        assert_eq!(hosted.match_indices(HANDED).count(), 1);
+        let calls: Vec<usize> = hosted
+            .match_indices("Self::admit_load_of(")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for at in calls {
+            let end = hosted[at..].find(';').map(|end| at + end).expect("a call");
+            assert!(
+                hosted[at..end].ends_with(", begin)"),
+                "the helper is handed the number its caller took: {}",
+                &hosted[at..end]
+            );
+        }
+
+        // Every numbered input states a number that was taken.
+        let mut sites = 0_usize;
+        let mut not_taken = Vec::new();
+        for input in [
+            "Census",
+            "Declare",
+            "Register",
+            "RequestLoad",
+            "RequestRetry",
+            "ReleaseHeld",
+            "RequestCreate",
+        ] {
+            let opening = format!("Input::{input} {{");
+            for (at, _) in hosted.match_indices(&opening) {
+                sites += 1;
+                let body = at + opening.len();
+                let close = hosted[body..]
+                    .find('}')
+                    .map(|close| body + close)
+                    .expect("the input closes");
+                let stated = hosted[body..close]
+                    .split(',')
+                    .map(str::trim)
+                    .rfind(|part| !part.is_empty());
+                let taken = match stated {
+                    Some("begin") => [
+                        hosted[..at].rfind("let begin = "),
+                        hosted[..at].rfind(HANDED),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .is_some_and(|binding| {
+                        hosted[binding..].starts_with(TAKEN_AS_BEGIN)
+                            || hosted[binding..].starts_with(HANDED)
+                    }),
+                    Some("begin: listed") => hosted[..at]
+                        .rfind("let listed = ")
+                        .is_some_and(|binding| hosted[binding..].starts_with(TAKEN_AS_LISTED)),
+                    _ => false,
+                };
+                if !taken {
+                    not_taken.push((input, at, stated.map(str::to_string)));
+                }
+            }
+        }
+        assert_eq!(sites, 19, "a new numbered input is read against this row");
+        assert!(
+            not_taken.is_empty(),
+            "a numbered input states a number that was not taken from the sequence: {not_taken:?}"
+        );
+
+        // No other file of the crate names the sequence.
+        let hosted_set = crate_src_dir().join("hosted_set.rs");
+        let elsewhere: Vec<std::path::PathBuf> = shipped_crate_sources()
+            .into_iter()
+            .filter(|(path, source)| path != &hosted_set && source.contains("take_begin"))
+            .map(|(path, _)| path)
+            .collect();
+        assert!(
+            elsewhere.is_empty(),
+            "the sequence is named outside the hosted set module: {elsewhere:?}"
+        );
     }
 
     /// The facts about the hosted set as a whole live in the set's own
@@ -51319,6 +51729,78 @@ mod tests {
             assert_eq!(lazy.store_opens_for_test(), 0, "listing opens no store");
         }
 
+        /// The number of `mob_id`'s latest begin, `None` where the set holds
+        /// no record with a number for it. An admission of the set that is
+        /// under way is waited out: the read itself never waits.
+        async fn begin_number(state: &MobMcpState, mob_id: &MobId) -> Option<u64> {
+            loop {
+                match state.try_guard_mob_begin(mob_id) {
+                    MobBeginRead::Guarded(guard) => return Some(guard.number()),
+                    MobBeginRead::NoRecord => return None,
+                    MobBeginRead::SetBusy => tokio::task::yield_now().await,
+                }
+            }
+        }
+
+        /// The number of a mob's latest begin is read from its record and
+        /// comes from the hosted set's one sequence. A mob destroyed and
+        /// made again under its id is another record and holds another
+        /// number: a reading taken of the first never equals a reading of
+        /// the second (a count each record kept for itself from zero would
+        /// give both the same number). No two mobs hold one number, and a
+        /// mob the set does not host has none.
+        #[tokio::test]
+        async fn a_mob_made_again_under_its_id_holds_another_begin_number() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let state = restored_state(&svc, root.path());
+            assert_eq!(begin_number(&state, &MobId::from("begin-mob")).await, None);
+
+            let first_id = state
+                .mob_create_definition(explicit_definition("begin-mob"))
+                .await
+                .expect("create the mob");
+            let first = begin_number(&state, &first_id)
+                .await
+                .expect("a created mob holds a number");
+            let other_id = state
+                .mob_create_definition(explicit_definition("begin-other-mob"))
+                .await
+                .expect("create another mob");
+            let other = begin_number(&state, &other_id)
+                .await
+                .expect("a created mob holds a number");
+            assert!(
+                other > first,
+                "one sequence for the whole set: {first} {other}"
+            );
+            assert_eq!(
+                begin_number(&state, &first_id).await,
+                Some(first),
+                "a read begins nothing: the number stands"
+            );
+
+            state.mob_destroy(&first_id).await.expect("destroy the mob");
+            assert_eq!(
+                begin_number(&state, &first_id).await,
+                None,
+                "a destroyed mob holds no number"
+            );
+            let again_id = state
+                .mob_create_definition(explicit_definition("begin-mob"))
+                .await
+                .expect("create the mob again under its id");
+            assert_eq!(again_id, first_id);
+            let again = begin_number(&state, &again_id)
+                .await
+                .expect("the mob made again holds a number");
+            assert!(
+                again > other,
+                "the mob made again holds a number above every earlier one: {first} {other} {again}"
+            );
+            assert_ne!(again, first);
+        }
+
         /// A lookup of a dormant mob loads exactly that mob, and lookups of
         /// it that arrive together share one load: its store is resumed once.
         #[tokio::test]
@@ -57367,6 +57849,180 @@ mod tests {
                 vec![mobs[1].clone()],
                 "the other mob stays dormant: the sweep that follows a ready set reads it and leaves it"
             );
+        }
+
+        #[tokio::test]
+        async fn a_standalone_check_reads_dormant_reservations_without_waking_members() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["first-reservation", "second-reservation"],
+            )
+            .await;
+            let lazy = lazy_state(&svc, root.path());
+            lazy.ensure_restored().await.expect("take the census");
+            let (own, _, seated) = &staffed[0];
+            assert!(
+                matches!(lazy.exclude_dormant_member_reservations(seated).await,
+                Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == own)
+            );
+            let unseated = SessionId::new();
+            lazy.exclude_dormant_member_reservations(&unseated)
+                .await
+                .expect("no reservation");
+            let path = lazy
+                .hosted
+                .read()
+                .await
+                .dormant_store_of(own)
+                .expect("first store");
+            assert_eq!(
+                MobStorage::read_member_session_reservation(path, &staffed[1].0, &unseated,)
+                    .await
+                    .expect("read store under a different id"),
+                None
+            );
+            let after = inventory(&lazy).await;
+            assert!(after.managed.is_empty());
+            assert_eq!(
+                sorted(after.dormant),
+                sorted(staffed.into_iter().map(|(mob, _, _)| mob).collect())
+            );
+        }
+
+        #[tokio::test]
+        async fn a_never_built_seat_is_reserved_even_without_a_session_body() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("temporary mob root");
+            let lazy = lazy_state(&svc, root.path());
+            let mob = MobId::from("unborn-reservation");
+            let path = lazy
+                .persistent_mob_store_path(&mob)
+                .expect("cold store path");
+            std::fs::create_dir_all(path.parent().expect("mob directory"))
+                .expect("make mob directory");
+            let handle = MobBuilder::new(
+                explicit_definition(mob.as_str()),
+                MobStorage::persistent(&path).expect("disposable mob store"),
+            )
+            .with_session_service(svc.clone())
+            .allow_ephemeral_sessions(true)
+            .with_network_member_comms()
+            .create()
+            .await
+            .expect("create the mob");
+            let worker = AgentIdentity::from("not-yet-built");
+            let outcomes = handle
+                .seat_dormant_members(vec![
+                    SpawnMemberSpec::new("worker", worker.clone())
+                        .with_runtime_mode(MobRuntimeMode::TurnDriven),
+                ])
+                .await
+                .expect("seat result");
+            let [
+                meerkat_mob::DormantSeatOutcome::Seated {
+                    agent_identity,
+                    session_id,
+                },
+            ] = outcomes.as_slice()
+            else {
+                panic!("expected one never-built seat, got {outcomes:?}");
+            };
+            assert_eq!(agent_identity, &worker);
+            assert!(
+                handle
+                    .member_binding_history()
+                    .await
+                    .expect("live history")
+                    .session_unborn(session_id)
+            );
+            assert!(!svc.sessions.read().await.contains_key(session_id));
+            assert!(!svc.persisted_sessions.read().await.contains_key(session_id));
+            handle
+                .retire(worker.clone())
+                .await
+                .expect("retire without a first wake");
+            assert!(handle.member_of_session(session_id).await.is_none());
+            assert!(handle.session_unborn(session_id));
+            handle.shutdown().await.expect("release the predecessor");
+            drop(handle);
+
+            let activated = count_activations(&lazy);
+            lazy.ensure_restored()
+                .await
+                .expect("discover the dormant store");
+            assert_eq!(
+                MobStorage::read_member_session_reservation(&path, &mob, session_id)
+                    .await
+                    .expect("cold history"),
+                Some(true)
+            );
+            assert!(
+                matches!(lazy.exclude_dormant_member_reservations(session_id).await,
+                Err(MobError::ProvenanceUnavailable { mob_id: Some(found) }) if found == mob)
+            );
+            assert_eq!(inventory(&lazy).await.dormant, vec![mob.clone()]);
+            assert!(
+                activated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
+
+            // Loading the mob does not release its reservation, and the tool
+            // lookup does not turn the retired seat into a current member.
+            let loaded = lazy
+                .managed_handle(&mob)
+                .await
+                .expect("load the retired member's mob");
+            assert!(loaded.member_of_session(session_id).await.is_none());
+            assert!(loaded.session_unborn(session_id));
+            assert!(matches!(lazy.session_member_matches_with_binding(
+                session_id, MemberLookupBinding::Unavailable,
+            ).await, Err(MobError::ProvenanceUnavailable { mob_id: Some(found) }) if found == mob));
+            assert!(
+                lazy.session_member_matches(session_id)
+                    .await
+                    .expect("ordinary roster read")
+                    .is_empty()
+            );
+            assert!(!svc.sessions.read().await.contains_key(session_id));
+        }
+
+        #[tokio::test]
+        async fn a_tool_member_hint_does_not_exclude_a_different_dormant_reservation() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("temporary mob root");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["hinted-member", "other-reservation"],
+            )
+            .await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let lazy = lazy_state(&svc, root.path());
+            let (own, incarnation, session) = &staffed[0];
+            let (other, _, reserved) = &staffed[1];
+            let binding = meerkat_core::MobMemberBinding {
+                mob_id: own.as_str().into(),
+                member: "worker-1".into(),
+                role: "worker".into(),
+            };
+            let hint = MemberLookupBinding::Member(&binding);
+            let found = lazy
+                .session_member_matches_with_binding(session, hint)
+                .await
+                .expect("named member");
+            assert!(
+                matches!(found.as_slice(), [seat] if &seat.mob_id == own && &seat.incarnation == incarnation && seat.identity.as_str() == "worker-1")
+            );
+            assert!(
+                matches!(lazy.session_member_matches_with_binding(reserved, hint).await,
+                Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == other)
+            );
+            assert_eq!(inventory(&lazy).await.dormant, vec![other.clone()]);
         }
 
         /// A lookup of the mob a session is a member of loads that mob: the

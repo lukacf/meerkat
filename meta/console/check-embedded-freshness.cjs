@@ -3,7 +3,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { embeddedStylesheet } = require("./embedded-stylesheet.cjs");
 const {
+  COMPACT_CSS,
   DIST_GENERATED_FILES,
   EMBEDDED_GENERATED_FILES,
   EMBEDDED_SHARED_FILES,
@@ -54,11 +56,13 @@ function assertDirectoryFiles(directory, expectedFiles, label) {
 function assertRustEmbeddedAssets() {
   const actual = rustEmbeddingPaths
     .flatMap((rustPath) => [
-      ...read(rustPath).toString("utf8").matchAll(/include_str!\(\s*"\.\.\/console-dist\/([^"]+)"\s*\)/g),
+      ...read(rustPath).toString("utf8").matchAll(/(include_str|include)!\(\s*"\.\.\/console-dist\/([^"]+)"\s*\)/g),
     ])
-    .map((match) => match[1])
+    .map(([, kind, file]) => `${kind}:${file}`)
     .sort();
-  const expected = [...EMBEDDED_GENERATED_FILES].sort();
+  // The raw CSS stays in the checkout for the browser comparison below.
+  const expected = EMBEDDED_GENERATED_FILES.filter((file) => file !== "console-app.css")
+    .map((file) => `${file === COMPACT_CSS ? "include" : "include_str"}:${file}`).sort();
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     process.stderr.write(
       `Rust embedded console asset list drifted; expected=[${expected.join(", ")}] actual=[${actual.join(", ")}]\n`,
@@ -148,6 +152,12 @@ for (const file of EMBEDDED_SHARED_FILES) {
     );
     process.exit(1);
   }
+}
+
+const compact = embeddedStylesheet(read(path.join(distDir, "console-app.css")).toString("utf8"));
+if (!read(path.join(embeddedDir, COMPACT_CSS)).equals(Buffer.from(compact))) {
+  process.stderr.write("the Rust stylesheet is stale; rebuild the console\n");
+  process.exit(1);
 }
 
 for (const { source, embedded } of EMBEDDED_SOURCE_FILES) {

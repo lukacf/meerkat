@@ -306,12 +306,7 @@ impl OpenAiContinuityLedger {
         issuer: &OpenAiContinuityIssuer,
         material: impl IntoIterator<Item = OpenAiContinuityMaterial<'a>>,
     ) {
-        let keys = continuity_keys(material);
-        if keys.is_empty() {
-            return;
-        }
-        let generation = self.generation;
-        self.with_inner(|inner| inner.record(issuer, &keys, generation));
+        self.record_keys(issuer, &continuity_keys(material));
     }
 
     /// Record one successful response and the System rows of the projected
@@ -344,10 +339,8 @@ impl OpenAiContinuityLedger {
                 keys.insert(continuation_prefix_key(id, &prefix));
             }
         }
-        if !keys.is_empty() {
-            let keys: Vec<_> = keys.into_iter().collect();
-            self.with_inner(|inner| inner.record(issuer, &keys, self.generation));
-        }
+        let keys: Vec<_> = keys.into_iter().collect();
+        self.record_keys(issuer, &keys);
     }
 
     /// Record the assistant step `step` as one response received from
@@ -371,7 +364,18 @@ impl OpenAiContinuityLedger {
         step: &[AssistantBlock],
     ) -> bool {
         let keys = continuity_keys(step.iter().flat_map(OpenAiContinuityMaterial::of_block));
-        !keys.is_empty() && self.with_inner(|inner| inner.received_all(issuer, &keys))
+        self.received_keys(issuer, &keys)
+    }
+
+    fn record_keys(&self, issuer: &OpenAiContinuityIssuer, keys: &[[u8; 32]]) {
+        if !keys.is_empty() {
+            let generation = self.generation;
+            self.with_inner(|inner| inner.record(issuer, keys, generation));
+        }
+    }
+
+    fn received_keys(&self, issuer: &OpenAiContinuityIssuer, keys: &[[u8; 32]]) -> bool {
+        !keys.is_empty() && self.with_inner(|inner| inner.received_all(issuer, keys))
     }
 }
 
@@ -432,8 +436,7 @@ impl OpenAiContinuityTarget {
         before_step: &[Message],
     ) -> bool {
         let key = continuation_prefix_key(response_id, &system_history_digest(before_step));
-        self.ledger
-            .with_inner(|inner| inner.received_all(&self.issuer, &[key]))
+        self.ledger.received_keys(&self.issuer, &[key])
     }
 
     /// Copy an existing response/history binding to a projection's private
@@ -445,11 +448,8 @@ impl OpenAiContinuityTarget {
         before_step: &[Message],
     ) {
         let key = continuation_prefix_key(response_id, &system_history_digest(before_step));
-        if self
-            .ledger
-            .with_inner(|inner| inner.received_all(&self.issuer, &[key]))
-        {
-            snapshot.with_inner(|inner| inner.record(&self.issuer, &[key], snapshot.generation));
+        if self.ledger.received_keys(&self.issuer, &[key]) {
+            snapshot.record_keys(&self.issuer, &[key]);
         }
     }
 

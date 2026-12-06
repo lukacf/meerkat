@@ -26,6 +26,8 @@ rust-version.workspace = true
 # file) is not listed and stays in the package. A new test module file
 # belongs in this list.
 exclude = [
+    # The gateway embeds identical CSS from console-app.css.inc at compile time.
+    "/console-dist/console-app.css",
     "/tests/",
     "/src/access/nested_member_tests.rs",
     "/src/console_absent_answer_tests.rs",

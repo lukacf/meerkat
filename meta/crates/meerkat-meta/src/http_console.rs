@@ -715,7 +715,7 @@ const CONSOLE_BINDING_REFRESH_DEADLINE: Duration = CONSOLE_MEMBER_STATUS_TIMEOUT
 
 const CONSOLE_FRONTEND_INDEX_HTML: &str = include_str!("../console-dist/index.html");
 const CONSOLE_FRONTEND_APP_JS: &str = include_str!("../console-dist/console-app.js");
-const CONSOLE_FRONTEND_APP_CSS: &str = include_str!("../console-dist/console-app.css");
+const CONSOLE_FRONTEND_APP_CSS: &str = include!("../console-dist/console-app.css.inc");
 const MAX_MULTIPART_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_MULTIPART_IMAGES: usize = 4;
 const MAX_MULTIPART_BODY_BYTES: usize =

@@ -101,9 +101,12 @@ scratch space and not semantic memory.
   `until: "closed"`, `deadline_at`). It answers at once with a receipt and
   never blocks the turn. You are the waiter; the tool takes none. When the
   item closes first you are woken once; when the deadline passes first you are
-  woken once and, if an owner holds the item then, that owner is woken once
-  too. The tool is listed only while a schedule host serves the waits of your
-  WorkGraph store; where it is absent no wait can be opened.
+  woken once. If somebody holds the item at the deadline, WorkGraph also
+  owes that owner one wake. The stock host routes owner wakes to a session
+  or to an agent owner identified by both mob and agent. With only a bare
+  agent name, the wake stays owed rather than being delivered. The tool is
+  listed only while a schedule host serves the waits of your WorkGraph store;
+  where it is absent no wait can be opened.
 - `workgraph_wait` also waits for evidence: `until: "evidence"` wakes you
   once when the first evidence record is added to the item after the wait
   was opened. Evidence the item already held does not count; the receipt

@@ -23,12 +23,15 @@ const EMBEDDED_SOURCE_FILES = [
   { source: "src/mcp-apps/sandbox.js", embedded: "mcp-apps-sandbox.js" },
 ];
 
+const COMPACT_CSS = "console-app.css.inc";
 const EMBEDDED_GENERATED_FILES = [
+  COMPACT_CSS,
   ...EMBEDDED_SHARED_FILES,
   ...EMBEDDED_SOURCE_FILES.map(({ embedded }) => embedded),
 ];
 
 module.exports = {
+  COMPACT_CSS,
   DIST_GENERATED_FILES,
   EMBEDDED_GENERATED_FILES,
   EMBEDDED_SHARED_FILES,

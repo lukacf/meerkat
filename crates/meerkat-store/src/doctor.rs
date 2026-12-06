@@ -7582,7 +7582,10 @@ mod tests {
         apply_late_tone(&mut session);
         let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
         let head = root.successor_head();
-        apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap();
+        assert_eq!(
+            apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap(),
+            crate::sqlite_store::HeadCanonicalMutationApplyOutcome::Applied
+        );
         retain_runtime_boundary_head_metadata_in_txn(&tx, head).unwrap();
         let id = session.id().to_string();
         tx.execute(
@@ -7603,7 +7606,10 @@ mod tests {
         session.push(serde_json::from_value(question_row()).unwrap());
         let candidate =
             PreparedHeadCanonicalMutation::prepare(&session, Some(head.clone())).unwrap();
-        apply_prepared_head_canonical_mutation_in_txn(&tx, &candidate).unwrap();
+        assert_eq!(
+            apply_prepared_head_canonical_mutation_in_txn(&tx, &candidate).unwrap(),
+            crate::sqlite_store::HeadCanonicalMutationApplyOutcome::Applied
+        );
         let census = operator_instruction_entry_after_conversation_sessions(&tx).unwrap();
         assert_eq!(
             census.current,
@@ -7660,7 +7666,10 @@ mod tests {
         session.push(serde_json::from_value(question_row()).unwrap());
         let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
         let boundary = root.successor_head();
-        apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap();
+        assert_eq!(
+            apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap(),
+            crate::sqlite_store::HeadCanonicalMutationApplyOutcome::Applied
+        );
         retain_runtime_boundary_head_metadata_in_txn(&tx, boundary).unwrap();
         let id = session.id().to_string();
         let runtime_id = format!("rt:session:{id}");
@@ -7707,7 +7716,10 @@ mod tests {
             LateEntryCensus::default(),
             "an unapplied first intent has no rows"
         );
-        apply_prepared_head_canonical_mutation_in_txn(&tx, &first).unwrap();
+        assert_eq!(
+            apply_prepared_head_canonical_mutation_in_txn(&tx, &first).unwrap(),
+            crate::sqlite_store::HeadCanonicalMutationApplyOutcome::Applied
+        );
         let candidate_only = LateEntryCensus {
             current: BTreeMap::new(),
             provisional: BTreeMap::from([(
@@ -8145,7 +8157,7 @@ mod tests {
                 assert!(matches!(
                     operator_instruction_entry_after_conversation_sessions(&tx),
                     Err(LateEntryCensusError::UnresolvedLiveRows { session_id, .. }) if session_id == owner
-                ))
+                ));
             };
             assert_unresolved();
             tx.execute("CREATE TABLE runtime_whole_blob_bodies (blob_sha256 TEXT PRIMARY KEY, session_snapshot BLOB)", []).unwrap();

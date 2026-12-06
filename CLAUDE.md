@@ -697,7 +697,9 @@ after the release commit and is to be tagged, or a release's parent that is
 to get a whole-workspace run). A push that changes neither file starts no run
 of either workflow: both push triggers and Meta CI's pull-request trigger
 carry one `paths` filter with the two files. A pull request always starts
-`ci.yml`, so that the required `CI gate` reports by a job of its own; for one
+`ci.yml`, so that its `CI gate` reports by a job of its own (the ruleset on
+`main` requires `Builder check` of a pull request, the format job of
+`.github/workflows/builder-check.yml`, and no longer `CI gate`); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
 wait, Format + governance, the two planner self-tests, the ratchets job,

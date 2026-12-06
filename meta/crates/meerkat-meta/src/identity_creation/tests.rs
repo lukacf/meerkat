@@ -279,6 +279,7 @@ fn golden_spec() -> CreatedSpec {
                 },
             ),
         ]),
+        tool_overrides: AgentToolOverrides::default(),
     }
 }
 
@@ -345,6 +346,7 @@ fn golden_runtime_create() -> IdentityRequest {
             identities: vec![CreatedSpec {
                 spec,
                 peers: BTreeMap::new(),
+                tool_overrides: AgentToolOverrides::default(),
             }],
         },
         consequences: BTreeSet::new(),
@@ -379,6 +381,7 @@ fn golden_update() -> IdentityRequest {
                 },
             )]),
             peers_remove: strings(["core-1"]),
+            tool_overrides: None,
         })),
         consequences: BTreeSet::new(),
     }
@@ -463,6 +466,7 @@ fn entry_with(profile: &str, authority: &[(&str, &str)]) -> IdentityEntryFacts {
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect(),
         labels: BTreeMap::new(),
+        tool_overrides: AgentToolOverrides::default(),
     }
 }
 

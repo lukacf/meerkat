@@ -3,16 +3,15 @@
 //! access rules that are on: the caller's token decides the view, and the
 //! view decides what the door does.
 
-use super::super::console_human_admission_tests::BOB;
-use super::super::console_json_router_with_state;
-use super::super::console_private_audience_tests::fully_composed_console;
-use super::super::console_private_side_chat_tests::{
+use super::console_human_admission_tests::BOB;
+use super::console_json_router_with_state;
+use super::console_private_audience_tests::fully_composed_console;
+use super::console_private_side_chat_tests::{
     ALICE, ROOT, TestResult, alice_claims, bearer, bob_claims, runtime,
 };
-use super::super::console_side_chat_tests::seeded_member;
-use super::super::console_token_lapse_tests::console_rpc_as;
-use super::*;
-use crate::access::AccessRule;
+use super::console_side_chat_tests::seeded_member;
+use super::console_token_lapse_tests::console_rpc_as;
+use crate::access::{ACTION_AGENT_VIEW, AccessController, AccessRule};
 use crate::identity_first::agent_memory::AgentMemoryProvider;
 use crate::memory::SqliteAgentMemoryStore;
 use crate::memory::capabilities::StewardStore;
@@ -21,6 +20,8 @@ use crate::memory::records::{
 };
 use crate::memory::staged::{StagedBatchKind, StagedMemoryStore, StagedMutationBatch, StagedOp};
 use axum::Router;
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 const REALM: &str = "team";
 /// A member every caller may know.

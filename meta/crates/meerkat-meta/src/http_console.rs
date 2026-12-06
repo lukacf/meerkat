@@ -29288,6 +29288,12 @@ mod query_fault_tests;
 mod timeline_replay_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::large_futures)]
+#[path = "http_console/tests/memory_router.rs"]
+mod memory_router_tests;
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::large_futures)]
 mod tests {
     use super::ConsoleTimelineHttpQuery;
@@ -29352,7 +29358,6 @@ mod tests {
     mod memory_access;
     mod memory_fixture;
     mod memory_guard_store;
-    mod memory_router;
     mod purge;
     mod refusal_form;
 

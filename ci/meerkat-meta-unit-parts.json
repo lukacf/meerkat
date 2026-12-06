@@ -322,6 +322,7 @@
       "http_console::console_viewer_resolver_tests",
       "http_console::host_lists_tests",
       "http_console::memory_panel_records_paging_tests",
+      "http_console::memory_router_tests",
       "http_console::mob_announcement_console_access_tests",
       "http_console::mobs_selector_tests",
       "http_console::progress_preview_marker_tests",

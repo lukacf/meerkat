@@ -468,7 +468,7 @@ async fn an_administrator_reads_purges_and_retires_a_set_aside_note_through_the_
         .await;
     assert_eq!(
         forget["result"],
-        json!({ "memory_id": "mem-aside-live", "deleted": true }),
+        json!({ "memory_id": "mem-aside-live", "record_id": "mem-aside-live", "deleted": true }),
         "{forget:#?}"
     );
     let retired = console.record("mem-aside-live").await;

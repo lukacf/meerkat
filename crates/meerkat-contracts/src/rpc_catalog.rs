@@ -2835,11 +2835,9 @@ mod tests {
         );
     }
 
-    /// The host's release of a mob member: one mob method with its typed
-    /// request and result, after every method of the released catalog (the
-    /// last of them is `comms/peers`) and after the methods added before it
-    /// (`workgraph/waits` is the one before it), and absent without the mob
-    /// surface. Another method may follow it.
+    /// In 0.9.20 the host's release of a mob member followed `workgraph/waits`.
+    /// Its typed request and result, neighbor and mob-only visibility are held;
+    /// new methods may follow it.
     #[test]
     fn release_member_method_follows_the_released_methods_and_the_methods_added_before_it() {
         let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
@@ -2864,16 +2862,11 @@ mod tests {
             position("mob/release_member") > position("comms/peers"),
             "the release stands after the released methods"
         );
-        for earlier in APPENDED_SINCE_RELEASE
-            .iter()
-            .copied()
-            .chain(["workgraph/waits"])
-        {
-            assert!(
-                position("mob/release_member") > position(earlier),
-                "the release stands after {earlier}, which the catalog held before it"
-            );
-        }
+        assert_eq!(
+            position("mob/release_member"),
+            position("workgraph/waits") + 1,
+            "the two methods keep their adjacent positions from 0.9.20"
+        );
         let without_mob = rpc_method_names(RpcMethodCatalogOptions {
             mob_enabled: false,
             ..RpcMethodCatalogOptions::documented_surface()
@@ -2884,8 +2877,8 @@ mod tests {
         );
     }
 
-    /// The method names of release 0.9.19, in the catalog's order then.
-    const RELEASED_0_9_19: &[&str] = &[
+    /// The method names in the documented catalog shipped with 0.9.20, in order.
+    const RELEASED_0_9_20: &[&str] = &[
         "initialize",
         "tools/register",
         "jobs/get",
@@ -3083,16 +3076,17 @@ mod tests {
         "mcp/reload",
         "comms/send",
         "comms/peers",
-    ];
-
-    /// The methods added since that release, in the order they were appended.
-    /// Another appended method may follow them.
-    const APPENDED_SINCE_RELEASE: &[&str] = &[
         "mob/member_inbox",
         "session/no_action_record",
         "mob/standing",
         "mob/member_job",
         "workgraph/waits",
+        "mob/release_member",
+    ];
+
+    /// The methods added since that release, in the order they were appended.
+    /// Another appended method may follow them.
+    const APPENDED_SINCE_RELEASE: &[&str] = &[
         "workgraph/orders/get",
         "workgraph/orders/list",
         "workgraph/register/read",
@@ -3103,24 +3097,23 @@ mod tests {
     /// exact prefix of the catalog, in their released order, and every method
     /// added since is appended after them: no released method moves in the
     /// catalog, in `rpc-methods.json` or in the generated contract files.
-    /// The appended mob methods are absent without the mob surface, and the
-    /// appended WorkGraph methods without WorkGraph.
+    /// Both released and new mob and WorkGraph methods require their surface.
     #[test]
     fn released_methods_are_a_prefix_and_new_methods_are_appended_in_order() {
         let names = rpc_method_names(RpcMethodCatalogOptions::documented_surface());
         let released: Vec<&str> = names
             .iter()
-            .take(RELEASED_0_9_19.len())
+            .take(RELEASED_0_9_20.len())
             .map(String::as_str)
             .collect();
         assert_eq!(
             released,
-            RELEASED_0_9_19.to_vec(),
+            RELEASED_0_9_20.to_vec(),
             "a released method moved or left, or a new method stands inside the released list"
         );
         let appended: Vec<&str> = names
             .iter()
-            .skip(RELEASED_0_9_19.len())
+            .skip(RELEASED_0_9_20.len())
             .take(APPENDED_SINCE_RELEASE.len())
             .map(String::as_str)
             .collect();
@@ -3133,29 +3126,15 @@ mod tests {
             mob_enabled: false,
             ..RpcMethodCatalogOptions::documented_surface()
         });
-        for name in APPENDED_SINCE_RELEASE
-            .iter()
-            .copied()
-            .filter(|name| name.starts_with("mob/"))
-        {
-            assert!(
-                !without_mob.iter().any(|listed| listed == name),
-                "{name} needs the mob surface"
-            );
+        for name in names.iter().filter(|name| name.starts_with("mob/")) {
+            assert!(!without_mob.contains(name), "{name} needs the mob surface");
         }
         let without_workgraph = rpc_method_names(RpcMethodCatalogOptions {
             workgraph_enabled: false,
             ..RpcMethodCatalogOptions::documented_surface()
         });
-        for name in APPENDED_SINCE_RELEASE
-            .iter()
-            .copied()
-            .filter(|name| name.starts_with("workgraph/"))
-        {
-            assert!(
-                !without_workgraph.iter().any(|listed| listed == name),
-                "{name} needs WorkGraph"
-            );
+        for name in names.iter().filter(|name| name.starts_with("workgraph/")) {
+            assert!(!without_workgraph.contains(name), "{name} needs WorkGraph");
         }
     }
 }

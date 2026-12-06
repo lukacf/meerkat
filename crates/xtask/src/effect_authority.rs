@@ -172,6 +172,10 @@ const AGENT_LLM_CLIENT_DEFAULT_METHODS: &[AgentLlmClientDefaultMethod] = &[
         "supplied work authorization is refused before streaming; only None retains legacy behavior",
     ),
     AgentLlmClientDefaultMethod::compatibility(
+        "stream_response_authorized_counted",
+        "legacy clients keep their authorized request path and report an unknown dispatch count; decorators must forward both the counter and the authorization",
+    ),
+    AgentLlmClientDefaultMethod::compatibility(
         "prepare_request_attempt",
         "stable custom clients retain direct single-client request attempts",
     ),

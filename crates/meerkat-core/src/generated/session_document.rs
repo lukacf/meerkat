@@ -6579,11 +6579,11 @@ impl SessionDocumentMachineAuthority {
                         .state
                         .session_instruction_entry_sequence
                         .contains_key(&session_id)))
-                        || ((last_entry_sequence >= 1)
-                            || (self
-                                .state
-                                .session_instruction_entry_sequence
-                                .contains_key(&session_id))))
+                        || (last_entry_sequence >= 1)
+                        || (self
+                            .state
+                            .session_instruction_entry_sequence
+                            .contains_key(&session_id)))
                         && ((self
                             .state
                             .session_instruction_entry_sequence
@@ -6719,38 +6719,37 @@ impl SessionDocumentMachineAuthority {
                                 > (self.session_instruction_target_generation_value(
                                     &session_id,
                                 )?)))
-                                || ((!(instruction_slot_maps_consistent(
+                                || (!(instruction_slot_maps_consistent(
                                     revision.clone(),
                                     effect.clone(),
                                     digest.clone(),
                                     bytes.clone(),
-                                ))) || ((!(instruction_slot_count_within_limit(
-                                    revision.clone(),
-                                ))) || ((!(session_document_instruction_active_bytes(
+                                )))
+                                || (!(instruction_slot_count_within_limit(revision.clone())))
+                                || (!(session_document_instruction_active_bytes(
                                     effect.clone(),
                                     bytes.clone(),
-                                )
-                                    > 1048576))
-                                    || ((self
-                                        .state
-                                        .session_instruction_owner
-                                        .contains_key(&session_id))
-                                        && (((self.session_instruction_owner_value(
-                                            &session_id,
-                                        )?) == InstructionTargetOwner::Unowned)
-                                            || ((self
-                                                .state
-                                                .session_instruction_owner
-                                                .contains_key(&session_id))
-                                                && ((!((self
-                                                    .session_instruction_owner_value(
-                                                        &session_id,
-                                                    )?)
-                                                    == InstructionTargetOwner::Mob))
-                                                    || (self
-                                                        .state
-                                                        .session_instruction_owner_mob
-                                                        .contains_key(&session_id))))))))))))
+                                ) > 1048576))
+                                || ((self
+                                    .state
+                                    .session_instruction_owner
+                                    .contains_key(&session_id))
+                                    && (((self
+                                        .session_instruction_owner_value(&session_id)?)
+                                        == InstructionTargetOwner::Unowned)
+                                        || ((self
+                                            .state
+                                            .session_instruction_owner
+                                            .contains_key(&session_id))
+                                            && ((!((self
+                                                .session_instruction_owner_value(
+                                                    &session_id,
+                                                )?)
+                                                == InstructionTargetOwner::Mob))
+                                                || (self
+                                                    .state
+                                                    .session_instruction_owner_mob
+                                                    .contains_key(&session_id)))))))))
                         && ((mob_id.clone() != "".to_string())
                             && (generation
                                 > (self
@@ -6788,34 +6787,34 @@ impl SessionDocumentMachineAuthority {
                                 > (self.session_instruction_target_generation_value(
                                     &session_id,
                                 )?)))
-                                || ((!(instruction_slot_maps_consistent(
+                                || (!(instruction_slot_maps_consistent(
                                     revision.clone(),
                                     effect.clone(),
                                     digest.clone(),
                                     bytes.clone(),
-                                ))) || ((!(instruction_slot_count_within_limit(
-                                    revision.clone(),
-                                ) == false))
-                                    || ((self
-                                        .state
-                                        .session_instruction_owner
-                                        .contains_key(&session_id))
-                                        && (((self.session_instruction_owner_value(
-                                            &session_id,
-                                        )?) == InstructionTargetOwner::Unowned)
-                                            || ((self
-                                                .state
-                                                .session_instruction_owner
-                                                .contains_key(&session_id))
-                                                && ((!((self
-                                                    .session_instruction_owner_value(
-                                                        &session_id,
-                                                    )?)
-                                                    == InstructionTargetOwner::Mob))
-                                                    || (self
-                                                        .state
-                                                        .session_instruction_owner_mob
-                                                        .contains_key(&session_id)))))))))))
+                                )))
+                                || (!(instruction_slot_count_within_limit(revision.clone())
+                                    == false))
+                                || ((self
+                                    .state
+                                    .session_instruction_owner
+                                    .contains_key(&session_id))
+                                    && (((self
+                                        .session_instruction_owner_value(&session_id)?)
+                                        == InstructionTargetOwner::Unowned)
+                                        || ((self
+                                            .state
+                                            .session_instruction_owner
+                                            .contains_key(&session_id))
+                                            && ((!((self
+                                                .session_instruction_owner_value(
+                                                    &session_id,
+                                                )?)
+                                                == InstructionTargetOwner::Mob))
+                                                || (self
+                                                    .state
+                                                    .session_instruction_owner_mob
+                                                    .contains_key(&session_id)))))))))
                         && ((mob_id.clone() != "".to_string())
                             && (generation
                                 > (self
@@ -6879,18 +6878,18 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(mob_id.clone() != "".to_string()))
-                        || ((!(generation >= 1))
-                            || ((!(instruction_slot_maps_consistent(
-                                revision.clone(),
-                                effect.clone(),
-                                digest.clone(),
-                                bytes.clone(),
-                            ))) || ((!(instruction_slot_count_within_limit(
-                                revision.clone(),
-                            ))) || (self
-                                .state
-                                .session_instruction_owner
-                                .contains_key(&session_id))))))
+                        || (!(generation >= 1))
+                        || (!(instruction_slot_maps_consistent(
+                            revision.clone(),
+                            effect.clone(),
+                            digest.clone(),
+                            bytes.clone(),
+                        )))
+                        || (!(instruction_slot_count_within_limit(revision.clone())))
+                        || (self
+                            .state
+                            .session_instruction_owner
+                            .contains_key(&session_id)))
                         && ((mob_id.clone() != "".to_string())
                             && (generation >= 1)
                             && (instruction_slot_maps_consistent(
@@ -6910,22 +6909,22 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(mob_id.clone() != "".to_string()))
-                        || ((!(generation >= 1))
-                            || ((!(instruction_slot_maps_consistent(
-                                revision.clone(),
-                                effect.clone(),
-                                digest.clone(),
-                                bytes.clone(),
-                            ))) || ((!(instruction_slot_count_within_limit(
-                                revision.clone(),
-                            ))) || ((!(session_document_instruction_active_bytes(
-                                effect.clone(),
-                                bytes.clone(),
-                            ) > 1048576))
-                                || (self
-                                    .state
-                                    .session_instruction_owner
-                                    .contains_key(&session_id)))))))
+                        || (!(generation >= 1))
+                        || (!(instruction_slot_maps_consistent(
+                            revision.clone(),
+                            effect.clone(),
+                            digest.clone(),
+                            bytes.clone(),
+                        )))
+                        || (!(instruction_slot_count_within_limit(revision.clone())))
+                        || (!(session_document_instruction_active_bytes(
+                            effect.clone(),
+                            bytes.clone(),
+                        ) > 1048576))
+                        || (self
+                            .state
+                            .session_instruction_owner
+                            .contains_key(&session_id)))
                         && ((mob_id.clone() != "".to_string())
                             && (generation >= 1)
                             && (instruction_slot_maps_consistent(
@@ -6949,19 +6948,18 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(mob_id.clone() != "".to_string()))
-                        || ((!(generation >= 1))
-                            || ((!(instruction_slot_maps_consistent(
-                                revision.clone(),
-                                effect.clone(),
-                                digest.clone(),
-                                bytes.clone(),
-                            ))) || ((!(instruction_slot_count_within_limit(
-                                revision.clone(),
-                            ) == false))
-                                || (self
-                                    .state
-                                    .session_instruction_owner
-                                    .contains_key(&session_id))))))
+                        || (!(generation >= 1))
+                        || (!(instruction_slot_maps_consistent(
+                            revision.clone(),
+                            effect.clone(),
+                            digest.clone(),
+                            bytes.clone(),
+                        )))
+                        || (!(instruction_slot_count_within_limit(revision.clone()) == false))
+                        || (self
+                            .state
+                            .session_instruction_owner
+                            .contains_key(&session_id)))
                         && ((mob_id.clone() != "".to_string())
                             && (generation >= 1)
                             && (instruction_slot_maps_consistent(
@@ -7131,13 +7129,13 @@ impl SessionDocumentMachineAuthority {
                                 )?)
                                 .contains_key(&slot.clone())
                                     == false))
-                                    || ((!(effect == InstructionEffect::Active))
-                                        || ((!(digest.clone() != "".to_string()))
-                                            || ((!(revision >= 1))
-                                                || (self
-                                                    .state
-                                                    .session_instruction_target_revision
-                                                    .contains_key(&session_id)))))))))
+                                    || (!(effect == InstructionEffect::Active))
+                                    || (!(digest.clone() != "".to_string()))
+                                    || (!(revision >= 1))
+                                    || (self
+                                        .state
+                                        .session_instruction_target_revision
+                                        .contains_key(&session_id))))))
                         && (((self.session_instruction_owner_value(&session_id)?)
                             != InstructionTargetOwner::Mob)
                             && ((self.session_instruction_target_revision_value(&session_id)?)
@@ -7235,9 +7233,35 @@ impl SessionDocumentMachineAuthority {
                         .contains_key(&session_id))
                         && ((!((self.session_instruction_owner_value(&session_id)?)
                             != InstructionTargetOwner::Mob))
-                            || ((!(effect == InstructionEffect::Active))
-                                || ((!(digest.clone() != "".to_string()))
-                                    || ((((self
+                            || (!(effect == InstructionEffect::Active))
+                            || (!(digest.clone() != "".to_string()))
+                            || ((((self
+                                .state
+                                .session_instruction_target_revision
+                                .contains_key(&session_id))
+                                && ((!((self.session_instruction_target_revision_value(
+                                    &session_id,
+                                )?)
+                                .contains_key(&slot.clone())
+                                    == false))
+                                    || (!(revision >= 1))
+                                    || (self
+                                        .state
+                                        .session_instruction_target_revision
+                                        .contains_key(&session_id))))
+                                && ((((self.session_instruction_target_revision_value(
+                                    &session_id,
+                                )?)
+                                .contains_key(&slot.clone())
+                                    == false)
+                                    && (revision >= 1)
+                                    && (64
+                                        > ((self.session_instruction_target_revision_value(
+                                            &session_id,
+                                        )?)
+                                        .len()
+                                            as u64)))
+                                    || ((self
                                         .state
                                         .session_instruction_target_revision
                                         .contains_key(&session_id))
@@ -7245,75 +7269,43 @@ impl SessionDocumentMachineAuthority {
                                             .session_instruction_target_revision_value(
                                                 &session_id,
                                             )?)
-                                        .contains_key(&slot.clone())
-                                            == false))
-                                            || ((!(revision >= 1))
-                                                || (self
-                                                    .state
-                                                    .session_instruction_target_revision
-                                                    .contains_key(&session_id)))))
-                                        && ((((self
-                                            .session_instruction_target_revision_value(
-                                                &session_id,
-                                            )?)
-                                        .contains_key(&slot.clone())
-                                            == false)
-                                            && (revision >= 1)
-                                            && (64
-                                                > ((self
-                                                    .session_instruction_target_revision_value(
-                                                        &session_id,
-                                                    )?)
-                                                .len()
-                                                    as u64)))
-                                            || ((self
+                                        .contains_key(&slot.clone())))
+                                            || (self
                                                 .state
                                                 .session_instruction_target_revision
-                                                .contains_key(&session_id))
-                                                && ((!((self
-                                                    .session_instruction_target_revision_value(
-                                                        &session_id,
-                                                    )?)
-                                                .contains_key(&slot.clone())))
-                                                    || (self
-                                                        .state
-                                                        .session_instruction_target_revision
-                                                        .contains_key(&session_id))))))
-                                        && ((!((((self
-                                            .session_instruction_target_revision_value(
-                                                &session_id,
-                                            )?)
-                                        .contains_key(&slot.clone())
-                                            == false)
-                                            && (revision >= 1)
-                                            && (64
-                                                > ((self
-                                                    .session_instruction_target_revision_value(
-                                                        &session_id,
-                                                    )?)
-                                                .len()
-                                                    as u64)))
-                                            || (((self
+                                                .contains_key(&session_id))))))
+                                && ((!((((self.session_instruction_target_revision_value(
+                                    &session_id,
+                                )?)
+                                .contains_key(&slot.clone())
+                                    == false)
+                                    && (revision >= 1)
+                                    && (64
+                                        > ((self.session_instruction_target_revision_value(
+                                            &session_id,
+                                        )?)
+                                        .len()
+                                            as u64)))
+                                    || (((self.session_instruction_target_revision_value(
+                                        &session_id,
+                                    )?)
+                                    .contains_key(&slot.clone()))
+                                        && (revision
+                                            > (self
                                                 .session_instruction_target_revision_value(
                                                     &session_id,
                                                 )?)
-                                            .contains_key(&slot.clone()))
-                                                && (revision
-                                                    > (self
-                                                        .session_instruction_target_revision_value(
-                                                            &session_id,
-                                                        )?)
-                                                    .get(&slot.clone())
-                                                    .cloned()
-                                                    .unwrap_or_default()))))
-                                            || ((self
-                                                .state
-                                                .session_instruction_target_effect
-                                                .contains_key(&session_id))
-                                                && (self
-                                                    .state
-                                                    .session_instruction_target_bytes
-                                                    .contains_key(&session_id)))))))))
+                                            .get(&slot.clone())
+                                            .cloned()
+                                            .unwrap_or_default()))))
+                                    || ((self
+                                        .state
+                                        .session_instruction_target_effect
+                                        .contains_key(&session_id))
+                                        && (self
+                                            .state
+                                            .session_instruction_target_bytes
+                                            .contains_key(&session_id)))))))
                         && (((self.session_instruction_owner_value(&session_id)?)
                             != InstructionTargetOwner::Mob)
                             && (effect == InstructionEffect::Active)
@@ -7559,11 +7551,11 @@ impl SessionDocumentMachineAuthority {
                                 )?)
                                 .contains_key(&slot.clone())
                                     == false))
-                                    || ((!(effect == InstructionEffect::Active))
-                                        || (self
-                                            .state
-                                            .session_instruction_target_revision
-                                            .contains_key(&session_id)))))))
+                                    || (!(effect == InstructionEffect::Active))
+                                    || (self
+                                        .state
+                                        .session_instruction_target_revision
+                                        .contains_key(&session_id))))))
                         && (((self.session_instruction_owner_value(&session_id)?)
                             != InstructionTargetOwner::Mob)
                             && ((self.session_instruction_target_revision_value(&session_id)?)
@@ -7759,11 +7751,11 @@ impl SessionDocumentMachineAuthority {
                 let mut matches = Vec::new();
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(owner == InstructionTargetOwner::Mob))
-                        || ((!(mob_id.clone() != "".to_string()))
-                            || (self
-                                .state
-                                .session_instruction_effective_revision
-                                .contains_key(&session_id))))
+                        || (!(mob_id.clone() != "".to_string()))
+                        || (self
+                            .state
+                            .session_instruction_effective_revision
+                            .contains_key(&session_id)))
                         && ((owner == InstructionTargetOwner::Mob)
                             && (mob_id.clone() != "".to_string())
                             && (((self.session_instruction_effective_revision_value(&session_id)?)
@@ -8027,31 +8019,31 @@ impl SessionDocumentMachineAuthority {
                         .state
                         .session_instruction_entry_sequence
                         .contains_key(&session_id)))
-                        || ((run_start != InstructionRunStart::FreshRun)
-                            || ((((((self
+                        || (run_start != InstructionRunStart::FreshRun)
+                        || ((((((self
+                            .state
+                            .session_instruction_target_revision
+                            .contains_key(&session_id))
+                            && (self
                                 .state
-                                .session_instruction_target_revision
-                                .contains_key(&session_id))
-                                && (self
-                                    .state
-                                    .session_instruction_target_effect
-                                    .contains_key(&session_id)))
-                                && (self
-                                    .state
-                                    .session_instruction_target_digest
-                                    .contains_key(&session_id)))
-                                && (self
-                                    .state
-                                    .session_instruction_effective_revision
-                                    .contains_key(&session_id)))
-                                && (self
-                                    .state
-                                    .session_instruction_effective_effect
-                                    .contains_key(&session_id)))
-                                && (self
-                                    .state
-                                    .session_instruction_effective_digest
-                                    .contains_key(&session_id)))))
+                                .session_instruction_target_effect
+                                .contains_key(&session_id)))
+                            && (self
+                                .state
+                                .session_instruction_target_digest
+                                .contains_key(&session_id)))
+                            && (self
+                                .state
+                                .session_instruction_effective_revision
+                                .contains_key(&session_id)))
+                            && (self
+                                .state
+                                .session_instruction_effective_effect
+                                .contains_key(&session_id)))
+                            && (self
+                                .state
+                                .session_instruction_effective_digest
+                                .contains_key(&session_id))))
                         && ((self
                             .state
                             .session_instruction_entry_sequence
@@ -8403,42 +8395,36 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable))
-                            || ((!(born_with == false))
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
                                 || ((self
                                     .state
-                                    .session_guidance_status
+                                    .session_guidance_digest
                                     .contains_key(&session_id))
                                     && ((!((self
-                                        .session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
+                                        .session_guidance_digest_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                        == digest.clone()))
                                         || ((self
                                             .state
-                                            .session_guidance_digest
+                                            .session_guidance_status
                                             .contains_key(&session_id))
-                                            && ((!((self.session_guidance_digest_value(
-                                                &session_id,
-                                            )?)
-                                            .get(&guidance.clone())
-                                            .cloned()
-                                            .unwrap_or_default()
-                                                == digest.clone()))
-                                                || ((self
+                                            && ((!(guidance_status_given(
+                                                (self
+                                                    .session_guidance_status_value(&session_id)?)
+                                                .get(&guidance.clone())
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                            ))) || (!(creates == false))
+                                                || (self
                                                     .state
                                                     .session_guidance_status
-                                                    .contains_key(&session_id))
-                                                    && ((!(guidance_status_given(
-                                                        (self.session_guidance_status_value(
-                                                            &session_id,
-                                                        )?)
-                                                        .get(&guidance.clone())
-                                                        .cloned()
-                                                        .unwrap_or_default(),
-                                                    ))) || ((!(creates == false))
-                                                        || (self
-                                                            .state
-                                                            .session_guidance_status
-                                                            .contains_key(&session_id))))))))))))
+                                                    .contains_key(&session_id)))))))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable)
                             && (born_with == false)
@@ -8468,34 +8454,27 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable))
-                            || ((!(born_with == false))
-                                || ((!(creates == false))
-                                    || ((!(road == GuidanceBuildRoad::Open))
-                                        || ((self
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || (!(creates == false))
+                        || (!(road == GuidanceBuildRoad::Open))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || ((self
+                                    .state
+                                    .session_guidance_digest
+                                    .contains_key(&session_id))
+                                    && ((!((self
+                                        .session_guidance_digest_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                        == digest.clone()))
+                                        || (self
                                             .state
                                             .session_guidance_status
-                                            .contains_key(&session_id))
-                                            && ((!((self.session_guidance_status_value(
-                                                &session_id,
-                                            )?)
-                                            .contains_key(&guidance.clone())))
-                                                || ((self
-                                                    .state
-                                                    .session_guidance_digest
-                                                    .contains_key(&session_id))
-                                                    && ((!((self
-                                                        .session_guidance_digest_value(
-                                                            &session_id,
-                                                        )?)
-                                                    .get(&guidance.clone())
-                                                    .cloned()
-                                                    .unwrap_or_default()
-                                                        == digest.clone()))
-                                                        || (self
-                                                            .state
-                                                            .session_guidance_status
-                                                            .contains_key(&session_id)))))))))))
+                                            .contains_key(&session_id)))))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable)
                             && (born_with == false)
@@ -8516,47 +8495,203 @@ impl SessionDocumentMachineAuthority {
                 {
                     matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildOwedAfterFold);
                 }
-                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready) && (((!(self.state.session_guidance_status.contains_key(&session_id))) || ((!(applicable)) || ((!(born_with == false)) || ((!(creates == false)) || ((!(road == GuidanceBuildRoad::Open)) || ((!(version >= 1)) || ((!(digest.clone() != "".to_string())) || (((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || (self.state.session_guidance_status.contains_key(&session_id)))) && ((!(((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun))) || ((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.state.session_guidance_digest.contains_key(&session_id)) && (((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || ((self.state.session_guidance_status.contains_key(&session_id)) && ((!(guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false)) || (self.state.session_guidance_status.contains_key(&session_id))))))))))))))))) && ((self.state.session_guidance_status.contains_key(&session_id)) && (applicable) && (born_with == false) && (creates == false) && (road == GuidanceBuildRoad::Open) && (version >= 1) && (digest.clone() != "".to_string()) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || ((guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false) && ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredFolded))))) {
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || (!(creates == false))
+                        || (!(road == GuidanceBuildRoad::Open))
+                        || (!(version >= 1))
+                        || (!(digest.clone() != "".to_string()))
+                        || (((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))))
+                            && ((!(((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::DeferredAwaitingFirstRun)))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && (((self.session_guidance_status_value(&session_id)?)
+                                        .contains_key(&guidance.clone())
+                                        == false)
+                                        || ((self
+                                            .state
+                                            .session_guidance_digest
+                                            .contains_key(&session_id))
+                                            && (((self.session_guidance_digest_value(
+                                                &session_id,
+                                            )?)
+                                            .get(&guidance.clone())
+                                            .cloned()
+                                            .unwrap_or_default()
+                                                != digest.clone())
+                                                || ((self
+                                                    .state
+                                                    .session_guidance_status
+                                                    .contains_key(&session_id))
+                                                    && ((!(guidance_status_given(
+                                                        (self.session_guidance_status_value(
+                                                            &session_id,
+                                                        )?)
+                                                        .get(&guidance.clone())
+                                                        .cloned()
+                                                        .unwrap_or_default(),
+                                                    ) == false))
+                                                        || (self
+                                                            .state
+                                                            .session_guidance_status
+                                                            .contains_key(&session_id)))))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && (creates == false)
+                            && (road == GuidanceBuildRoad::Open)
+                            && (version >= 1)
+                            && (digest.clone() != "".to_string())
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::DeferredAwaitingFirstRun))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_digest_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != digest.clone())
+                                || ((guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ) == false)
+                                    && ((self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                        != GuidanceStatus::DeferredFolded)))))
+                {
                     matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildOwed);
                 }
-                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready) && (((!(self.state.session_guidance_status.contains_key(&session_id))) || ((!(applicable)) || ((!(born_with == false)) || ((!(creates == false)) || ((!(road == GuidanceBuildRoad::GovernedHost)) || ((!(version >= 1)) || ((!(digest.clone() != "".to_string())) || (((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || (self.state.session_guidance_status.contains_key(&session_id)))) && ((!(((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun))) || ((self.state.session_guidance_status.contains_key(&session_id)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.state.session_guidance_digest.contains_key(&session_id)) && (((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || (self.state.session_guidance_status.contains_key(&session_id))))))))))))))) && ((self.state.session_guidance_status.contains_key(&session_id)) && (applicable) && (born_with == false) && (creates == false) && (road == GuidanceBuildRoad::GovernedHost) && (version >= 1) && (digest.clone() != "".to_string()) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != GuidanceStatus::DeferredAwaitingFirstRun)) && (((self.session_guidance_status_value(&session_id)?).contains_key(&guidance.clone()) == false) || ((self.session_guidance_digest_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default() != digest.clone()) || (guidance_status_given((self.session_guidance_status_value(&session_id)?).get(&guidance.clone()).cloned().unwrap_or_default()) == false)))) {
+                if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
+                    && (((!(self.state.session_guidance_status.contains_key(&session_id)))
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || (!(creates == false))
+                        || (!(road == GuidanceBuildRoad::GovernedHost))
+                        || (!(version >= 1))
+                        || (!(digest.clone() != "".to_string()))
+                        || (((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))))
+                            && ((!(((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::DeferredAwaitingFirstRun)))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && (((self.session_guidance_status_value(&session_id)?)
+                                        .contains_key(&guidance.clone())
+                                        == false)
+                                        || ((self
+                                            .state
+                                            .session_guidance_digest
+                                            .contains_key(&session_id))
+                                            && (((self.session_guidance_digest_value(
+                                                &session_id,
+                                            )?)
+                                            .get(&guidance.clone())
+                                            .cloned()
+                                            .unwrap_or_default()
+                                                != digest.clone())
+                                                || (self
+                                                    .state
+                                                    .session_guidance_status
+                                                    .contains_key(&session_id)))))))))
+                        && ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (applicable)
+                            && (born_with == false)
+                            && (creates == false)
+                            && (road == GuidanceBuildRoad::GovernedHost)
+                            && (version >= 1)
+                            && (digest.clone() != "".to_string())
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_status_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != GuidanceStatus::DeferredAwaitingFirstRun))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self.session_guidance_digest_value(&session_id)?)
+                                    .get(&guidance.clone())
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    != digest.clone())
+                                || (guidance_status_given(
+                                    (self.session_guidance_status_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                ) == false))))
+                {
                     matches.push(SessionDocumentTransition::ObserveGuidanceAtBuildGovernedHost);
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable))
-                            || ((!(born_with == false))
-                                || ((!(road == GuidanceBuildRoad::SkillsUnavailable))
-                                    || ((!(version >= 1))
-                                        || ((!(digest.clone() != "".to_string()))
-                                            || ((self
-                                                .state
-                                                .session_guidance_status
-                                                .contains_key(&session_id))
-                                                && (((self
-                                                    .session_guidance_status_value(
-                                                        &session_id,
-                                                    )?)
-                                                .contains_key(&guidance.clone())
-                                                    == false)
-                                                    || ((self
-                                                        .state
-                                                        .session_guidance_digest
-                                                        .contains_key(&session_id))
-                                                        && (((self
-                                                            .session_guidance_digest_value(
-                                                                &session_id,
-                                                            )?)
-                                                        .get(&guidance.clone())
-                                                        .cloned()
-                                                        .unwrap_or_default()
-                                                            != digest.clone())
-                                                            || (self
-                                                                .state
-                                                                .session_guidance_status
-                                                                .contains_key(
-                                                                    &session_id,
-                                                                ))))))))))))
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || (!(road == GuidanceBuildRoad::SkillsUnavailable))
+                        || (!(version >= 1))
+                        || (!(digest.clone() != "".to_string()))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self
+                                    .state
+                                    .session_guidance_digest
+                                    .contains_key(&session_id))
+                                    && (((self.session_guidance_digest_value(&session_id)?)
+                                        .get(&guidance.clone())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                        != digest.clone())
+                                        || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id)))))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable)
                             && (born_with == false)
@@ -8583,24 +8718,24 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable == false))
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && ((!((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
-                                    || ((self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))
-                                        && ((!(guidance_status_given(
-                                            (self.session_guidance_status_value(&session_id)?)
-                                                .get(&guidance.clone())
-                                                .cloned()
-                                                .unwrap_or_default(),
-                                        ) == false))
-                                            || (self
-                                                .state
-                                                .session_guidance_status
-                                                .contains_key(&session_id))))))))
+                        || (!(applicable == false))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && ((!(guidance_status_given(
+                                        (self.session_guidance_status_value(&session_id)?)
+                                            .get(&guidance.clone())
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    ) == false))
+                                        || (self
+                                            .state
+                                            .session_guidance_status
+                                            .contains_key(&session_id)))))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable == false)
                             && ((self.session_guidance_status_value(&session_id)?)
@@ -8621,24 +8756,24 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable == false))
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && (((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())
-                                    == false)
-                                    || ((self
+                        || (!(applicable == false))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || ((self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id))
+                                    && ((guidance_status_given(
+                                        (self.session_guidance_status_value(&session_id)?)
+                                            .get(&guidance.clone())
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    )) || (self
                                         .state
                                         .session_guidance_status
-                                        .contains_key(&session_id))
-                                        && ((guidance_status_given(
-                                            (self.session_guidance_status_value(&session_id)?)
-                                                .get(&guidance.clone())
-                                                .cloned()
-                                                .unwrap_or_default(),
-                                        )) || (self
-                                            .state
-                                            .session_guidance_status
-                                            .contains_key(&session_id))))))))
+                                        .contains_key(&session_id)))))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable == false)
                             && (((self.session_guidance_status_value(&session_id)?)
@@ -8660,25 +8795,19 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(applicable))
-                            || ((!(born_with == false))
-                                || ((!(road != GuidanceBuildRoad::SkillsUnavailable))
-                                    || ((!(version >= 1))
-                                        || ((!(digest.clone() != "".to_string()))
-                                            || ((creates)
-                                                || ((self
-                                                    .state
-                                                    .session_guidance_status
-                                                    .contains_key(&session_id))
-                                                    && ((!((self
-                                                        .session_guidance_status_value(
-                                                            &session_id,
-                                                        )?)
-                                                    .contains_key(&guidance.clone())))
-                                                        || (self
-                                                            .state
-                                                            .session_guidance_status
-                                                            .contains_key(&session_id)))))))))))
+                        || (!(applicable))
+                        || (!(born_with == false))
+                        || (!(road != GuidanceBuildRoad::SkillsUnavailable))
+                        || (!(version >= 1))
+                        || (!(digest.clone() != "".to_string()))
+                        || (creates)
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (applicable)
                             && (born_with == false)
@@ -8966,15 +9095,15 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((run_start != InstructionRunStart::FreshRun)
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && (((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())
-                                    == false)
-                                    || (self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))))))
+                        || (run_start != InstructionRunStart::FreshRun)
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && ((run_start != InstructionRunStart::FreshRun)
                                 || ((self.session_guidance_status_value(&session_id)?)
@@ -9121,14 +9250,14 @@ impl SessionDocumentMachineAuthority {
                 let mut matches = Vec::new();
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(carried == false))
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && ((!((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
-                                    || (self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))))))
+                        || (!(carried == false))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (carried == false)
                             && ((self.session_guidance_status_value(&session_id)?)
@@ -9144,15 +9273,15 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((carried)
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && (((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())
-                                    == false)
-                                    || (self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))))))
+                        || (carried)
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && ((carried)
                                 || ((self.session_guidance_status_value(&session_id)?)
@@ -9207,14 +9336,14 @@ impl SessionDocumentMachineAuthority {
                 let mut matches = Vec::new();
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(birth_prompt))
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && ((!((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
-                                    || (self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))))))
+                        || (!(birth_prompt))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (birth_prompt)
                             && ((self.session_guidance_status_value(&session_id)?)
@@ -9229,15 +9358,15 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((birth_prompt == false)
-                            || ((self.state.session_guidance_status.contains_key(&session_id))
-                                && (((self.session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())
-                                    == false)
-                                    || (self
-                                        .state
-                                        .session_guidance_status
-                                        .contains_key(&session_id))))))
+                        || (birth_prompt == false)
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
+                                    .state
+                                    .session_guidance_status
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && ((birth_prompt == false)
                                 || ((self.session_guidance_status_value(&session_id)?)
@@ -9284,19 +9413,15 @@ impl SessionDocumentMachineAuthority {
                 let mut matches = Vec::new();
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(run_start == InstructionRunStart::FreshRun))
-                            || ((!(road == GuidanceBuildRoad::GovernedHost))
-                                || ((self
+                        || (!(run_start == InstructionRunStart::FreshRun))
+                        || (!(road == GuidanceBuildRoad::GovernedHost))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
                                     .state
                                     .session_guidance_status
-                                    .contains_key(&session_id))
-                                    && ((!((self
-                                        .session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
-                                        || (self
-                                            .state
-                                            .session_guidance_status
-                                            .contains_key(&session_id)))))))
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (run_start == InstructionRunStart::FreshRun)
                             && (road == GuidanceBuildRoad::GovernedHost)
@@ -9313,19 +9438,15 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((!(run_start == InstructionRunStart::FreshRun))
-                            || ((!(road == GuidanceBuildRoad::SkillsUnavailable))
-                                || ((self
+                        || (!(run_start == InstructionRunStart::FreshRun))
+                        || (!(road == GuidanceBuildRoad::SkillsUnavailable))
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && ((!((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())))
+                                || (self
                                     .state
                                     .session_guidance_status
-                                    .contains_key(&session_id))
-                                    && ((!((self
-                                        .session_guidance_status_value(&session_id)?)
-                                    .contains_key(&guidance.clone())))
-                                        || (self
-                                            .state
-                                            .session_guidance_status
-                                            .contains_key(&session_id)))))))
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && (run_start == InstructionRunStart::FreshRun)
                             && (road == GuidanceBuildRoad::SkillsUnavailable)
@@ -9343,19 +9464,16 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && (((!(self.state.session_guidance_status.contains_key(&session_id)))
-                        || ((run_start != InstructionRunStart::FreshRun)
-                            || ((road == GuidanceBuildRoad::Open)
-                                || ((self
+                        || (run_start != InstructionRunStart::FreshRun)
+                        || (road == GuidanceBuildRoad::Open)
+                        || ((self.state.session_guidance_status.contains_key(&session_id))
+                            && (((self.session_guidance_status_value(&session_id)?)
+                                .contains_key(&guidance.clone())
+                                == false)
+                                || (self
                                     .state
                                     .session_guidance_status
-                                    .contains_key(&session_id))
-                                    && (((self.session_guidance_status_value(&session_id)?)
-                                        .contains_key(&guidance.clone())
-                                        == false)
-                                        || (self
-                                            .state
-                                            .session_guidance_status
-                                            .contains_key(&session_id)))))))
+                                    .contains_key(&session_id)))))
                         && ((self.state.session_guidance_status.contains_key(&session_id))
                             && ((run_start != InstructionRunStart::FreshRun)
                                 || (road == GuidanceBuildRoad::Open)

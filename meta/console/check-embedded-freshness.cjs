@@ -15,7 +15,7 @@ const {
 const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(__dirname, "dist");
 const embeddedDir = path.join(rootDir, "crates", "meerkat-meta", "console-dist");
-// The Rust modules that embed console-dist assets with include_str!.
+// The Rust modules that embed assets from console-dist.
 const rustEmbeddingPaths = [
   path.join(rootDir, "crates", "meerkat-meta", "src", "http_console.rs"),
   path.join(rootDir, "crates", "meerkat-meta", "src", "mcp_apps_sandbox.rs"),
@@ -60,8 +60,7 @@ function assertRustEmbeddedAssets() {
     ])
     .map(([, kind, file]) => `${kind}:${file}`)
     .sort();
-  // The raw CSS stays in the checkout for the browser comparison below.
-  const expected = EMBEDDED_GENERATED_FILES.filter((file) => file !== "console-app.css")
+  const expected = EMBEDDED_GENERATED_FILES
     .map((file) => `${file === COMPACT_CSS ? "include" : "include_str"}:${file}`).sort();
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     process.stderr.write(

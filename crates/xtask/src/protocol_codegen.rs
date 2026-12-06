@@ -6342,10 +6342,14 @@ fn render_session_document_expr_joined(
     let rendered = items
         .iter()
         .map(|expr| {
-            Ok(format!(
-                "({})",
-                render_session_document_expr(expr, binding_types, machine)?
-            ))
+            let rendered = render_session_document_expr(expr, binding_types, machine)?;
+            // Nested disjunctions short-circuit in the same order without grouping.
+            // Redundant nesting here makes rustfmt revisit each long guard many times.
+            if separator == " || " && matches!(expr, Expr::Or(_)) {
+                Ok(rendered)
+            } else {
+                Ok(format!("({rendered})"))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(rendered.join(separator))
@@ -9671,6 +9675,27 @@ mod expr_grouping_tests {
             render_sta_expr,
             &dsl::dsl_session_turn_admission_machine_production_schema(),
             &boolean_cases(),
+            &boolean_envs(),
+        );
+    }
+
+    #[test]
+    fn session_document_flattens_nested_or_without_reordering_or_ungrouping_and() {
+        let machine = dsl::dsl_session_document_machine_production_schema();
+        let expr = Expr::Or(vec![
+            b("a"),
+            Expr::Or(vec![b("b"), Expr::And(vec![b("c"), b("a")])]),
+        ]);
+        assert_eq!(
+            render_session_document_expr(&expr, &BTreeMap::new(), &machine)
+                .expect("render nested disjunction"),
+            "(a) || (b) || ((c) && (a))"
+        );
+        assert_rendering_preserves_grouping(
+            "SessionDocumentMachine",
+            render_session_document_expr,
+            &machine,
+            &[expr],
             &boolean_envs(),
         );
     }

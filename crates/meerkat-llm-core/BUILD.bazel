@@ -146,6 +146,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-providers:package_runfiles",
         ":package_runfiles",

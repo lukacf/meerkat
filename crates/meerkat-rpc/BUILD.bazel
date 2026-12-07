@@ -215,6 +215,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     exec_properties = {"test.network": "external"},
     data = [
         "//crates/meerkat-core:package_runfiles",
@@ -380,6 +381,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -472,6 +474,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -564,6 +567,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -657,6 +661,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -750,6 +755,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -842,6 +848,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1026,6 +1033,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1119,6 +1127,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1212,6 +1221,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1499,6 +1509,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -1591,6 +1602,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -1683,6 +1695,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1776,6 +1789,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -1868,6 +1882,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -1961,6 +1976,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -2053,6 +2069,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2146,6 +2163,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2239,6 +2257,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2332,6 +2351,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -2424,6 +2444,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2517,6 +2538,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2610,6 +2632,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//crates/meerkat-rpc:rkat_rpc_bin",
@@ -2702,6 +2725,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
@@ -2795,6 +2819,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",

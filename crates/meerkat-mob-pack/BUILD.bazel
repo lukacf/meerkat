@@ -139,6 +139,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:test_fixtures",
         "//tests/fixtures/machine-dsl-tests:package_runfiles",

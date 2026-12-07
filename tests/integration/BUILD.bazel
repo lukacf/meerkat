@@ -176,6 +176,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:live_smoke_browser_fixtures",
         "//:repo_governance_files",

@@ -214,6 +214,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -326,6 +327,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -927,6 +929,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -1038,6 +1041,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -1150,6 +1154,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -1382,6 +1387,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -1494,6 +1500,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -1613,6 +1620,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -1725,6 +1733,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -2075,6 +2084,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -2187,6 +2197,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -2299,6 +2310,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -2410,6 +2422,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -2521,6 +2534,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -2632,6 +2646,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -2744,6 +2759,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -2856,6 +2872,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -2967,6 +2984,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -3081,6 +3099,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -3192,6 +3211,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -3303,6 +3323,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -3422,6 +3443,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -3536,6 +3558,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -3648,6 +3671,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -3760,6 +3784,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -6769,6 +6794,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
@@ -6881,6 +6907,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],
@@ -6992,6 +7019,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-cli:rkat",
     ],

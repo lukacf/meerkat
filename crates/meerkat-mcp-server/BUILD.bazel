@@ -171,6 +171,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         ":package_runfiles",
     ],
@@ -290,6 +291,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
@@ -436,6 +438,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
@@ -510,6 +513,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -583,6 +587,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -734,6 +739,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -807,6 +813,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -880,6 +887,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -953,6 +961,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],

@@ -109,6 +109,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         "//:reader_dir_ci",
         "//:repo_governance_files",
@@ -272,6 +273,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
@@ -403,6 +405,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
@@ -477,6 +480,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:cargo_manifest",
@@ -558,6 +562,7 @@ rust_test(
         "required-feature",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         ":package_runfiles",
         "//crates/meerkat-contracts:package_runfiles",
@@ -631,6 +636,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:test_fixtures",
@@ -701,6 +707,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -835,6 +842,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:github_workflows",
@@ -907,6 +915,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-core:package_runfiles",
@@ -1044,7 +1053,7 @@ rust_test(
     tags = [
         "fast",
     ],
-    size = "medium",
+    size = "large",
     data = [
         "//:workspace_runfiles",
         "tests/rustfmt_host.sh",
@@ -1110,6 +1119,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mob:package_runfiles",
         "//crates/meerkat-rpc:package_runfiles",
@@ -1178,6 +1188,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:workspace_runfiles",
         "tests/rustfmt_host.sh",
@@ -1230,6 +1241,7 @@ sh_test(
         "RUSTFMT_LINUX": "$(rootpath @@rules_rust++rust+rustfmt_nightly-2026-04-16__x86_64-unknown-linux-gnu_tools//:rustfmt_bin)",
         "TLC_WORKERS": "16",
         "TLC_HEAP_BUDGET_MB": "40000",
+        "TLC_RUN_CAP_SECS": "1800",
     },
     exec_properties = {
         "EstimatedCPU": "16",

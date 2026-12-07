@@ -1760,11 +1760,22 @@ function workspaceLintRustcFlags() {
 // single-threaded is the nearest libtest equivalent of that isolation; the
 // binaries still run in parallel with each other on the executors.
 const SINGLE_THREADED_TEST_ENV = [`        "RUST_TEST_THREADS": "1",`];
-// Unit binaries with hundreds of tokio tests, measured serially.
+// The test-thread stack: the workspace floor of .cargo/config.toml
+// (RUST_MIN_STACK), and more for the unit tests of a package whose feature
+// union here needs it. The facade's union carries the GPT Live features, and
+// 22 of its GPT Live tests overflow 8 MiB in a debug build and pass at
+// 32 MiB: GPT_LIVE_TEST_STACK of scripts/ci-cargo-lanes.mjs, under which the
+// Cargo suites that compile those features run (and `make test-all`).
+const WORKSPACE_TEST_STACK_BYTES = 8 * 1024 * 1024;
+const UNIT_TEST_STACK_BYTES = new Map([["meerkat", 32 * 1024 * 1024]]);
+// Unit binaries with hundreds of tokio tests, measured serially, and
+// meerkat-machine-codegen's, whose tests render whole TLA models one after
+// another (612 s on an n2d-standard-64 executor on 2026-12-07).
 const LARGE_UNIT_TEST_PACKAGES = new Set([
   "meerkat",
   "meerkat-core",
   "meerkat-live",
+  "meerkat-machine-codegen",
   "meerkat-mcp-server",
   "meerkat-mob",
   "meerkat-mob-mcp",
@@ -1773,6 +1784,20 @@ const LARGE_UNIT_TEST_PACKAGES = new Set([
   "meerkat-runtime",
   "xtask",
 ]);
+// The time budgets of the single-threaded native tests. A size's own timeout
+// ("medium" 300 s, "large" 900 s) fitted smaller binaries. On 2026-12-07, on
+// n2d-standard-64 executors, seven targets ran past it: the unit tests of
+// meerkat-runtime (3,880 tests; 874 s on a 192-core host) and of meerkat-mob
+// and the facade's policy canary past 900 s, and meerkat's job_composition,
+// meerkat-mob-mcp's delegate_owns_its_wait (393 s), meerkat-machine-codegen's
+// unit tests and its render_contracts past 300 s; the unit tests of meerkat
+// and xtask took 754 s and 743 s. A timeout only bounds a hang, and a budget
+// that a test outgrows by a few rows fails the lane for no defect. So a fast
+// test takes the timeout one class above its size, and the large unit
+// binaries, with the tests named where their size is set, the class above
+// that; the size stays the test's resource class.
+const FAST_TEST_TIMEOUT = "long";
+const LARGE_TEST_TIMEOUT = "eternal";
 
 // Modules of a unit test binary that run as a test target of their own, on
 // that same binary (no second compile): the unit target skips them, so each
@@ -2619,7 +2644,7 @@ for (const pkg of localPackages.values()) {
       if (needsPackageRunfiles(target) || extraData.includes(currentPackageRunfiles) || usesTrybuild) {
         data.unshift(":package_runfiles");
       }
-      const env = [`        "RUST_MIN_STACK": "8388608",`, ...SINGLE_THREADED_TEST_ENV];
+      const env = [`        "RUST_MIN_STACK": "${WORKSPACE_TEST_STACK_BYTES}",`, ...SINGLE_THREADED_TEST_ENV];
       if (devDependsOnMcpTestServer(pkg)) {
         data.push(MCP_TEST_SERVER_BIN);
         env.push(`        "${MCP_TEST_SERVER_ENV}": "$(rootpath ${MCP_TEST_SERVER_BIN})",`);
@@ -2628,35 +2653,63 @@ for (const pkg of localPackages.values()) {
         attrs.splice(attrs.length - 1, 0, `    exec_properties = {"test.network": "external"},`);
       }
       attrs.splice(attrs.length - 1, 0, `    tags = ${listExpr([...new Set(tags)].sort())},`);
+      // The size (resource class, and a default timeout) and, where that
+      // default no longer fits, the timeout itself (FAST_TEST_TIMEOUT).
+      let testSize = null;
+      let testTimeout = null;
       if (key === "meerkat" && target.name === "agent_builder_policy_canary") {
-        attrs.splice(attrs.length - 1, 0, `    size = "large",`);
+        // The canary rows are cold nested Cargo builds of a downstream
+        // crate, one after another on the one test thread: 687 s on a
+        // 192-core host and past the 900 s of "large" on an n2d-standard-64
+        // executor (2026-12-07).
+        testSize = "large";
+        testTimeout = LARGE_TEST_TIMEOUT;
       } else if (key === "xtask" && target.name === "machines_contracts") {
         // Checks every machine and composition contract. Fresh remote runs
         // took 264-274s against the 300s "medium" budget and timed out at
         // 300s in the 2026-09-27 nightly; a release tag always runs it fresh
-        // (the version bump changes every rustc_env).
-        attrs.splice(attrs.length - 1, 0, `    size = "large",`);
-      } else if (key === "xtask" && (target.name === "rmat_strict" || target.name === "rmat_audit")) {
-        // Strict RMAT walks every workspace source through syn (and now
-        // resolves ownership anchors against a full workspace type index);
-        // the 60s "small" budget times out on remote executors.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // (the version bump changes every rustc_env). On 2026-12-07 it took
+        // 700 s on an n2d-standard-64 executor.
+        testSize = "large";
+        testTimeout = LARGE_TEST_TIMEOUT;
+      } else if (key === "xtask" && target.name === "rmat_strict") {
+        // Strict RMAT walks every workspace source through syn and resolves
+        // ownership anchors against a full workspace type index, in one
+        // test on one thread. It outgrew the 300s "medium" budget on the
+        // remote executors: 417 s on an n2d-standard-64 executor on
+        // 2026-12-07.
+        testSize = "large";
+      } else if (key === "xtask" && target.name === "rmat_audit") {
+        // Walks every workspace source through syn; the 60s "small" budget
+        // times out on remote executors.
+        testSize = "medium";
       } else if (key === "meerkat-mob" && target.name === "long_run_conformance") {
         // The long run, compacted long run and durable worker conformance
         // chapters run every row over a fresh store, a killed child process
         // and a restart per row: minutes per test, and nine tests.
-        attrs.splice(attrs.length - 1, 0, `    size = "enormous",`);
+        testSize = "enormous";
       } else if (key === "meerkat-machine-codegen" && target.name === "render_contracts") {
         // Renders the full canonical machine and composition catalog (the
         // mob seam model alone is ~100k TLA lines) once per contract, 36
         // times over: 52s on a 192-core host, past the 60s "small" budget on
-        // the remote executors.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // the remote executors. By 2026-12-07 it held 64 tests and took
+        // 574 s on an n2d-standard-64 executor.
+        testSize = "medium";
+        testTimeout = LARGE_TEST_TIMEOUT;
+      } else if (key === "meerkat" && target.name === "job_composition") {
+        // 103 rows of job ends, wake turns and archives on one test thread:
+        // 676 s on an n2d-standard-64 executor on 2026-12-07.
+        testSize = "medium";
+        testTimeout = LARGE_TEST_TIMEOUT;
       } else if (tags.includes("fast")) {
         // Single-threaded (see SINGLE_THREADED_TEST_ENV): the 60s "small"
-        // budget no longer fits a binary that used to spread over 30 cores.
-        attrs.splice(attrs.length - 1, 0, `    size = "medium",`);
+        // budget no longer fits a binary that used to spread over 30 cores,
+        // and "medium"'s own 300s no longer fits every one of them.
+        testSize = "medium";
+        testTimeout = FAST_TEST_TIMEOUT;
       }
+      if (testSize) attrs.splice(attrs.length - 1, 0, `    size = ${q(testSize)},`);
+      if (testTimeout) attrs.splice(attrs.length - 1, 0, `    timeout = ${q(testTimeout)},`);
       if (usesTrybuild) {
         data.push("//:workspace_runfiles");
         data.push("@rules_rust//rust/toolchain:current_cargo_files");
@@ -2897,12 +2950,16 @@ for (const pkg of localPackages.values()) {
         // tests read.
         ...readerDataLabels(pkg, "lib").filter((label) => label !== currentPackageRunfiles),
       ];
-      const unitEnv = [`        "RUST_MIN_STACK": "8388608",`, ...SINGLE_THREADED_TEST_ENV];
+      const unitEnv = [
+        `        "RUST_MIN_STACK": "${UNIT_TEST_STACK_BYTES.get(key) ?? WORKSPACE_TEST_STACK_BYTES}",`,
+        ...SINGLE_THREADED_TEST_ENV,
+      ];
       // Single-threaded, so the heavy binaries need the 900s budget: the
       // first real unit lane timed the facade and live crates out at 60s
       // while their tests hung behind sandbox failures, and mob/rpc/rest run
       // hundreds of tokio tests each.
       const unitSize = LARGE_UNIT_TEST_PACKAGES.has(key) ? "large" : "medium";
+      const unitTimeout = LARGE_UNIT_TEST_PACKAGES.has(key) ? LARGE_TEST_TIMEOUT : FAST_TEST_TIMEOUT;
       const unitFeatures = crateFeaturesFor(key, pkg);
       // WebRTC tests bind UDP sockets and run ICE over loopback; the unit
       // lane's default sandbox has no network at all, so they failed and the
@@ -2965,6 +3022,7 @@ for (const pkg of localPackages.values()) {
         `    rustc_env = {\n${unitRustcEnv.join("\n")}\n    },`,
         `    tags = ${listExpr(["fast", "unit"])},`,
         `    size = ${q(unitSize)},`,
+        `    timeout = ${q(unitTimeout)},`,
         ...(unitNeedsNetwork ? [`    exec_properties = {"test.network": "external"},`] : []),
         `    data = ${listExpr([...new Set(unitData)].sort())},`,
         `    env = {\n${unitEnv.join("\n")}\n    },`,
@@ -3000,6 +3058,7 @@ for (const pkg of localPackages.values()) {
           `    args = ${listExpr([`$(rootpath :${unitName})`, spec.filter])},`,
           `    tags = ${listExpr(["fast", "unit"])},`,
           `    size = ${q(unitSize)},`,
+          `    timeout = ${q(unitTimeout)},`,
           `    data = ${listExpr([`:${unitName}`, ...[...new Set(unitData)].sort()])},`,
           `    env = {\n${unitEnv.join("\n")}\n    },`,
         ];
@@ -3202,10 +3261,19 @@ for (const pkg of localPackages.values()) {
     // BuildBuddy pool does not pack it with a heavy cargo-equivalent action,
     // and sizes TLC to that reservation (workers, heap) rather than to the
     // whole machine it may share.
+    // The sweep's per-run cap is nightly.yml's (machine-verify job,
+    // TLC_RUN_CAP_SECS), for the reason given there: SessionDocumentMachine's
+    // ci.cfg generates about 156 million states and does not fit the
+    // checker's default 900 s on every runner. With four workers it took
+    // 551 s on a 192-core host and was killed at 900 s on an n2d-standard-64
+    // executor (115.8 of 156.2 million states generated, beside three other
+    // runs of the sweep: about 1,215 s projected). A run that reaches the cap
+    // still fails as TLC INCOMPLETE.
     for (const [name, part, cpu, memory, tlcEnv] of [
       ["machine_verify_all_tlc_test", "machine-verify", "16", "48GB",
         `"TLC_WORKERS": "16",
-        "TLC_HEAP_BUDGET_MB": "40000",`],
+        "TLC_HEAP_BUDGET_MB": "40000",
+        "TLC_RUN_CAP_SECS": "1800",`],
       ["machine_verify_audits_a_tlc_test", "audits-a", "8", "24GB",
         `"TLC_WORKERS": "8",
         "JAVA_TOOL_OPTIONS": "-Xmx16g",`],

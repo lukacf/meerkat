@@ -99,6 +99,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:repo_governance_files",
         ":package_runfiles",

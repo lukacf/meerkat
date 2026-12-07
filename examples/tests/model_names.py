@@ -52,7 +52,7 @@ LINES: tuple[tuple[str, str], ...] = (
     (r"gpt-(?P<v>5\.[45])(?:-pro)?", "gpt-astra"),
     (r"gpt-(?P<v>5\.4)-mini", "gpt-luna"),
     (r"gpt-(?P<v>\d+(?:\.\d+)?)-codex", "gpt-codex"),
-    (r"gpt-live-(?P<v>\d+)", "gpt-live"),
+    (r"gpt-live-(?P<v>\d+(?:\.\d+)?)", "gpt-live"),
     (r"gpt-live-(?P<v>\d+)-codex", "gpt-live-codex"),
     (r"gpt-realtime-(?P<v>\d+)", "gpt-realtime"),
     (r"gemini-(?P<v>\d+)-(?P<line>carbon|argon|hydrogen|neon)", "gemini-{line}"),

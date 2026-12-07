@@ -6,13 +6,15 @@
 //! `if / else if` chain in declaration order. TLA+'s `Next` is a disjunction,
 //! and the interpreter kernel refuses two matching arms as
 //! `AmbiguousTransition`. When two guards can hold together, declaration
-//! order silently decides what production does, while the model treats the
-//! input as nondeterministic.
+//! order silently decides what the DSL mutator does, while the model treats
+//! the input as nondeterministic. Core's generated protocol also refuses
+//! multiple matching arms.
 //!
 //! This contract groups every canonical machine's arms by source phase and
 //! trigger. Each pair in a group must be refuted structurally: one conjunct
-//! of each arm, and the two cannot both hold. The rules are sound and
-//! deliberately conservative:
+//! of each arm, and the two cannot both hold. The rules are deliberately
+//! conservative for well-typed DSL-lowered guards; Boolean-literal folding
+//! relies on the DSL's Boolean operand contract:
 //! - distinct constants of the same kind for the same subject;
 //! - `x` against `!x`, after `x == true` / `x == false` normalization;
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
@@ -68,11 +70,12 @@
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
 //!
-//! The 0.9.22 Boolean-normalization pass refutes another 173 of the 557
-//! baselined pairs at `db251010b4`: negated helper conjunctions/disjunctions
-//! and comparisons were opaque to the checker. No transition guards or
-//! declaration priorities changed. The 384 remaining entries still include
-//! the 21 invariant-attributed pairs; none was reclassified by this pass.
+//! The Boolean-normalization work for 0.9.22 (on the 0.9.21 schema) refutes
+//! another 173 of the 557 baselined pairs at `db251010b4` by expanding negated
+//! helper conjunctions/disjunctions. The pass also normalizes comparison
+//! complements, but no removed pair requires that rule. No transition guards
+//! or declaration priorities changed in that pass. Its 384 remaining entries
+//! included all 21 invariant-attributed pairs, with none reclassified.
 //!
 //! The generated TLC companions now check every arm with
 //! `NoAmbiguousTransition` under the CI/deep profile bounds. That check found
@@ -1708,9 +1711,9 @@ WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfi
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionPrincipalRequiredOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSelfAttestEmptyOpen unproven-1811
 WorkGraphLifecycleMachine Open input:ClassifyConfirmationAdmission ClassifyConfirmationAdmissionEvidenceKindOpen ClassifyConfirmationAdmissionSupervisorMismatchOpen unproven-1811
-# The declared rows and exchange machines of the work order lifecycle: the pairs below are not
-# classified yet. The rules cannot refute them structurally (most split on the helper predicates
-# of a declaration's rows), and no invariant of either machine is named for them here.
+# One declared-rows release pair and four exchange declaration/revision pairs remain.
+# The structural rules do not yet refute them and no separating invariant is named here.
+# Their bounded TLC companion checks do not establish exclusivity in every runtime state.
 WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyRollback ApplyWithoutRevision unproven-1811
 WorkExchangeLifecycleMachine Idle input:BeginDeclaration ApplyWithoutRevision BeginApply unproven-1811

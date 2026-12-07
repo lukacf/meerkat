@@ -6,7 +6,8 @@ use meerkat_core::ops_lifecycle::{
 };
 use meerkat_core::turn_execution_authority::ContentShape;
 use meerkat_machine_codegen::{
-    render_composition_semantic_model, render_machine_ci_cfg, render_machine_semantic_model,
+    render_composition_semantic_model, render_machine_ci_cfg, render_machine_exclusivity_cfg,
+    render_machine_exclusivity_model, render_machine_semantic_model,
 };
 use meerkat_machine_schema::catalog::dsl::{
     dsl_meerkat_machine as meerkat_machine, dsl_mob_machine as mob_machine,
@@ -17,6 +18,422 @@ use meerkat_machine_schema::catalog::{
     meerkat_mob_seam_composition, workgraph_attention_bundle_composition,
 };
 use meerkat_machine_schema::{NamedTypeBinding, RustTypeAtom};
+
+/// Set MEERKAT_EXCLUSIVITY_TLC=1 to execute these generated controls with
+/// `tlc` (or MEERKAT_TLC_BIN). Missing TLC or the wrong failure is an error.
+/// MEERKAT_EXCLUSIVITY_TLC_ARTIFACTS optionally retains the exact inputs/logs.
+fn record_exclusivity_control(
+    name: &str,
+    schema: &meerkat_machine_schema::MachineSchema,
+    model: &str,
+    cfg: &str,
+    violated: Option<&str>,
+) {
+    let run = std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() == Ok("1");
+    let artifacts = std::env::var_os("MEERKAT_EXCLUSIVITY_TLC_ARTIFACTS");
+    if !run && artifacts.is_none() {
+        return;
+    }
+    let directory = artifacts
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("meerkat-exclusivity-tlc-{}", std::process::id()))
+        })
+        .join(name);
+    std::fs::create_dir_all(&directory).expect("control directory");
+    std::fs::write(
+        directory.join("model.tla"),
+        render_machine_semantic_model(schema).expect("original model"),
+    )
+    .expect("control model");
+    std::fs::write(directory.join("exclusivity.tla"), model).expect("companion model");
+    std::fs::write(directory.join("ci.cfg"), cfg).expect("control config");
+    if !run {
+        return;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let output = std::process::Command::new(
+        std::env::var_os("MEERKAT_TLC_BIN").unwrap_or_else(|| "tlc".into()),
+    )
+    .current_dir(&directory)
+    .args([
+        "-workers",
+        "2",
+        "-metadir",
+        &format!("states-{nonce}"),
+        "-config",
+        "ci.cfg",
+        "exclusivity.tla",
+    ])
+    .env(
+        "JAVA_TOOL_OPTIONS",
+        "-Xmx2g -Xss256m -XX:+UseParallelGC -XX:ParallelGCThreads=2",
+    )
+    .env("JDK_JAVA_OPTIONS", "-Xss256m")
+    .output()
+    .expect("run TLC controls: install tlc or set MEERKAT_TLC_BIN");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(directory.join("tlc.log"), &log).expect("control log");
+    let passed = match violated {
+        Some(invariant) => {
+            output.status.code() == Some(12)
+                && log.contains(&format!("Error: Invariant {invariant} is violated"))
+        }
+        None => {
+            output.status.success()
+                && log.contains("Model checking completed. No error has been found.")
+                && log.contains("0 states left on queue")
+        }
+    };
+    assert!(
+        passed,
+        "TLC control {name} did not have its required result; {}\n{log}",
+        directory.display()
+    );
+}
+
+/// A real machine's pause/resume actions, narrowed to a tiny exploration.
+/// The two Pause arms accept disjoint timestamps; the mutant also accepts
+/// zero in the second arm. If payloads were quantified independently, even
+/// the positive fixture would falsely report ambiguity.
+#[test]
+fn exclusivity_uses_one_payload_and_the_generated_actions() {
+    use meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine;
+    use meerkat_machine_schema::identity::{FieldId, MachineId, TransitionId};
+    use meerkat_machine_schema::{
+        Expr, FieldDisclosure, FieldSchema, Guard, TriggerMatch, TypeRef,
+    };
+
+    let mut schema = dsl_schedule_lifecycle_machine();
+    schema.machine = MachineId::parse("ExclusivityProbeMachine").expect("machine id");
+    schema.ci_step_limit = Some(3);
+    schema.transitions.retain(|arm| {
+        matches!(
+            arm.name.as_str(),
+            "PauseActiveOrPaused" | "ResumeActiveOrPaused"
+        )
+    });
+    let unused = FieldId::parse("unused_payload").expect("field id");
+    schema
+        .inputs
+        .variants
+        .iter_mut()
+        .find(|variant| variant.name.as_str() == "Pause")
+        .expect("pause input")
+        .fields
+        .push(FieldSchema {
+            name: unused.clone(),
+            ty: TypeRef::String,
+            disclosure: FieldDisclosure::Visible,
+        });
+    for arm in &mut schema.transitions {
+        if arm.on.variant_str() == "Pause" {
+            let TriggerMatch::Input { bindings, .. } = &mut arm.on else {
+                unreachable!()
+            };
+            bindings.push(unused.clone());
+        }
+    }
+    let pause = schema
+        .transitions
+        .iter_mut()
+        .find(|arm| arm.name.as_str() == "PauseActiveOrPaused")
+        .expect("pause arm");
+    let mut second = pause.clone();
+    let timestamp = || Box::new(Expr::Binding("at_utc_ms".into()));
+    let zero = || Box::new(Expr::U64(0));
+    pause.guards.push(Guard {
+        name: "zero_timestamp".into(),
+        expr: Expr::Eq(timestamp(), zero()),
+    });
+    second.name = TransitionId::parse("PausePositiveTimestamp").expect("transition id");
+    second.guards.push(Guard {
+        name: "positive_timestamp".into(),
+        expr: Expr::Gt(timestamp(), zero()),
+    });
+    schema.transitions.push(second);
+
+    for (name, overlapping) in [
+        ("exclusive", false),
+        ("overlapping", true),
+        ("empty_domain", true),
+        ("boundary_overlap", true),
+        ("out_of_bound_update", true),
+    ] {
+        schema.ci_step_limit = Some(if name == "boundary_overlap" { 0 } else { 3 });
+        if overlapping {
+            schema
+                .transitions
+                .last_mut()
+                .expect("second pause")
+                .guards
+                .last_mut()
+                .expect("timestamp guard")
+                .expr = Expr::Gte(timestamp(), zero());
+        }
+        if name == "out_of_bound_update" {
+            for arm in schema
+                .transitions
+                .iter_mut()
+                .filter(|arm| arm.on.variant_str() == "Pause")
+            {
+                for value in ["first", "second"] {
+                    arm.updates.push(meerkat_machine_schema::Update::SetInsert {
+                        field: FieldId::parse("superseded_ack_ids").expect("bounded set"),
+                        value: Expr::String(value.into()),
+                    });
+                }
+            }
+        }
+        let model = render_machine_exclusivity_model(&schema).expect("render exclusivity fixture");
+        let mut cfg =
+            render_machine_exclusivity_cfg(&schema, false).expect("render fixture config");
+        if name == "empty_domain" {
+            let domain = cfg
+                .lines()
+                .find(|line| line.starts_with("  StringValues = "))
+                .expect("string domain")
+                .to_owned();
+            cfg = cfg.replace(&domain, "  StringValues = {}");
+        }
+        assert!(model.contains("NoAmbiguousTransition == ~ambiguous_transition"));
+        assert!(model.contains("Checked_PauseActiveOrPaused(at_utc_ms, unused_payload) ==\n    /\\ GuardEnabled_PauseActiveOrPaused(at_utc_ms)"));
+        assert!(model.contains("IF ((GuardEnabled_PausePositiveTimestamp(at_utc_ms)))"));
+        assert!(model.contains("THEN /\\ ambiguous_transition' = TRUE"));
+        assert!(!model.contains("IF ((GuardEnabled_ResumeActiveOrPaused"));
+        assert!(cfg.contains("\nINVARIANTS\n  NoAmbiguousTransition\n"));
+        assert!(
+            render_machine_exclusivity_cfg(&schema, true)
+                .expect("deep config")
+                .contains("\nINVARIANTS\n  NoAmbiguousTransition\n")
+        );
+        let violated = match name {
+            "overlapping" | "boundary_overlap" | "out_of_bound_update" => {
+                Some("NoAmbiguousTransition")
+            }
+            _ => None,
+        };
+        record_exclusivity_control(name, &schema, &model, &cfg, violated);
+    }
+}
+
+/// Schema names may already use the generated proof operator spelling, and
+/// different arms may bind payload fields whose usual local names coincide.
+#[test]
+fn exclusivity_allocates_distinct_operators_and_shared_payload_locals() {
+    use meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine;
+    use meerkat_machine_schema::identity::{FieldId, MachineId, TransitionId};
+    use meerkat_machine_schema::{
+        Expr, FieldDisclosure, FieldSchema, Guard, TriggerMatch, TypeRef,
+    };
+
+    let mut schema = dsl_schedule_lifecycle_machine();
+    schema.machine = MachineId::parse("ExclusivityNamesProbeMachine").expect("machine id");
+    schema.ci_step_limit = Some(3);
+    schema.invariants[0].name = "NoAmbiguousTransition".into();
+    for name in ["NoAmbiguousTransition_1", "GuardEnabled_A_1"] {
+        schema.derived.push(meerkat_machine_schema::HelperSchema {
+            name: name.into(),
+            params: vec![],
+            returns: TypeRef::Bool,
+            body: Expr::Bool(true),
+        });
+    }
+    for (index, binding) in [
+        "ambiguous_transition",
+        "GuardEnabled_A_2",
+        "NoAmbiguousTransition_2",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        schema.derived.push(meerkat_machine_schema::HelperSchema {
+            name: format!("LocalBinderProbe{index}"),
+            params: vec![],
+            returns: TypeRef::Bool,
+            body: Expr::Quantified {
+                quantifier: meerkat_machine_schema::Quantifier::Any,
+                binding: binding.into(),
+                over: Box::new(Expr::SeqLiteral(vec![Expr::Bool(false)])),
+                body: Box::new(Expr::Binding(binding.into())),
+            },
+        });
+    }
+    schema
+        .transitions
+        .retain(|arm| arm.name.as_str() == "PauseActiveOrPaused");
+    // paused_for_target is also a state field. The old local naming function
+    // maps both these distinct payload names to arg_paused_for_target.
+    let payloads = ["paused_for_target", "arg_paused_for_target"];
+    schema
+        .inputs
+        .variants
+        .iter_mut()
+        .find(|variant| variant.name.as_str() == "Pause")
+        .expect("pause input")
+        .fields = payloads
+        .iter()
+        .map(|name| FieldSchema {
+            name: FieldId::parse(*name).expect("field id"),
+            ty: TypeRef::Bool,
+            disclosure: FieldDisclosure::Visible,
+        })
+        .collect();
+    let template = schema.transitions[0].clone();
+    schema.transitions = ["A", "GuardEnabled_A"]
+        .into_iter()
+        .zip(payloads)
+        .enumerate()
+        .map(|(index, (name, payload))| {
+            let mut arm = template.clone();
+            arm.name = TransitionId::parse(name).expect("transition id");
+            let TriggerMatch::Input { bindings, .. } = &mut arm.on else {
+                unreachable!()
+            };
+            *bindings = vec![FieldId::parse(payload).expect("field id")];
+            arm.guards = vec![Guard {
+                name: "payload_guard".into(),
+                expr: Expr::Eq(
+                    Box::new(Expr::Binding(payload.into())),
+                    Box::new(Expr::Bool(index == 0)),
+                ),
+            }];
+            arm.updates.clear();
+            arm.emit.clear();
+            arm
+        })
+        .collect();
+    let model = render_machine_exclusivity_model(&schema).expect("render name collisions");
+    let cfg = render_machine_exclusivity_cfg(&schema, false).expect("render name collision config");
+    assert!(model.contains("NoAmbiguousTransition_3 =="));
+    assert!(model.contains("GuardEnabled_A_3(arg_paused_for_target) =="));
+    assert!(model.contains("NoAmbiguousTransition_3 == ~ambiguous_transition_1"));
+    assert!(model.contains("\\E exclusivity_payload_0 \\in BOOLEAN : GuardEnabled_GuardEnabled_A(exclusivity_payload_0)"));
+    assert!(model.contains(
+        "\\E exclusivity_payload_0 \\in BOOLEAN : GuardEnabled_A_3(exclusivity_payload_0)"
+    ));
+    assert!(cfg.contains("\nINVARIANTS\n  NoAmbiguousTransition_3\n  NoAmbiguousTransition\n"));
+    assert!(
+        render_machine_exclusivity_cfg(&schema, true)
+            .expect("deep config")
+            .contains("\n  NoAmbiguousTransition_3\n")
+    );
+    record_exclusivity_control(
+        "name_collisions",
+        &schema,
+        &model,
+        &cfg,
+        Some("NoAmbiguousTransition_3"),
+    );
+
+    let mut partial = schema.clone();
+    partial
+        .inputs
+        .variants
+        .iter_mut()
+        .find(|variant| variant.name.as_str() == "Pause")
+        .expect("pause")
+        .fields
+        .push(FieldSchema {
+            name: FieldId::parse("unused").expect("unused"),
+            ty: TypeRef::String,
+            disclosure: FieldDisclosure::Visible,
+        });
+    let model = render_machine_exclusivity_model(&partial).expect("partial payload model");
+    let mut cfg = render_machine_exclusivity_cfg(&partial, false).expect("partial payload cfg");
+    let domain = cfg
+        .lines()
+        .find(|line| line.starts_with("  StringValues = "))
+        .expect("string domain")
+        .to_owned();
+    cfg = cfg.replace(&domain, "  StringValues = {}");
+    assert!(model.contains("(StringValues) # {}"));
+    record_exclusivity_control("empty_partial_payload", &partial, &model, &cfg, None);
+
+    let mut namespaces = schema.clone();
+    namespaces.signals.variants.push(
+        namespaces
+            .inputs
+            .variants
+            .iter()
+            .find(|variant| variant.name.as_str() == "Pause")
+            .expect("pause")
+            .clone(),
+    );
+    namespaces.transitions[1].on = TriggerMatch::Signal {
+        variant: meerkat_machine_schema::identity::SignalVariantId::parse("Pause").expect("signal"),
+        bindings: vec![FieldId::parse("arg_paused_for_target").expect("field")],
+    };
+    let model = render_machine_exclusivity_model(&namespaces).expect("input/signal model");
+    let cfg = render_machine_exclusivity_cfg(&namespaces, false).expect("input/signal cfg");
+    record_exclusivity_control("input_signal_namespaces", &namespaces, &model, &cfg, None);
+
+    // The true literal in A must remain inside this explicit false-only
+    // input domain, even though Next constant-propagates that binding.
+    schema
+        .input_field_domains
+        .push(meerkat_machine_schema::InputFieldDomain {
+            input: meerkat_machine_schema::identity::InputVariantId::parse("Pause").expect("pause"),
+            field: FieldId::parse("paused_for_target").expect("field"),
+            domain: meerkat_machine_schema::InputFieldDomainKind::CiSamples(vec![
+                meerkat_machine_schema::TlcValue::Bool(false),
+            ]),
+        });
+    let model = render_machine_exclusivity_model(&schema).expect("restricted bool model");
+    let cfg = render_machine_exclusivity_cfg(&schema, false).expect("restricted bool cfg");
+    assert!(model.contains("TRUE \\in InputSamples_Pause_paused_for_target"));
+    record_exclusivity_control("restricted_forced_bool", &schema, &model, &cfg, None);
+}
+
+#[test]
+fn exclusivity_avoids_imported_generated_loop_helpers() {
+    use meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine;
+    use meerkat_machine_schema::identity::{FieldId, TransitionId};
+    use meerkat_machine_schema::{Expr, Update};
+
+    let mut schema = dsl_schedule_lifecycle_machine();
+    schema.ci_step_limit = Some(1);
+    let mut arm = schema
+        .transitions
+        .iter()
+        .find(|arm| arm.name.as_str() == "PauseActiveOrPaused")
+        .expect("pause arm")
+        .clone();
+    arm.guards.clear();
+    arm.updates.clear();
+    arm.emit.clear();
+    let mut loop_arm = arm.clone();
+    loop_arm.name = TransitionId::parse("Checked_A").expect("loop arm");
+    loop_arm.updates.push(Update::ForEach {
+        binding: "item".into(),
+        over: Expr::SeqLiteral(vec![Expr::Bool(false)]),
+        updates: vec![Update::Assign {
+            field: FieldId::parse("paused_for_target").expect("state field"),
+            expr: Expr::Binding("item".into()),
+        }],
+    });
+    arm.name = TransitionId::parse("A_ForEach0_paused_for_target").expect("colliding wrapper");
+    schema.transitions = vec![loop_arm, arm];
+    let original = render_machine_semantic_model(&schema).expect("valid original module");
+    assert!(original.contains("Checked_A_ForEach0_paused_for_target(acc,"));
+    let model = render_machine_exclusivity_model(&schema).expect("companion with fresh wrapper");
+    assert!(model.contains("Checked_A_ForEach0_paused_for_target_1(at_utc_ms) =="));
+    let cfg = render_machine_exclusivity_cfg(&schema, false).expect("companion config");
+    record_exclusivity_control(
+        "generated_helper_collision",
+        &schema,
+        &model,
+        &cfg,
+        Some("NoAmbiguousTransition"),
+    );
+}
 
 fn numeric_revision_witness_fixture() -> meerkat_machine_schema::CompositionSchema {
     use meerkat_machine_schema::identity::{

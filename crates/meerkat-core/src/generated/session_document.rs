@@ -3225,6 +3225,7 @@ impl SessionDocumentMachineAuthority {
                 }
                 if (self.state.lifecycle_phase == SessionDocumentPhase::Ready)
                     && ((response_id_valid) && (response_discarded))
+                    && (realtime_delta_is_duplicate(delta_id_present, delta_id_seen) == false)
                 {
                     matches.push(SessionDocumentTransition::ResolveRealtimeAssistantDeltaDiscarded);
                 }

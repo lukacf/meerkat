@@ -1718,3 +1718,65 @@ fn composition_routes_must_all_fire() {
         "{message}"
     );
 }
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn companion_coverage_requires_checked_action_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_grant_authority_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("companion names");
+    let output = wrappers
+        .values()
+        .map(|name| {
+            format!("<{name} line 1, col 1 to line 1, col 10 of module exclusivity>: 1:3\n")
+        })
+        .collect::<String>();
+    let mut complete = parse_tlc_coverage(&output);
+    credit_machine_exclusivity_coverage(&schema, &mut complete).expect("credit checked actions");
+    ensure_machine_transition_coverage(&schema, &complete).expect("checked successors count");
+    for (transition, wrapper) in &wrappers {
+        for counts in [None, Some(TlcCoverageCounts::default())] {
+            let mut coverage = parse_tlc_coverage(&output);
+            coverage.counts_by_operator.remove(wrapper);
+            if let Some(counts) = counts {
+                coverage.counts_by_operator.insert(wrapper.clone(), counts);
+            }
+            // A same-named imported operator or inner guard cannot mask a
+            // missing/zero checked action in the companion.
+            coverage.counts_by_operator.insert(
+                transition.clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: 99,
+                },
+            );
+            credit_machine_exclusivity_coverage(&schema, &mut coverage)
+                .expect("credit checked actions");
+            assert!(ensure_machine_transition_coverage(&schema, &coverage).is_err());
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn companion_profiles_are_known_but_unknown_configs_still_fail() {
+    let root = tempdir().expect("temporary root");
+    let dir = root.path().join("specs/machines/grant_authority");
+    fs::create_dir_all(&dir).expect("machine directory");
+    for name in [
+        "ci.cfg",
+        "deep.cfg",
+        "exclusivity-ci.cfg",
+        "exclusivity-deep.cfg",
+    ] {
+        fs::write(dir.join(name), "").expect("known config");
+    }
+    assert!(
+        collect_stale_cfg_mismatches(root.path())
+            .expect("known profiles")
+            .is_empty()
+    );
+    fs::write(dir.join("orphan.cfg"), "").expect("unknown config");
+    let mismatches = collect_stale_cfg_mismatches(root.path()).expect("stale config detection");
+    assert_eq!(mismatches.len(), 1);
+    assert!(mismatches[0].ends_with("orphan.cfg"));
+}

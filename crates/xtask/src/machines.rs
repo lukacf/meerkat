@@ -11,11 +11,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, ValueEnum};
 use meerkat_machine_codegen::{
     composition_route_coverage_operator_name, composition_scheduler_coverage_operator_name,
-    composition_witness_cfg_name, merge_mapping_document, render_composition_ci_cfg,
-    render_composition_contract_markdown, render_composition_driver,
+    composition_witness_cfg_name, machine_exclusivity_transition_names, merge_mapping_document,
+    render_composition_ci_cfg, render_composition_contract_markdown, render_composition_driver,
     render_composition_mapping_coverage, render_composition_semantic_model,
     render_composition_witness_cfg, render_generated_kernel_mod, render_machine_ci_cfg,
-    render_machine_contract_markdown, render_machine_kernel_module,
+    render_machine_contract_markdown, render_machine_exclusivity_cfg,
+    render_machine_exclusivity_model, render_machine_kernel_module,
     render_machine_mapping_coverage, render_machine_semantic_model,
 };
 use meerkat_machine_schema::{
@@ -315,6 +316,20 @@ pub fn machine_codegen_at_root(root: &Path, selection: &Selection) -> Result<()>
             &machine_deep_path(root, &machine.slug),
             &render_machine_ci_cfg(&machine.schema, true)?,
         )?;
+        let dir = machine_dir(root, &machine.slug);
+        write_generated(
+            &dir.join("exclusivity.tla"),
+            &render_machine_exclusivity_model(&machine.schema)?,
+        )?;
+        for (deep, name) in [
+            (false, "exclusivity-ci.cfg"),
+            (true, "exclusivity-deep.cfg"),
+        ] {
+            write_generated(
+                &dir.join(name),
+                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
+            )?;
+        }
         write_generated(
             &machine_contract_path(root, &machine.slug),
             &render_machine_contract_markdown(&machine.schema, &machine.coverage),
@@ -518,14 +533,23 @@ fn run_tlc_lane(
     let results = run_lane_jobs(&jobs, concurrency, |job| match *job {
         LaneJob::Machine(index) => {
             let machine = &selection.machines[index];
-            let capture = run_tlc_capture(
+            let mut capture = run_tlc_capture(
                 &machine_dir(root, &machine.slug),
                 &machine.slug,
-                lane_profile_config(profile),
+                match profile {
+                    VerifyProfile::Ci => "exclusivity-ci.cfg",
+                    VerifyProfile::Deep => "exclusivity-deep.cfg",
+                },
                 profile,
                 job_budget,
                 machine_requires_transition_coverage(&machine.schema, profile),
             );
+            capture.result = capture.result.and_then(|mut coverage| {
+                if let Some(coverage) = &mut coverage {
+                    credit_machine_exclusivity_coverage(&machine.schema, coverage)?;
+                }
+                Ok(coverage)
+            });
             LaneJobResult {
                 output: capture.output,
                 coverage: capture.result,
@@ -872,6 +896,22 @@ pub fn collect_drift_mismatches(root: &Path, selection: &Selection) -> Result<Ve
             &render_machine_ci_cfg(&machine.schema, true)?,
             &mut mismatches,
         )?;
+        let dir = machine_dir(root, &machine.slug);
+        compare_generated(
+            &dir.join("exclusivity.tla"),
+            &render_machine_exclusivity_model(&machine.schema)?,
+            &mut mismatches,
+        )?;
+        for (deep, name) in [
+            (false, "exclusivity-ci.cfg"),
+            (true, "exclusivity-deep.cfg"),
+        ] {
+            compare_generated(
+                &dir.join(name),
+                &render_machine_exclusivity_cfg(&machine.schema, deep)?,
+                &mut mismatches,
+            )?;
+        }
         compare_generated(
             &machine_contract_path(root, &machine.slug),
             &render_machine_contract_markdown(&machine.schema, &machine.coverage),
@@ -4043,7 +4083,11 @@ fn run_tlc_capture_inner(
     require_coverage: bool,
     output: &mut String,
 ) -> Result<Option<TlcCoverageSummary>> {
-    let model = dir.join("model.tla");
+    let model = dir.join(if config_name.starts_with("exclusivity-") {
+        "exclusivity.tla"
+    } else {
+        "model.tla"
+    });
     let config = dir.join(config_name);
 
     if !model.exists() || !config.exists() {
@@ -4582,6 +4626,22 @@ fn machine_requires_transition_coverage(schema: &MachineSchema, profile: VerifyP
             .tlc_model
             .as_ref()
             .is_some_and(|model| model.require_ci_transition_coverage)
+}
+
+/// Only generated-state counts from the companion's checked actions count
+/// toward transition coverage; inner guard evaluations are not action hits.
+fn credit_machine_exclusivity_coverage(
+    schema: &MachineSchema,
+    coverage: &mut TlcCoverageSummary,
+) -> Result<()> {
+    for (transition, wrapper) in machine_exclusivity_transition_names(schema)? {
+        let counts = coverage.counts_by_operator.remove(&wrapper);
+        coverage.counts_by_operator.remove(&transition);
+        if let Some(counts) = counts {
+            coverage.counts_by_operator.insert(transition, counts);
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_machine_transition_coverage(
@@ -5526,10 +5586,16 @@ pub fn collect_stale_cfg_mismatches(root: &Path) -> Result<Vec<String>> {
     let registry = CanonicalRegistry::load();
     let mut mismatches = Vec::new();
 
-    let valid_machine_cfgs: BTreeSet<&str> = ["ci.cfg", "deep.cfg", "audit.cfg"]
-        .iter()
-        .copied()
-        .collect();
+    let valid_machine_cfgs: BTreeSet<&str> = [
+        "ci.cfg",
+        "deep.cfg",
+        "audit.cfg",
+        "exclusivity-ci.cfg",
+        "exclusivity-deep.cfg",
+    ]
+    .iter()
+    .copied()
+    .collect();
     let specs_machine_root = root.join("specs/machines");
     if specs_machine_root.exists() {
         for machine in &registry.machines {

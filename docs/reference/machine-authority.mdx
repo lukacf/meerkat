@@ -883,10 +883,45 @@ CI runs the relevant gates for normal development, and
 commands a change needs locally. Use the direct targets when you are touching
 the catalog, generated kernels, composition routes, or runtime bridge code.
 
+### Transition exclusivity
+
+For standalone machines, `machine-verify` runs the generated `exclusivity.tla`
+companion with `exclusivity-ci.cfg` or `exclusivity-deep.cfg`. These retain the
+original model's invariants and bounds and add `NoAmbiguousTransition`.
+The original `model.tla`, `ci.cfg` and `deep.cfg` remain available to the
+handwritten fault-injection audits.
+
+When a wrapper accepts an explored payload, it checks whether another arm
+accepts the same payload in the same source phase and input or signal
+namespace. An overlap produces a diagnostic successor that keeps the original
+state and step count, so a normal update beyond a state bound cannot hide the
+witness. Otherwise the wrapper calls the original generated action. Both guard
+renderings come from the schema. This also checks arms that only emit effects.
+
+This is bounded coverage: it covers the states expanded under the profile's
+constraints and the payloads represented by its input domains, including
+explicit samples and representative inputs. It does not establish exclusivity
+for every possible runtime state or payload, or explore outgoing transitions
+from states rejected by the profile's constraints. The structural guard
+contract and runtime classification tests provide separate evidence.
+
+To run the generator's positive and deliberately overlapping controls with
+TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):
+
+```bash
+MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
+  $(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+  --test artifacts_semantic_model exclusivity_
+```
+
+The controls require the intended invariant violation for each defect; an
+unrelated parser error or failed process does not count as detecting it.
+
 ### What the models do not check
 
-A transition that writes no state and only answers through an effect leaves
-nothing in a model to put an invariant on. The completion cleanup rule
+The exclusivity check does not verify the values an effect carries. A
+transition that writes no state and only answers through an effect leaves no
+state change against which to check those values. The completion cleanup rule
 (`ResolveRuntimeCompletionCleanup`) is of that kind: it answers which cleanup
 follows a request (`RetainRuntime`, `CleanupRuntime`, or
 `CleanupArchivedSession`, the only one that ends the mobs a session owns).

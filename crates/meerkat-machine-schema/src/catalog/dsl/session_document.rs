@@ -3332,6 +3332,12 @@ machine! {
                 && response_id_valid
                 && response_discarded
             }
+            // Invalid/duplicate input has always taken precedence in Rust.
+            // State that partition explicitly so the interpreter and TLC
+            // cannot also choose the discarded-response effects.
+            guard "not_a_duplicate" {
+                realtime_delta_is_duplicate(delta_id_present, delta_id_seen) == false
+            }
             update {}
             to Ready
             emit RealtimeTranscriptEventResolved {

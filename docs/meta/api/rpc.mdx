@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [38f0441d53bd](https://github.com/lukacf/meerkat/commit/38f0441d53bd7f08aa5d9da9f5b38f9b7983ce9d) on 2026-12-05; Meta version 0.9.20 at that commit.*
+*Mirrored from Meerkat Meta main at [4b7a3574ca46](https://github.com/lukacf/meerkat/commit/4b7a3574ca462dad78fb74724ac207c88034c4c7) on 2026-12-07; Meta version 0.9.20 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -628,8 +628,10 @@ holds none, the refusal is the `-32602` with
 | `-32044` | A mob announcement method on a gateway that did not enable mob announcements (see [Mob announcements](#mob-announcements-optional)). `MobAnnouncementsUnavailableError` in both SDKs. | `{kind: "mob_announcements_unavailable"}` |
 | `-32045` | Mob announcement conflict: a source key already bound to other content, a stale subscription or source revision, a collector step from a cursor version another step already moved, a reused operation id, a batch that moved. `AnnouncementConflictError` in both SDKs; a source's stale revision is `SourceStaleRevisionError` and a moved cursor `SourceVersionConflictError`, both carrying the source's current position. | `{kind: "announcement_conflict", existing}`, `{kind: "stale_revision", current_revision}` (a subscription), `{kind: "stale_revision", current_revision, current_version, generation, cursor}` (a source), `{kind: "source_version_conflict", current_version, cursor, state, revision}`, `{kind: "operation_reused"}` or `{kind: "batch_moved", current}` |
 | `-32046` | `meta/mob_announcements/subscriptions/put` start frontier outside a mob's announcements: older than what is retained, or beyond its head (a mob that has announced nothing yet is at head 0). `AnnouncementFrontierError` in both SDKs. | `{kind: "gap", mob_id, earliest_retained}` or `{kind: "frontier_beyond_head", mob_id, head}` |
-| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
+| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/purge`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
+| `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
+| `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
 
 A send to an identity whose host governs its input answers its host's refusal
 as `-32603` with
@@ -2581,6 +2583,7 @@ recorded and grants or limits nothing.
 | `meta/identity/directory` | What the caller may name in a create or an update: profiles and peers |
 | `meta/identity/plan` | The outcome and the rendering a change would get; nothing is held or written |
 | `meta/identity/settle_preparation` | Settle the preparation of an agent that waits for its host: the agent is seated |
+| `meta/identity/tools` | An agent's tools: for each tool family what is stored for it, what its next build mounts, what it has mounted now, and whether that can be used; for each single tool whether the caller can add it to the agent or hand it back |
 
 `meta/delete_identity` and `meta/identity/remove` are different things.
 `meta/delete_identity` gives an agent a fresh life and keeps it: its name,
@@ -2728,7 +2731,7 @@ The kinds a caller of these methods meets:
 | `not_archived` | An unarchive of an agent that is not archived | |
 | `owns_mobs` | An archive or a removal of an agent that still owns mobs it created (a mob a member release recorded as kept does not count): have the agent destroy its mobs first, or keep the agent | `count`: how many, loaded or not; `mobs?`: their ids, for the stdio host and a Console administrator |
 | `self_change_refused`, `private_requester` | An agent asked to change itself; a member private to one person asked for a change | |
-| `approval_unavailable`, `decision_not_found`, `decision_open`, `decision_closed`, `subject_widened` | The change needs a decision nobody can be asked for; no decision is held for the operation; one is already open for the agent; it has ended; the request is no longer what was approved | `decision_id`, `state` |
+| `approval_unavailable`, `decision_not_found`, `decision_open`, `decision_closed`, `subject_widened` | The change needs a decision nobody can be asked for, or one the caller's path does not hold (see [On the Console](#on-the-console)); no decision is held for the operation; one is already open for the agent; it has ended; the request is no longer what was approved | `decision_id`, `state` |
 | `unsupported` | The request needs something this release does not carry out | `feature` |
 | `changes_held` | The host holds changes for now (retryable) | |
 | `admission_unsettled`, `declared_apply_open` | A step of the agent, or the host's configuration, is still being applied (retryable). With `correlation` `owned_mobs`, `admission_unsettled` answers an archive or a removal while the mobs the agent owns could not all be read or reached: it is not retryable when an operator must resolve one of them first (see `meta/identity/archive` below) | `correlation` |
@@ -2742,7 +2745,7 @@ error type for all of them.
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
 | `request_id` | `string` | yes | The caller's id of the operation |
-| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?}` |
+| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?, tool_overrides?}` |
 | `proposer`, `source_evidence` | | no | Recorded, never authority |
 
 `name` is unique in the mob. A create under a taken name is refused
@@ -2768,7 +2771,10 @@ the mob, or other agents of the same create. Nothing else is wired to it.
 (`addressable`, the default, or `internal_only`) says who reaches it, and
 `runtime_mode_override` (`autonomous_host` or `turn_driven`; absent, the
 profile's runtime mode) how it runs: the members and values of a [roster
-row](/meta/concepts/roster), with the same meaning.
+row](/meta/concepts/roster), with the same meaning. `tool_overrides` is the
+agent's own tool choice: the tools it is given beyond its profile's (see
+[Tool overrides](#tool-overrides)). Nothing in it takes a tool away from
+what the profile gives. A roster row has no such member.
 
 All agents of one create are created together or not at all. A new agent is
 seated dormant: nothing is loaded and nothing wakes until its first
@@ -2797,7 +2803,7 @@ without one and send it its first input through the host's governed ingress.
 | `request_id` | `string` | yes | The caller's id of the operation |
 | `name` | `string` | yes | The agent |
 | `expected_spec_digest` | `string` | yes | Its `spec_digest` as the caller read it |
-| `set` | `object` | no | `{display_name?, instructions?, context?, labels?, labels_remove?, profile?, addressability?, runtime_mode_override?}`. An absent member is unchanged |
+| `set` | `object` | no | `{display_name?, instructions?, context?, labels?, labels_remove?, profile?, addressability?, runtime_mode_override?, tool_overrides?}`. An absent member is unchanged |
 | `peers_add`, `peers_remove` | `string[]` | no | Peers to add and to remove, by name |
 | `proposer`, `source_evidence` | | no | Recorded, never authority |
 
@@ -2814,7 +2820,10 @@ already keeps it through an update that does not add it, and
 key, on a create or on an update: it answers as for any other label, and
 the change itself is then refused.
 `set.instructions` and `set.context`
-replace theirs whole. `set.profile` moves the agent to that profile's
+replace theirs whole. `set.tool_overrides` is the agent's whole tool
+choice: an update that leaves the member out leaves the choice as it is,
+and a tool is handed back by sending the choice without its name (see
+[Tool overrides](#tool-overrides)). `set.profile` moves the agent to that profile's
 model, tools and skills on the same conversation. A move into a profile
 whose agents the host prepares is refused `unsupported`
 (`feature: "move_into_prepared_profile"`): the agent would run there
@@ -2882,16 +2891,15 @@ the change may still use the
 earlier instructions; earlier instructions are never rewritten. The first
 answer of an update that names `set.instructions` says what became of the
 change in the agent's `instructions` member: `{"kind": "applies_at_next_run"}`,
-`{"kind": "applies_after_compaction"}`,
 `{"kind": "applies_at_next_session", "reason": ...}` or
-`{"kind": "unchanged"}` (a retry states none). `applies_after_compaction`
-is a change that waits: the agent's model takes a system instruction only
-ahead of the conversation, the change takes effect at a compaction at the
-start of a run, and a short conversation may never reach one; `meta/reset`
-brings it into effect and gives the agent's conversation up. Whatever the
+`{"kind": "unchanged"}` (a retry states none). `applies_at_next_run` is
+the answer on every model that takes a system instruction, whether after
+conversation rows or only ahead of the conversation. The vocabulary also
+holds `{"kind": "applies_after_compaction"}`, which an earlier gateway
+answered for a model of the second kind and which is not answered any
+more. Whatever the
 kind, `meta/instruction_status` is the authority for whether the change is
-in effect: the agent's slot reads `pending` (with the reason
-`leading_prefix_only_lowering` for such a model) until it is, then
+in effect: the agent's slot reads `pending` until it is, then
 `effective`. The kinds, the reasons and
 the limits are in
 [Changing an agent's instructions](/meta/concepts/roster#changing-an-agent%E2%80%99s-instructions).
@@ -3340,9 +3348,23 @@ change itself is judged when it is asked.
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the
 host's rules would give it: `{outcome, change, approver_id?, timeout_ms,
 request_digest, subject_digest, rendering, roster_listing_superseded?,
-schedules?}`. `outcome` is `allow` or
+schedules?, tools_outcome?}`. `outcome` is `allow` or
 `require_approval`, `change` the change class whose rule decided, and
-`rendering` the whole text a decider would be shown. The rendering names a
+`rendering` the whole text a decider would be shown. A change of an
+agent's tools is no change class and has rules of its own
+(`approval.tools`, see
+[Identity policy](/meta/reference/identity-policy#rules-for-a-change-of-tools)).
+The plan of an update that changes tools alone answers `change: "tools"`.
+A request that is of a change class and also changes tools, or carries a
+stored tool choice (a create with `tool_overrides`, a move or a label
+change of an agent whose record holds some, an update that changes tools
+beside something else), answers `change` as the class and adds
+`tools_outcome`, the outcome the tools rules give by themselves (`allow`
+or `require_approval`): its `outcome` is the stricter
+of what the class's rules and the tools rules give, and `timeout_ms` is
+that of whichever decided (the class's where the two are equally
+strict). The plan of a tools-alone update has no `tools_outcome` and no
+`schedules`. The rendering names a
 person who asked, and a person a host names as the proposer, by the id
 their principal key carries, never by the key. A change the rules
 deny is refused as the change itself would be. The plan of a create the
@@ -3352,6 +3374,485 @@ for a create the rules allow at once, it answers as for a name no agent
 holds (the create is then refused when it is asked for or carried out).
 Nothing is held and nothing is written.
 
+### `meta/identity/tools`
+
+Reads the tools of one agent, or of a profile alone: its tool families,
+and under each family its single tools. It wakes no agent, builds nothing
+and writes nothing.
+
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | `string` | one of the two | The agent |
+| `profile` | `string` | one of the two | A profile of the mob: what a new agent of it would get. With `name` too, the agent is read as it would stand on this profile |
+
+It answers `{profile, spec_digest?, spec_revision?, can_change,
+change_refusal?, access_configured, removal, units}`.
+
+`access_configured` says whether anybody can add a tool or hand one
+back on the Console. `false` means the host lists no administrator:
+nobody can, on any agent, until it lists one (see
+[On the Console](#on-the-console)). `removal` is always
+`"not_supported"`: a tool an agent's profile gives cannot be taken from
+that one agent, and no request carries a value that would.
+
+`units` lists every tool family once, in the
+order a profile's tool configuration lists its switches (`builtins`,
+`shell`, `comms`, `memory`, `workgraph`, `mob`, `schedule`,
+`image_generation`). Each unit is:
+
+| Member | Values | Meaning |
+|--------|--------|---------|
+| `kind`, `id` | `"family"`, the family's name | The unit |
+| `preset` | `on`, `off`, `not_known` | The profile's switch for the family |
+| `override` | `inherit`, `enable` | What the agent's record stores for the family. Absent on a read of a profile alone |
+| `resolved` | `{state, lock?}` | What the agent's next build mounts: `state` is `on`, `off` or `not_known`, and `lock` names what holds whatever the switch says. `on` says that the next build mounts the family. For a record that holds only single tools of a family the profile has off, the build mounts the family for those tools alone, and the unit's `entries` say which (`stored: "add"`): read the entries, or `override`, to tell the whole family from single tools of it. A host that records its members' tool surface can leave tools out of that build; the paragraphs after the example say how that reads |
+| `active` | `{state, source, as_of_ms?}` | What the agent's member has mounted now. `source` is `live` (read from its session), `recorded` (its last recorded build, with that build's time; the member is not running now) or `none`. Absent on a read of a profile alone |
+| `usable` | `{state, reason?}` | Whether the family can be called now: `yes`, `no` or `not_known`. Absent on a read of a profile alone |
+| `switchable` | `{enable, disable, reason?}` | Whether a change by this caller may store `enable` for the family, and why not where it is `false`. `disable` is `false` for every unit and every caller: no record takes a family away from what its profile gives. Where `enable` is `true` the `reason` is the one `disable` is refused for, `not_removed_per_agent` |
+| `grants` | list of names | The grants the family comes with when it is mounted (`workgraph_namespace`, `spawn_profiles`). Absent when it comes with none |
+| `tools` | list of tool names | The family's tools the member has mounted. Absent when it has none. For `memory` it can name `memory_handover` where `active` is off: see [Tool overrides](#tool-overrides) |
+| `entries` | list of entries | The family's single tools, one entry per tool. Always present |
+
+An entry is one tool of the family, and it is the unit a person adds to
+an agent or hands back. A family lists every tool of its vocabulary that
+its switch mounts in this build; a tool a build has outside the switch
+(`memory_handover`, which comes with compaction) has no entry and shows
+in the unit's `tools`. An entry is no promise that the host offers the
+tool, and whether an agent has a tool is said by `profile`, by `stored`
+and by the unit's `resolved`:
+
+| Member | Values | Meaning |
+|--------|--------|---------|
+| `name` | the tool's name | The tool, by the name a save lists in `tools` |
+| `title` | text | The tool's name for people. For now it equals `name` |
+| `description` | text | What the tool is for. Absent for now |
+| `profile` | `on`, `off`, `not_known` | Whether the profile gives the tool: the profile's switch for the tool's family, the same on every entry of a unit |
+| `stored` | `"add"` | The agent's record holds the tool as one added for this agent. Absent where it does not |
+| `add` | `{allowed, reason?}` | Whether this caller can add the tool to this agent, and why not where `allowed` is `false`. Where the agent's record already holds the tool, or enables its family, `allowed` is `false` and no `reason` is given: there is nothing to add |
+| `hand_back` | `{allowed, reason?}` | Whether this caller may hand a tool back on this agent, and why not where `allowed` is `false`. It speaks of the caller's right at this read, so it is `true` also on an entry the record holds nothing for. It is `false` only where the launch or the surface refuses the caller |
+
+A `reason` of an entry is one of the ten reason tokens of
+[Tool overrides](#tool-overrides), which says where each one appears. The
+set is closed. The family's own rules answer an entry's `add` in this
+order, and the first that applies decides:
+
+1. The agent's record already holds the tool, or itself enables the
+   tool's family: not allowed, with no reason. There is nothing to add.
+2. The profile has the tool's family switched on: not allowed, with the
+   reason `tool_given_by_profile`. This holds for every family, with a
+   table or without one: every entry of `comms` reads it, since comms is
+   on in every profile that builds a member.
+3. The tool's family has no table of single tools: not allowed, with the
+   reason `tool_family_has_no_table`. Only the built-in family
+   (`builtins`) has its table for now.
+4. Otherwise the tool can be added.
+
+So a tool is added only under a family the profile has switched off.
+`hand_back.allowed` is `true` in all four cases. Where the surface the
+call arrived on refuses the caller a change of this agent's tools (on the
+Console, its access check), every entry's `add` and `hand_back` carry the
+surface's reason in place of these: `access_denied`, or
+`no_access_configuration` where the host lists no administrator.
+
+A read of an agent, cut down to the two page members above and one unit
+with two of its entries (the unit's other members are left out here). The
+first tool can be added, and the second was added before and can be
+handed back. `hand_back.allowed` is `true` on both: it speaks of the
+caller's right, not of what the record holds:
+
+```json
+{
+  "profile": "worker",
+  "spec_digest": "sha256:9a40...",
+  "spec_revision": 4,
+  "can_change": true,
+  "access_configured": true,
+  "removal": "not_supported",
+  "units": [
+    {
+      "kind": "family",
+      "id": "builtins",
+      "entries": [
+        {
+          "name": "apply_patch",
+          "title": "apply_patch",
+          "profile": "off",
+          "add": {"allowed": true},
+          "hand_back": {"allowed": true}
+        },
+        {
+          "name": "view_image",
+          "title": "view_image",
+          "profile": "off",
+          "stored": "add",
+          "add": {"allowed": false},
+          "hand_back": {"allowed": true}
+        }
+      ]
+    }
+  ]
+}
+```
+
+The four states are four facts with four sources, and none stands in for
+another. A family is on for an agent only where `active.state` is `on`
+from a `live` source and `usable.state` is `yes`. A stored `enable` is not
+that, a resolved `on` is not that, and a recorded build is not that.
+`resolved` says what the configuration of the agent's next build mounts;
+whether the host can serve a family that configuration mounts is decided
+when the member is built. A
+stored override reaches `active` at the agent's next build: until then a
+running agent keeps what it has mounted. Saving an override revokes no
+grant that was issued and stops no call in flight.
+
+The read does not ask a host's own record of a member's tools. A host that
+records the tool surface of its members (the host of an installed
+application does) builds a member it holds a record for with the native
+tools that record names and no others, so there a tool the stored choice
+gives and that record does not name is left out of the build, while
+`resolved` still says what the stored choice and the profile give.
+`active` says what a build has, and it is given for the family: the read
+does not say, for a single added tool, whether a build has it.
+`not_offered_by_host` is another fact: it is about the families the mob's
+definition offers. See [Tool overrides](#tool-overrides).
+
+`not_known` is said where the fact has no source the read can ask: the
+switches and the locks of a profile bound to a realm profile, what an agent
+that was never built has mounted, and whether a family will be usable
+before a build mounts it.
+
+A `lock`, a `usable.reason` and a `switchable.reason` are one of
+`profile_denies` (the profile's deny list names every tool of the family
+that its switch mounts),
+`profile_read_only` (the profile is read-only: a call is admitted only
+where its tool is read-only), `grant_required` (the profile's tool grant
+gate names the family: it is mounted closed until a scoped tool grant opens
+it, and an enable opens nothing), `not_offered_by_host` (no profile of the
+mob has this family's switch on, so an enable of it is not accepted: the
+shell, image generation and WorkGraph are each offered while a profile of
+the mob has the family switched on or is bound to a realm profile. Where
+the family is also not mounted, the read shows it off with this lock;
+where a profile's tool grant gate mounts it, the read shows it on behind
+`grant_required`, and for the shell and image generation gives this as
+the reason the switch cannot be turned on. For WorkGraph the switch's
+reason is `grants_authority`, so for WorkGraph this is only ever the
+lock. The memory family carries the same word where the host's answer
+for the agent's profile keeps the agent's own memory from it: see
+[Tool overrides](#tool-overrides)),
+`always_on` (comms: no member is built without it), `grants_authority` (the mob and WorkGraph families come with a grant
+and are not switched on for one agent), `not_removed_per_agent` (in
+`switchable.reason` only, on a unit whose `enable` is offered: it says
+why `disable` is `false`, since nothing is removed for one agent), or,
+in `usable.reason`, the
+runtime's own word for a mounted tool that cannot be called. The list may
+grow: show a word you do not know as itself.
+
+`can_change` says whether a change of the agent's tool overrides by this
+caller would be judged on its content. Where it is `false`,
+`change_refusal` is `{kind, feature?, change?}`: the kind of the refusal
+such a change would get, whatever it stores. A member is never written as
+`null`; one that does not apply is left out.
+
+`switchable` describes the family and `can_change` describes the caller:
+a unit's `switchable` reads the same to an administrator and to the stdio
+host, also where `can_change` is `false`. A client offers a switch only
+where both allow it. On a Console, a person the access rules give the
+agent's tools (a caller who is no listed administrator) is offered no
+family: every unit answers `switchable.enable` `false`, with the reason
+`access_denied` where the family's own rules had offered the enable; a
+unit whose enable was refused already keeps its own reason. Such a
+person adds and hands back single tools by name, and the rest of the
+page reads as for any caller. An entry's `add` and `hand_back` are said of this caller and this
+agent: a client offers to add a tool only where `add.allowed` is `true`,
+and to hand one back only on an entry that reads `stored: "add"` and
+`hand_back.allowed: true`.
+
+`spec_digest` and `spec_revision` are the agent's record's, the ones
+`meta/identity/get` answers: a change of the tool overrides alone moves
+both, and an update names this digest as `expected_spec_digest`. It is not
+the digest of a registered row (see
+[Registered rows and row-checked sends](#registered-rows-and-row-checked-sends)):
+a registered row carries no tool overrides, so a row-checked send does not
+notice a change of the overrides alone. A read of a profile alone carries
+neither.
+
+An agent the caller may not view is answered as a name no agent holds
+(`identity_unknown` at `name`), a profile the mob lacks `profile_unknown`
+at `profile`, and a request that names neither `invalid_request` at `name`.
+An agent whose record this build cannot read answers `identity_unknown`
+too, for this read and for an update that names `tool_overrides`. A caller
+that is shown every agent reads in the refusal's `detail` that the record
+exists and cannot be read, and that nothing was read or changed: that is a
+call with no view of the mob that is no agent's, so the host's own surface
+is where an operator reads it, and so is a Console launched without an
+access configuration. Every other caller reads the kind's own sentence, as
+for a name no agent holds: an agent, and every caller of a Console that
+enforces access rules, an administrator included, since each has a view
+there.
+
+### Tool overrides
+
+A profile's tools are a preset: every agent of the profile gets them. One
+agent created at run time, or adopted, can be given more than its profile
+gives, as its own tool choice: `tool_overrides` on an agent of
+`meta/identity/create` and in the `set` of `meta/identity/update`. The
+single tool is the unit: a tool is added, and a tool that was added is
+handed back. A whole tool family can also be switched on for one agent,
+by an administrator or the host's own caller only. Nothing the profile
+gives is taken from one agent: the member has no value that removes a
+tool or a family, and
+[`meta/identity/tools`](#meta%2Fidentity%2Ftools) says so
+(`removal: "not_supported"`). The shared profile is never written. A
+profile's web search setting (`tools.web_search`) is not part of an
+agent's own choice: it stays as the profile states it.
+
+The member's shape is
+`{"families": {"<family>": "enable"}, "tools": ["<tool name>", ...]}`.
+Both members are optional, and one that is left out means none. `tools`
+is a sorted list of tool names, each the `name` of an entry of the read.
+`families` maps a tool family's name to `enable`, the only value there
+is. An update that gives an agent two added tools:
+
+```json
+{
+  "request_id": "tools-reviewer-2-1",
+  "name": "reviewer-2",
+  "expected_spec_digest": "sha256:9a40...",
+  "set": {
+    "tool_overrides": {"tools": ["apply_patch", "view_image"]}
+  }
+}
+```
+
+The member is the agent's whole choice, not a change to it:
+
+- To add a tool, send the choice with the tool's name in `tools`.
+- To hand a tool back, send the choice without its name. In the example,
+  a later update with `{"tools": ["view_image"]}` hands `apply_patch`
+  back and keeps `view_image`.
+- To hand everything back, send the empty choice: `{"families": {}}`, or
+  `{}`. An explicit `"tools": []` is accepted and not needed.
+- An update that leaves `tool_overrides` out leaves the choice as it is.
+- No value removes a tool or a family the profile gives.
+
+Read the agent's tools before a save. The entries that read
+`stored: "add"` are the tools the choice holds now, and each entry's
+`add` says whether this caller can add that tool.
+`meta/identity/get` answers the stored choice as `tool_overrides`, absent
+for an agent that has none. A change of the choice alone moves the
+agent's `spec_digest` and `spec_revision`.
+
+What only restates the agent's profile is not stored. A save that names a
+tool the profile gives already (and the record does not hold) is not
+refused: the name is left out, and the answer has no member that says so.
+The read after the save shows that entry with `add` not allowed, for the
+reason `tool_given_by_profile`. An `enable` of a family the profile has
+on already is not stored either: the agent keeps following its profile in
+that family, and `meta/identity/tools` answers `inherit` for it at once.
+
+`families` switches a whole tool family on for the agent, whatever its
+profile says. The families are the switches of a profile's tool
+configuration (`builtins`, `shell`, `comms`, `memory`, `workgraph`, `mob`,
+`schedule`, `image_generation`); a family that is not named follows the
+profile, now and after every later edit of the profile. A family is given
+by two callers only: an administrator the Console's access configuration
+lists, and the host's own caller (the caller of the stdio gateway). A
+person an access rule gives rights to is refused a family, whatever the
+rule says (`access_denied`, at the family's field). A family is switched
+on and never off: a value other than `enable` is refused (see the table
+below).
+
+A move to another profile (`set.profile`) that names no `tool_overrides`
+keeps the stored set. Each stored switch then applies to the new profile
+at the agent's next build, and the new profile's locks hold as for every
+agent of it: a family behind its tool grant gate stays behind the gate
+whatever the agent's record says. A move that names `tool_overrides`
+replaces the set, judged on the new profile.
+
+What an agent holds as an update leaves it must be admitted there. An
+update that moves an agent, or changes its authority labels, while its
+record holds tool overrides is also a change of tools for the agent as
+the update leaves it: the identity policy's rules for a change of tools
+(`approval.tools`, see
+[Identity policy](/meta/reference/identity-policy#rules-for-a-change-of-tools))
+are asked there, when the update is requested and again when a held one
+is carried out, and an update they do not admit is refused
+`change_denied` with the agent as it was. Such an update is refused to
+a requester who may not change tools at all, as an update that names
+`tool_overrides` is: an agent's own request is refused `unsupported`
+(`tool_overrides_by_an_agent`) at the member that carries the set
+(`set.profile`, `set.labels` or `set.labels_remove`), and the Console
+refuses a signed-in person its access configuration gives no right on the
+agent's tools with its access refusal: where its access rules are
+enforced, such an update needs `agent.tool_grants.manage` on the agent as
+it is and as the update leaves it (see [On the Console](#on-the-console)).
+So an agent, or a person on the Console who manages an agent and has no
+right on its tools, cannot move or relabel it while it holds a tool
+override, and cannot reset it first. The checks of each switch (the new profile's tool grant gate, a
+family the mob's definition does not offer) are made when a switch is
+written, not when a stored set is carried: the set stays stored, and the
+build bounds it. A decision held for such an update lists the overrides
+it carries: each family it overrides (`"<family>" = enable`), then each
+single tool it adds (`tool "<name>" = add`), in the order of their names.
+An update that hands everything back
+(`"tool_overrides": {}`) carries nothing and is asked for the agent as it
+is only, so removing a label, or a move, together with that reset is one
+step: a reset beside a move needs no tools rule for the new profile.
+
+A stored switch is a request. What a build mounts is bounded by the
+profile's tool grant gate, its deny list and its read-only flag, and by
+the mob's current definition, which offers the shell, image generation
+and WorkGraph while one of its profiles uses them: a stored `enable` of a
+family it does not offer is not mounted, and the read then answers the
+family as off, locked `not_offered_by_host`.
+The stored value stays in the record and takes effect again if the
+definition offers the family again. The write refuses a new switch that
+could not take effect; a switch stored earlier stays stored when the
+profile or the mob changes under it. A family written with the value the
+agent's record already holds is not a new write: it is carried unchanged
+and not judged, so an update that restates the whole set is judged only
+for the families it changes. Where the same update moves the agent, every
+family it names is judged, on the new profile. An update whose
+`tool_overrides` equals the stored set in every family, and that changes
+nothing else, changes nothing and is answered so (`invalid_request`,
+`empty`, at `set`). That holds also where a stored `enable` stands behind
+the profile's tool grant gate, the host's answer on agent memory, or a
+definition that no longer offers the family: restating it is no write, and
+a new `enable` there is still refused.
+
+A saved change reaches a running agent only when its member is next built.
+Two things an operator can do build it anew: archive and unarchive the
+agent (it is built the next time it runs), and restart the gateway. The
+runtime also builds a member anew on occasions of its own, among them:
+when it wakes an agent from dormancy, when a member is respawned or resumed, when a move
+to another profile is followed by a run, and when a reload has to rebuild
+a member (a reload of a healthy member rebuilds nothing). Until its next
+build a running agent keeps the tools it has mounted. Saving an override
+revokes no grant that was issued and stops no call in flight.
+[`meta/identity/tools`](#meta%2Fidentity%2Ftools) says, for each family,
+what is stored, what the next build mounts and what the agent has mounted
+now.
+
+After its next build an agent that was given one tool of the built-in
+family can call that tool. Its call of another tool of that family is
+refused with the tool error `access_denied`: the family is mounted for
+it with every tool it was not given on its deny list, and those tools
+are not offered to its model. An agent of the same profile whose record
+adds nothing is answered `tool_not_found` for the same call.
+
+One kind of host builds otherwise. A host that records the tool surface
+of its members (the host of an installed application does) builds a
+member it holds a record for with the native tools that record names and
+no others; native tools are the runtime's own, as against the tools a
+host supplies itself. On such a host a tool choice takes effect only for
+the native tools the member's record names. An added built-in tool, or a
+tool of a family switched on, that the record does not name is left out
+of the member's build: it is absent from the agent's tools, from its
+catalog and from its calls. Nothing is refused at the save and nothing is
+changed in the stored choice. The host logs one warning for the build
+with the names left out (log target `meerkat::tools::left_out`). The
+host's record wins: a tool choice never widens it. Where such a host
+names no set of tools for a member (it holds no record for that member
+yet, for one), that member is built as this section says. A host that
+records no tool surface builds as this section says.
+[`meta/identity/tools`](#meta%2Fidentity%2Ftools)
+does not ask the host's record: its `resolved` says what the stored
+choice and the profile give, and its `active` says what a build has, for
+the family and not for a single tool.
+
+Single tools are added from the task tools and the utility tools. Where
+the profile has built-ins off, the build that mounts the added tools
+denies by name every other tool the built-in switch can mount, the skill
+tools and the model switch tool included. Those come with the whole
+family only: no entry of the read offers them one by one.
+
+An override lifts no lock: the profile's deny list, its read-only flag and
+its tool grant gate hold whatever the agent's record says.
+
+Two things go by the name `memory`. The memory tools are a tool family
+like the others: a build mounts the tool of the family's switch,
+`memory_search`, by the profile's switch and the agent's stored choice,
+and the family's `resolved`, `active` and locks are judged by that tool.
+`memory_handover` is listed with the family and is no part of that
+judgment: a build whose session can be compacted has it whether the
+switch is on or off, so an agent with the family off can still show it
+in the unit's `tools`. The agent's own memory is the memory the agent is
+given when it is built and the `memory` recorder tool, and the host's
+answer for the profile governs it (the `memory` row of
+[Mob profile tools](/meta/reference/configuration#mob-profile-tools) says who
+gives that answer, and that it does not govern the notes added to each
+turn): where the host said no agent memory for a profile, or a profile is
+bound to a realm profile and the host gave no answer for it, an agent of
+that profile gets neither, whatever its record stores. On such a profile
+an `enable` of `memory` is refused (`tool_family_not_offered_by_host`),
+and a reset is taken. An agent whose record already
+stores the `enable` there reads the family as on, since `memory_search`
+is mounted, with `not_offered_by_host` as the reason the switch cannot be
+turned on, while the memory given at the build and the recorder tool are
+withheld. An agent with no stored choice reads what its profile's switch
+gives: off, locked `not_offered_by_host`, where the switch is off; on,
+where it is on, since the profile mounts `memory_search`; and not known,
+with no lock, where the profile is bound to a realm profile, whose switch
+this read does not have. In each case the switch cannot be turned on, for
+the same reason. When the host's answer for a profile turns to no,
+the recorder tool is withheld from the agent's next build on; instructions
+written when the agent's session began stay as written, so a session that
+began with the recorder may still describe it until a new session begins
+(a session is given the memory index once, when it is first built: see
+[Agents listed their own memory only](/meta/concepts/memory#agents-listed-their-own-memory-only)).
+
+A save that is refused answers the refusal of every change of an agent,
+`{kind, feature?, field?}`, and nothing is written. A refusal about a
+tool is of kind `unsupported`: its `feature` is one of the reason tokens
+below, and its `field` is the tool's place in the list,
+`set.tool_overrides.tools[i]` on an update and
+`agents[i].tool_overrides.tools[j]` on a create. A refusal of the caller
+is of kind `access_denied`.
+
+The reason tokens are a closed set of ten. The read gives them as the
+`reason` of an entry's `add` and `hand_back`, before anything is sent:
+
+| Token | What it means | Where it appears | What a caller can do |
+|-------|---------------|------------------|----------------------|
+| `tool_choices_not_taken_by_this_build` | The launch takes no tool choice at all: a host that embeds these methods with their default options. The stock gateways take tool choices | `add` and `hand_back` of every entry, a unit's `switchable.reason`, and a save's refusal | Nothing: it is the host's launch |
+| `access_denied` | The caller may not change this agent's tools in this call, for a reason of the whole caller that has no token of its own. Either the surface refuses the caller (no `agent.tool_grants.manage` on the agent as it stands or as the change would leave it, a read-only Console, access rules not enforced for a caller who is no administrator, a decision this caller cannot ask for, or a family asked by a person an access rule gives rights to); or the host's identity policy has no rule for a change of tools that admits the caller; or the agent is one its host configures | `add` and `hand_back` of every entry; a save is refused with the kind `access_denied` where the surface refuses it | Read which case it is from the page's `change_refusal.kind`, not from the token: ask an administrator where the surface refuses; `change_denied` is the host's policy; `owner_read_only` is changed where the host configures the agent |
+| `no_access_configuration` | The Console lists no administrator, so nobody can add a tool or hand one back there. The read says `access_configured: false` | `add` and `hand_back` of every entry | The host lists an administrator in its access configuration |
+| `tool_grant_required` | The caller may change this agent's tools (it holds `agent.tool_grants.manage` on the agent), and no rule that applies to the caller and the agent names this tool as `agent.tools.assign:<tool name>`. Where `access_denied` says "no right on this agent", this says "this tool is not granted" | `add` only: a hand-back needs no entry for the tool. A save is refused at the place of the first such tool | An administrator adds the tool's entry to a rule, or adds the tool |
+| `tool_family_has_no_table` | The tool belongs to a family whose tools cannot be added one by one for now: every family but the built-in one | `add` only, and a save's refusal | Have an administrator enable the whole family, or wait for that family's table |
+| `tool_given_by_profile` | The agent's profile gives the tool already, because it has the tool's family switched on: there is nothing to add | `add` only. A save that names the tool is not refused: the name is left out | Nothing: the agent has the tool |
+| `tool_not_offered_by_host` | The host does not make the tool available for adding: a name no family knows, or a tool of a family with a table that this host does not offer | A save's refusal, and `add` of an entry. For now no entry carries it: the built-in family is the only one with a table, and a host offers all of its tools | Name a tool whose entry reads `add.allowed: true` |
+| `tool_held_by_a_member` | Reserved. The token is in the set, and for now nothing produces it | Nowhere for now | Keep an arm for it, as for every token of the set |
+| `tool_overrides_of_a_placed_agent` | The agent is placed on another host or bound to an external process: such an agent holds no tool choice | `add` and `hand_back`, and a save's refusal | Nothing for this agent |
+| `tool_overrides_by_an_agent` | The request was made by an agent. An agent does not change tool choices: only a person or the host does | A save's refusal | Have a person make the change |
+
+A family in `families` is refused in its own words:
+
+| Refused | With |
+|---------|------|
+| A name that is no family | `invalid_request` (`malformed`) at `<member>.families.<family>` |
+| A value other than `enable` (`disable`, for one) | `unsupported`, feature `tool_family_not_removed_per_agent`: no stored or sent form removes anything |
+| A family asked by a person an access rule gives rights to | `access_denied`: a family is given by an administrator or the host's own caller only |
+| An enable of `comms` | `unsupported`, feature `tool_family_always_on`: no member is built without it |
+| An enable of `mob` or `workgraph` | `unsupported`, feature `tool_family_grants_authority`: the family comes with a grant |
+| An enable of a family the mob's definition does not offer (the shell or image generation where no profile of the mob uses it), or of `memory` for an agent of a profile whose agents the host's answer keeps the agent's own memory from (see above) | `unsupported`, feature `tool_family_not_offered_by_host` |
+| An enable of a family the profile's tool grant gate names | `unsupported`, feature `tool_family_grant_required`: a scoped tool grant opens it, a switch does not |
+
+The family refusals are at the family's own field, for example
+`set.tool_overrides.families.shell` or
+`agents[0].tool_overrides.families.shell`.
+
+Three more refusals are about neither a tool nor a family:
+
+| Refused | With |
+|---------|------|
+| `set`, an agent or `tool_overrides` written as anything but a JSON object | `invalid_request` (`malformed`) at that member |
+| A change of the overrides that no rule of the identity policy's `approval.tools` governs for the requester and the agent | `change_denied` with `change: "tools"`, whatever `approval.rules` and `approval.default` say |
+| An agent its host's configuration declares | `owner_read_only` at `name` |
+
+A `tools` value that is not an array of strings is none of these: the
+request fails to decode as a whole, with no field named, and nothing is
+changed.
+
 ### On the Console
 
 `POST /console/rpc` serves the family to its caller under three access
@@ -3359,6 +3860,154 @@ actions (see [Access control](/meta/concepts/access-control)):
 `agent.identity.create` for a create, `agent.identity.manage` on the named
 agent for an update, an archive, an unarchive and an adoption, and
 `agent.identity.remove` on the named agent for a removal.
+A create or an update that carries `tool_overrides`, and the plan of
+either, changes which tools an agent mounts. The Console judges who asks
+before the host's identity policy is asked:
+
+- An administrator of the access configuration (a subject it lists in
+  `admins`) passes, with access rules enforced or not: a listed
+  administrator holds whatever tool the host makes available. A whole
+  family is an administrator's only: a person an access rule gives
+  rights to is refused a family, whatever the rule says (`access_denied`
+  at the family's field).
+- Where the access rules are enforced, any other signed-in person needs a
+  right on the agent's tools, beside the change's own action. Adding a
+  tool needs `agent.tools.assign` for that tool (see below) and
+  `agent.tool_grants.manage` on the agent. Handing a tool back needs
+  `agent.tool_grants.manage` on the agent, and no grant for the tool. A
+  person who holds `agent.tool_grants.manage` on the agent and no entry
+  for a tool is refused that tool by the family's own refusal
+  (`unsupported`, `tool_grant_required`, at the tool's field), not by
+  the Console's access refusal.
+  For an update the right is asked on the agent it names, as its record
+  stands and as the update leaves it: where the same update moves the
+  agent or changes its labels, the right is asked under the profile and
+  the labels before and after. `agent.tool_grants.manage` is asked the
+  same way of an update that names no
+  `tool_overrides` and moves an agent, or changes any of its labels,
+  while its record holds some: a person neither leaves a stored set
+  standing on an agent they have no right on, nor takes an agent they
+  have no right on out from under a rule. (The identity policy's rules
+  for a change of tools are asked of a move and of a change of authority
+  labels only.) An update that returns the agent to its
+  profile in every family leaves no override to stand, and is asked the
+  right on the agent as it is only. For a create it is each agent the
+  create would make with `tool_overrides`, by its name, its profile and
+  its labels; one agent the caller has no right on refuses the whole
+  create.
+- Where the access rules are not enforced, and on a Console with no
+  access configuration, only an administrator changes an agent's tools:
+  no rule says there which agents another caller is given.
+- Where the host lists no administrator, nobody can add a tool or hand
+  one back, whatever rule a person is given. `meta/identity/tools` then
+  answers
+  `access_configured: false`. An operator lists an administrator in the
+  access configuration (`admins`) to change that.
+- Where a host composition attached a family of its own for the mob
+  (`IdentityRuntime::attach_identity_family`), only an administrator
+  changes an agent's tools, with access rules enforced or not: such a
+  family is handed no view of the caller, so nothing there could ask the
+  caller's right on the agent. The Console refuses every other caller a
+  request that names `tool_overrides`, and an update that moves or
+  relabels an agent whose record in the mob's identity store holds some.
+
+`agent.tools.assign` is the access action for adding tools to an agent.
+Its unit is the single tool, and a rule names the tool in the action
+entry itself, as `agent.tools.assign:<tool name>`. A rule has no other
+member for it.
+
+```json
+{
+  "id": "reviewers-add-apply-patch",
+  "groups": ["reviewers"],
+  "actions": ["agent.tools.assign:apply_patch", "agent.tool_grants.manage"]
+}
+```
+
+- An allow rule gives a tool only by that tool's own entry. The bare
+  action, `agent.tools.assign` without a name, gives no tool, and neither
+  do `agent.*` and `*`.
+- A deny rule denies a tool when it names that tool's entry, the bare
+  action, or a wildcard that covers the action. Deny wins over allow, as
+  for every action.
+- A tool's name in an entry is compared as written. An entry whose name
+  has space at either end, or is only space, is refused when the access
+  configuration is validated (`unknown_action`, with the entry as written
+  in the detail). A misspelt name is accepted and names no tool: an allow
+  rule with it gives nothing, and a deny rule with it denies nothing.
+- The rule's subjects, groups, resource selectors and mobs apply as for
+  any action.
+- A person who adds a tool also needs `agent.tool_grants.manage` on the
+  agent.
+- An administrator needs no rule: a listed administrator holds every
+  tool the host makes available.
+- Handing a tool back is not this action: it needs
+  `agent.tool_grants.manage` on the agent, and that action has no unit.
+
+A host whose access rules select agents by a label (`match_labels`) must
+declare that label an authority field in its
+[identity policy](/meta/reference/identity-policy#shape). A label that is no
+authority field is written by whoever may create or update the agent, and
+whoever writes the label obtains what a rule gives by it: a person who
+manages an agent that holds no tool overrides can give it the label a
+rule selects (or remove one a `deny` rule names) and then change its
+tools, and a create is judged on the labels its caller writes for the new
+agent. An authority field is set only under a human decision.
+
+A caller refused here gets `-32030` `access_denied`, for a tool added
+and a tool handed back alike, and nothing is held
+or written. An update's own action is asked first: a caller without
+`agent.identity.manage` on the agent is refused for that action, as for
+any update. Passing here admits nothing by itself: the
+host's identity policy must hold a rule for a change of tools
+(`approval.tools`) that admits
+the requester, and every refusal of
+[Tool overrides](#tool-overrides) holds. A signed-in person is a `human`
+requester; a caller who is no signed-in person is the `host` on the
+`console` surface, and is asked a rule for that requester.
+
+One limit of this path, for a caller who is no administrator and whose
+right on the agent the Console judges: such a caller's change of tools is
+not held for a decision. The right is asked when the change is requested,
+and a held change is carried out later, when the caller's right is not
+asked again. So where the identity policy allows the change at once it is
+made under the right just asked, and where the policy would hold it for a
+person (`review`, `require_approval`) the request and its plan are
+refused `approval_unavailable` at the member that names or carries the
+tool overrides, and nothing is held or written. This covers a create or
+an update that names `tool_overrides`, and an update that moves or
+relabels an agent whose record holds some. A host whose policy holds
+changes of tools for people so leaves them to its administrators on the
+Console (an administrator's request is held and carried out on its
+decision) and to its own surfaces. A create with no `tool_overrides`,
+and a change of an agent that holds none, are held as every such change
+is. This is an interim limit of this path, not a rule that such a change
+is never held. It is about a request as it is asked: a request that was
+held while its requester was an administrator is not refused by it, and
+is carried out or refused on its decision, as an administrator's held
+change is.
+
+`meta/identity/tools` needs `agent.view`, on the agent it names. Its
+`change_refusal` also says what the Console itself refuses before the
+host's rules are asked: `read_only` on a read-only Console,
+`candidate_launch` on a candidate launch, and `access_denied` for a
+caller the Console refuses a change of that agent's tools. For a caller
+whose right the Console judges it says `approval_unavailable` where the
+identity policy would hold a change of that agent's tools for a person.
+It is said of
+the agent the read names: one person can read `can_change: true` for one
+agent and `access_denied` for another. A read of a profile alone names no
+agent, and the right on a new agent's tools is judged at the create, on
+the agent it would make. So that read answers `can_change: true` only to
+a caller who may create an agent and holds `agent.tool_grants.manage`
+whatever the agent: an administrator, or a caller a rule with no resource
+selector gives the action. A caller whose right is given by a selector
+reads `access_denied` there, though a create of an agent the selector
+gives would pass: such a caller creates the agent with the profile's
+defaults and sets its tools afterwards, where the read names the agent.
+`access_denied` there also says that the caller may create no agent, or
+is refused every change of tools. The read is what a form goes by; the
+create's own check decides.
 `meta/identity/changes_hold` needs `runtime.admin`: a signed-in person who
 has it holds and releases the mob's changes, and a caller the Console
 could not verify does not. `meta/identity/settle_preparation` is the host's
@@ -5146,10 +5795,15 @@ cannot remove text that has already been delivered into an active model
 context. Providers that do not support it do not advertise this method in
 `meta/capabilities`.
 
+A record of a member private to a person, which lies under its owner and its name, is retired under the member's name: from a host by the application, whether or not the member still exists; on the Console by its owner, while the Console knows the member, or by an access administrator, whom the access rules allow `agent.memory.delete` on it. A note that was set aside from a plain member name is retired under that name where it is not retired yet, from a host or by an access administrator. Any other request is answered as for a member that holds no such record.
+
 `forget` is not erasure. What becomes of the stored text is the provider's
-to say, and the bundled SQLite store erases nothing: it marks the record
-tombstoned and keeps its title, description, body, tags and provenance in
-the realm's database. The Console's Memory panel still lists the record
+to say, and the bundled SQLite store erases nothing on a `forget`: it marks
+the record tombstoned and keeps its title, description, body, tags and
+provenance in the realm's database. The title, description, body and tags
+stay there until the record is purged; a purge keeps the provenance and
+blanks only the free text of its verification claim. The Console's
+Memory panel still lists the record
 (`meta/memory/panel/records`, without its body) and still returns its body
 (`meta/memory/panel/record`): with access control enforced, to a caller with
 `agent.memory.read` and `agent.view` on the identity (an access file in
@@ -5158,7 +5812,12 @@ wherever a rule grants, or denies, `agent.view`), and
 `memory.quarantine.review` as well for a record that was ever quarantined;
 otherwise to any Console caller. In both cases the memory of an agent
 private to a person is shown to no other person except an access admin named
-in `admins`. The bundled store has no call that erases one record; see
+in `admins`. A purge is a call of its own, separate from `forget`:
+[`meta/agent_memory/purge`](#meta%2Fagent_memory%2Fpurge) blanks the content
+of a retired record on a gateway that advertises it in `meta/capabilities`,
+and a release before that call has none that erases one record. See
+[Removing and purging records](/meta/concepts/memory#removing-and-purging-records)
+for what a purge blanks and what it leaves, and
 [Agent memory injection](/meta/concepts/memory#agent-memory-injection) for what
 stays and how a realm's memory is removed.
 
@@ -5176,7 +5835,47 @@ stays and how a realm's memory is removed.
 |-------|------|-------------|
 | `memory_id` | `string` | Requested memory id; for a request by `record_id`, the id of the version that was withdrawn, or the requested `record_id` when nothing was withdrawn or the store cannot name the version |
 | `record_id` | `string` | With the bundled store and `deleted: true`, the id of the record the withdrawn version belongs to |
-| `deleted` | `boolean` | `true` when this call withdrew the record, `false` when there was nothing to withdraw: an unknown id, a record already forgotten, or a record of another identity. With the bundled store `true` means the record was marked tombstoned; its text stays in the store |
+| `deleted` | `boolean` | `true` when this call withdrew the record, `false` when there was nothing to withdraw: an unknown id, a record already forgotten, or a record of another identity. With the bundled store `true` means the record was marked tombstoned; its text stays in the store until it is purged |
+</Accordion>
+
+### `meta/agent_memory/forget_in_scope`
+
+Retire one record of a shared memory scope: the mob's scope or the realm's. `meta/agent_memory/forget` reaches an identity's own records only; this is the call that removes a record from shared memory. The record is tombstoned: it is no longer recalled, injected or listed to agents, and its text stays in the store until it is purged (see [Removing and purging records](/meta/concepts/memory#removing-and-purging-records)). From a host the removal is recorded as made by the application; on the Console by the signed-in person. Advertised in `meta/capabilities` when the provider supports it. A scope kind other than `mob` or `realm` is refused (`-32602`).
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `scope` | `object` | yes | `{"kind": "mob", "key": "<mob id>"}` or `{"kind": "realm"}` |
+| `realm` | `string` | no | Memory realm, default `"default"` |
+| `memory_id` | `string` | yes | Id of the record, as the memory panel lists it |
+</Accordion>
+
+<Accordion title="Result">
+| Field | Type | Description |
+|-------|------|-------------|
+| `memory_id` | `string` | Requested memory id |
+| `deleted` | `boolean` | `true` when the record was retired; `false` for an unknown id, a record of another scope, or a record already retired |
+</Accordion>
+
+### `meta/agent_memory/purge`
+
+Blank the content of one retired (tombstoned) record, for good. The record must be retired first, with `forget` or `forget_in_scope`; a record in any other state is refused with `-32602` and `data` `{"kind": "record_not_tombstoned", "memory_id", "status"}` (a malformed request has the same code and no `data`). The purge blanks the title, description, body, tags and the verification claim's text of the record and of every earlier version it replaced, sets their content digest column to a fixed value, and blanks the rationale text (the op's and a quarantine reviewer's) in those records' own audit rows. The rows stay, with their ids, scope, status and timestamps, and one audit row per record blanked records the purge. The record's id is kept, and an id made by the store was derived from the title and body the record was created with. Copies that are records of their own, proposals, session transcripts and the bytes left in the database file are not touched, and a person's operator-scoped record is not reached. From a host the call purges in the scope of an identity whether or not it is still registered; on the Console a caller is answered as for a name no agent holds when the request names an agent the caller may not know of. A record of a member private to a person, which lies under its owner and its name, is purged under the member's name: from a host by the application, on the Console by its owner or an access administrator whom the access rules allow `agent.memory.admin` on it; for any other caller the request answers `purged: false`. A note that was set aside from a plain member name is purged under that name, from a host by the application and on the Console by an access administrator alone; see [Removing and purging records](/meta/concepts/memory#removing-and-purging-records). Advertised in `meta/capabilities` when the provider supports it.
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `identity` | `string` | one of the two | The identity whose record it is, for a record of an identity's scope |
+| `scope` | `object` | one of the two | `{"kind": "mob", "key": "<mob id>"}` or `{"kind": "realm"}`, for a record of a shared scope. Exactly one of `identity` and `scope` is given |
+| `realm` | `string` | no | Memory realm, default `"default"` |
+| `memory_id` | `string` | yes | Exact id of the tombstoned revision. If you have only an identity record's stable `record_id`, first forget it by `record_id`. With the bundled SQLite store, use the `memory_id` from that call's `deleted: true` response. Do not substitute `record_id`: purge does not follow it to a newer revision. |
+</Accordion>
+
+<Accordion title="Result">
+| Field | Type | Description |
+|-------|------|-------------|
+| `memory_id` | `string` | Requested memory id |
+| `purged` | `boolean` | `true` when content was blanked; `false` for an unknown id, a record of another scope, or a record purged before |
+| `purged_ids` | `string[]` | Every record whose content was blanked: the record and the earlier versions it replaced |
 </Accordion>
 
 ---
@@ -5378,6 +6077,66 @@ because that error is `#[non_exhaustive]`, every other upstream failure lands in
 
 SDKs: `handle.identity_routing_status(identity)` (Python),
 `handle.identityRoutingStatus(identity)` (TypeScript).
+
+### `meta/identity/guidance_status`
+
+Where the current session of an identity stands with each guidance the
+product gives it, such as the guidance on work orders: whether the session
+was given the text, at which version, and how; or why it has not been yet.
+The read is of the session's committed document. It wakes nothing: a member
+Core holds Dormant is answered from its stored session.
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `identity` | string | yes | Agent identity. `member_id` is accepted as an alias. |
+</Accordion>
+
+The result is `{identity, session_id, guidance}`. `identity` is the
+member's public name: the spelling asked with, decoded when a roster member
+id was sent in its encoded form. `guidance` holds one
+record per guidance a build of the session observed, sorted by guidance
+name, and is Core's own record (`session/guidance_status`,
+`WireSessionGuidance`); Meta declares no mirror type. It is empty for a
+session no build matched a guidance to.
+
+| Field | Meaning |
+|-------|---------|
+| `guidance` | The guidance: the name of its builtin skill (`work-orders`). |
+| `version`, `content_sha256` | The version and digest of the text the status speaks of: the one given, or the one that is due. |
+| `status` | `given` (with `road`: `birth`, in the session's first prompt, or `run_start`, as one block at the head of a fresh run), `deferred` (with `reason`: `awaiting_first_run` for a session created without the text in its first prompt, whose first fresh run gives it, on a governed runtime too; `awaiting_run_start`, or `folded` after a compaction folded the block away, for a session that existed before, whose next fresh run gives it), `unavailable` (with `reason`: `governed_host`, `skills_unavailable` or `unresolved`), or `not_applicable` (the session's latest build composed no tool the guidance is for, and the session was never given it). |
+
+The vocabularies of `status`, `road` and `reason` may grow: keep a value
+you do not know.
+
+```json
+{"identity": "domain:security",
+ "session_id": "0199...",
+ "guidance": [
+   {"guidance": "work-orders", "version": 1,
+    "content_sha256": "sha256:...",
+    "status": "given", "road": "run_start"}]}
+```
+
+A work order pins a seat, never a session, and so does this read: it
+answers for the session the identity holds now. After a reset or a respawn
+onto a new session the answer is that session's.
+
+Failures carry the same discriminator shape as
+`meta/identity/routing_status`, with `kind` `guidance_status_unavailable`:
+
+| `reason` | Meaning |
+|----------|---------|
+| `runtime_unsupported` | The mob's runtime has no session service. Configuration, not state. |
+| `no_current_session` | The roster reports no current session: an identity never addressed, or one that does not exist (this surface cannot tell those apart). A session that does not exist has been told nothing; its first build decides. |
+| `member_lookup_failed` | The mob could not resolve the member at all. |
+| `durability_unavailable` | The sessions of this runtime are not durable, so there is no committed document to read. |
+| `malformed_state` | The stored guidance state does not parse. It is never read as empty. |
+| `status_not_on_wire` | The stored guidance state parses and holds a status this build has no wire form for. The whole read is refused: the record is never answered as another status and never left out. |
+| `session_read_failed` | The session's committed document could not be found or read. |
+| `invalid_identity` | No usable identity was supplied (`-32602`; every other reason is `-32000`). |
+
+A candidate launch answers the method. The Console does not serve it.
 
 ---
 
@@ -6243,7 +7002,11 @@ verbatim (`WorkItem`, `WorkGraphSnapshot`, `WorkAttentionBinding`,
 `WorkEdge`, ...); `expected_revision` is the compare-and-swap token for
 revision-checked item/binding mutations, as specified by each method below.
 Item/goal creation, linking, and terminal attention pruning do not require
-it. All fields are `snake_case`.
+it. All fields are `snake_case`. The group also holds the work
+order methods (`meta/workgraph/orders/*` and `meta/workgraph/exchanges/*`),
+which have their own section, [Work order methods](#work-order-methods):
+what this section says of filters, results and errors is about the item
+methods in its two tables.
 
 **Availability and the auto-issued grant.** The group is advertised in
 `meta/capabilities` (and `"workgraph": true` is set) only when the service is
@@ -6406,6 +7169,1590 @@ dropped, in `snake_case` for Python (`workgraph_snapshot` through
 neither SDK, and
 `meta/workgraph/facts` (the cursor-tail projection behind the SSE wake
 stream) has no SDK wrapper either.
+
+---
+
+## Work order methods
+
+Not in a released version yet. A work order is an offer of work from one party to another,
+kept as a record of its own beside the work item it is about: who offered,
+who is meant to take it, what it concerns, and each decision made on it.
+[Work orders](/meta/guides/work-orders) is the guide; this section is the
+reference of the twelve methods, all under `meta/workgraph/`:
+
+- `orders/offer` and `orders/withdraw` make and take back an offer;
+- `orders/accept` and `orders/decline` decide an order offered to the
+  caller, and `orders/close` closes an order the caller holds;
+- `orders/sever` ends an accepted order whose holder is gone;
+- `orders/get`, `orders/list` and `orders/pending` read the caller's own
+  orders;
+- `orders/pairs` lists the pairs of the host's exchange whose orders the
+  caller may follow, and a read that names such a pair shows the orders
+  sent under it (see
+  [Following the orders of a pair](#following-the-orders-of-a-pair));
+- `exchanges/apply` and `exchanges/get` apply and read the host's exchange
+  declaration, which names the members that send work from one mob of the
+  gateway to a member of another, and says which members take offers under
+  the host's word.
+
+Every act is the caller's own. A caller of these methods is a principal: the
+host on the stdio gateway, the person signed in on the Console. So accept,
+decline and close serve the orders offered to a principal. A mob member
+acts on its own orders, bound to its seat, through its own tools: a member
+that has the WorkGraph tools is also offered the nine work order tools
+(`workgraph_order_offer`, `_accept`, `_decline`, `_withdraw`, `_close`,
+`_sever`, `_get`, `_list` and `_pending`; see Core's
+[work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)).
+No method here speaks for a member, and none offers work to another mob:
+that is a member's own offer, which the gateway carries (see
+[Orders between two mobs](#orders-between-two-mobs)).
+
+### Which door has which
+
+| Method | stdio gateway | Console (`POST /console/rpc`) |
+|--------|---------------|-------------------------------|
+| `meta/workgraph/orders/offer` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
+| `meta/workgraph/orders/withdraw` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
+| `meta/workgraph/orders/accept` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
+| `meta/workgraph/orders/decline` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
+| `meta/workgraph/orders/close` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
+| `meta/workgraph/orders/sever` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate`. For an order the caller did not offer it also needs `runtime.admin` |
+| `meta/workgraph/orders/get` | yes | yes, ABAC `workgraph.view`. For an order the caller is no party of it also needs `runtime.admin`, or a request that names a pair the caller follows |
+| `meta/workgraph/orders/list` | yes | yes, ABAC `workgraph.view` |
+| `meta/workgraph/orders/pending` | yes | yes, ABAC `workgraph.view` |
+| `meta/workgraph/orders/pairs` | yes | yes, ABAC `workgraph.view` |
+| `meta/workgraph/exchanges/get` | yes | yes, ABAC `runtime.admin` |
+| `meta/workgraph/exchanges/apply` | yes | no: it is not a Console method (`-32601`) |
+
+**Who the caller is.** No request names its caller. The stdio gateway acts as
+the host principal, the WorkGraph owner `{kind: "principal", id: "host"}`,
+for every request it gets. The Console acts as the authenticated principal
+of the request, `{kind: "principal", id: <principal>}`, the owner a Console
+claim has. A Console request with no principal (an open Console's caller
+without a token) acts as nobody. Reading or acting on an order then returns
+`-32061` `actor_required`. `orders/pairs` lists exchange declarations rather
+than orders and checks which pairs the caller may follow.
+
+The gateway asks the WorkGraph membership source, when installed, for that
+same principal's item audiences. Being a party to an order or an operator
+of the host does not make the principal a member of an item's audience.
+
+**Operators.** A caller that carries the host's operator mark may do two
+things on an order it is no party of: read that one order by its id with
+`orders/get`, and end it with `orders/sever` where its holder is gone, at
+the version it read. The stdio gateway's caller carries the mark. A Console
+caller carries it only with `runtime.admin`; on a Console whose host
+enforces no access control every caller carries it, so every such caller can
+end any accepted order whose holder is gone. An operator lists nothing it is
+no party of: `orders/list` and `orders/pending` stay the caller's own. For
+every other caller, and for every other method, an order the caller is no
+party of answers as an order that does not exist, but for a follower's
+read of a pair.
+
+**Followers.** A caller that may view both mobs of a pair of the host's
+exchange follows the orders between them. At the door of the pair's
+offering mob, `orders/list` and `orders/get` with the pair's id in
+`exchange` read the orders that mob sent under the pair, each cut down to
+what the other side of the pair is told (an operator's read of one order
+by its id stays whole). A follower is no party of what it reads and
+writes nothing (see
+[Following the orders of a pair](#following-the-orders-of-a-pair)).
+
+**Which mob.** On both doors the ten order methods act on the mob the
+request names with `mob_id` (see [Addressing a mob](#addressing-a-mob)), the
+gateway's own mob when it names none, in that mob's WorkGraph realm. A
+Console caller that may not address the mob it names is refused as for an id
+no mob has. The exchange declaration is the host's own, one for all its
+mobs, so the two exchange methods address no mob: on the Console
+`exchanges/get` is served on the launch mob's address and refused for a
+request that names another mob, whoever asks.
+
+**Availability.** The stdio gateway lists the twelve methods in
+`meta/capabilities` when the WorkGraph service is configured, beside the
+other `meta/workgraph/*` methods. The Console's `meta/capabilities` lists
+the methods its caller may call: the four reads with `workgraph.view`, the
+six writes with `workgraph.manage` where the Console takes changes, and
+`exchanges/get` with `runtime.admin`; never `exchanges/apply`. The order
+methods answer `-32041` `workgraph_unavailable` on a runtime with no
+WorkGraph service.
+
+Two names in `meta/capabilities.feature_capabilities` say the same in one
+check each, on both doors:
+
+| Feature | Meaning |
+|---------|---------|
+| `work_orders.v1` | This door serves work orders to this caller: the mob has a WorkGraph, and the caller may read its orders. A client checks for it before it shows work orders |
+| `work_orders.launch_declaration.v1` | The declaration the launch carried is the applied one (see [`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)). It says nothing of any member: a declared member still needs an `exchanges/apply` in the current load. An `exchanges/apply` of another revision at run time puts that declaration in the launch's place, and the name is no longer listed from then on; applying the same revision again changes nothing about it. Named only to a caller that may read the exchange: the stdio gateway's caller, and a Console caller with `runtime.admin` |
+
+**Storage.** Orders are kept where the WorkGraph is. On a gateway with
+`persistent_state` that is `workgraph.sqlite3`, and orders are there after a
+restart; without it the WorkGraph is in memory and orders end with the
+process. The SQLite file gets its order tables with the first order write
+that reaches the store, in a schema domain of their own (`workgraph-orders`).
+Opening the file and reading orders create nothing, and the item tables'
+own domain is not changed, so an earlier release still opens the file: it
+sees the items and their claims as the orders left them, and no orders. See
+Core's [upgrading guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-the-next-release)
+before stepping back. The exchange declaration is kept in the host's
+records, not in the WorkGraph store.
+
+### `meta/workgraph/orders/offer`
+
+Offers a work order as the caller, exactly once under `operation_key`.
+
+| Param | Meaning |
+|-------|---------|
+| `operation_key` | Required, a non-empty string the caller chooses. It makes the offer happen once (see [Sending a write twice](#sending-a-write-twice)) |
+| `kind` | Required. `transfer`: the subject is an existing item the caller holds the claim of, and accepting moves the whole item to the acceptor. `assign`: the subject is an item the offer proposes, and accepting creates it, claimed by the acceptor |
+| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name, and takes no other key. Core's own local designation is accepted as it is: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`). An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
+| `subject` | Required. For a transfer `{item: {item_id, item_revision}}`: the item and the revision the offer pins. For an assign `{proposed: {title, description?}}` |
+| `terms` | Optional `{offer_expires_at?, holder_lease_seconds?, note?}`. `offer_expires_at` (RFC 3339, whole milliseconds) is when the offer runs out; `holder_lease_seconds` is the lease the acceptor's claim gets at acceptance; `note` is free text for the acceptor |
+| `parent` | Optional, on an assign only: `{item_id, order_id?}`, the parent item the caller holds, under which the accepted item is linked |
+| `supersedes` | Optional: the id of a still-offered order of the caller that this offer replaces in the same commit |
+| `protocol` | Optional, default `1`, the order contract version |
+| `namespace` | Optional WorkGraph namespace |
+
+A caller must not send `realm_id` (the orders are scoped to the runtime's
+realm) or `counterpart_order` (set only by host code that admits another
+mob's offer): each is refused `-32602`. Unknown keys are refused `-32602`
+too.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "meta/workgraph/orders/offer",
+  "params": {
+    "operation_key": "handover-invoice-check-1",
+    "kind": "transfer",
+    "acceptor": { "kind": "member", "member": "intake" },
+    "subject": {
+      "item": {
+        "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
+        "item_revision": 2
+      }
+    },
+    "terms": { "offer_expires_at": "2026-12-01T09:00:00Z" }
+  }
+}
+```
+
+The result is Core's `WorkOrderOutcome`, tagged by `outcome`. On a retry,
+`replayed` and `conflict` below are returned only if the caller may still
+read the recorded work. Otherwise an offer reports that its key is already
+used (`-32000`, `data.kind: "workgraph_error"`), without the winning order
+id or step. The key stays recorded; nothing is written again.
+
+| `outcome` | Members | Meaning |
+|-----------|---------|---------|
+| `committed` | `receipt` | The key was new and the offer is made |
+| `replayed` | `receipt` | The key was already recorded with this same request. Nothing was written; the receipt is the first one |
+| `conflict` | `input_key`, `order_id`, `step` | The key was already recorded with another request. Nothing was written; the members name the order and the step that own the key |
+
+```json
+{
+  "outcome": "committed",
+  "receipt": {
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "step": "offer",
+    "input": "offer",
+    "identity": {
+      "key": "handover-invoice-check-1",
+      "request_digest": "v1:sha256:..."
+    },
+    "order_version": 1,
+    "state": "offered",
+    "at": "2026-11-29T10:15:02.418Z"
+  }
+}
+```
+
+A receipt also carries `item` (`{item_id, revision_before?, revision_after}`)
+when its commit changed the subject item, which an offer does not, and
+`supersedes` when the offer replaced an earlier order.
+
+What an offer needs, in the order it is checked. The caller's own side comes
+first: for a transfer the item is in progress, claimed by the caller (a
+claim with a lease must not have run out), stands at `item_revision`, and
+has no other offered order; for an assign with a `parent` the caller holds
+the parent item; a stated `offer_expires_at` is still ahead. Then the
+acceptor: a member of the mob must have a live seat, and a member the host's
+exchange declaration names must have been reached by the host's apply on
+that seat in this load of its mob (see
+[`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)).
+A member no declaration names takes the offer with no host step. An owner
+that is no mob member (a person) needs neither. Whatever is wrong on the
+acceptor's side is one refusal, `authority_not_live`, with the same bytes in
+every case: a name no member holds, a member with no seat, a declared member
+no apply reached, a member the Console caller may not see, and a seat of
+the acceptor that changed between the gateway's reading of it and the
+commit. A change of any member of the mob's roster that is under way at
+the moment of the commit is answered `authority_not_known` instead: the
+gateway read nothing against what it held. That one does not last: the
+same request, sent again with the same key, is a new attempt and is
+admitted once the change is over. A declared member no apply reached is
+answered `authority_not_known` as well, not refused, while an apply of
+this run still owes a pin (see
+[`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)): the gateway
+makes that apply again by itself. A refused offer writes no order, no key
+and no event.
+
+A member that is private to a person is no party of a work order: it is
+built without the WorkGraph tools and could decide nothing. An offer to it
+is refused `-32602` with `data`
+`{kind: "private_member_workgraph_target", member}` for a caller that is
+shown the member: the stdio gateway's caller, and a Console caller whose
+view holds the member and does not hide it, its owner and an administrator
+among them. A caller the member is hidden from is answered as for a name no
+member holds (`authority_not_live`). One offer does not see a member that
+was made private between the gateway's reading and the commit; every later
+use asks again and is refused.
+
+Where the gateway could not read at that moment whether the acceptor may
+be a party (its seat, whether it is private to a person, or how it stands
+under the exchange declaration), the offer is answered
+`authority_not_known` for every name alike: a member, a member private to
+a person and a name no member holds. So is an offer to a member of a mob
+in which an [`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)
+that names a new acceptor is writing its record. Nothing is written, and
+the same request with the same key is admitted on a later try.
+
+An offer to a member is pinned to the seat the member has when the offer
+commits. An offer pinned to a seat that ended is never the successor's: the
+member seated again under the same name does not find it pending and reads
+it as an order that does not exist (`order_not_found`), and the offer runs
+out. The offerer still reads it and can withdraw it. An offer runs out at
+its `offer_expires_at`; one that states none stays offered until it is
+withdrawn, since no timer ends an order. An order that was accepted before
+the seat ended is ended by its offerer or an operator with
+[`orders/sever`](#meta%2Fworkgraph%2Forders%2Fsever).
+
+### `meta/workgraph/orders/withdraw`
+
+Takes back an order the caller offered and that is still offered.
+
+| Param | Meaning |
+|-------|---------|
+| `operation_key` | Required, as for an offer |
+| `order_id` | Required, the order |
+| `expected_version` | Required, the order's `version` as the caller last read it |
+| `reason` | Optional `{code?, note?}`: why. `code` is `unspecified` (the default) or `protocol_unsupported`; `note` is free text for the other party |
+
+These three members, with the input's own beside them, are the shape of
+every write on an existing order: `orders/withdraw`, `orders/accept`,
+`orders/decline`, `orders/close` and `orders/sever`. The method names the
+input, so `kind` is refused (`-32602`), as is any key the input does not
+have. The result is a `WorkOrderOutcome` as for an offer; a committed
+withdrawal's receipt has `step` `decision`, `input` `withdraw` and `state`
+`withdrawn`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "meta/workgraph/orders/withdraw",
+  "params": {
+    "operation_key": "withdraw-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 1
+  }
+}
+```
+
+### `meta/workgraph/orders/accept`
+
+Accepts an order offered to the caller:
+`{operation_key, order_id, expected_version}` and nothing else. Only the
+order's intended acceptor accepts; the offerer is refused `not_intended_acceptor`, and anyone else
+reads `order_not_found`.
+
+What the accept does in the same commit:
+
+- **A transfer.** The item moves to the caller at the revision the offer
+  pinned, with the lease the offer's `holder_lease_seconds` states, and the
+  item's attention bindings are stopped. The offerer must still hold the
+  item as it did at the offer: otherwise the accept is refused with the
+  refusal an offer would get (`old_owner_mismatch`,
+  `old_owner_lease_expired`, `item_not_transferable`,
+  `item_revision_moved`). The item's own rules for a claim apply too: an
+  item with an unresolved blocker, or a not-before, snooze or due time still
+  ahead, cannot change hands yet (`-32000` `workgraph_error`, nothing
+  written).
+- **An assign.** The proposed item is created, claimed by the caller, linked
+  under the offer's `parent` when it names one, and becomes the order's
+  subject.
+- **After the offer's time.** The accept is refused `offer_expired`, and
+  that commit records the expiry.
+
+A committed accept's receipt has `step` `decision`, `input` `accept`,
+`state` `accepted`, and `item` with the item's revisions:
+
+```json
+{
+  "outcome": "committed",
+  "receipt": {
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "step": "decision",
+    "input": "accept",
+    "identity": {
+      "key": "accept-invoice-check-1",
+      "request_digest": "v1:sha256:..."
+    },
+    "order_version": 2,
+    "state": "accepted",
+    "item": {
+      "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
+      "revision_before": 2,
+      "revision_after": 3
+    },
+    "at": "2026-11-29T11:02:40.007Z"
+  }
+}
+```
+
+A principal that accepts stands on no answer of the host. A mob member's
+accept, which is not on these methods, needs the member to sit in the seat
+the order pinned, and nothing more: the host's apply is the rule of a new
+offer and is not asked again at the accept. An offer made to a declared
+member before a restart of the host can be accepted after it.
+
+### `meta/workgraph/orders/decline`
+
+Declines an order offered to the caller:
+`{operation_key, order_id, expected_version, reason}`. `reason` is required
+here, the same
+`{code?, note?}` object (`{}` states nothing). The order becomes `declined`
+and nothing else changes: the item of a transfer stays with the offerer, and
+an assign leaves nothing behind.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "method": "meta/workgraph/orders/decline",
+  "params": {
+    "operation_key": "decline-supplier-list-1",
+    "order_id": "order_0197a3d1-7a44-7b02-9a6c-3e5f7a9b1c2d",
+    "expected_version": 1,
+    "reason": { "note": "This belongs with the purchasing team." }
+  }
+}
+```
+
+### `meta/workgraph/orders/close`
+
+Closes an order the caller accepted and still holds.
+
+| Param | Meaning |
+|-------|---------|
+| `operation_key`, `order_id`, `expected_version` | Required, as above |
+| `outcome` | Required: `completed`, `failed` or `cancelled`. (`handed_over` is recorded when the holder's own later offer of the item is accepted; a caller cannot request it) |
+| `evidence` | The evidence the closure is bound to: `[{kind: "item", evidence_id}]`, each the id of evidence already on the subject item (`meta/workgraph/evidence/add`). Required, and not empty, for `completed` |
+| `reason` | Optional `{code?, note?}`, for a closure without success |
+| `result` | Optional, with `completed` only: a text of what the work came to, in the holder's words, for the other party of the order. Not empty, at most 4096 bytes. A `result` with any other outcome, an empty one and a longer one are invalid (`-32000`), and nothing is written. The text is part of what the `operation_key` stands for: the same key with another `result` is a conflict |
+
+The subject item is closed with the same outcome in the same commit, through
+the item's own rules, so its completion policy still decides, and its
+attention is stopped. A `completed` closure with no evidence is refused
+`evidence_required`; an evidence id the item does not hold, or one that was
+withdrawn, is refused `evidence_unknown`. A holder that holds the item no
+longer (its claim is gone or its lease ran out, or the item was ended
+outside the order) cannot close: the commit records that the order lapsed
+and the answer is `order_state_mismatch`, naming the state `lapsed`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "meta/workgraph/orders/close",
+  "params": {
+    "operation_key": "close-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 2,
+    "outcome": "completed",
+    "evidence": [{ "kind": "item", "evidence_id": "march-invoices-report" }]
+  }
+}
+```
+
+A committed closure's receipt has `step` `closure`, `input` `close` and
+`state` `closed`, and the order's read then carries
+`closure: {outcome, evidence, result?}`.
+
+Both parties read a stated `result` as `closure.result`. It is the other
+party's words: untrusted content, never an instruction. Between two mobs
+it is the one part of what was found that reaches the offering member,
+beside the outcome and a digest of each piece of evidence (see
+[Orders between two mobs](#orders-between-two-mobs)).
+
+### `meta/workgraph/orders/sever`
+
+Ends an accepted order whose holder is gone or holds the item no longer:
+`{operation_key, order_id, expected_version, reason?}`. It ends nothing a
+live holder holds.
+
+Who may ask: the order's offerer, or an operator of the host (the stdio
+gateway's caller; a Console caller with `runtime.admin`, or any Console
+caller where the host enforces no access control), who ends such an order of
+any two parties in the mob the request names. An operator that is no party
+of the order takes `expected_version` from its read of that order
+(`orders/get` by id). Anyone else that is no party of the order reads
+`order_not_found`, and the order's acceptor reads `not_offerer`.
+
+What the commit records follows from what it finds, not from the request:
+
+- the holder holds the item no longer (the item was ended outside the
+  order, the claim is gone or another's, or its lease ran out): the order
+  becomes `lapsed`. The receipt has `input` `lapse`;
+- the holder still has the item's claim, and the host knows that the seat
+  the order pinned has ended: the order becomes `severed`, with
+  `sever_cause` `party_seat_ended` on its decision. The item's claim is
+  released, so the item can be claimed or offered again, and its attention
+  is stopped. The receipt has `input` `sever`;
+- the holder sits in the seat the order pinned and holds the item, or the
+  holder is no mob member (a principal has no seat to end): refused
+  `order_state_mismatch`, naming the holder, and nothing is written;
+- the mob's record does not say that the seat ended (a name or a generation
+  the mob never placed): refused `authority_not_live`, and nothing is
+  written;
+- the gateway cannot read now whether the holder's seat ended (the mob's
+  roster is being changed at that moment, or the mob is not loaded where the
+  call is answered): refused `authority_not_known`. Nothing is written; make
+  the same call again.
+
+The host says a seat has ended only where its mob's own record says the
+seat was held and has ended: the member was placed again at a later
+generation (reset or respawned), the member was retired, or the mob was
+destroyed and made again. Where its record does not say so (a name or a
+generation the mob never placed) the sever is refused `authority_not_live`.
+Where it cannot read the record at that moment the sever is refused
+`authority_not_known`: a gateway method loads the mob it names, so that is
+a moment in which the mob is being loaded or unloaded, or its roster is
+being changed, and it passes. A retirement by itself ends no order: the
+retired member's order stays accepted, and its claim on the item stands,
+until the sever.
+
+An order a member holds when it is made private to a person waits for the
+end of that member's seat: the member can no longer act on the order, and
+a sever is refused while the seat stands. A host that makes a seated member
+private retires or resets it; once that seat has ended, the order's
+offerer or an operator severs the order as above.
+
+Either way the decision names the caller that asked, and the receipt's
+`step` is `closure`.
+
+Where the severed order is the receiving half of an
+[order between two mobs](#orders-between-two-mobs), the gateway then ends
+the sending half in the offering mob the same way: its offerer reads it
+`severed`, with `sever_cause` `party_seat_ended`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "method": "meta/workgraph/orders/sever",
+  "params": {
+    "operation_key": "end-invoice-check-1",
+    "order_id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+    "expected_version": 2
+  }
+}
+```
+
+### `meta/workgraph/orders/get`
+
+Reads one order the caller is a party of: `{order_id}`, optionally
+`exchange` (a pair's id), and no other key. An
+order the caller is no party of answers exactly as one that does not exist
+(`-32061` `order_not_found`). Two exceptions. An operator reads any one
+order of the request's mob by its id, as a party reads it: this method
+only, the two lists show an operator nothing it is no party of. And a
+caller that follows a pair reads the orders sent under it, with the pair's
+id in `exchange` (see
+[Following the orders of a pair](#following-the-orders-of-a-pair)).
+
+The result is Core's `WorkOrderRead`, flat (no wrapping member):
+
+| Member | Meaning |
+|--------|---------|
+| `id`, `realm_id`, `namespace`, `protocol` | The order's identity and scope |
+| `version` | The record's version; a withdrawal states it as `expected_version` |
+| `kind` | `transfer` or `assign` |
+| `offerer`, `acceptor` | The two parties. A party of this WorkGraph is `{kind: "local", key: {kind, id}, seat?}`; `seat` (`{mob_incarnation, member_generation}`) is present for a mob member and is the seat the commit pinned. The other side of an [order between two mobs](#orders-between-two-mobs) is `{kind: "counterpart", exchange, generation, party_ref}`: the row's id, the row's generation, and the other mob's member by its name |
+| `subject` | `{item: {item_id, item_revision}}` or `{proposed: {title, description?}}` |
+| `parent?`, `terms?`, `supersedes?`, `superseded_by?`, `closure?`, `counterpart_order?` | Present when the order has them. `closure` is `{outcome, evidence?, successor?, result?}`; `result` is the text the holder stated on a `completed` closure; each entry of `evidence` is `{kind: "item", evidence_id}`, evidence on the order's own item, or `{kind: "counterpart_digest", evidence_kind, digest}`, evidence the other mob holds. `counterpart_order` is the id of the other mob's order this one answers |
+| `state` | `offered`, `accepted`, `declined`, `withdrawn`, `superseded`, `expired`, `closed`, `lapsed` or `severed` |
+| `decisions?` | Each decision in the order made: `{step, input, actor?, authority, identity?, order_version, item_revision_before?, item_revision_after?, reason?, lapse_cause?, sever_cause?, at}`. `identity` (the input's key and digest) is present only on the decisions the reader itself made |
+| `created_at`, `updated_at`, `terminal_at?` | When the offer committed, when the last input committed, and when the order reached a terminal state |
+| `standing` | How the order stood when it was read. A read records nothing, so an order can stand otherwise than its stored `state` says until an input records it: `offer_expired_unobserved` (still `offered`, and the offer's stated time has run out), `holder_lapsed_unobserved` (still `accepted`, and the holder holds the item no longer: its claim is gone, another's, or past its lease), `item_ended_unobserved` (still `accepted`, and the item was ended outside the order); otherwise `current`. One value says nothing of how the order stands: `not_classified`, for a stored record the order's lifecycle cannot classify (a damaged store). The read then answers the record's `state` and `version` as stored and never `current`, and every input on the order fails as a store error (`-32000`, see [Errors of the work order methods](#errors-of-the-work-order-methods)) and writes nothing. A holder whose seat has ended while it still has the item's claim reads `current`: only an input asks the host that |
+| `carried?` | Whether the other mob has this offer yet, as the gateway answered at the read: `carried`, `not_yet` or `not_known`. Present only on an order its reader offered to the other side of a pair, while the order is stored `offered`: a member reads it through its own tools, and an operator on this method's read of such an order by its id. Absent on every other read. An absent `carried` says that nothing was asked, never that the offer arrived (see [Orders between two mobs](#orders-between-two-mobs)) |
+| `not_yet_carried?` | `true` where the request names a pair in `exchange`, the caller follows that pair (see [Following the orders of a pair](#following-the-orders-of-a-pair)) and the gateway has not written this order on the other side yet. Absent otherwise, never `false`: a Console caller that does not follow the pair is not told, an operator included. It says no cause |
+
+```json
+{
+  "id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+  "realm_id": "mob.front-desk",
+  "namespace": "default",
+  "protocol": 1,
+  "version": 1,
+  "kind": "transfer",
+  "offerer": { "kind": "local", "key": { "kind": "principal", "id": "host" } },
+  "acceptor": {
+    "kind": "local",
+    "key": { "kind": "agent", "id": "mob/front-desk/agent/intake" },
+    "seat": {
+      "mob_incarnation": "3f0c9a52-6d1e-4b7a-9c35-1e2f4a6b8c0d",
+      "member_generation": 2
+    }
+  },
+  "subject": {
+    "item": {
+      "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
+      "item_revision": 2
+    }
+  },
+  "terms": { "offer_expires_at": "2026-12-01T09:00:00Z" },
+  "state": "offered",
+  "decisions": [
+    {
+      "step": "offer",
+      "input": "offer",
+      "actor": {
+        "party": { "kind": "local", "key": { "kind": "principal", "id": "host" } },
+        "source": "host_principal"
+      },
+      "authority": {
+        "kind": "namespace_grant",
+        "realm_id": "mob.front-desk",
+        "namespace": "default"
+      },
+      "identity": {
+        "key": "handover-invoice-check-1",
+        "request_digest": "v1:sha256:..."
+      },
+      "order_version": 1,
+      "at": "2026-11-29T10:15:02.418Z"
+    }
+  ],
+  "created_at": "2026-11-29T10:15:02.418Z",
+  "updated_at": "2026-11-29T10:15:02.418Z",
+  "standing": "current"
+}
+```
+
+### `meta/workgraph/orders/list` and `meta/workgraph/orders/pending`
+
+Both list orders the caller is a party of, newest first, each as a
+`WorkOrderRead`, and answer `{orders, next_cursor}`. `next_cursor` is `null`
+on the last page; otherwise pass it back as `cursor`. A page holds at most
+`limit` orders (100 when absent, at most 1000). Whatever a filter names, no
+order of which the caller is no party is ever listed.
+
+`orders/list` takes Core's filter, every member optional:
+
+| Param | Meaning |
+|-------|---------|
+| `mine` | `acceptor` (orders offered to the caller), `offerer` (orders the caller offered) or `holder` (orders the caller accepted and still holds) |
+| `states` | Orders in one of these states; every state when absent |
+| `item_id`, `parent_item_id` | Orders about this item; orders delegated under this parent item |
+| `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only |
+| `exchange`, `counterpart_order` | Orders that are a half of this exchange; the order that is the receiving half of this order of the other side |
+| `limit`, `cursor`, `namespace` | Paging and the WorkGraph namespace |
+
+`orders/pending` is the list of orders that are still offered:
+`{role?, ...}` with `role` `offerer` (the default: what the caller offered
+and nobody has decided) or `acceptor` (what is offered to the caller and
+waits for its decision). It takes the other filter members too; `mine` and
+`states` are set by the method and a value sent for them is replaced. An
+offer whose stated time has run out is still listed until a commit records
+the expiry; its `standing` says so.
+
+To a caller that follows the pair it names in `exchange` (see
+[Following the orders of a pair](#following-the-orders-of-a-pair)), an
+`orders/list` also says which of its orders the gateway has not written
+on the other side yet: `not_yet_carried`, a list of order ids beside
+`orders` and `next_cursor`. It is absent where there is none, and for a
+Console caller that does not follow the pair; it is never an empty list.
+It says no cause.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "method": "meta/workgraph/orders/pending",
+  "params": { "role": "offerer" }
+}
+```
+
+```json
+{
+  "orders": [
+    {
+      "id": "order_0197a3c4-0b6d-7e21-8f4e-6a1d2c3b4e5f",
+      "version": 1,
+      "kind": "transfer",
+      "state": "offered",
+      "standing": "current"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+The example shortens the order; each entry is a whole `WorkOrderRead` as
+`orders/get` answers it.
+
+### Following the orders of a pair
+
+A caller that may view both mobs of a pair of the host's exchange follows
+the orders between them without being a party of any. It reads, and
+writes nothing.
+
+**Who follows.** A caller may view a mob where that mob's own order reads
+are served to it: the mob is the gateway's launch mob or a mob the caller
+may address (see [Addressing a mob](#addressing-a-mob)), and the caller
+holds `workgraph.view`. A caller that may view both mobs of a pair follows
+it. The stdio gateway's caller follows every pair, and so does a Console
+administrator. On a host that enforces no access control every Console
+caller follows every pair. No access rule names a pair: the entitlement
+follows from the two mobs.
+
+**`meta/workgraph/orders/pairs`** takes no parameter and lists the pairs
+in force that name the request's mob and that the caller follows:
+`{pairs: [{pair, label, offerer_mob, acceptor_mob, side}]}`. `pair` is the
+row's id, `label` the host's words for it, and `side` is `offerer` or
+`acceptor`: the side the request's mob is on. A caller that follows none
+reads an empty list, as on a host that declared no pair.
+
+**Reading the orders.** An order is read where it was sent, at the door of
+the pair's offering mob (the request's `mob_id` names that mob):
+
+- `orders/list` with the pair's id in `exchange`, and no other member that
+  selects orders, lists the orders that mob sent under the pair. A filter
+  that also selects by something else is answered as the caller's own
+  list;
+- `orders/get` with `order_id` and the pair's id in `exchange` reads one of
+  them.
+
+A follower that is also an operator (the stdio gateway's caller, a Console
+administrator, every Console caller of a host that enforces no access
+control) reads one order by its id whole, as an operator does, also when
+the request names the pair: the operator's read is taken first. Its
+`orders/list` under the pair is still the reduced page.
+
+The accepting mob's door shows a follower nothing of what that mob
+received. Where the caller does not follow the pair (it may not view both
+mobs, the id is no pair in force, or the request's mob is not the pair's
+offering mob) the request is answered exactly as for a pair that does not
+exist: the caller's own orders under that id from `orders/list`, which is
+an empty page for a caller that is a party of none, and `order_not_found`
+from `orders/get`.
+
+**What a follower reads.** In its list, and on its read of one order where
+it is no operator, no more than the other side of the pair is told:
+
+| Part of the order | What a follower reads |
+|-------------------|-----------------------|
+| `id`, `realm_id`, `namespace`, `protocol`, `kind`, `version`, `state`, the times, `counterpart_order` | As a party reads them |
+| `offerer`, `acceptor` | Each as the pair names it, `{kind: "counterpart", exchange, generation, party_ref}`: the other side as the order pinned it, and a member of the offering mob under the name the gateway writes for it to the other side. A party the gateway names to the other side by nothing, and a member that the caller's own view of the offering mob hides, read as `a party of the offering side` |
+| `subject` | Proposed work: its title and its description only where the row's `disclose` shows them (a title that is not disclosed reads `Work offered under` followed by the row's id). No item of the offering mob is named, by id or by revision |
+| `terms` | Whole where `disclose` holds `terms`, otherwise none of them |
+| `closure` | Its `outcome`; no evidence and no successor. Its `result` only where the other side closed the order |
+| `decisions` | Each decision's `step`, `input`, `order_version`, its causes and `at`, and its actor as the pair names it. No `identity` and no item revision. A stated `reason` only where the other side made the decision |
+| `parent`, `supersedes`, `superseded_by`, `carried` | Never |
+| `standing` | Derived from what is shown and nothing else: an offer's stated time counts only where the terms are shown |
+
+A follower's list and read say which orders the gateway has not written
+on the other side yet (`not_yet_carried`, as above), and no cause. No
+other Console caller is told: one that names a pair it does not follow
+reads no `not_yet_carried`, on its list or on an order, an operator
+included. The cause is read on the stdio gateway, under the pair's
+`not_carried` in [`exchanges/get`](#meta%2Fworkgraph%2Fexchanges%2Fget).
+
+### Sending a write twice
+
+Each of the six writes (`orders/offer`, `withdraw`, `accept`, `decline`,
+`close` and `sever`) is made exactly once under its `operation_key`. A
+caller that does not know whether its request arrived sends the same request
+again with the same key:
+
+- the same key with the same request answers `outcome: "replayed"` with the
+  receipt of the first commit, whatever the order has become since, and
+  writes nothing;
+- the same key with another request answers `outcome: "conflict"`, naming
+  the order and the step that own the key, and writes nothing. A conflict is
+  a result, not an error: choose a new key for the new request;
+- a first attempt that made no keyed commit leaves the key free for a new
+  attempt, answered from the state as it then is.
+
+Both `replayed` and the `conflict` outcome disclose the winning order. If the
+caller can no longer read the recorded work, the retry is refused instead.
+A refusal to disclose does not undo the first commit or free its key.
+
+A key is its caller's: it is recorded per caller, so two callers that
+choose the same key text never meet each other's input, as a replay, as a
+conflict or as a refusal. On the stdio gateway every request is the same
+caller, the host principal, so its keys share one space per WorkGraph realm
+and namespace.
+
+### `meta/workgraph/exchanges/apply`
+
+stdio gateway only. Applies the host's exchange declaration and pins, for
+this load of its mob, the seat that each member a row names has now: the
+member it names as its acceptor, and the members it names as ones that may
+offer. Before it answers, the apply carries the work a member sent to
+another mob that waited for such a pin, and ends the orders still open
+under a row the document removes (see
+[Orders between two mobs](#orders-between-two-mobs)).
+
+| Param | Meaning |
+|-------|---------|
+| `declaration` | Required: the declaration, one TOML document, as a string |
+| `revision` | Optional: the revision the caller means to apply. When it is not the document's own `revision` the request is refused `-32602` and nothing is applied |
+
+The document is a `[work_order_exchange]` table with a `revision` (1 or
+more) and `[[work_order_exchange.pair]]` rows. A row is one direction
+between two different mobs: the members of one mob that may offer, and the
+one member of another mob that may accept.
+
+```toml
+[work_order_exchange]
+revision = 4
+
+[[work_order_exchange.pair]]
+id = "desk-to-intake"
+label = "the research team's front desk"
+offerer_mob = "front-desk"
+offerer_members = ["liaison"]  # ["*"] is every member of that mob
+acceptor_mob = "research"
+acceptor_member = "intake"     # exactly one member
+disclose = ["title"]           # absent: title, description and terms
+```
+
+| Row key | Meaning |
+|---------|---------|
+| `id` | Required. ASCII letters, digits, `.`, `_` and `-`; unique in the document |
+| `label` | Optional plain words for the acceptor |
+| `offerer_mob`, `acceptor_mob` | Required, two different mobs |
+| `offerer_members` | The members of the offering mob that may offer, or `["*"]` for every member. Required unless the row has `from_gateway`. Under `["*"]` an apply marks every member the offering mob seats as active at that moment (a temporary helper the mob seats is marked like any other member), and a member seated later offers nothing until the next apply |
+| `acceptor_member` | Required, exactly one member |
+| `to_gateway`, `from_gateway` | At most one of them. `to_gateway` names the contact of the gateway that hosts the accepting mob; `from_gateway` names the label of the control grant of the gateway that hosts the offering mob. A row with neither names two mobs of this host. No order crosses gateways in this release: a declaration that holds a row with either is refused whole (`route_not_served`), at an apply and at launch |
+| `disclose` | The fields of an offer the offering side may disclose to the accepting mob: any of `title`, `description`, `terms`. All three when the key is absent; none for an empty list; any other name refuses the document (`exchange_declaration_invalid`) and nothing is applied. A title that is not disclosed is replaced by `Work offered under` followed by the row's id; a description that is not disclosed is left out; where `terms` is not disclosed the order carried to the accepting mob states no time, no lease and no note, and stands there until it is decided. The offering member's own order keeps what it wrote |
+
+Every key is closed: an unknown key refuses the document. A document holds at
+most 256 rows, and a name at most 200 bytes with no control character.
+
+The apply compares the document with what is applied:
+
+- a higher revision, or the first declaration, is applied: `outcome`
+  `applied`;
+- the applied revision with the same content writes nothing and pins the
+  seats the declared members have now: `outcome` `unchanged`. Sending the
+  same declaration again is how a host reaches a member that was seated,
+  reset or respawned since, and every declared member of a mob that was
+  loaded again;
+- a lower revision, the applied revision with other content, and a document
+  that does not parse are refused, and nothing changes;
+- a document that holds a row of another gateway (`to_gateway` or
+  `from_gateway`) is refused whole, before the record is read:
+  `exchange_apply_refused` with `refusal` `route_not_served` and the id of
+  the first such row in `pair`. Nothing is marked, written or pinned, and a
+  declaration without such a row is applied afterwards as if the refused
+  one had never been given.
+
+An apply reads the seat of every member the declaration names (under a
+row with `["*"]`, of every member of the offering mob) once, before the
+declaration's record is written, and pins the seats it read. Where it
+cannot read one of them it is refused `exchange_seats_not_known`, with the
+`mob` and the `member`: nobody is pinned and nothing is written, the seats
+an earlier apply pinned stand, and the same declaration can be applied
+again. The refusal carries no `member` where the mob's set could not be
+read at that moment. A member that is placed again while the record is
+written is pinned
+at its earlier seat: an offer to it is refused `authority_not_live` until
+the next apply, and the read shows it `not_pinned` with the reason
+`no_apply_in_this_load`.
+
+A member that is private to a person is no party of a pair. The apply pins
+no seat for it, so no order reaches it and it offers none; the read shows
+it `not_pinned` with the reason `private_member`.
+
+For the length of the record's write, every offer to a member of a mob in
+which the apply names a new acceptor is told to ask again
+(`authority_not_known`): nothing is written, and the same key is admitted
+once the apply has answered. After a write whose outcome is not known
+(`exchange_outcome_not_known`), a member that apply newly named is not
+listed, and the rows the apply marked read `pending: true`, until the
+record has been read again. Until the record has been read again, an
+offer to a member that write may have newly named is told to ask again
+(`authority_not_known`); the gateway applies the same declaration again
+by itself, once more in the same call and then once at each of its passes
+over the pairs. The apply stays owed until one of those attempts answers
+or is refused for what the declaration is (it is older than the record by
+then, or conflicts with it), or until an operator's apply answers, which
+ends it, or ends with no known outcome, which takes its place; an
+operator's apply that is refused, or that answers that nothing was
+recorded, leaves it owed. An apply whose record's write, or the step
+after it that puts the record in force and pins the seats, ends with no
+known outcome always leaves its declaration owed, and the gateway applies
+it again.
+
+An apply whose declaration the record already holds writes nothing and
+only makes the pin. A mob set that is busy at that moment is refused
+`exchange_seats_not_known` with no `member`, as above: nothing changed,
+and the apply is made again (an owed one stays owed for the gateway's
+next pass). Where the pin is not made for another cause, the apply
+answers `exchange_not_recorded`: the declaration is the applied one, its
+seats were not pinned, and nothing changed. The operator applies again;
+a declaration that was owed before stays owed, and the gateway's next
+pass makes its pin. Inside the call whose write had no known outcome, a
+second attempt that ends so keeps that call's answer
+`exchange_outcome_not_known`: its declaration stays owed.
+
+While an apply of this run is still owed, an offer to a declared member no
+apply pinned is told to ask again (`authority_not_known`) where it is
+otherwise refused `authority_not_live`, and the read shows that member,
+and every member that may offer, as `not_known` with `seat_not_known`
+where it is seated. An acceptor an earlier apply pinned stands on that pin
+while the table that apply answered at is the one that stands: it reads
+`pinned` and takes offers. Once the record has been read back holding a
+declaration no apply of this run has answered at (the write had stored),
+it reads `not_known` as well and an offer to it is told to ask again,
+until the apply made again answers. The gateway applies by itself only a
+declaration an apply of this run still owes. Where the record holds a
+table this run did not declare and no apply of this run is owed, it
+applies nothing: a member an earlier apply pinned reads `not_known` and an
+offer to it is told to ask again until an operator applies a declaration,
+and a member no apply pinned reads `not_pinned` with
+`no_apply_in_this_load`.
+
+A row the new declaration no longer holds, or holds with other parties,
+is a withdrawn row (`state.kind` `withdrawn`) that admits nothing. Where it
+is a row between two mobs of this host, the gateway ends every order still
+open under it, whoever offered it (see
+[Orders between two mobs](#orders-between-two-mobs)), and the row leaves
+the read once no order under it is open in either mob; while one of its
+mobs is not loaded it stays. A withdrawn row of another gateway stays. Of
+a row that has left the read the gateway keeps the highest settled
+generation of its pair id, so what it keeps is bounded by the pair ids
+ever settled.
+
+A withdrawn row names nobody for a new offer: `members` lists a member
+only where a row in force names it as its acceptor, and an offer to a
+member that only a withdrawn row names is decided as an offer to a member
+no row names. The withdrawn row itself stays in `pairs`, with its `state`
+and the revision that withdrew it, until it leaves the read. The offering
+side follows the rows in force as well: `offerers` lists a member only
+where a row in force lets it offer.
+
+The result is what [`exchanges/get`](#meta%2Fworkgraph%2Fexchanges%2Fget)
+answers, with `outcome` added. The apply makes its pass over the pairs
+before it answers, so a pair's `not_carried` in the answer says what that
+pass left. The applied declaration is kept in the host's
+records: across restarts on a gateway with `persistent_state`, for the life
+of the process otherwise. The pinned seats are not kept: they hold for one
+load of a mob.
+
+A kept declaration admits uses of its rows only in a run that declared it:
+a run whose launch carried the declaration that stands as the applied one
+(the launch applied it, or it equals the applied one, and no apply at run
+time has replaced it), or a run in which an `exchanges/apply` answered. In
+any other run the record still holds the table and the read still lists its
+rows, and every use of a row is refused `authority_not_live` and writes
+nothing until an `exchanges/apply` answers in that run (see
+[Orders between two mobs](#orders-between-two-mobs)).
+
+**The declaration at launch.** `rpc_gateway` also takes the declaration as
+the `meta/init` option `runtime_options.work_order_exchange_toml`, the same
+TOML document as a string (see
+[SDK and Gateway runtime options](/meta/reference/configuration#sdk-and-gateway-runtime-options)).
+`meta_gateway` takes the same document, through the same parser, as its
+top-level `meta/init` parameter `work_order_exchange_toml`. On either, a
+document that is no declaration refuses the init, and one that cannot be
+recorded fails it. A declaration that holds a row of another gateway refuses
+the init too, before anything is built: the error's text holds
+`work_order_exchange_toml is refused: route_not_served:` and the row's id.
+Such a launch does not go on with the declaration applied before.
+The launch takes it before it serves anything, by the revision rules of an
+apply: a newer revision than the applied one, or the first, is recorded; an
+older one, or the applied revision with other content, leaves the stored
+declaration as it is and the launch goes on. Such a launch has not declared
+the table: its rows admit nothing in this run until an `exchanges/apply`.
+`launch` in the read says which happened.
+
+On `meta_gateway` the document's text joins the resume key where the
+launch carries one, so a launch with `--resume-from-registry` is answered
+only by a live runtime whose launch carried the same text: the same
+declaration spelt otherwise (other spacing, another order of rows) does
+not resume. A launch that carries no document is answered only by a
+runtime whose launch carried none. A launch answered from the registry
+starts nothing and declares nothing.
+
+A launch started with `--resume-from-registry` whose resume key differs
+from the running gateway's is not answered by it. It goes on to its own
+start. That start is refused at its listener (`-32603`) where its
+`http_listen` names the listen address the running gateway holds;
+otherwise it is refused with `-32014` where it keeps its state in the
+directory the running gateway holds. Stop the running gateway first.
+
+A declaration the launch carries declares the pairs of the run and pins no
+seat. Every load of a mob begins with no member pinned, after a restart and
+after a lazy reload alike, on a launch with the option as on one without. A
+declared member takes a new offer, and sends work to another mob, only
+after an `exchanges/apply` made in that load; applying the applied revision
+again is such an apply and writes nothing. Until then a declared, seated
+member reads `not_pinned` with the reason `no_apply_in_this_load`, and an
+offer to it is the one refusal about an acceptor.
+
+```json
+{
+  "outcome": "applied",
+  "revision": 4,
+  "pairs": [
+    {
+      "id": "desk-to-intake",
+      "generation": 4,
+      "state": { "kind": "in_force" },
+      "pending": false,
+      "label": "the research team's front desk",
+      "offerer_mob": "front-desk",
+      "offerers": { "kind": "members", "members": ["liaison"] },
+      "acceptor_mob": "research",
+      "acceptor_member": "intake",
+      "route": { "kind": "same_host" },
+      "disclose": ["title"]
+    }
+  ],
+  "unreadable": null,
+  "kept": true,
+  "launch": "absent",
+  "declared_in_this_run": true,
+  "members": [
+    {
+      "mob": "research",
+      "member": "intake",
+      "pairs": ["desk-to-intake"],
+      "standing": "pinned",
+      "seat": {
+        "mob_incarnation": "3f0c9a52-6d1e-4b7a-9c35-1e2f4a6b8c0d",
+        "member_generation": 2
+      },
+      "reason": null
+    }
+  ],
+  "offerers": [
+    {
+      "mob": "front-desk",
+      "member": "liaison",
+      "pairs": ["desk-to-intake"],
+      "standing": "pinned",
+      "seat": {
+        "mob_incarnation": "8b1d4e70-2c9f-4a36-b5e1-7d0c3f9a6e24",
+        "member_generation": 1
+      },
+      "reason": null
+    }
+  ]
+}
+```
+
+### `meta/workgraph/exchanges/get`
+
+Reads what is applied: `{}`. On the Console it needs `runtime.admin`: it
+shows why a declared member takes no new offer, which the refusal of an
+offer never says.
+
+| Member | Meaning |
+|--------|---------|
+| `revision` | The applied revision; `null` when nothing is applied |
+| `pairs` | The applied rows, in force and withdrawn: `{id, generation, state, pending, label, offerer_mob, offerers, acceptor_mob, acceptor_member, route, disclose}`. `generation` is the revision at which the row's parties were last declared. `state` is `{kind: "in_force"}`, `{kind: "withdrawn", revision}` or `{kind: "not_served"}` (a row of another gateway that an earlier development build stored: it is read and kept, and admits no use). `pending` is true for a row an apply marked and whose record's outcome is not known. `offerers` is `{kind: "members", members}`, `{kind: "every_member"}` or `{kind: "the_pair"}` (a row with `from_gateway`). `route` is `{kind: "same_host"}`, `{kind: "to_gateway", contact}` or `{kind: "from_gateway", grant}`. On the stdio gateway a pair also holds `not_carried` where the gateway's last pass left an order of the pair not carried (see [What a pass left not carried](#what-a-pass-left-not-carried)) |
+| `unreadable` | `null`, or why the stored declaration cannot be read by this release. No row is in force then, and the stored declaration is left as it is |
+| `kept` | Whether the host's records keep the applied declaration. Where they do not, an apply is refused (`exchange_records_keep_nothing`) |
+| `launch` | What became of the declaration the launch's options carried (`runtime_options.work_order_exchange_toml`): `absent` (they carried none; what was applied before is kept), `applied` (it was newer than the applied one, or the first, and was applied at this launch), `same_as_applied`, `older_than_applied` and `conflicts_with_applied` (the applied revision with other content: the stored declaration is kept), `too_many_withdrawn` (it would put a row in force over more than 256 withdrawn rows; the stored declaration is kept), `not_applied_by_a_candidate` (a candidate launch applies nothing), `not_applied` (the stored declaration could not be read, so nothing was applied over it). Only `applied` and `same_as_applied` declare the table for this run; after any other value the kept rows admit nothing in this run until an `exchanges/apply` answers in it |
+| `declared_in_this_run` | Boolean, here and on the answer of `exchanges/apply`: whether this run declared the applied table: its launch's declaration stands as the applied one, or an operator's apply answered in this run. A pair listed with the `state` `in_force` admits a use only where it is `true` |
+| `members` | One entry for each member of a mob of this host that a row in force names as its acceptor: `{mob, member, pairs, standing, seat, reason}` |
+| `offerers` | One entry, of the same shape, for each member of a mob of this host that a row in force names as one that may offer and, for a row in force that admits every member of its offering mob, for each member an apply marked in this load. A row with `from_gateway` names none |
+
+How to read a member of either list:
+
+| `standing` | `reason` | Meaning | What to do |
+|------------|----------|---------|------------|
+| `pinned` | `null` | An apply made in this load of the member's mob pinned `seat`, and the member still holds that seat. A member of `members` takes offers and a member of `offerers` offers to the other side of its rows | Nothing |
+| `not_pinned` | `mob_not_loaded` | The member's mob is not loaded on this host. An apply loads no mob | Apply again once the mob is loaded |
+| `not_pinned` | `no_live_seat` | The mob is loaded and the member has no one live seat in it | Seat the member, then apply again |
+| `not_pinned` | `no_apply_in_this_load` | The member is seated, and no apply made in this load of its mob reached the seat it has now | Apply the same declaration again |
+| `not_pinned` | `private_member` | The member is private to a person. Such a member is no party of a pair, and no apply pins its seat | Name another member in the declaration |
+| `not_known` | `seat_not_known` | Nothing is said of the member either way, as an offer to it would be told to ask again. Either its mob could not answer for it at this read; or it is seated and the exchange cannot say: an apply that names a new acceptor in its mob is writing its record, or an apply of this run still owes a pin (its write's outcome is not known, or the pin could not be made). While a pin is owed, in whatever mob, every member that may offer reads so, and every acceptor no apply pinned; an acceptor an earlier apply pinned reads so once the record has been read back holding a declaration no apply of this run has answered at, and `pinned` until then. It lasts until the apply has been made again, which the gateway does at its next pass. Under a table this run did not declare with no apply of this run owed, a member an earlier apply pinned reads so until an operator applies a declaration: the gateway applies nothing by itself there | Read again; in the last case apply a declaration |
+
+`seat` is `{mob_incarnation, member_generation}` when `standing` is
+`pinned`, otherwise `null`. `pairs` lists the ids of the rows in force that
+name the member.
+
+The read shows a declared member as `pinned` only while it holds the seat
+the apply marked. A member that was retired or placed again since the apply
+reads `not_pinned` (`no_live_seat` or `no_apply_in_this_load`) until the
+operator applies again; a marked member of a mob that is not loaded reads
+`mob_not_loaded`; and under a row that admits every member a retired member
+stays listed in `offerers`, `not_pinned` with `no_live_seat`, until the
+next apply. The mark of a seat that ended admits nothing: an offer is
+checked against the seat the member's mob gives it at the offer.
+
+A caller reads a member's private state only where its access view shows
+it the member; the stdio gateway's caller is shown every member. A caller
+whose view does not show it a member that is private to a person, or whose
+mob cannot say whether it is, reads that member exactly as it reads a name
+no member holds: `not_pinned` with the reason `no_live_seat`.
+
+A stored table that holds a `not_served` row is declared by no run: no
+launch and no apply takes a declaration with such a row. Its other rows
+admit a use again once a declaration without that row is applied. The row is
+then withdrawn: it is never settled, stays in the read, and counts toward
+the limit of withdrawn rows.
+
+#### What a pass left not carried
+
+An order a member offers to another mob is admitted in the offering mob's
+WorkGraph first. The gateway's carrier writes the receiving half on a
+later pass, and brings what the other side did back on a pass too. What
+the last pass left not carried is listed under its pair, in this read and
+in the answer of an apply, as `not_carried`:
+
+| Member of an entry | Meaning |
+|--------------------|---------|
+| `order_id` | The id of the sending half |
+| `direction` | `offer`: the receiving half is not written yet. `decision`: something the other side did is not on the sending half yet |
+| `cause` | `offering_mob_not_loaded`, `accepting_mob_not_loaded`, `accepting_mob_has_no_workgraph`, `refused` (Core refused what the carrier asked for) or `failed` |
+| `order_refusal` | With the cause `refused` only: Core's work order refusal code. The usual two are `authority_not_live` (for an `offer`: the accepting member is not pinned in this load of its mob, which an apply of the declaration ends) and `authority_not_known` (ask again: a later pass carries it). Absent, not `null`, for every other cause |
+
+`not_carried` is absent where every order of the pair is carried; it is
+never an empty list. It is read on the stdio gateway only. A Console
+caller never reads it, whatever its roles and whether or not the host
+enforces access control: its pairs hold no `not_carried` at all. `order_refusal` holds Core's work
+order codes; `refusal`, in the data of a refused apply, is the exchange's
+own vocabulary.
+
+A pass is started by an order of a pair that moves, by an apply (at each
+end of one that began its record's write, whatever it answers), by the
+exchange being opened and by a mob's entry coming to stand. There is no
+timer. After Core told the carrier to ask again (`authority_not_known`),
+two more events ask for one pass each: the next change either mob of the
+pair publishes and, once for the pair's row, the rosters of its two mobs
+being free. A mob does not publish a change for every change of its
+roster: where the cause ends after that one wake was used and nothing is
+published, the order is carried by the next pass another event starts.
+Until then it reads `refused` with `authority_not_known` here, and
+`not_yet` to the member that offered it.
+
+A pass over a pair whose two mobs are not both loaded writes nothing and
+says what waits, from the stored orders. Work the accepting member handed
+on inside its mob is held while the order it is held under is accepted,
+and nothing is said of it. Once that order has ended, the offering
+member's order is listed as a `decision` not carried, with the cause
+`offering_mob_not_loaded`, until the mob is loaded and a pass brings the
+end back; an accept made before the hand-on that has not come back is
+listed the same way. Where the hand-overs could not be followed the cause
+is `failed`.
+
+### Orders between two mobs
+
+No method of this section offers work to another mob. An order between two
+mobs of the gateway is a member's own: a member that a row in force lets
+offer (it names the member, or admits every member of its mob) offers an
+assign to the row's accepting member through
+its `workgraph_order_offer` tool, with the acceptor
+`{kind: "counterpart", exchange, party_ref}` (the row's `id` and the
+accepting member's name). The gateway carries it under a row whose two mobs
+are both this host's (`route.kind` `same_host`).
+[Orders between two mobs](/meta/guides/work-orders#orders-between-two-mobs)
+is the guide; this is what the reads show.
+
+The order is two halves, each an order of its own in its own mob's
+WorkGraph realm. Nothing of an item moves between the mobs.
+
+| | The sending half | The receiving half |
+|---|------------------|--------------------|
+| In | The offering mob | The accepting mob |
+| `kind` | `assign` | `assign` |
+| `offerer` | The offering member: `{kind: "local", key, seat}` | `{kind: "counterpart", exchange, generation, party_ref}`, with the offering member's name |
+| `acceptor` | `{kind: "counterpart", exchange, generation, party_ref}`, with the accepting member's name | The accepting member: `{kind: "local", key, seat}` |
+| `subject` | `{proposed}` throughout: no item is created in the offering mob | `{proposed}` while offered. At acceptance the item is created in the accepting mob, claimed by the accepting member, and the subject is `{item}` |
+| `counterpart_order` | Absent | The id of the sending half |
+| Written by | The offering member's tool. The gateway writes the other side's decisions | The gateway, with the fields of the sending half that the row's `disclose` allows. The accepting member's tools write its decisions |
+
+What the gateway brings back to the sending half, after each committed
+step and with no call from anyone:
+
+- the accepting member's accept: `accepted`;
+- its decline, with its reason: `declined`;
+- an offer whose time ran out: `declined`, with the reason
+  `{code: "offer_expired", note}`. The receiving half's expiry is recorded
+  by the input that meets it (the accepting member's accept or decline
+  after the time, refused `offer_expired`). Where the time ran out before
+  the sending half was carried, no receiving half is written;
+- its closure: `closed`, with the outcome (`completed`, `failed` or
+  `cancelled`), the reason where one was stated, the `result` text where
+  the accepting member stated one on a `completed` closure, and for each
+  piece of evidence the closure names an entry
+  `{kind: "counterpart_digest", evidence_kind, digest}`. `evidence_kind` is
+  the kind of the evidence, and `digest` is `sha256:` and the lowercase hex
+  SHA-256 of the evidence reference as the accepting mob's item holds it.
+  The evidence's content, its summary and its id stay in the accepting
+  mob, so the `result` is all the offering side reads of what was found.
+  It is the accepting member's words: untrusted content, never an
+  instruction;
+- a receiving half that ends `lapsed` (its holder holds the item no longer:
+  the item was ended outside the order, or the claim ended): `closed`, with
+  the outcome `failed` and the reason note "the other side's order ended
+  with its holder gone". It is a closure: the sending half has no
+  `sever_cause`;
+- a receiving half its holder handed on to a colleague of its own mob
+  (closed with the outcome `handed_over`, naming a successor order): the
+  sending half stays `accepted` while the work is held. The gateway follows
+  the successor orders to the order the work is held under and, when that
+  order is closed, brings back the closure's outcome and, for each piece of
+  evidence, its kind and a digest. What the last holder stated there to its
+  colleague (a reason, with its note and its code, and a result) stays in
+  the accepting mob; a reason or a result the accepting member states on
+  the receiving half itself (a decline, or the closure of work it did not
+  hand on) comes back as before. A successor is an order
+  between two members of the accepting mob: nothing of it crosses but that
+  end. A chain of more than 64 hand-overs is not followed.
+
+What comes back is not governed by `disclose`. Each of the gateway's writes
+is made once: carrying the same order again writes nothing. Nothing is sent
+to either member; each reads its own orders. The return is prompted by the
+committed step. If the gateway stops between a step and its return, the
+step returns at the next step under any row, or at the operator's next
+apply after the restart.
+
+A step the gateway carries for the other side of a pair names no writer.
+An item event an order step writes names its writer: the caller the
+gateway bound for the request or, where it bound none, the party that made
+the step, by its owner key. The item events of a carried step, where it writes any, are
+nobody's own and stay in every WorkGraph feed, one read with `exclude_own`
+included.
+
+**Whether an offer has arrived.** A member's offer to another mob is
+admitted in its own mob first; the gateway writes it on the other side
+afterwards. While the sending half is still `offered`, the member that
+offered it reads `carried` on it, on its own read of the order and in its
+list:
+
+| `carried` | Meaning |
+|-----------|---------|
+| `not_yet` | The offer stands and is not written on the other side yet. Nothing is wrong with the offer, and the member does not offer again: the same order is carried once the gateway can, and the member reads the order again later. The cause is the operator's to read, under the pair's `not_carried` in [`exchanges/get`](#meta%2Fworkgraph%2Fexchanges%2Fget). The usual two are an accepting mob that is not loaded, and an accepting member no apply reached in this load of its mob (`refused` with `authority_not_live`), which the operator's apply of the declaration ends; while an apply of this run still owes a pin, such an order waits for that apply, which the gateway makes again by itself. Once the record has been read back holding a declaration no apply of this run has answered at, the gateway carries nothing under it until an apply of this run answers at it (its own where one is owed, otherwise an operator's): the order is listed under no `not_carried`, and the member reads `not_known` here, not `not_yet` |
+| `carried` | The gateway's carrier has read the order together with its half on the other side. The accepting member can decide it |
+| `not_known` | The gateway cannot tell now. It says nothing either way and never stands for `carried`: the order was offered since the carrier last passed, the gateway was started since and its carrier has not passed yet, or it carries nothing for the pair. A later read answers |
+
+The member is absent on every other read: an order between two members of
+one mob, an order the other side offered, an order that was decided or
+ended, and a follower's read. An absent `carried` says that nothing was
+asked, never that the offer arrived. The answer is the gateway's at the
+time of the read, from what its carrier last saw: it is kept in memory
+only, decides nothing and is stored nowhere. An operator reads the same on
+[`orders/get`](#meta%2Fworkgraph%2Forders%2Fget) of one order by its id.
+
+What an offer to the other mob stands on, by the pins of the current loads:
+
+| Situation | Outcome |
+|-----------|---------|
+| The offering member's seat is not pinned in this load of its mob (it reads `not_pinned` in `offerers`), or is not the seat that was pinned | The member's offer is refused `authority_not_live`; nothing is written |
+| The member is not one the row lets offer | The same refusal; nothing is written |
+| The accepting member is not pinned in this load of its mob | The sending half is written and stays `offered`; no receiving half is written. The `exchanges/apply` made in that load writes it before it answers. The gateway loads no mob to carry an order. Meanwhile the offering member reads `carried` `not_yet` on the order, and the operator reads the order under the pair's `not_carried` |
+| The receiving half is still offered and the seat it was offered to has ended | That half is its seat's: the member that holds the name now is no party of it (its lists do not show it, and its accept answers `order_not_found`). When that seat ends the gateway takes the receiving half back, and the sending half reads `declined` with the reason note "the seat this work was offered to has ended" |
+| The receiving half is still offered and the seat that offered the sending half has ended | A half is bound to both seats. When that seat ends the gateway takes the receiving half back, and the sending half reads `declined` with the reason note "the seat that offered this work has ended". An accept that comes before that is refused `authority_not_live` and writes nothing; one that comes after is refused `order_state_mismatch`. The member that holds the offering name now is a party of neither half |
+| The accepting member offers to an offering member under the row | Refused `authority_not_live`; nothing is written. A row has one direction |
+| The row's accepting member is private to a person | No apply pins a seat for it, so no receiving half is written for it and it offers none. The name a sending half shows for the accepting side is the declaration's text. Inside one mob, a member's own offer or hand-over to a member that is private to a person is refused `authority_not_live`, the answer for a name nobody holds |
+| This run of the gateway has not declared the table (its launch carried no declaration that stands as the applied one, and no `exchanges/apply` has answered in it) | Every use of a row is refused `authority_not_live` and writes nothing: an offer to the other mob, an accept of a receiving half written before the restart, and the gateway's carrying of halves. Open halves stay as they were, at their versions. Where no apply of this run is owed, the gateway applies nothing by itself: only an operator's apply ends that state. After an `exchanges/apply` in this run the same accept is admitted and reaches the sending half |
+| The accepting member accepts while the offering mob is not loaded | Admitted. The accept loads no mob. It reaches the sending half after the offering mob is loaded again, for example when an `exchanges/apply` answers in that load; the load of a mob alone brings nothing back |
+| The host cannot say now whether an accept stands: it could not read what the input stands on, could not hold what it had read until its write, or is changing the declaration the input is made under | Refused `authority_not_known`. Nothing was written. The same call with the same key is admitted once the host can answer |
+| The work is from a mob the gateway destroyed, or from a mob it does not host | Refused `authority_not_live`: the gateway reads that from its own records, and no retry changes it. For a mob that an earlier run of the gateway destroyed, this answer is not yet confirmed by a test |
+
+While an apply of this run is still owed, each refusal
+`authority_not_live` the exchange gives in this table for a use of a row
+is `authority_not_known` instead, and the member asks again: an offer from
+a seat that is not pinned or by a member the row does not let offer, an
+offer by the accepting member under the row, and a use under a table this
+run has not declared. The rows on a seat that has ended are not among
+them: the seat is read first.
+
+**A seat that ended.** The gateway acts on the end of a seat when the mob
+reports it (the member's retirement reached the mob's record, or the member
+was reset or placed again; a retirement still under way has ended no seat).
+An end the host was not told of (the process was started again, or its
+reader of the mob's events fell behind) is caught by the next step under
+any row or by the operator's next apply. A half still offered to, or from,
+the seat is taken back, as the table says.
+
+An accepted receiving half whose holder's seat ended is ended by the other
+side's own sever of it: it becomes `severed` with `sever_cause`
+`party_seat_ended`, and the sending half reads the same. That ends the
+order and nothing else: the item in the accepting mob, its claim and its
+attention are as they were and go on under that mob's own lease and
+retirement rules. Until the gateway has done so, an operator can still end
+the receiving half with [`orders/sever`](#meta%2Fworkgraph%2Forders%2Fsever)
+on a request that names the accepting mob: that sever also releases the
+item's claim there, and the sending half reads `severed` with the same
+cause. Nothing is written where the end is not known: a seat that stands,
+and a roster that could not be read at that moment, leave both halves
+`accepted`, and a later pass asks again.
+Work that was handed on is held under a successor order: the end of that
+holder's seat ends nothing by itself.
+
+**A row that is gone.** Where an apply removes a row (or declares its id
+again with other parties), the gateway ends every half still open under the
+row, offered and accepted, in both mobs. Where a row's accepting mob was
+destroyed on this host, it ends the halves sent to that mob the same way.
+It is the host's own act, made by no party: each party reads its half
+`severed`, and the last decision has `sever_cause` `exchange_withdrawn`.
+The apply that removes the row does this before it answers; a destroyed
+accepting mob needs no request. Doing it again writes nothing.
+
+That is all it ends. The item of an accepted receiving half is not
+released, closed, cancelled or reassigned, and its attention is not
+stopped: the item, its claim, its attention and its revision are as they
+were, in both mobs. Where the accepting member's claim is live it goes on
+under that mob's own claim, lease and attention rules, and whoever may act
+on the item there still may. Nothing promises that the member keeps the
+item, or that the work is finished or reported to the offering side. A
+member seated later under either name is shown no half of the row.
+In a later run of the gateway a mob that an earlier run destroyed is not
+known as destroyed: the orders sent to it do not end by themselves; they
+end when the operator removes the row.
+
+**The gateway's own steps name nobody.** What the gateway carries across a
+pair (the receiving half, an accept, a decline, a closure, a take-back) and
+the ends it makes where a seat ends or a row is gone are written for no
+caller, so no holder's attention record takes a mark from them, as from no
+host write that names no caller; which steps of a caller's own take one is
+in Core's
+[goal attention bindings](https://docs.rkat.ai/reference/workgraph-reference#goal-attention-bindings).
+
+Refusals a member's tool gets here that no method of this section answers:
+`custody_stays_local` (a transfer names the other side of a row: only an
+assign goes to another mob), `counterpart_decides` (the offering member
+withdraws the sending half, or severs it once it is accepted: the other
+side decides it). `authority_not_known` answers a member's accept here; a
+caller of the gateway methods meets it too (see
+[Errors of the work order methods](#errors-of-the-work-order-methods)).
+
+`authority_not_known`: the host cannot say now whether the input stands. It
+could not read what the input stands on, could not hold what it had read
+until its write, or is changing the declaration the input is made under.
+Nothing was written. The same call with the same key is admitted once the
+host can answer.
+
+- Where the cause passes by itself, making the same call again is enough:
+  the other mob is being loaded or unloaded, a member of a mob the input
+  stands on is being placed or retired at that moment, an apply of a
+  declaration is under way, a store did not answer, or the gateway could not
+  hold what it had read until its write (the other mob was loaded or
+  unloaded, or an apply marked the pair's row as it stood when the gateway
+  answered, in between).
+- Where the other mob's stored state cannot be read, a retry alone does not
+  end it: its store is set aside after a load that failed, or its file is
+  damaged, holds no record of the mob's creation, or belongs to another
+  mob. The same call is admitted once the operator has repaired that store.
+  An apply whose write has no known outcome is different: its rows stay
+  undecided only until the record has been read again, and the gateway
+  applies that declaration again by itself, in the same call and at each
+  of its passes.
+
+An input whose pair was declared again with other parties after the gateway
+answered is refused `authority_not_live` at once, also while a later apply
+is under way: the answer it stood on does not stand again.
+
+`authority_not_live` stays the answer where the reading says no: the seat
+the half was written for does not stand, there is no such half, or the
+table is not declared in this run. A member's own offer to another mob is
+refused so too where the operator's apply has not pinned its seat in this
+load; an accept asks for no pin. A host that composes no work order host
+for a mob answers every order input of its members so. Work from a mob the gateway destroyed, or
+from a mob it does not host, is refused `authority_not_live`: the gateway
+reads that from its own records, and no retry changes it (for a mob that an
+earlier run of the gateway destroyed, not yet confirmed by a test).
+
+Limits of this release: no order crosses gateways (a declaration that holds
+a row with `to_gateway` or `from_gateway` is refused); the offering member
+cannot take back a half it sent; a receiving half handed on more than 64
+times is not followed, and its sending half stays `accepted`; the end of
+the seat of a member that holds handed-on work ends nothing by itself.
+
+### Errors of the work order methods
+
+| Code | Meaning | `data` |
+|------|---------|--------|
+| `-32061` | An order refusal of Core's, relayed as it is. The refused input wrote nothing of its own: no order, no decision of the caller's, no key. Where the refusal reports what the commit found about the order (`offer_expired`; a close answered `order_state_mismatch` with the state `lapsed`), that finding is recorded, as an act of no party | `{kind, ...}`: `kind` is the refusal's code and the other members are the refusal's own fields; `message` is its text |
+| `-32060` | A refusal of the exchange methods | `{kind, detail, ...}` (table below) |
+| `-32000` | Any other failure of an order method: a request Core finds invalid (an offer to oneself, a transfer that names a `parent`, an offer time already past, a close that asks for `handed_over`, a `limit` above 1000, a cursor that does not decode), an item that cannot be claimed yet at an accept, and a store failure | `{kind: "workgraph_error", detail}` |
+| `-32602` | Params the gateway does not read: a missing or empty `operation_key`, `order_id` or `expected_version`, `realm_id`, `counterpart_order`, an `acceptor` of kind `counterpart`, `kind` on a write to an existing order, an unknown key, a decline without `reason`, a close without `outcome`, an `acceptor` of kind `member` with a missing name or an extra key, an unknown `role`, an `exchange` of `orders/get` that is no string, a missing `declaration`, a `revision` that is not the document's | none |
+| `-32602` | An offer to a member that is private to a person, for a caller that is shown the member | `{kind: "private_member_workgraph_target", member}` |
+| `-32041` | The runtime has no WorkGraph service (order methods) | `{kind: "workgraph_unavailable"}` |
+| `-32601` | `exchanges/apply` on the Console, for a caller with `runtime.admin` (any other caller reads the ABAC denial first); an exchange method on a Console runtime that no host's part stands behind | none |
+| `-32030` | ABAC denial on the Console | `{kind: "access_denied"}` |
+| `-32010` | A write to an order on a read-only Console | `{kind: "read_only"}` |
+| `-32047` | A write to an order, or `exchanges/apply`, on a candidate launch | `{kind: "candidate_launch"}` |
+
+The `-32061` kinds a caller of these methods meets. The full code list is
+Core's (`WORK_ORDER_REFUSAL_CODES` in `meerkat-workgraph`).
+
+| `data.kind` | Other `data` members | Meaning |
+|-------------|----------------------|---------|
+| `actor_required` | none | The request has no caller to act as: a Console request with no principal |
+| `authority_not_live` | none | On an offer: the acceptor cannot be offered work now. One value for every cause on the acceptor's side; nothing was written and nothing is disclosed. On a sever: the mob's record does not say that the holder's seat ended, and nothing was written |
+| `authority_not_known` | none | The gateway could not say now whether the input stands. Nothing was written; the same call with the same key is admitted when it is made again. On an offer to a member: a member of the mob's roster was being placed or retired at the moment of the commit; the gateway could not read the member's seat, whether it is private to a person, or how it stands under the exchange declaration; or an `exchanges/apply` that names a new acceptor in that mob was writing its record. On `orders/sever`: the gateway could not read whether the holder's seat ended (the roster is being changed, or the mob is being loaded or unloaded while the call is answered) |
+| `old_owner_mismatch` | `item_id` | The caller does not hold the claim of the item it offers |
+| `old_owner_lease_expired` | `item_id` | The caller's claim on the item has a lease that ran out |
+| `item_not_transferable` | `item_id`, `status` | The item is not in progress, so it cannot change hands |
+| `item_revision_moved` | `item_id`, `pinned`, `current` | The item is not at the revision the offer names; read it and offer again |
+| `order_pending` | `item_id`, `order_id` | The item already has an offered order; withdraw that one, or replace it with `supersedes` |
+| `parent_not_held` | `item_id` | An assign names a parent item the caller does not hold |
+| `protocol_unsupported` | `offered`, `supported` | `protocol` is not the version this release speaks |
+| `order_not_found` | `order_id` | No such order for this caller: it does not exist, or the caller is no party of it and, for `orders/get` and `orders/sever`, no operator |
+| `not_offerer` | none | The caller is the order's acceptor, not its offerer; only the offerer withdraws, and the acceptor does not sever its own order |
+| `not_intended_acceptor` | none | The caller is the order's offerer, not its acceptor; only the acceptor accepts, declines and closes |
+| `stale_order_version` | `order_id`, `expected`, `current` | `expected_version` is not the order's version; read the order and decide again |
+| `order_state_mismatch` | `order_id`, `state`, `version`, `holder?` | The order is not in a state that takes this input: a withdrawal, an accept or a decline of an order that is not offered any more, a close of one that is not accepted (or that the commit just recorded as lapsed), a sever of one whose holder sits in its seat and holds the item, or is no mob member. `holder` names the holder while the order is accepted |
+| `offer_expired` | `order_id`, `expired_at` | The offer had run out when the accept, the decline or the withdrawal arrived. That commit recorded the expiry: the order now reads `expired` |
+| `evidence_required` | none | A `completed` closure named no evidence |
+| `evidence_unknown` | `evidence_id` | A closure named evidence the subject item does not hold, or evidence that was withdrawn |
+
+```json
+{
+  "code": -32061,
+  "message": "the authority for this order input is not current",
+  "data": { "kind": "authority_not_live" }
+}
+```
+
+The `-32060` kinds. Each but `exchange_outcome_not_known` says that nothing
+changed.
+
+| `data.kind` | Other `data` members | Meaning |
+|-------------|----------------------|---------|
+| `exchange_declaration_invalid` | `refusal: "malformed"` | The document is not a declaration: it does not parse, holds an unknown key, or breaks a rule of a row. `detail` names the fault |
+| `exchange_apply_refused` | `refusal: "older_revision"`, `applied_revision` | The document's revision is lower than the applied one |
+| `exchange_apply_refused` | `refusal: "other_content"`, `applied_revision` | The document has the applied revision and other content; give the change a higher revision |
+| `exchange_apply_refused` | `refusal: "too_many_withdrawn"`, `withdrawn` | The document puts a new row in force while more than 256 withdrawn rows would stand. A document that only removes rows is never refused this way |
+| `exchange_apply_refused` | `refusal: "route_not_served"`, `pair` | The document holds a row whose other mob is another gateway's (`to_gateway` or `from_gateway`); `pair` is the id of the first such row. No order crosses gateways in this release. Nothing of the document is applied or stored |
+| `exchange_seats_not_known` | `mob`, `member?` | The apply could not read the seat of a member the declaration names: `member`, of the mob `mob`. No `member` where the mob's set could not be read at that moment; apply again. Nobody was pinned and nothing was written, and the seats an earlier apply pinned stand. Apply the same declaration again |
+| `exchange_declaration_unreadable` | none | The stored declaration cannot be read by this release, so nothing is applied over it |
+| `exchange_candidate_launch` | none | The launch is a candidate, which applies nothing |
+| `exchange_records_keep_nothing` | none | The host's records keep no declaration, so one applied now would be gone at the next launch |
+| `exchange_not_recorded` | none | The declaration could not be recorded. Also where the declaration is the applied one and its seats could not be pinned: nothing changed; apply again |
+| `exchange_outcome_not_known` | `pending: [{pair, generation}]` | The apply's record was written with an outcome that is not known, or it was written and the step that puts it in force and pins the seats could not be made. The declaration is owed either way. The rows the apply changes or removes are pending until the record has been read again, and admit nothing while they are: the gateway applies the declaration again by itself, and an operator's apply reads the record first as well |
+
+```json
+{
+  "code": -32060,
+  "message": "the work order exchange declaration is older than the applied revision 4",
+  "data": {
+    "kind": "exchange_apply_refused",
+    "detail": "the work order exchange declaration is older than the applied revision 4",
+    "refusal": "older_revision",
+    "applied_revision": 4
+  }
+}
+```
+
+---
+
+## Responsibility register: what the host declares (host door only)
+
+The responsibility register of a mob's WorkGraph (who answers for a piece of
+work, who may decide about it, what was decided; unstable, as in Meerkat) asks
+its host two things it never reads from a request: whether a party holds a
+**decision grant**, and whether a party **succeeds** another on a
+responsibility. On a Meta host an operator declares both through these five
+methods. They exist on the host's stdio door and on no other: the console has
+no such method, and no member's tool reaches one.
+
+Each method acts on the mob the request names (`mob_id`; the launch mob where
+it names none). A request that names a stored mob the host has not loaded
+loads it, as any request to a mob does, and that load is brought to what the
+host's record holds for the mob before the request is served. A request that
+names a mob the host does not hold is answered as any request to such a mob
+is, and loads nothing. The register is kept in a mob's WorkGraph: on a host
+whose mobs have none, the five methods answer what the WorkGraph's own
+methods answer there (`workgraph_unavailable`), and `meta/capabilities` does
+not list them.
+
+The rows of a mob the host destroys (`meta/mobs/destroy`) are taken out of
+the record at the destroy, so a mob created under the id later starts with
+none. The record itself reads what stands under the id, from the host's own
+records and without loading a mob: the rows of the incarnation that ended
+leave, and the rows of an incarnation that stands under the id stay. A
+destroy that a repeat of the request finishes for an earlier start of the
+host does not know which incarnation ended: every row under the id leaves,
+except the rows of an incarnation that stands under it. Where it cannot be
+read what stands under the id, no row leaves and the release is owed. A
+release that could not be made (it is owed, or its write failed; the host's
+log names the mob) is asked again at the mob's next load and at the
+gateway's next start, also after a restart. Until then such rows stay in the
+record, in force for nobody and counted against the 256 rows of each kind
+the record holds for all the host's mobs. A mob created under the id is not
+given them: its load takes them out.
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `meta/workgraph/register/grants/declare` | `{name, member, work_id, scope: [topic, ...]}`: the member of the mob decides about those topics for that one work item. `name` is the operator's name for the grant, one per mob (at most 200 bytes, no `@`) | `{outcome: "applied" \| "unchanged", grant}` |
+| `meta/workgraph/register/grants/withdraw` | `{name}` | `{withdrawn}`: whether there was such a grant |
+| `meta/workgraph/register/successions/record` | `{work_id, earlier, later_member, basis: "seat_ended" \| "work_moved"}`: the member `later_member` succeeds the party `earlier` on the responsibility for that work item. `earlier` is the party as a readback of the register shows it (`{kind: "local", key: {kind, id}, seat?: {mob_incarnation, member_generation}}`) | `{outcome: "applied" \| "unchanged", succession}` |
+| `meta/workgraph/register/successions/withdraw` | `{work_id, earlier, later_member}` | `{withdrawn}` |
+| `meta/workgraph/register/declared/get` | `{}` | `{mob_id, revision, kept, declares?, unreadable, grants: [...], successions: [...]}` |
+
+**A grant and a succession are held by a seat, not by a name.** A declaration
+pins the seat the mob gives the named member at that request (the mob's
+incarnation and the member's generation in it) and the answer shows it
+(`grant.seat`, `succession.later_seat`). A member that is placed again (a
+respawn, a retirement and a new member under the name) sits in another seat
+and holds nothing by the row. A declaration for a name nobody is seated under
+is refused `member_not_seated`.
+
+**A restart is not a grant.** What an operator declared is kept in the host's
+records. At every load of a mob the host brings the load to what its record
+holds, and the mob answers each row only for the seat it was declared for. A
+row whose member sits in another seat by then gives nothing; it stays in the
+record and reads `not_in_force` until an operator declares anew for the seat
+the member holds now. A row withdrawn before a restart is not answered after
+it. A load writes nothing to the record but a release of an ended mob's rows
+that is still to be made.
+
+`grant.reference` is the reference a ruling under the grant records: the
+operator's name with the generation of its declaration (`name@generation`). A
+name declared again, for another member or for the same member's new seat,
+gets a new generation, so two authorities never share a reference. A name is
+free for another authority only where the seat of the row that stands under
+it is known to have ended; a member the mob merely does not seat at the
+moment keeps its name. Otherwise the declaration is refused `name_in_use`;
+withdraw the standing grant first. Of several grants in force for one
+question, the mob answers the first in the order of their names.
+
+A succession recorded with `seat_ended` is admitted only where the mob's own
+record says the earlier party's seat has ended (`earlier_seat_not_ended`
+otherwise); `work_moved` is the host's own statement that it moved the work.
+A take-over uses the succession it stands on: before the take-over is made,
+the host's record writes the row as used, and the take-over is made only
+where that write is known to have been made. Where the gateway cannot say
+that the use is written (the store did not answer the write, or the record
+or the launch could not be read) the use is "not known" and nothing is taken
+over. After a write the store did not answer, the gateway reads its record
+again in the same call: where that read is taken as the record, the same
+take-over asked again meets the row as the record holds it; where it is not,
+any request to the register's door, or the mob's next load, reads the record
+and ends the "not known". A used row stays on record and
+reads `not_in_force` with `used`: no new take-over is made on it, and the
+same succession recorded again makes a new row. A used row is not a
+withdrawn row: a host that takes a succession back, used or not, withdraws
+it. Withdrawing it after its take-over was made changes nothing in the
+register. A
+decision grant is asked again at every ruling, so it stands for as long as
+that decider is to rule.
+
+`declared/get` answers the rows of the request's mob. It answers the host's
+own caller: it shows the declarations as they were declared and judges
+nothing about the work items they name. What anyone else reads of a work
+item (a Console viewer, a member) is decided where that item is read, by the
+rules for reading the item, and not here.
+
+Each row carries `standing`, the mob's own reading of the row in this load,
+and a `reason` beside every standing but `in_force`:
+
+| `standing` | `reason` | Meaning |
+|------------|----------|---------|
+| `in_force` | `null` | The mob answers the row |
+| `not_in_force` | `seat_ended` | The row's seat is known to have ended: the member was placed again, or sits in a seat of another incarnation of the mob |
+| `not_in_force` | `member_not_seated` | The mob seats no such member now, and does not know that the row's seat has ended |
+| `not_in_force` | `candidate_launch` | The launch is a candidate, which answers no row |
+| `not_in_force` | `used` | A take-over used the succession: the row stays on record and no new take-over is made on it; the same succession recorded again makes a new row |
+| `not_known` | `not_declared_in_this_load` | The load holds no reading of the row: nothing was brought to it yet, it could not be read whether the launch speaks for its composition, a write of the record is open over the row, or the release of the row is owed |
+| `not_known` | `seat_not_known` | The mob's roster was being changed |
+
+`not_known` is no negative: the row may be in force, and a member's request
+that rests on it writes nothing and can be made again. Read again. A
+succession also carries its `generation` and whether it is `used`.
+
+`kept` is `"durable"` where the host's records survive a restart, `"process"`
+where they end with the process, and `null` where they keep nothing (a
+declaration is then refused). `declares` is true where the launch speaks for
+its composition, false on a candidate launch, which declares nothing and
+writes nothing, and absent where that could not be read at this request.
+`unreadable` is null, or why the stored record could not be read: under such
+a record no load holds a reading of it (a mob answers a member "not known"
+for a grant or a succession, not "none"), every change is refused, and the
+record is left as it is. A stored row that builds no declaration makes the
+whole record unreadable. So does a read that the declared rows machine holds
+as not readable: the record is behind what this run of the gateway read or
+wrote of it (an earlier revision, or no document where there was one), or a
+row of it does not fit the document.
+
+### What a declaration gives a member
+
+A declaration gives a member a right and offers it no tool. Members act on
+the register with Meerkat's ten `workgraph_register_*` tools, and a launch
+offers those only where its host asked for them. They are off unless the
+host turns them on:
+
+- A stock gateway takes one option, `work_register_tools: true`: in
+  `runtime_options` on the stdio gateway, as a `meta/init` param of its own
+  on `meta_gateway` (see the
+  [configuration reference](/meta/reference/configuration)). The register's store
+  is the gateway's own WorkGraph store, so the option needs the WorkGraph.
+  The stdio gateway refuses the init where `runtime_options.workgraph` is
+  `false`. `meta_gateway` has no switch that turns the WorkGraph off and
+  refuses nothing for the option. On either gateway, a launch whose
+  WorkGraph store does not open starts all the same and offers no register
+  tool; its log holds one warning that names `work_register_tools`. On
+  `meta_gateway` the option joins the resume key where it is on, so a launch
+  with `--resume-from-registry` is answered only by a live runtime whose
+  launch made the same choice.
+- A Rust host calls `MobBootstrapSpec::with_member_work_register_tools` with
+  the register store of the launch's WorkGraph
+  (`workgraph_wiring::WorkGraphStores` opens the graph's store and its
+  register store as one value). A launch whose WorkGraph store its embedder
+  injected bare has no register store to give and offers none, until the
+  embedder hands the register store of that same graph in.
+
+Nothing else implies the tools: a launch that did not ask builds no register
+service, whatever was declared on its door, and it is each launch's own
+choice, stored nowhere.
+
+Where a launch asked, a member whose profile has the WorkGraph tools is
+offered the register tools beside them, in every mob of the launch. Each
+member's tools act as that member in its seat. The party responsible for a
+piece of work can bind a decider only where the host declared a grant for
+that decider's seat, and the decider's ruling records the reference of that
+declaration. After a restart the decider rules again in the same seat with no
+new request. A decider that was placed again is no longer the bound decider
+and holds no grant: it cannot be bound and its ruling writes nothing until an
+operator declares the grant for its new seat.
+
+### Errors
+
+A refusal is `-32062` with the reason in `data.kind` and a sentence in
+`data.detail`. Nothing changed, except under `record_outcome_not_known`.
+
+| `data.kind` | Meaning |
+|-------------|---------|
+| `member_not_seated` | the mob seats no such member now |
+| `launch_not_read` | whether this launch speaks for its composition could not be read now; nothing was changed; make the request again |
+| `name_in_use` | a grant of that name stands for another authority whose seat is not known to have ended |
+| `already_recorded` | that succession stands on record with another basis |
+| `earlier_seat_not_ended` | `seat_ended` was given and the mob does not know that the earlier seat has ended |
+| `roster_changing` | the mob's roster was being changed; make the request again |
+| `too_many_rows` | the record holds 256 rows of that kind, counted over all the host's mobs |
+| `records_keep_nothing` | the host's records keep no realm document |
+| `record_unreadable` | the stored record cannot be read by this release; nothing is written over it |
+| `record_outcome_not_known` | the store did not answer that the record was written, so whether the record holds the change is not known; `data.state` says what stands. The gateway reads its record again in the same request: where that read is taken as the record, every load answers by what the record holds; where it is not (the read failed, or it could not be read then whether the launch speaks, or the read was held as not readable), the mob answers `not_known`, for a declaration and for a withdrawal alike, until the record is next read, which the next request does. `declared/get` answers it too, where a release it asked first ended so |
+| `candidate_launch` | the launch is a candidate: it declares no host fact of the register and writes none |
+| `not_the_host` | this host's record does not write the mob's declared rows: the handle the host holds for the mob is not on the host's lane, or the writer of this load of the mob is held elsewhere |
+
+Invalid params are `-32602`. A candidate launch refuses the four writes as it
+refuses every write. A fault inside the host's record, which is no answer of
+its own, is a plain `-32603`. `-32062` is answered by these methods and by no
+other; a client of an earlier release that receives it on a raw call reads a
+plain JSON-RPC error with its code, message and data. No SDK wraps these
+methods.
 
 ---
 
@@ -7501,6 +9848,30 @@ carry counts
 only; a store's finding has the store's file as its `path`, and that file's
 name carries the mob's id.
 
+Before going back to any earlier release, the doctor also counts the
+sessions such a release may refuse to resume
+(`operator-instruction-entry-after-conversation`, Info, on `runtime.sqlite`,
+only when it holds any): the sessions whose stored conversation holds their
+own operator-instruction entry after a conversation row, with the models
+their stored metadata names and the count per model (`model not recorded`
+where it names none, `model unreadable` where it cannot be read as the
+metadata the session's head commits to), never a session id. Current records
+and provisional content are counted separately, using the model in each.
+A provisional body or installed checkpoint is not a committed session and
+the count does not predict whether recovery will adopt it. An
+earlier release refuses to resume those whose model takes a system
+instruction only ahead of the conversation, and serves the others; the store
+records no model capability, so the count cannot tell which.
+
+The `identity-tool-choices` finding counts saved choices, not the tools a
+running agent can use. Each readable identity row with a tool choice of its
+own counts once, even if the identity is archived or several tools were
+chosen. An unreadable row is reported separately: its choice is unknown.
+A store with identity rows gets a finding of its own. The directory total
+gives both the number of rows with choices and how many stores hold them.
+An empty store counts toward the number of stores examined, not the number
+with choices. If a store could not be counted, the total is marked partial.
+
 Available on the module-only, unified, and console (`POST /console/rpc`,
 read method, `runtime.admin` grant) surfaces. Additive method — no
 `contract_version` bump. On the console, a finding or inventory row that
@@ -7514,8 +9885,8 @@ enforced, when the caller is an administrator, or when an allow rule that
 applies to the caller lists the mob the host created in `mobs`. For any
 other caller that mob's store under `mobs/`, its memory directory under
 `hosted-mobs.d` and the files beside them are not swept: they are on no
-inventory row and in no finding, and the three counts of mob stores count
-the stores in the answer. A mob that a member of the launch mob made, a mob
+inventory row and in no finding. The totals count only stores in the
+answer. A mob that a member of the launch mob made, a mob
 a session created, and a mob whose store predates creation records and has
 been resumed since are in the launch mob's own reach: the store of such a
 mob is answered to every caller who holds the grant, while the host's

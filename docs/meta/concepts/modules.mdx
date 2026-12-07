@@ -4,7 +4,7 @@ description: "Subprocess capability boundaries, core MCP tools, discovery, and s
 icon: "puzzle-piece"
 ---
 
-*Mirrored from Meerkat Meta main at [38f0441d53bd](https://github.com/lukacf/meerkat/commit/38f0441d53bd7f08aa5d9da9f5b38f9b7983ce9d) on 2026-12-05; Meta version 0.9.20 at that commit.*
+*Mirrored from Meerkat Meta main at [4b7a3574ca46](https://github.com/lukacf/meerkat/commit/4b7a3574ca462dad78fb74724ac207c88034c4c7) on 2026-12-07; Meta version 0.9.20 at that commit.*
 
 Modules are application-supplied subprocess capability boundaries. Meta starts the configured modules, records startup health transitions, and routes module calls over either MCP or the generic JSON-line boundary.
 
@@ -82,7 +82,7 @@ The following related runtime surfaces are not module tools:
 - Delivery history and idempotency
 - All gating evaluate, pending, decide, and audit operations
 - The operational assertion and conflict ledger: `meta/memory/stores`, `meta/memory/index`, and `meta/memory/query`
-- The separate identity agent-memory API: `meta/agent_memory/recall` when a provider is configured, plus `meta/agent_memory/remember`, `meta/agent_memory/forget`, `meta/agent_memory/update`, and `meta/agent_memory/manifest` when the provider supports each capability
+- The separate identity agent-memory API: `meta/agent_memory/recall` when a provider is configured, plus `meta/agent_memory/remember`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/update`, `meta/agent_memory/purge`, and `meta/agent_memory/manifest` when the provider supports each capability
 - Agent-memory record-engine surfaces for quarantine review and steward consolidation
 
 The operational ledger and the identity agent-memory record layer are distinct authorities. The ledger owns assertion and conflict index/query state consumed by gating. Quarantine review and steward consolidation belong to the agent-memory record-engine layer.

@@ -801,9 +801,11 @@ rust_test(
     size = "medium",
     data = [
         ":package_runfiles",
+        "//:reader_dir_ci",
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//:workspace_rust_sources",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

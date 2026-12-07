@@ -2717,6 +2717,7 @@ rust_test(
     size = "medium",
     data = [
         ":package_runfiles",
+        "//:reader_dir_ci",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",
@@ -2780,6 +2781,7 @@ rust_test(
         "//tests/integration:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//:workspace_rust_sources",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -2950,6 +2952,8 @@ rust_test(
         "@rules_rust//rust/toolchain:current_rust_stdlib_files",
         "@rules_rust//rust/toolchain:current_rustc_files",
         "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "//:scripts/repo-cargo",
+        "//tests/fixtures/surface-build-fixtures:build_file",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -7376,6 +7380,7 @@ rust_test(
     data = [
         ":package_runfiles",
         "//:clippy_config",
+        "//:reader_dir_ci",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",
@@ -7457,6 +7462,8 @@ rust_test(
         "//tests/integration:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//:workspace_rust_sources",
+        "//:clippy.toml",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -12400,6 +12407,7 @@ rust_test(
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+        "//:tools/sdk-builder/build.py",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

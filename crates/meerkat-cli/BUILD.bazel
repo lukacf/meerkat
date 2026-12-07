@@ -1271,6 +1271,7 @@ rust_test(
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
         "//:workspace_runfiles",
         "//crates/meerkat-cli:rkat",
+        "//:reader_dir_docs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1496,6 +1497,13 @@ rust_test(
     data = [
         ":package_runfiles",
         "//crates/meerkat-cli:rkat",
+        "//:docs/cli/commands.mdx",
+        "//:docs/docs.json",
+        "//:docs/examples/mobpack.mdx",
+        "//:docs/examples/wasm.mdx",
+        "//:docs/guides/mobpack.mdx",
+        "//:docs/guides/mobs.mdx",
+        "//:docs/reference/mob-architecture.mdx",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -3302,6 +3310,9 @@ rust_test(
         "//tests/integration:cargo_manifest",
         "//tests/integration:package_runfiles",
         "//crates/meerkat-cli:rkat",
+        "//:Cargo.toml",
+        "//crates/meerkat-rpc:package_runfiles",
+        "//crates/meerkat:package_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -6154,6 +6165,7 @@ rust_test(
         "//:workspace_metadata",
         "//tests/integration:package_runfiles",
         "//crates/meerkat-cli:rkat",
+        "//crates/meerkat-mob:package_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -6278,6 +6290,7 @@ rust_test(
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//crates/meerkat-cli:rkat",
+        "//crates/meerkat-mob:package_runfiles",
         "//tests/integration:package_runfiles",
         ":package_runfiles",
     ],

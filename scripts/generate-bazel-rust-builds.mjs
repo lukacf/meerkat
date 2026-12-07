@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
+import { loadNonRustReaders, WHOLE_CHECKOUT } from "./ci-non-rust-readers.mjs";
 import { testFeaturesOf } from "./ci-products.mjs";
 import { namesRepoScripts } from "./rust-source-text.mjs";
 import { testSourcePaths as sharedTestSourcePaths } from "./rust-test-selector.mjs";
@@ -1234,6 +1235,13 @@ function workspaceDataLabels(target, source = targetScanSource(target)) {
   if (source.includes('"clippy.toml"')) {
     labels.add("//:clippy_config");
   }
+  // ci/ holds the product list, the release-candidate declaration and the CI
+  // tables. The readers inventory's guard does not scan for it (ROOT_DIRS of
+  // scripts/ci-non-rust-readers-guard.mjs has no "ci"), so a test that names
+  // a path under it is found here.
+  if (source.includes('"ci/')) {
+    labels.add(rootReaderDirLabel("ci/"));
+  }
   if (source.includes("tools/buildbuddy/")) {
     labels.add("//tools/buildbuddy:lane_scripts");
   }
@@ -1479,6 +1487,91 @@ function compileData(target, packageRoot, includeTests) {
   };
 }
 
+// Repository files a test reads at run time, by the readers inventory
+// (scripts/ci-non-rust-readers.json; scripts/ci-non-rust-readers-guard.mjs
+// regenerates it from the sources and fails on any difference). The scans of
+// workspaceDataLabels and needsPackageRunfiles find a test's runfiles by
+// needles in its source text, and a test that spells a path another way gets
+// no runfile: tests written while no Bazel lane ran read ci/products.json,
+// .github/actions/**, another crate's sources and artifacts/schemas without
+// one. The inventory names every repository path a Rust target reads outside
+// its own crate, so a test target takes the labels of its rows as well.
+const nonRustReaderPaths = new Map();
+for (const entry of loadNonRustReaders().entries) {
+  // A `package` row of a library is a read of its shipped code (a document
+  // an include macro compiles in, which compileData() carries, or a path a
+  // command walks when run for real); its unit tests read the `target` rows.
+  if (entry.target === "lib" && entry.scope !== "target") continue;
+  const key = `${entry.package}\u0000${entry.target}`;
+  if (!nonRustReaderPaths.has(key)) nonRustReaderPaths.set(key, new Set());
+  nonRustReaderPaths.get(key).add(entry.path);
+}
+
+// Bazel packages that are no workspace member and still own files a test
+// reads: the label that carries each of their files.
+const nonMemberPackageFileLabels = new Map([
+  ["tools/buildbuddy", (file) => (file === "BUILD.bazel" ? "//tools/buildbuddy:build_file" : "//tools/buildbuddy:lane_scripts")],
+]);
+
+// Directories of the root package that a test reads whole: the root BUILD
+// declares one filegroup for each (writeRootBuild).
+const rootReaderDirs = new Map();
+function rootReaderDirLabel(dir) {
+  let name = rootReaderDirs.get(dir);
+  if (!name) {
+    name = `reader_dir_${dir.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "")}`;
+    if ([...rootReaderDirs.values()].includes(name)) {
+      throw new Error(`two reader directories map to the filegroup name ${name}; one is ${dir}`);
+    }
+    rootReaderDirs.set(dir, name);
+  }
+  return `//:${name}`;
+}
+
+// The data labels of a target's inventory rows. `targetKey` is the
+// inventory's target name: `test:NAME` for an integration test, `lib` for
+// the unit tests of the library.
+function readerDataLabels(pkg, targetKey) {
+  const labels = new Set();
+  for (const path of nonRustReaderPaths.get(`${pkg.name}\u0000${targetKey}`) ?? []) {
+    if (path === WHOLE_CHECKOUT) {
+      labels.add("//:workspace_runfiles");
+      continue;
+    }
+    const isDirectory = path.endsWith("/");
+    const absolute = resolve(root, path);
+    // A row whose path is gone names nothing to read; the guard fails on it.
+    if (!existsSync(absolute)) continue;
+    const bazelPackage = bazelPackageDirOwning(isDirectory ? resolve(absolute, "_") : absolute);
+    if (bazelPackage === root) {
+      if (isDirectory) {
+        labels.add(rootReaderDirLabel(path));
+      } else {
+        rootIncludedFiles.add(path);
+        labels.add(`//:${path}`);
+      }
+      continue;
+    }
+    const bazelPackageDir = relative(root, bazelPackage).replaceAll("\\", "/");
+    const file = isDirectory ? "" : relative(bazelPackage, absolute).replaceAll("\\", "/");
+    const nonMember = nonMemberPackageFileLabels.get(bazelPackageDir);
+    if (nonMember) {
+      labels.add(nonMember(file));
+    } else if (memberPackageDirs.has(bazelPackageDir)) {
+      labels.add(
+        file === "BUILD.bazel" || file === "BUILD"
+          ? `//${bazelPackageDir}:build_file`
+          : `//${bazelPackageDir}:package_runfiles`,
+      );
+    } else {
+      throw new Error(
+        `${pkg.name} ${targetKey} reads ${path}, owned by Bazel package //${bazelPackageDir}, which has no label for it; add one to nonMemberPackageFileLabels`,
+      );
+    }
+  }
+  return [...labels].sort();
+}
+
 // The `live` tag marks tests that need a real provider (keys, network). Every
 // Bazel CI lane filters it out; the live lanes name their targets
 // explicitly. It is an explicit opt-in: a test is live when it requires the
@@ -1550,6 +1643,14 @@ function testTagsFromName(pkg, target) {
 // the cargo-equivalent lanes run Cargo in the workspace copy, and Cargo reads
 // every workspace member (a member glob such as meta/crates/* that matches
 // nothing fails the whole workspace).
+// The directories of the workspace's member packages: each is a Bazel
+// package that declares `package_runfiles` and `build_file`.
+const memberPackageDirs = new Set(
+  [...localPackages.values(), ...inTreePathPackages, ...productPackages]
+    .map((pkg) => relative(root, packageDir(pkg)).replaceAll("\\", "/"))
+    .filter((dir) => dir !== ""),
+);
+
 const packageRunfileLabels = [
   ...new Set(
     [...localPackages.values(), ...inTreePathPackages, ...productPackages]
@@ -1847,8 +1948,9 @@ function writeRootBuild(fastTestLabels, e2eSystemTestLabels, surfaceFeatureMatri
     ``,
     ...(rootIncludedFiles.size
       ? [
-          `# Root-package files that crates embed through include macros; see`,
-          `# compileData() in scripts/generate-bazel-rust-builds.mjs.`,
+          `# Root-package files that crates embed through include macros (see`,
+          `# compileData() in scripts/generate-bazel-rust-builds.mjs) or that a`,
+          `# test reads (readerDataLabels(), from scripts/ci-non-rust-readers.json).`,
           `exports_files(`,
           `    [`,
           ...[...rootIncludedFiles].sort().map((file) => `        ${q(file)},`),
@@ -1856,6 +1958,34 @@ function writeRootBuild(fastTestLabels, e2eSystemTestLabels, surfaceFeatureMatri
           `    visibility = ["//visibility:public"],`,
           `)`,
           ``,
+        ]
+      : []),
+    ...(rootReaderDirs.size
+      ? [
+          `# Directories of the root package that a test reads whole, by the`,
+          `# readers inventory (scripts/ci-non-rust-readers.json).`,
+          ...[...rootReaderDirs].sort(([a], [b]) => a.localeCompare(b)).flatMap(([dir, name]) => [
+            `filegroup(`,
+            `    name = ${q(name)},`,
+            `    srcs = glob(`,
+            `        [${q(`${dir}**`)}],`,
+            `        exclude = [`,
+            `            "**/node_modules/**",`,
+            `            "**/*.log",`,
+            `            "**/secrets.env",`,
+            `            "**/*credential*.json",`,
+            `            "**/*credentials*.json",`,
+            `            "**/*service-account*.json",`,
+            `            "**/*service_account*.json",`,
+            `            "**/BUILD",`,
+            `            "**/BUILD.bazel",`,
+            `        ],`,
+            `        allow_empty = True,`,
+            `    ),`,
+            `    visibility = ["//visibility:public"],`,
+            `)`,
+            ``,
+          ]),
         ]
       : []),
     `filegroup(`,
@@ -2603,6 +2733,10 @@ for (const pkg of localPackages.values()) {
           env.push(`        "WORKSPACE_ROOT": ".",`);
         }
       }
+      // The repository files the readers inventory says this test reads.
+      for (const label of readerDataLabels(pkg, `test:${target.name}`)) {
+        data.push(label === currentPackageRunfiles ? ":package_runfiles" : label);
+      }
       attrs.splice(attrs.length - 1, 0, `    data = ${listExpr([...new Set(data)])},`);
       if (env.length) {
         attrs.splice(attrs.length - 1, 0, `    env = {\n${env.join("\n")}\n    },`);
@@ -2759,6 +2893,9 @@ for (const pkg of localPackages.values()) {
         ...workspaceDataLabels(target, crateScanSource(target, dir)).filter(
           (label) => label !== currentPackageRunfiles,
         ),
+        // The repository files the readers inventory says the library's own
+        // tests read.
+        ...readerDataLabels(pkg, "lib").filter((label) => label !== currentPackageRunfiles),
       ];
       const unitEnv = [`        "RUST_MIN_STACK": "8388608",`, ...SINGLE_THREADED_TEST_ENV];
       // Single-threaded, so the heavy binaries need the 900s budget: the

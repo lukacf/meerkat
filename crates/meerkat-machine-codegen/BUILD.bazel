@@ -671,6 +671,8 @@ rust_test(
     data = [
         ":package_runfiles",
         "//:workspace_runfiles",
+        "//:specs/machines/mob_machine/model.tla",
+        "//crates/meerkat-machine-kernels:package_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

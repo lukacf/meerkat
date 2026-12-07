@@ -359,6 +359,8 @@ rust_test(
         "//crates/meerkat-rpc:cargo_manifest",
         "//crates/meerkat-rpc:package_runfiles",
         "//:workspace_runfiles",
+        "//:.cargo/config.toml",
+        "//:MODULE.bazel",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

@@ -713,6 +713,10 @@ rust_test(
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//:workspace_runfiles",
+        "//:docs/reference/machine-authority.mdx",
+        "//:reader_dir_claude_skills",
+        "//:reader_dir_docs",
+        "//:reader_dir_docs_internal",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

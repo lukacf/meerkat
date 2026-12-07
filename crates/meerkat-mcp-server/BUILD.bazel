@@ -662,6 +662,7 @@ rust_test(
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
+        "//:tests/fixtures/live_smoke/support.rs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

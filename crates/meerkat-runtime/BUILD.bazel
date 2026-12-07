@@ -1003,6 +1003,8 @@ rust_test(
         "//crates/meerkat-machine-schema:package_runfiles",
         "//crates/meerkat-mcp-server:package_runfiles",
         "//crates/meerkat:package_runfiles",
+        "//:specs/machines/meerkat_machine/contract.md",
+        "//:specs/machines/meerkat_machine/model.tla",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -3611,6 +3613,7 @@ rust_test(
     size = "medium",
     data = [
         ":package_runfiles",
+        "//crates/meerkat-contracts:package_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

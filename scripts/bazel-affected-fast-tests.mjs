@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { CORE, loadProducts, productOfPath } from "./ci-products.mjs";
 import {
   crateName,
   gitLines,
@@ -65,7 +66,16 @@ function changedFiles() {
 
 const metadata = readMetadata();
 
-const packages = workspacePackages(metadata);
+// Core's members only. The other products (ci/products.json) build with
+// Cargo: scripts/generate-bazel-rust-builds.mjs gives their members a BUILD
+// file that exports the manifest and declares no rule, so a label derived
+// from their Cargo targets names nothing (the workspace build and clippy
+// lanes failed to load `//meta/crates/meerkat-meta:meerkat_meta` and the
+// like). A change under a product root therefore selects no label of its own.
+const products = loadProducts();
+const packages = workspacePackages(metadata).filter(
+  (pkg) => productOfPath(packageDir(pkg), products) === CORE,
+);
 const byId = new Map(packages.map((pkg) => [pkg.id, pkg]));
 const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
 const dirs = packageDirs(packages);

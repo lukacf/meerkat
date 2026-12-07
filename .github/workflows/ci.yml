@@ -3999,7 +3999,12 @@ jobs:
     # 39209102985's 1329 s lane, over the 1080 s lane budget. The push runs
     # the wasm build and the browser suites (deferred_to_push names them).
     if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web == 'true' }}
-    runs-on: ubuntu-24.04
+    # A push or a dispatch can run the job on the push runner (the clippy
+    # job's comment). On a hosted runner the cold wasm build after a release
+    # version bump had run 49 minutes when the old cap cancelled the job
+    # (main push 47526839753), and the job failed 52 minutes in with that
+    # step unfinished and no log (dispatch 47868667867).
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # Sized from measurement (2026-09-29). Warm (sccache 100% hits, e.g. job
     # 109577859270): 4.5 min, 2 min of it the wasm build. Cold, a pull request
     # that changes meerkat-core, so all 27 workspace crates of the wasm graph

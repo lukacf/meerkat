@@ -2605,7 +2605,7 @@ for (const path of [
     .split("\n")
     .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
   const pushRunnerJobs = pushRunnerReads.filter((line) => line.startsWith("    runs-on: "));
-  assert.equal(pushRunnerJobs.length, 16, "sixteen jobs choose the push runner");
+  assert.equal(pushRunnerJobs.length, 17, "seventeen jobs choose the push runner");
   for (const line of pushRunnerJobs) {
     assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
   }

@@ -706,10 +706,14 @@ carries the change. A dispatch is not filtered.
 It is Cargo-only on
 GitHub-hosted runners, except that on a push or a dispatch the heavy Cargo
 lanes (Clippy, the unit lanes of a push, the closure tests and check, the
-feature checks, rustdoc, the integration suites, the governed JSONL lane and
-the TLC audits) run on the runner the repository variable
+feature checks, rustdoc, the integration suites, the governed JSONL lane,
+the TLC audits and the example web suites) run on the runner the repository
+variable
 `MEERKAT_CI_PUSH_RUNNER` names when the owner has set it (a pull request never
-reads it; see `docs/reference/build-and-ci.mdx`). A pull request runs what fits the 20-minute cap from
+reads it; Meta CI's jobs that compile Rust on a push or a dispatch read the
+same variable; see `docs/reference/build-and-ci.mdx`, which also says how a
+dispatch on a `rel/**` branch fills the compile cache before a release
+merge). A pull request runs what fits the 20-minute cap from
 the start of the pre-push hook to a green `CI gate`; the push runs every lane,
 and its CI must be green before a release tag (`require_ci_green`):
 - `changes` classifies the diff with `scripts/ci-cargo-lanes.mjs --event

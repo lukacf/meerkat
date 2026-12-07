@@ -405,7 +405,10 @@ The hosted account runs 40 jobs at a time, so a whole-workspace push (about
 228 jobs) takes three to four and a half hours there. On a push or a
 dispatch, the heavy Cargo lanes (Clippy, the unit lanes of a push, the closure
 tests and check, the feature checks, rustdoc, the integration suites, the
-governed JSONL lane and the TLC audits) run on the runner the repository
+governed JSONL lane, the TLC audits and the example web suites, whose cold
+wasm build after a version bump takes about an hour on a hosted runner and
+has failed there) run on the
+runner the repository
 variable `MEERKAT_CI_PUSH_RUNNER` names: one JSON value, a label string or a
 list of labels such as `["self-hosted","meerkat-gcp"]`. While the variable is
 unset they run on `ubuntu-24.04` like every other lane. A pull request never
@@ -413,7 +416,20 @@ reads the variable, so code from a fork never reaches a runner it names; the
 lanes self-test binds the two forms of the line that reads it. The push's
 attestation records the variable's value as `cargo_lane_runner` when one is
 set (its `validation_backend` stays `github-hosted-cargo`, the name of the
-Cargo lanes' backend).
+Cargo lanes' backend). Meta CI reads the same variable with the same line on
+its jobs that compile Rust on a push or a dispatch (the SDK suite's gateway
+build, the examples, the feature checks, the voice and extension-state
+targets, the console backends and fixtures, the flow editor and the cache
+warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
+the long jobs of both workflows.
+
+A release changes the version of every workspace crate, so no object in the
+compile cache (sccache, a GCS bucket both workflows share) serves the release
+tree until something has compiled it. A dispatch of either workflow on a
+`rel/**` or `release/**` branch writes the cache
+(`.github/actions/setup-sccache-ci`); a dispatch on any other branch only
+reads it. Dispatch on such a branch at the release head before the release
+merge, and the push round at the release commit finds its libraries compiled.
 
 Only a release candidate runs its lanes, and starts Meta CI
 (`.github/workflows/meta-ci.yml`). A change is a candidate when it changes one

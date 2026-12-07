@@ -6753,8 +6753,6 @@ async fn a_launch_whose_declaration_holds_a_row_of_another_gateway_is_refused() 
 /// answers now, as the host's part of work orders reads it from the mob
 /// set.
 fn begin_read(host: &UnifiedRuntime, mob: &MobId) -> crate::work_order_exchange::BeginRead {
-    use crate::work_order_exchange::SeatLookup as _;
-
     let mut read = None;
     host.work_order_host()
         .seats()

@@ -1342,6 +1342,14 @@ impl StoredEngines {
     /// with both engines, and the composer is handed over with the memory
     /// and what the other mobs' engines are built with.
     pub(super) async fn launch(&self) -> Launched {
+        self.launch_with_write_scopes(crate::memory::StewardWriteScopes::All)
+            .await
+    }
+
+    async fn launch_with_write_scopes(
+        &self,
+        write_scopes: crate::memory::StewardWriteScopes,
+    ) -> Launched {
         let mut host = self
             .stored
             .launch_composed(MobBootstrapSpec::with_hosted_mob_memory_declared)
@@ -1368,6 +1376,7 @@ impl StoredEngines {
                 },
                 None,
                 MemoryStackOver {
+                    steward_write_scopes: write_scopes,
                     clients: Some(self.scripted.clients()),
                     ..Default::default()
                 },
@@ -1397,6 +1406,7 @@ impl StoredEngines {
                         state,
                         Arc::clone(&self.sessions) as Arc<dyn meerkat::SessionStore>,
                     )
+                    .with_steward_write_scopes(write_scopes)
                     .with_clients_in_tests(self.scripted.clients()),
                 )),
             ))
@@ -1727,8 +1737,18 @@ const NOTED_BEFORE_THE_UNLOAD: &str = "The second desk keeps the spare keys";
 /// memory and settles the interview.
 #[tokio::test]
 async fn a_harvest_recorded_before_an_unload_is_done_after_the_load() {
+    harvest_after_reload(crate::memory::StewardWriteScopes::All).await;
+}
+
+#[tokio::test]
+async fn a_reloaded_steward_keeps_the_hosts_identity_write_limit() {
+    harvest_after_reload(crate::memory::StewardWriteScopes::Identity).await;
+}
+
+async fn harvest_after_reload(write_scopes: crate::memory::StewardWriteScopes) {
     let stored = StoredEngines::new();
-    let launched = stored.launch().await;
+    let launched = stored.launch_with_write_scopes(write_scopes).await;
+    assert_eq!(launched.steward.write_scopes_in_tests(), write_scopes);
     let second = launched.hosted("second").await;
     let of_the_second = launched.store_of(&second);
     let realm = realm_of(&second);
@@ -1779,11 +1799,25 @@ async fn a_harvest_recorded_before_an_unload_is_done_after_the_load() {
         0,
         "the exit interview is settled"
     );
-    assert_eq!(
-        titles_in(&of_the_second, &Engined::shared_scope(&realm, &second)).await,
-        [NOTED_BEFORE_THE_UNLOAD],
-        "and the note is shared memory of the second mob"
-    );
+    let shared = titles_in(&of_the_second, &Engined::shared_scope(&realm, &second)).await;
+    let original = titles_in(
+        &of_the_second,
+        &MemoryScope::Identity {
+            realm,
+            identity: DESK.to_string(),
+        },
+    )
+    .await;
+    if write_scopes == crate::memory::StewardWriteScopes::All {
+        assert_eq!(shared, [NOTED_BEFORE_THE_UNLOAD]);
+        assert!(
+            original.is_empty(),
+            "the promoted identity record was retired"
+        );
+    } else {
+        assert!(shared.is_empty(), "a reload must not widen the write limit");
+        assert_eq!(original, [NOTED_BEFORE_THE_UNLOAD]);
+    }
     shut_down(&launched.host, &[&second]).await;
 }
 

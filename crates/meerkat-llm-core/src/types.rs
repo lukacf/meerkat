@@ -244,6 +244,14 @@ pub trait LlmClient: Send + Sync {
         self.authored_cache_breakpoints(request.request(), canonical_messages)
     }
 
+    /// Whether this exact prepared route accounts for every inference send in
+    /// its request-local counter. An opaque client defaults to unobserved;
+    /// decorators answer for the child bound to this request, not a mutable
+    /// client-wide selection. This observation performs no I/O.
+    fn counts_model_requests(&self, _request: &PreparedLlmRequest) -> bool {
+        false
+    }
+
     /// Stream a completion request
     ///
     /// Returns a stream of normalized events. The stream completes
@@ -362,6 +370,7 @@ impl LlmReplayProjection {
 #[derive(Debug, Clone)]
 pub struct PreparedLlmRequest {
     request: Arc<LlmRequest>,
+    model_request_counter: Option<meerkat_core::ModelRequestCounter>,
     route_witness: Option<LlmRequestRouteWitness>,
     replay_witness: Option<LlmRequestRouteWitness>,
     authorization: Option<meerkat_core::LlmRequestAuthorization>,
@@ -377,6 +386,7 @@ impl PreparedLlmRequest {
         request.messages = projection.messages;
         Self {
             request: Arc::new(request),
+            model_request_counter: None,
             route_witness: projection.route_witness,
             replay_witness: projection.replay_witness,
             authorization: None,
@@ -387,6 +397,22 @@ impl PreparedLlmRequest {
 
     pub fn request(&self) -> &LlmRequest {
         &self.request
+    }
+
+    /// Attach this run's counter to the immutable request (never to the
+    /// shared client). Its wire body and authorization facts are unchanged.
+    #[must_use]
+    pub fn with_model_request_counter(
+        mut self,
+        counter: meerkat_core::ModelRequestCounter,
+    ) -> Self {
+        self.model_request_counter = Some(counter);
+        self
+    }
+
+    /// Counter for the concrete inference transport to advance, if requested.
+    pub fn model_request_counter(&self) -> Option<&meerkat_core::ModelRequestCounter> {
+        self.model_request_counter.as_ref()
     }
 
     /// Mark this request as the agent's own work whatever its messages are:
@@ -437,6 +463,7 @@ impl PreparedLlmRequest {
     pub fn with_lowered_request(&self, request: LlmRequest) -> Self {
         Self {
             request: Arc::new(request),
+            model_request_counter: self.model_request_counter.clone(),
             route_witness: self.route_witness.clone(),
             replay_witness: self.replay_witness.clone(),
             authorization: self.authorization.clone(),

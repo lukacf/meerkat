@@ -418,6 +418,11 @@ fn nothing_is_hashed_under_the_ledger_lock() {
         })
         .collect();
     assert_eq!(uses.len(), 2, "record and look up: {uses:?}");
+    assert_eq!(
+        source.matches(".with_inner(").count(),
+        uses.len(),
+        "prefix lookups and snapshot copies must use the same two digest operations"
+    );
     for call in uses {
         assert!(
             call.starts_with("self.with_inner(|inner| inner."),
@@ -430,6 +435,35 @@ fn nothing_is_hashed_under_the_ledger_lock() {
             );
         }
     }
+}
+
+#[test]
+fn snapshot_retains_only_a_response_prefix_the_source_received() {
+    let source = Arc::new(OpenAiContinuityLedger::new());
+    let receiver = target_of(public_api(), &source);
+    let snapshot = Arc::new(OpenAiContinuityLedger::new());
+    let copy = target_of(public_api(), &snapshot);
+    let history = [Message::System(crate::types::SystemMessage::new(
+        "original",
+    ))];
+    let changed = [Message::System(crate::types::SystemMessage::new("edited"))];
+    let step = response("source");
+
+    source.record_response_for_request(
+        receiver.issuer(),
+        &history,
+        step.iter().flat_map(OpenAiContinuityMaterial::of_block),
+    );
+    assert!(source.received_step_from(receiver.issuer(), &step));
+    receiver.retain_response_prefix_in(&snapshot, "resp_1", &changed);
+    assert!(!copy.received_response_with_prefix("resp_1", &changed));
+    assert!(!copy.received_response_with_prefix("resp_1", &history));
+
+    receiver.retain_response_prefix_in(&snapshot, "resp_1", &history);
+    assert!(copy.received_response_with_prefix("resp_1", &history));
+    assert!(!copy.received_response_with_prefix("resp_2", &history));
+    assert!(!target_of(copilot(), &snapshot).received_response_with_prefix("resp_1", &history));
+    assert!(!snapshot.received_step_from(copy.issuer(), &step));
 }
 
 /// Metadata of another provider family is none of the ledger's material: it

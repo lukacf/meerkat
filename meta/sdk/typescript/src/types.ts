@@ -646,6 +646,35 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
   };
 }
 
+/**
+ * Result of purging the content of a tombstoned memory record. `purged` is
+ * false when nothing was purged: the id is unknown, is a record of another
+ * scope, or was purged before. `purgedIds` names every record whose content
+ * was blanked: the record and the earlier versions it replaced.
+ */
+export interface AgentMemoryPurgeResult {
+  readonly memoryId: string;
+  readonly purged: boolean;
+  readonly purgedIds: readonly string[];
+}
+
+export function parseAgentMemoryPurgeResult(raw: unknown): AgentMemoryPurgeResult {
+  const d = asRecord(raw);
+  const memoryId = requiredStringField(d, "memory_id", "agent_memory_purge_result");
+  if (typeof d.purged !== "boolean") {
+    throw new Error("agent_memory_purge_result.purged must be a boolean");
+  }
+  const purgedIds = d.purged_ids ?? [];
+  if (!Array.isArray(purgedIds) || purgedIds.some((id) => typeof id !== "string")) {
+    throw new Error("agent_memory_purge_result.purged_ids must be an array of strings");
+  }
+  return {
+    memoryId,
+    purged: d.purged,
+    purgedIds: purgedIds as string[],
+  };
+}
+
 /** Result of meta/agent_memory/update: the superseding record's id. */
 export interface AgentMemoryUpdateResult {
   readonly memoryId: string;
@@ -6679,6 +6708,56 @@ export function supportsHostedMobs(
     ? (capabilities as readonly string[])
     : (capabilities as CapabilitiesResult).featureCapabilities;
   return features.includes(HOSTED_MOBS);
+}
+
+/**
+ * The `meta/capabilities` feature capability that says the gateway serves
+ * work orders for the mob to this caller (`meta/workgraph/orders/*`).
+ */
+export const WORK_ORDERS_V1 = "work_orders.v1" as const;
+
+/**
+ * Whether this gateway serves work orders for the mob to this caller: its
+ * `featureCapabilities` name `"work_orders.v1"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`. The gateway lists
+ * the name where the mob has a WorkGraph, the launch bound the host's part
+ * of work orders, and the caller may read its orders. Check it before using
+ * the order calls of a handle: they send their request either way, and a
+ * gateway without work orders answers method not found.
+ */
+export function supportsWorkOrders(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(WORK_ORDERS_V1);
+}
+
+/**
+ * The `meta/capabilities` feature capability that says the launch carries
+ * the exchange declaration that is applied.
+ */
+export const WORK_ORDERS_LAUNCH_DECLARATION_V1 = "work_orders.launch_declaration.v1" as const;
+
+/**
+ * Whether the launch carries the exchange declaration that is applied: the
+ * gateway's `featureCapabilities` name `"work_orders.launch_declaration.v1"`.
+ * Takes a {@link CapabilitiesResult} or its `featureCapabilities`. The name
+ * says where the applied declaration came from: the launch's options, and
+ * it stands. It is listed no more once another declaration is applied at
+ * run time. It pins no member: every load of a mob begins with no declared
+ * member pinned, and a member takes a new offer only after a
+ * `workgraphExchangesApply` in that load (the same revision again is such
+ * an apply). Listed to a caller that may read the exchange.
+ */
+export function supportsWorkOrderLaunchDeclaration(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(WORK_ORDERS_LAUNCH_DECLARATION_V1);
 }
 
 /**

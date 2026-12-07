@@ -258,6 +258,98 @@ MOB_HOSTING_REFUSED_CODE: int = -32059
 MOB_HOSTING_REFUSAL_KINDS: frozenset[str] = frozenset(
     {"mob_exists", "invalid_mob_id", "default_mob", "mob_not_stopped", "mob_busy"}
 )
+# An exchange call (``meta/workgraph/exchanges/*``) was refused or failed.
+# The error data is ``{"kind", "detail", ...the kind's own members}``.
+WORK_ORDER_EXCHANGE_REFUSED_CODE: int = -32060
+# The kinds of an exchange error this SDK knows. Every kind but
+# ``exchange_outcome_not_known`` says that nothing changed.
+# ``exchange_apply_refused``: the apply was refused (``refusal`` says why).
+# ``exchange_declaration_invalid``: the declaration's text does not read.
+# ``exchange_declaration_unreadable``: the stored declaration cannot be read
+# by this release, and nothing is applied over it.
+# ``exchange_candidate_launch``: a candidate launch applies nothing.
+# ``exchange_records_keep_nothing``: the host's records would not keep a
+# declaration applied at run time; declare it at launch.
+# ``exchange_not_recorded``: the declaration could not be recorded; nothing
+# changed, and the gateway makes no apply of it by itself. An apply the
+# gateway still owes for an earlier declaration stays owed.
+# ``exchange_outcome_not_known``: the record was written with an outcome
+# that is not known; the rows in ``pending`` answer unknown until a
+# declaration is applied again. Where an apply's record write, or the swap
+# after it, ended so, the gateway makes that apply again by
+# itself, one attempt each pass; it stays owed until an attempt answers or
+# is refused for what the declaration is, or until an operator's apply
+# answers or ends with no known outcome itself (which takes its place).
+# An operator's apply that is refused, or that answers that nothing was
+# recorded, leaves it owed. The kind is also answered where the apply
+# ended by a fault before anything was marked: nothing is owed then, and
+# the declaration is applied again by the caller.
+# ``exchange_seats_not_known``: the apply could not read the seat of a
+# member the declaration names, or of a member of a mob whose every member
+# a row lets offer (``mob`` and ``member`` say which), or the gateway could
+# not read a mob's set at that moment (``mob`` alone); nobody was marked,
+# and the same declaration can be applied again.
+WORK_ORDER_EXCHANGE_ERROR_KINDS: frozenset[str] = frozenset(
+    {
+        "exchange_apply_refused",
+        "exchange_declaration_invalid",
+        "exchange_declaration_unreadable",
+        "exchange_candidate_launch",
+        "exchange_records_keep_nothing",
+        "exchange_not_recorded",
+        "exchange_outcome_not_known",
+        "exchange_seats_not_known",
+    }
+)
+# Why an apply was refused (``refusal`` of ``exchange_apply_refused``):
+# the declaration's revision is lower than the applied one, it has the
+# applied revision and other content, it puts a new row in force while
+# too many withdrawn rows would stand after it, or it holds a row whose
+# other mob is another gateway's, which the gateway does not serve
+# (``route_not_served``).
+WORK_ORDER_EXCHANGE_APPLY_REFUSALS: frozenset[str] = frozenset(
+    {"older_revision", "other_content", "too_many_withdrawn", "route_not_served"}
+)
+# An order call (``meta/workgraph/orders/*``) was refused by Core's order
+# service; nothing of it was written. One number for every refusal: the
+# error data is ``{"kind", ...the refusal's own fields}`` and ``kind`` is
+# Core's refusal code.
+WORK_ORDER_REFUSED_CODE: int = -32061
+# Core's refusal codes, as this SDK knows them. The list is Core's and may
+# gain codes: a code this SDK does not list is still the refusal, with its
+# token in ``kind`` and ``known_kind`` false.
+WORK_ORDER_REFUSAL_KINDS: frozenset[str] = frozenset(
+    {
+        "actor_required",
+        "not_intended_acceptor",
+        "not_offerer",
+        "not_holder",
+        "stale_order_version",
+        "order_state_mismatch",
+        "offer_expired",
+        "item_revision_moved",
+        "old_owner_mismatch",
+        "old_owner_lease_expired",
+        "item_not_transferable",
+        "acceptor_not_seated",
+        "parent_not_held",
+        "order_pending",
+        "order_held",
+        "order_close_required",
+        "evidence_required",
+        "evidence_unknown",
+        "attention_target_occupied",
+        "authority_not_live",
+        "authority_fence_unsupported",
+        "protocol_unsupported",
+        "custody_stays_local",
+        "counterpart_decides",
+        "order_not_found",
+        "operation_not_served",
+        "authority_not_installed",
+        "authority_not_known",
+    }
+)
 # A wake Core holds until an operator acts rides JSON-RPC's internal-error
 # code with structured data; the data ``kind`` names the hold.
 IDENTITY_WAKE_HELD_KINDS: frozenset[str] = frozenset(
@@ -1224,6 +1316,301 @@ class MobHostingRefusedError(RpcError):
     @property
     def details(self) -> Mapping[str, Any]:
         return self.refusal.details
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkOrderRefusal:
+    """Why Core's order service refused an order call
+    (``meta/workgraph/orders/*``).
+
+    ``kind`` is Core's refusal code, one of :data:`WORK_ORDER_REFUSAL_KINDS`.
+    ``details`` holds the refusal's own fields under the wire's names: for
+    example ``order_id``, ``expected`` and ``current`` for
+    ``stale_order_version``; ``order_id``, ``state``, ``version`` and
+    ``holder`` for ``order_state_mismatch``; ``order_id`` for
+    ``order_not_found``; none for ``authority_not_live``.
+
+    The list of codes is Core's and may gain codes. A code this SDK does
+    not list reaches you as the same type with its token in ``kind`` and
+    :attr:`known_kind` false: it is never an exception of another type and
+    never read as a code this SDK knows. Decide by ``kind`` and
+    ``details``; the error's message is for display only.
+    """
+
+    kind: str
+    details: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def known_kind(self) -> bool:
+        """Whether ``kind`` is one of :data:`WORK_ORDER_REFUSAL_KINDS`."""
+        return self.kind in WORK_ORDER_REFUSAL_KINDS
+
+    @classmethod
+    def from_dict(cls, data: Any) -> WorkOrderRefusal | None:
+        """The refusal ``data`` carries; ``None`` unless it is an object
+        whose ``kind`` is text."""
+        if not isinstance(data, dict):
+            return None
+        kind = data.get("kind")
+        if not isinstance(kind, str):
+            return None
+        return cls(
+            kind=kind,
+            details={key: value for key, value in data.items() if key != "kind"},
+        )
+
+
+class WorkOrderRefusedError(RpcError):
+    """Raised when Core's order service refused an order call
+    (``meta/workgraph/orders/*``); nothing of it was written.
+
+    This is the one refusal error of those calls. The gateway answers
+    :data:`WORK_ORDER_REFUSED_CODE` with the refusal as the error data;
+    both must match, and any other answer stays a plain :class:`RpcError`.
+    ``refusal`` is the :class:`WorkOrderRefusal`; ``kind``, ``known_kind``
+    and ``details`` read it. A kind this SDK does not list is still this
+    error.
+
+    Every failure on the acceptor's side of a new offer is one answer,
+    ``authority_not_live``, whatever its cause: a name no member holds, a
+    member no apply of the exchange declaration has reached, a member the
+    caller may not see. Why a declared member takes no offer is read on the
+    host's side, with ``workgraph_exchanges_get``.
+
+    ``authority_not_known`` is another answer and says nothing about either
+    party: the host could not read, at that moment, what the call stands on
+    (a mob it has not loaded and cannot read, a load in flight). Nothing
+    was written and no key was recorded: the same call with the same
+    ``operation_key`` may be made again. A call made while the mob's
+    roster is being changed (for example, a member is being placed or
+    retired) can be answered so: an offer, for one, is admitted under the
+    same key once the change is over. So can an offer or an accept where
+    the host could not read a member's seat or how the member stands under
+    the exchange declaration, and an offer to a member of a mob while an
+    apply that names a new acceptor in that mob is being recorded.
+
+    A key that was already recorded with other content is not a refusal:
+    it is the outcome ``conflict``. Params the gateway cannot read are
+    JSON-RPC invalid params (``-32602``), and a WorkGraph failure that is
+    no refusal keeps its own code with data ``kind`` ``workgraph_error``:
+    both stay plain :class:`RpcError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        refusal: WorkOrderRefusal,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            WORK_ORDER_REFUSED_CODE,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.refusal = refusal
+
+    @property
+    def kind(self) -> str:
+        return self.refusal.kind
+
+    @property
+    def known_kind(self) -> bool:
+        return self.refusal.known_kind
+
+    @property
+    def details(self) -> Mapping[str, Any]:
+        return self.refusal.details
+
+
+# The members of an exchange error's data that are not the kind's own.
+_WORK_ORDER_EXCHANGE_ERROR_MEMBERS: frozenset[str] = frozenset({"kind", "detail"})
+
+
+class WorkOrderExchangeError(RpcError):
+    """Raised when an exchange call (``meta/workgraph/exchanges/*``) was
+    refused or failed.
+
+    The gateway answers :data:`WORK_ORDER_EXCHANGE_REFUSED_CODE` with data
+    whose ``kind`` says which; both must match, and any other answer stays
+    a plain :class:`RpcError`. ``kind`` is one of
+    :data:`WORK_ORDER_EXCHANGE_ERROR_KINDS`; a kind this SDK does not list
+    is still this error, with its token in ``kind`` and ``known_kind``
+    false. ``detail`` is the gateway's sentence (the error's message when
+    it sent none), for display only. ``details`` holds the kind's own
+    members under the wire's names.
+
+    Three kinds have a class of their own:
+    :class:`WorkOrderExchangeApplyRefusedError` (``exchange_apply_refused``),
+    :class:`WorkOrderExchangeOutcomeNotKnownError`
+    (``exchange_outcome_not_known``) and
+    :class:`WorkOrderExchangeSeatsNotKnownError`
+    (``exchange_seats_not_known``). Every known kind but the second says
+    that nothing changed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            WORK_ORDER_EXCHANGE_REFUSED_CODE,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.kind = kind
+
+    @property
+    def known_kind(self) -> bool:
+        """Whether ``kind`` is one of :data:`WORK_ORDER_EXCHANGE_ERROR_KINDS`."""
+        return self.kind in WORK_ORDER_EXCHANGE_ERROR_KINDS
+
+    @property
+    def detail(self) -> str:
+        detail = self.data.get("detail") if isinstance(self.data, dict) else None
+        return detail if isinstance(detail, str) else str(self)
+
+    @property
+    def details(self) -> Mapping[str, Any]:
+        if not isinstance(self.data, dict):
+            return {}
+        return {
+            key: value
+            for key, value in self.data.items()
+            if key not in _WORK_ORDER_EXCHANGE_ERROR_MEMBERS
+        }
+
+
+class WorkOrderExchangeApplyRefusedError(WorkOrderExchangeError):
+    """Raised when an apply of an exchange declaration was refused
+    (``kind`` ``exchange_apply_refused``); nothing changed.
+
+    ``refusal`` says why, one of
+    :data:`WORK_ORDER_EXCHANGE_APPLY_REFUSALS`: ``older_revision`` (the
+    declaration's revision is lower than the applied one) and
+    ``other_content`` (it has the applied revision and other content), both
+    with ``applied_revision``; ``too_many_withdrawn`` (it puts a new row in
+    force while too many withdrawn rows would stand), with ``withdrawn``;
+    ``route_not_served`` (it holds a row whose other mob is another
+    gateway's, which the gateway does not serve), with ``pair``, the id
+    of the first such row. A refusal this SDK does not list is kept as
+    the gateway sent it, with ``known_refusal`` false; ``None`` when the
+    gateway sent none.
+    """
+
+    @property
+    def refusal(self) -> str | None:
+        refusal = self.data.get("refusal") if isinstance(self.data, dict) else None
+        return refusal if isinstance(refusal, str) else None
+
+    @property
+    def known_refusal(self) -> bool:
+        """Whether ``refusal`` is one of
+        :data:`WORK_ORDER_EXCHANGE_APPLY_REFUSALS`."""
+        return self.refusal in WORK_ORDER_EXCHANGE_APPLY_REFUSALS
+
+    @property
+    def applied_revision(self) -> int | None:
+        return _whole_number(self.data, "applied_revision")
+
+    @property
+    def withdrawn(self) -> int | None:
+        return _whole_number(self.data, "withdrawn")
+
+    @property
+    def pair(self) -> str | None:
+        """The id of the row a ``route_not_served`` refusal names;
+        ``None`` for every other refusal."""
+        pair = self.data.get("pair") if isinstance(self.data, dict) else None
+        return pair if isinstance(pair, str) else None
+
+
+class WorkOrderExchangeOutcomeNotKnownError(WorkOrderExchangeError):
+    """Raised when an apply's record was written with an outcome that is
+    not known (``kind`` ``exchange_outcome_not_known``): the record may
+    hold what was written.
+
+    ``pending`` lists the rows the apply changes or removes, each
+    ``{"pair": id, "generation": n}``: they answer unknown until a
+    declaration is applied again, which reads the record first. Apply the
+    declaration again; do not read this as "nothing changed".
+    """
+
+    @property
+    def pending(self) -> tuple[Mapping[str, Any], ...]:
+        pending = self.data.get("pending") if isinstance(self.data, dict) else None
+        if not isinstance(pending, list):
+            return ()
+        return tuple(dict(row) for row in pending if isinstance(row, dict))
+
+
+class WorkOrderExchangeSeatsNotKnownError(WorkOrderExchangeError):
+    """Raised when an apply could not read the seat of a member its
+    declaration names, or of a member of a mob whose every member a row
+    lets offer (``kind`` ``exchange_seats_not_known``); nothing changed
+    and nobody was marked.
+
+    ``mob`` and ``member`` name the member whose seat could not be read;
+    ``member`` can be a name the declaration does not hold. Each is
+    ``None`` when the gateway sent none. ``member`` is ``None`` beside a
+    ``mob`` where the gateway could not read that mob's set at that moment:
+    that is a fact of the mob, and no member's seat was read. The same
+    declaration can be applied again.
+    """
+
+    @property
+    def mob(self) -> str | None:
+        mob = self.data.get("mob") if isinstance(self.data, dict) else None
+        return mob if isinstance(mob, str) else None
+
+    @property
+    def member(self) -> str | None:
+        member = self.data.get("member") if isinstance(self.data, dict) else None
+        return member if isinstance(member, str) else None
+
+
+def _whole_number(data: Any, member: str) -> int | None:
+    value = data.get(member) if isinstance(data, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def work_order_exchange_error_from_rpc(
+    message: str,
+    *,
+    request_id: str = "",
+    method: str = "",
+    data: Any | None = None,
+) -> WorkOrderExchangeError | None:
+    """The typed exchange error for the data of a
+    :data:`WORK_ORDER_EXCHANGE_REFUSED_CODE` answer; ``None`` unless the
+    data is an object whose ``kind`` is text. The class is chosen by
+    ``kind`` alone; the message is never read."""
+    if not isinstance(data, dict):
+        return None
+    kind = data.get("kind")
+    if not isinstance(kind, str):
+        return None
+    error_class: type[WorkOrderExchangeError] = WorkOrderExchangeError
+    if kind == "exchange_apply_refused":
+        error_class = WorkOrderExchangeApplyRefusedError
+    elif kind == "exchange_outcome_not_known":
+        error_class = WorkOrderExchangeOutcomeNotKnownError
+    elif kind == "exchange_seats_not_known":
+        error_class = WorkOrderExchangeSeatsNotKnownError
+    return error_class(message, kind=kind, request_id=request_id, method=method, data=data)
 
 
 class RealmMcpRefusedError(RpcError):

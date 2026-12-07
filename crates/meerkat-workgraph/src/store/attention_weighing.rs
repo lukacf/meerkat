@@ -311,6 +311,14 @@ impl AttentionItemWriteMark {
         }
     }
 
+    /// Whether the write carries a mark: `false` for [`Self::none`]. Read
+    /// where a failed commit call is answered, which only a store with a
+    /// commit call does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn carries_a_mark(&self) -> bool {
+        self.mark.is_some()
+    }
+
     /// This mark with the sessions the host says are its named writer's
     /// own: see `the_writers_sessions`, which answers them from the host's
     /// facts of the call.

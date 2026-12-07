@@ -2615,6 +2615,40 @@ impl AccessView {
         self.is_admin
     }
 
+    /// Whether the access configuration lists an administrator: until it
+    /// does, nobody can be given a tool to add to an agent.
+    pub(crate) fn names_an_administrator(&self) -> bool {
+        self.config
+            .admins
+            .iter()
+            .any(|admin| !admin.trim().is_empty())
+    }
+
+    /// Whether this caller may add the single tool `unit` to the agent
+    /// `attributes` describe ([`super::model::ACTION_AGENT_TOOLS_ASSIGN`]):
+    /// an administrator may add every tool the host makes available; any
+    /// other caller only where the rules are enforced and a rule that
+    /// applies to the caller and the agent names that tool as its unit
+    /// ([`AccessControlConfig::for_tool_unit`]). The bare action and a
+    /// wildcard give no tool, so no rule written before the action existed
+    /// gives one.
+    pub(crate) fn allows_tool_unit(
+        &self,
+        attributes: &AgentResourceAttributes,
+        unit: &str,
+    ) -> bool {
+        if self.is_admin {
+            return true;
+        }
+        if !self.config.enabled {
+            return false;
+        }
+        let mut view = self.clone();
+        view.config = Arc::new(self.config.for_tool_unit(unit));
+        view.decide_agent_with_attributes(super::model::ACTION_AGENT_TOOLS_ASSIGN, attributes)
+            .is_allow()
+    }
+
     /// The private-owner key this caller owns private agents under
     /// ([`super::PRIVATE_TO_LABEL`]), if any.
     pub fn private_owner_key(&self) -> Option<&str> {

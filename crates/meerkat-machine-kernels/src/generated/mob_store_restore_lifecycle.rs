@@ -355,6 +355,8 @@ pub enum MobStoreRestoreRefusal {
     StopUnread,
     #[serde(rename = "StopKnown")]
     StopKnown,
+    #[serde(rename = "BeginNotAhead")]
+    BeginNotAhead,
 }
 impl MobStoreRestoreRefusal {
     pub fn as_str(&self) -> &'static str {
@@ -383,6 +385,7 @@ impl MobStoreRestoreRefusal {
             Self::Stopped => "Stopped",
             Self::StopUnread => "StopUnread",
             Self::StopKnown => "StopKnown",
+            Self::BeginNotAhead => "BeginNotAhead",
         }
     }
 }
@@ -414,6 +417,7 @@ impl std::convert::TryFrom<&str> for MobStoreRestoreRefusal {
             "Stopped" => Ok(Self::Stopped),
             "StopUnread" => Ok(Self::StopUnread),
             "StopKnown" => Ok(Self::StopKnown),
+            "BeginNotAhead" => Ok(Self::BeginNotAhead),
             other => Err(format!("invalid MobStoreRestoreRefusal value `{other}`")),
         }
     }
@@ -613,6 +617,7 @@ pub struct State {
     pub vacant: bool,
     pub stop: MobStoreStop,
     pub known: bool,
+    pub begin: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -624,20 +629,25 @@ pub mod inputs {
     #[allow(unused_imports)]
     use super::*;
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct Census {}
+    pub struct Census {
+        pub begin: u64,
+    }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Register {
         pub holder_ended: bool,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Declare {
         pub vacant: bool,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct EndLaunchWait {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RequestLoad {
         pub trigger: MobStoreLoadTrigger,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveLoad {
@@ -647,6 +657,7 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RequestRetry {
         pub trigger: MobStoreRetryTrigger,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveRetry {
@@ -663,12 +674,14 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReleaseHeld {
         pub outcome: MobStoreRestoreOutcome,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Destroy {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RequestCreate {
         pub launch: bool,
+        pub begin: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveCreate {
@@ -851,6 +864,7 @@ pub enum EffectKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransitionId {
     CensusDormant,
+    CensusDormantBeginNotAhead,
     CensusQuarantined,
     CensusLoading,
     CensusManaged,
@@ -860,10 +874,13 @@ pub enum TransitionId {
     CensusGone,
     CensusCreating,
     RegisterDormant,
+    RegisterDormantBeginNotAhead,
     RegisterDormantLaunchOwned,
     RegisterManagedHostHandle,
+    RegisterManagedHostHandleBeginNotAhead,
     RegisterManagedHostHandleSetRun,
     RegisterManagedHostHandleOverEnded,
+    RegisterManagedHostHandleOverEndedBeginNotAhead,
     RegisterManagedLaunchOwned,
     RegisterLoading,
     RegisterHeld,
@@ -873,6 +890,7 @@ pub enum TransitionId {
     RegisterGone,
     RegisterCreating,
     DeclareDormant,
+    DeclareDormantBeginNotAhead,
     DeclareDormantDeclared,
     DeclareLoading,
     DeclareManaged,
@@ -899,10 +917,12 @@ pub enum TransitionId {
     EndLaunchWaitCreating,
     EndLaunchWaitCreatingNotAwaited,
     RequestLoadDormant,
+    RequestLoadDormantBeginNotAhead,
     RequestLoadDormantAwaitsLaunch,
     RequestLoadDormantVacant,
     RequestLoadDormantLaunchOwned,
     RequestLoadDormantDemand,
+    RequestLoadDormantDemandBeginNotAhead,
     RequestLoadDormantStopped,
     RequestLoadDormantStopUnread,
     RequestLoadLoading,
@@ -927,6 +947,7 @@ pub enum TransitionId {
     ResolveLoadGone,
     ResolveLoadCreating,
     RequestRetryQuarantined,
+    RequestRetryQuarantinedBeginNotAhead,
     RequestRetryQuarantinedNotRetryable,
     RequestRetryQuarantinedAwaitsLaunch,
     RequestRetryRetrying,
@@ -971,6 +992,7 @@ pub enum TransitionId {
     ResolveUnloadGone,
     ResolveUnloadCreating,
     ReleaseHeldManaged,
+    ReleaseHeldManagedBeginNotAhead,
     ReleaseHeldSettled,
     ReleaseHeldSettledDeclared,
     ReleaseHeldKept,
@@ -993,9 +1015,11 @@ pub enum TransitionId {
     DestroyGone,
     DestroyCreating,
     RequestCreateDormant,
+    RequestCreateDormantBeginNotAhead,
     RequestCreateDormantKnown,
     RequestCreateDormantNotDeclared,
     RequestCreateDormantLaunch,
+    RequestCreateDormantLaunchBeginNotAhead,
     RequestCreateDormantLaunchHoldsAMob,
     RequestCreateDormantLaunchOwned,
     RequestCreateLoading,
@@ -1110,5 +1134,6 @@ pub fn initial_state() -> State {
         vacant: false,
         stop: MobStoreStop::Unread,
         known: false,
+        begin: 0,
     }
 }

@@ -10,6 +10,7 @@ mod connection;
 mod decision;
 mod error;
 mod event;
+mod guidance;
 mod help;
 mod host;
 mod image_generation;
@@ -105,6 +106,10 @@ pub use decision::{
     WireDecisionPhase, WireDecisionRefusal, WireDecisionReviewVerdict, WireDecisionStage,
     WireDecisionTier, WirePresentationAudience, WirePresentationLink, WirePresentationRecord,
     WireUnreadableDecision,
+};
+pub use guidance::{
+    GuidanceStatusNotOnWire, SessionGuidanceStatusParams, SessionGuidanceStatusResult,
+    WireGuidanceReason, WireGuidanceRoad, WireGuidanceStatus, WireSessionGuidance,
 };
 pub use no_action::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
 pub use operator_instruction::{
@@ -392,4 +397,8 @@ pub use tool_grant::{
     WireUnreadableToolGrantAuditRow,
 };
 pub use usage::{WireTurnUsage, WireUsage};
-pub use workgraph::{WorkEventsResult, WorkItemsResult};
+pub use workgraph::{
+    WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkEventsResult, WorkItemsResult,
+    WorkOrderErrorData, WorkOrderIdParams, WorkOrderRefusalNotOnWire, WorkOrdersResult,
+    WorkRegisterErrorData, WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
+};

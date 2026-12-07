@@ -56,10 +56,10 @@ use super::staged::{
     validate_batch,
 };
 
+pub(crate) mod purge;
 mod set_aside;
 
 pub(crate) use set_aside::SetAsideOutcome;
-#[cfg(test)]
 pub(crate) use set_aside::set_aside_scope_key;
 
 /// Per-scope retention floors (§7.3): exceeded floors WARN the steward via
@@ -2302,7 +2302,7 @@ impl SqliteAgentMemoryStore {
         scope: &MemoryScope,
         memory_id: &str,
         author: MemoryAuthor,
-    ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+    ) -> Result<(AgentMemoryForgetResult, Option<MemoryId>), AgentMemoryError> {
         let gate = self.gate();
         let events = self.events();
         self.with_realm_conn(scope.realm(), |conn| {
@@ -2317,10 +2317,13 @@ impl SqliteAgentMemoryStore {
                 None => match held_revision_of(&tx, scope, memory_id)? {
                     Some(held) => (held.id.clone(), held.id),
                     None => {
-                        return Ok(AgentMemoryForgetResult {
-                            memory_id: memory_id.to_string(),
-                            deleted: false,
-                        });
+                        return Ok((
+                            AgentMemoryForgetResult {
+                                memory_id: memory_id.to_string(),
+                                deleted: false,
+                            },
+                            None,
+                        ));
                     }
                 },
             };
@@ -2329,7 +2332,7 @@ impl SqliteAgentMemoryStore {
                 realm: scope.realm().to_string(),
                 author,
                 ops: vec![StagedOp::Tombstone {
-                    id: forgotten_revision,
+                    id: forgotten_revision.clone(),
                     rationale: None,
                 }],
             };
@@ -2343,10 +2346,13 @@ impl SqliteAgentMemoryStore {
                 None,
             )?;
             tx.commit().map_err(sql_err)?;
-            Ok(AgentMemoryForgetResult {
-                memory_id: record_id,
-                deleted: true,
-            })
+            Ok((
+                AgentMemoryForgetResult {
+                    memory_id: record_id,
+                    deleted: true,
+                },
+                Some(forgotten_revision),
+            ))
         })
     }
 
@@ -2360,28 +2366,6 @@ impl SqliteAgentMemoryStore {
         self.with_realm_conn(realm, |conn| {
             ids.iter().map(|id| first_revision_id(conn, id)).collect()
         })
-    }
-
-    /// The id of the record the revision `id` belongs to, when `id` is a
-    /// revision of `scope` (active, forgotten or held); `None` when no
-    /// revision of that scope has the id. The scope is tested on the stored
-    /// row before the row is read ([`load_record_of_scope`]).
-    pub(crate) async fn record_id_of_scope_revision(
-        &self,
-        scope: &MemoryScope,
-        id: &str,
-    ) -> Result<Option<MemoryId>, AgentMemoryError> {
-        let store = self.clone();
-        let scope = scope.clone();
-        let id = id.to_string();
-        run_blocking(move || {
-            store.with_realm_conn(scope.realm(), |conn| {
-                load_record_of_scope(conn, &scope, &id)?
-                    .map(|revision| first_revision_id(conn, &revision.id))
-                    .transpose()
-            })
-        })
-        .await
     }
 
     /// Test seam: the stored row `memory_id` of `realm` is given the trust
@@ -3012,6 +2996,58 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
         true
     }
 
+    async fn record_id_of_scope_revision(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<Option<MemoryId>, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let id = id.to_owned();
+        run_blocking(move || {
+            store.with_realm_conn(scope.realm(), |conn| {
+                let tx = conn.transaction().map_err(sql_err)?;
+                let lineage = load_record_of_scope(&tx, &scope, &id)?
+                    .map(|revision| first_revision_id(&tx, &revision.id))
+                    .transpose()?;
+                tx.commit().map_err(sql_err)?;
+                Ok(lineage)
+            })
+        })
+        .await
+    }
+
+    async fn revision_identity_scope_key(
+        &self,
+        realm: &str,
+        memory_id: &str,
+    ) -> Result<Option<String>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let id = memory_id.to_string();
+        run_blocking(move || {
+            store.with_realm_conn(&realm, |conn| {
+                conn.query_row(
+                    "SELECT scope_key FROM records WHERE memory_id = ?1 AND scope_kind = 'identity'",
+                    params![id],
+                    |row| {
+                        // A hint exists only for a valid text key. Keep SQLite
+                        // lookup errors distinct from an unusable stored value.
+                        let key = match row.get_ref(0)? {
+                            rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+                            _ => None,
+                        };
+                        Ok(key)
+                    },
+                )
+                .optional()
+                .map(Option::flatten)
+                .map_err(sql_err)
+            })
+        })
+        .await
+    }
+
     async fn mark_usage(
         &self,
         ids: &[MemoryId],
@@ -3135,6 +3171,18 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
         memory_id: &str,
         author: MemoryAuthor,
     ) -> Result<AgentMemoryForgetResult, AgentMemoryError> {
+        let (result, _) = self
+            .forget_record_with_revision_authored(scope, memory_id, author)
+            .await?;
+        Ok(result)
+    }
+
+    async fn forget_record_with_revision_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<(AgentMemoryForgetResult, Option<MemoryId>), AgentMemoryError> {
         let memory_id = memory_id.trim().to_string();
         if memory_id.is_empty() {
             return Err(AgentMemoryError::InvalidRecord(
@@ -3158,6 +3206,30 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
     }
 
     fn supports_whole_records(&self) -> bool {
+        true
+    }
+
+    async fn purge_authored(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        author: MemoryAuthor,
+    ) -> Result<
+        crate::identity_first::agent_memory::AgentMemoryPurgeResult,
+        crate::identity_first::agent_memory::AgentMemoryPurgeError,
+    > {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(
+                AgentMemoryError::InvalidRecord("memory_id must not be empty".to_string()).into(),
+            );
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.purge_in_scope_blocking(&scope, &memory_id, &author)).await?
+    }
+
+    fn supports_purge(&self) -> bool {
         true
     }
 
@@ -3205,6 +3277,29 @@ impl StagedMemoryStore for SqliteAgentMemoryStore {
 
 #[async_trait]
 impl StewardStore for SqliteAgentMemoryStore {
+    async fn mark_judged_useful_in_scope(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<bool, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        let id = id.to_owned();
+        run_blocking(move || {
+            store.with_realm_conn(scope.realm(), |conn| {
+                let changed = conn.execute(
+                    "UPDATE records SET usage_stats = json_set(usage_stats, \
+                     '$.judged_useful_count', COALESCE(json_extract(usage_stats, '$.judged_useful_count'), 0) + 1, \
+                     '$.last_useful_at_ms', ?4) WHERE memory_id = ?1 AND scope_kind = ?2 \
+                     AND scope_key = ?3 AND status_kind != 'tombstoned'",
+                    params![id, scope.kind_str(), scope.key(), now_ms()],
+                ).map_err(sql_err)?;
+                Ok(changed == 1)
+            })
+        })
+        .await
+    }
+
     fn scope_floors(&self) -> (usize, usize) {
         (self.scope_floor_records, self.scope_floor_bytes)
     }
@@ -4386,6 +4481,10 @@ impl crate::memory::distiller::TombstoneSource for SqliteAgentMemoryStore {
     /// these" list (§8.4). The mechanical backstop for exact recreation is
     /// the staged validator's content-hash check; this list closes the
     /// paraphrase gap at the prompt level.
+    ///
+    /// A purged row is left out: the list names a record by its title, and
+    /// a purged row has none, so it would take a place from a title and
+    /// say nothing. `limit` counts the rows that still hold text.
     async fn recent_tombstones(
         &self,
         scope: &MemoryScope,
@@ -4397,12 +4496,14 @@ impl crate::memory::distiller::TombstoneSource for SqliteAgentMemoryStore {
         run_blocking(move || {
             store.with_realm_conn(scope.realm(), |conn| {
                 let mut statement = conn
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT title, kind, tombstoned_at_ms FROM records \
                          WHERE scope_kind = ?1 AND scope_key = ?2 \
                            AND status_kind = 'tombstoned' AND tombstoned_at_ms >= ?3 \
+                           AND {} \
                          ORDER BY tombstoned_at_ms DESC LIMIT ?4",
-                    )
+                        purge::ROW_NOT_PURGED_SQL
+                    ))
                     .map_err(sql_err)?;
                 let rows = statement
                     .query_map(
@@ -4612,7 +4713,13 @@ fn apply_batch_tx(
 }
 
 /// The §10.1 gate's verdict for one whole batch (see [`apply_batch_tx`]),
-/// with the quarantined-write warn and timeline event when it fires.
+/// with the log line and timeline event that say what the verdict did.
+///
+/// Only a create or an update can land quarantined. A batch that holds
+/// neither (a forget's tombstone, a retier, a rank) is applied at once,
+/// whatever the author's session: it is logged as applied, and no
+/// quarantined write is reported for it. The verdict returned is the gate's
+/// either way; the audit rows keep it.
 fn batch_quarantine_reason(
     batch: &StagedMutationBatch,
     gate: Option<&dyn LlmWriteGate>,
@@ -4631,6 +4738,22 @@ fn batch_quarantine_reason(
     let quarantine =
         gate.and_then(|gate| gate.quarantine_reason(&batch.author, batch.kind, &evidence));
     if let Some(reason) = quarantine.as_deref() {
+        let lands_quarantined = batch
+            .ops
+            .iter()
+            .any(|op| matches!(op, StagedOp::Create { .. } | StagedOp::Supersede { .. }));
+        if !lands_quarantined {
+            let applied: Vec<&'static str> = batch.ops.iter().map(StagedOp::kind_str).collect();
+            tracing::info!(
+                realm = %batch.realm,
+                author = ?batch.author,
+                reason,
+                applied = ?applied,
+                "agent memory: LLM-authored change applied at once (the write gate fired, but \
+                 only a create or an update lands quarantined)"
+            );
+            return quarantine;
+        }
         tracing::warn!(
             realm = %batch.realm,
             author = ?batch.author,
@@ -4764,6 +4887,17 @@ fn review_in_tx(
     else {
         return Ok(Err(QuarantineReviewRefusal::NotFound));
     };
+    // A purged record holds no content to decide over, and a release that
+    // was committed before the purge can no longer be compared with it: the
+    // successor kept the text the origin lost. It is not awaiting review,
+    // whatever digest the request carries, so this is answered before the
+    // content binding and before the replay evidence is read.
+    if purge::is_purged(&origin) {
+        return Ok(Err(QuarantineReviewRefusal::NotQuarantined {
+            status: origin.status.kind_str(),
+            released_as: release_successor_on_record(conn, &origin.id)?,
+        }));
+    }
     if content_hash(&origin.title, &origin.body) != request.expected_content_hash {
         return Ok(Err(QuarantineReviewRefusal::ContentMismatch));
     }
@@ -4940,6 +5074,42 @@ fn review_replay(
             released_as,
         }),
     })
+}
+
+/// The successor a committed review released `origin_id` as, read from the
+/// origin's own tombstone row and nothing else: the name the review wrote
+/// down, with none of [`recorded_review`]'s checks of the successor row. A
+/// row that is not a review of this origin, or does not read as one, names
+/// none.
+fn release_successor_on_record(
+    conn: &Connection,
+    origin_id: &str,
+) -> Result<Option<String>, AgentMemoryError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT detail FROM audit \
+             WHERE memory_id = ?1 AND op_kind = 'tombstone' ORDER BY audit_id DESC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![origin_id], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?;
+    for row in rows {
+        let detail = row.map_err(sql_err)?;
+        let Ok(detail) = serde_json::from_str::<serde_json::Value>(&detail) else {
+            continue;
+        };
+        let Some(review) = detail
+            .get("review")
+            .and_then(|review| serde_json::from_value::<ReviewAudit>(review.clone()).ok())
+        else {
+            continue;
+        };
+        if review.origin == origin_id {
+            return Ok(review.successor);
+        }
+    }
+    Ok(None)
 }
 
 /// The committed review that tombstoned `origin`, read from its own audit
@@ -5626,18 +5796,18 @@ fn stored_row_scope(
     scope: &MemoryScope,
     memory_id: &str,
 ) -> Result<StoredRowScope, AgentMemoryError> {
-    let stored: Option<(String, String)> = conn
+    let matches: Option<bool> = conn
         .query_row(
-            "SELECT scope_kind, scope_key FROM records WHERE memory_id = ?1",
-            params![memory_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT scope_kind IS ?2 AND scope_key IS ?3 FROM records WHERE memory_id = ?1",
+            params![memory_id, scope.kind_str(), scope.key()],
+            |row| row.get(0),
         )
         .optional()
         .map_err(sql_err)?;
-    Ok(match stored {
+    Ok(match matches {
         None => StoredRowScope::Absent,
-        Some((kind, key)) if kind == scope.kind_str() && key == scope.key() => StoredRowScope::Same,
-        Some(_) => StoredRowScope::Other,
+        Some(true) => StoredRowScope::Same,
+        Some(false) => StoredRowScope::Other,
     })
 }
 
@@ -5695,6 +5865,7 @@ fn prior_revision_id(
         .query_row(
             "SELECT prior.memory_id FROM records AS revision \
              JOIN records AS prior ON prior.memory_id = revision.supersedes \
+             AND prior.scope_kind = revision.scope_kind AND prior.scope_key = revision.scope_key \
              WHERE revision.memory_id = ?1",
             params![revision_id],
             |row| row.get(0),
@@ -5758,6 +5929,7 @@ fn released_origin_of(
         .query_row(
             "SELECT successor.derived_from FROM records AS successor \
              JOIN records AS origin ON origin.memory_id = ?2 \
+             AND origin.scope_kind = successor.scope_kind AND origin.scope_key = successor.scope_key \
              WHERE successor.memory_id = ?1",
             params![revision_id, origin],
             |row| row.get(0),
@@ -6092,6 +6264,8 @@ mod tests {
     use super::*;
     use crate::identity_first::agent_memory::{AgentMemorySelection, markdown_import_file_path};
     use std::error::Error;
+
+    mod forget_log;
 
     fn identity() -> Result<AgentIdentity, Box<dyn Error>> {
         AgentIdentity::parse("identity:luka").map_err(|err| {
@@ -10135,11 +10309,13 @@ mod tests {
 
         // And it forgets it: the record is recalled no more, and none of its
         // ids reads it.
-        let forgotten = store
-            .forget_record_authored(&lead_scope(), &record_id, lead_author())
+        let (forgotten, withdrawn_revision) = store
+            .forget_record_with_revision_authored(&lead_scope(), &record_id, lead_author())
             .await?;
         assert!(forgotten.deleted);
         assert_eq!(forgotten.memory_id, record_id);
+        assert_ne!(after_edit.record.id, record_id);
+        assert_eq!(withdrawn_revision.as_ref(), Some(&after_edit.record.id));
         assert!(
             store
                 .recall_whole(&lead_scope(), recall_all(lead_identity()?, REVIEW_REALM))

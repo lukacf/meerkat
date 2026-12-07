@@ -1653,6 +1653,60 @@ export {
   parseWorkWaitStatusPage,
 } from "./generated/types.js";
 
+// Generated wire types for the work order reads (`workgraph/orders/get`,
+// `workgraph/orders/list`). The hand-written readers that check them are in
+// `./work-orders.ts`.
+export type {
+  ProposedWorkItem,
+  WireWorkOrderRefusal,
+  WorkMemberSeat,
+  WorkOrderCarried,
+  WorkOrderDesignation,
+  WorkOrderErrorData,
+  WorkOrderEventKind,
+  WorkOrderFilter,
+  WorkOrderIdParams,
+  WorkOrderKind,
+  WorkOrderParty,
+  WorkOrderRead,
+  WorkOrderRefusalCode,
+  WorkOrderRole,
+  WorkOrderStanding,
+  WorkOrderState,
+  WorkOrdersResult,
+} from "./generated/types.js";
+
+// Generated wire types for the responsibility register's read
+// (`workgraph/register/read`). The hand-written readers that check them are
+// in `./work-register.ts`.
+export type {
+  WireWorkRegisterRefusal,
+  WorkActorRecord,
+  WorkActorSource,
+  WorkDeciderBinding,
+  WorkDecisionGrant,
+  WorkDelegationRead,
+  WorkGrantSource,
+  WorkParticipant,
+  WorkParticipantRole,
+  WorkProposal,
+  WorkProposalAnswer,
+  WorkProposalState,
+  WorkRegisterErrorData,
+  WorkRegisterReadParams,
+  WorkRegisterReadback,
+  WorkRegisterRefusalCode,
+  WorkRegisterRole,
+  WorkResponsibility,
+  WorkResponsibilityState,
+  WorkResponsibilityTenure,
+  WorkRuling,
+  WorkRulingException,
+  WorkRulingRead,
+  WorkRulingState,
+  WorkVerdict,
+} from "./generated/types.js";
+
 export interface WorkGraphItemLookupOptions {
   readonly realmId?: string;
   readonly namespace?: string;

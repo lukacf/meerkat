@@ -97,6 +97,31 @@
               <h2>DurableDecisionMachine</h2>
               <p>14 inputs · 0 signals · 18 effects</p>
               <small>specs/machines/durable_decision/model.tla</small>
+            </a><a class="card" href="./work_order_lifecycle.html">
+              <div class="eyebrow">One work order / clock-free and host-free / every refusal an existing wire code / a fact not read is asked for by name</div>
+              <h2>WorkOrderLifecycleMachine</h2>
+              <p>12 inputs · 0 signals · 14 effects</p>
+              <small>specs/machines/work_order_lifecycle/model.tla</small>
+            </a><a class="card" href="./work_ruling_lifecycle.html">
+              <div class="eyebrow">One proposal and the ruling on it / host-free and store-free / only the bound decider rules / a replaced ruling is kept</div>
+              <h2>WorkRulingLifecycleMachine</h2>
+              <p>4 inputs · 0 signals · 6 effects</p>
+              <small>specs/machines/work_ruling_lifecycle/model.tla</small>
+            </a><a class="card" href="./work_responsibility_lifecycle.html">
+              <div class="eyebrow">One responsibility / host-free and store-free / opened by the seat the host seats now / taken over on the host&#39;s answer, after the host wrote the use</div>
+              <h2>WorkResponsibilityLifecycleMachine</h2>
+              <p>7 inputs · 0 signals · 8 effects</p>
+              <small>specs/machines/work_responsibility_lifecycle/model.tla</small>
+            </a><a class="card" href="./work_exchange_lifecycle.html">
+              <div class="eyebrow">The applied exchange declaration of one host realm / host-free and store-free / a row admits a use only in a run that declared the table / no way out of the marked phase without an input</div>
+              <h2>WorkExchangeLifecycleMachine</h2>
+              <p>28 inputs · 0 signals · 30 effects</p>
+              <small>specs/machines/work_exchange_lifecycle/model.tla</small>
+            </a><a class="card" href="./work_declared_rows_lifecycle.html">
+              <div class="eyebrow">A host&#39;s record of declared register rows, one host realm / host-free and store-free / a row leaves the image where the write that takes it out begins / no image while the record is not read</div>
+              <h2>WorkDeclaredRowsLifecycleMachine</h2>
+              <p>11 inputs · 0 signals · 13 effects</p>
+              <small>specs/machines/work_declared_rows_lifecycle/model.tla</small>
             </a>
       </div>
     </main>

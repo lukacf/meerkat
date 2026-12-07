@@ -575,6 +575,11 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "WireNoActionRecord",
     "SessionNoActionRecordParams",
     "SessionNoActionRecordResult",
+    # Product guidance (`session/guidance_status`). The record precedes the
+    # result that carries it.
+    "WireSessionGuidance",
+    "SessionGuidanceStatusParams",
+    "SessionGuidanceStatusResult",
     # Durable decisions (`decision/*`). The records precede the params and
     # results that carry them.
     "WireCanonicalPart",
@@ -667,6 +672,11 @@ PUBLIC_RPC_CATALOG_ALIAS_TYPES = [
     "WireInstructionTargetOwner",
     "WireMemberInstructionDeliveryState",
     "WireInstructionEffectiveRead",
+    # Product-guidance vocabulary. All three are tolerant: their schemas list
+    # the known values and the SDK parsers keep any other value.
+    "WireGuidanceStatus",
+    "WireGuidanceRoad",
+    "WireGuidanceReason",
     # Durable decision vocabulary. The request audience is closed; the result
     # vocabularies are tolerant; the refusal and the error data are closed.
     "DecisionAudienceRequest",
@@ -754,6 +764,26 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     # A work item answered with its targets beside its released members: the
     # released WorkItem above keeps the members it was released with.
     "WorkItemView",
+    # Work orders: what a party reads of an order and the page the two
+    # reads answer, their request shapes and the error data of a refused
+    # call. The stored order record and its ledger entry have no wire form
+    # and no generated type. These are not in the fail-closed parser closure
+    # below: the SDKs read them with hand-written parsers (`work_orders.py`,
+    # `work-orders.ts`) that hold the order's state and kind, a party's kind
+    # and a refusal's code closed, and the ledger entry's kind tolerant.
+    "WorkOrderErrorData",
+    "WorkOrderFilter",
+    "WorkOrderIdParams",
+    "WorkOrderRead",
+    "WorkOrdersResult",
+    # The responsibility register's one read (`workgraph/register/read`):
+    # its request shape, the readback it answers and the error data of a
+    # refused call. Like the order reads these are outside the fail-closed
+    # parser closure: the SDKs read them with hand-written parsers
+    # (`work_register.py`, `work-register.ts`).
+    "WorkRegisterErrorData",
+    "WorkRegisterReadParams",
+    "WorkRegisterReadback",
     "WorkWaitStatusPage",
     "WorkWaitStatusRequest",
     "WorkWaitStatusRow",
@@ -778,11 +808,52 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkAttentionStatus",
     "WorkAttentionTarget",
     "WorkCompletionPolicy",
+    # The text ids a counterpart party of a work order holds.
+    "WorkCounterpartPartyRef",
     "WorkEdgeKind",
     "WorkEvidenceKind",
+    "WorkExchangeId",
     "WorkGraphEventKind",
+    # Work order vocabularies. Closed in the SDKs: the state, the kind, the
+    # party (by its kind) and the refusal a caller may see (by its code).
+    # Tolerant: the ledger entry's kind (the SDK readers keep a kind outside
+    # this list) and whether the other side has an offer yet (the SDK
+    # readers read a value outside this list as `not_known`).
+    "WireWorkOrderRefusal",
+    "WorkOrderCarried",
+    "WorkOrderDesignation",
+    "WorkOrderEventKind",
+    "WorkOrderKind",
+    "WorkOrderParty",
+    "WorkOrderRole",
+    "WorkOrderStanding",
+    "WorkOrderState",
     "WorkOwnerKind",
     "WorkStatus",
+    # Responsibility register vocabularies. Closed in the SDKs: the refusal
+    # a caller may see (by its code), a reader's and a participant's role,
+    # and the states of a responsibility, a proposal and a ruling with the
+    # ruling's verdict. Kept as the server sent them: where an actor's party
+    # was bound from and the source of a decision grant (the SDK readers
+    # keep a value outside these lists).
+    "WireWorkRegisterRefusal",
+    "WorkActorSource",
+    "WorkGrantSource",
+    "WorkParticipantRole",
+    "WorkProposalState",
+    "WorkRegisterRole",
+    "WorkResponsibilityState",
+    "WorkRulingState",
+    "WorkVerdict",
+    # The text ids and the scope the register's records name, so the fields
+    # that hold them stay typed. The topic stands before the scope that
+    # lists it: a Python alias is evaluated where it is assigned.
+    "WorkDecisionTopic",
+    "WorkDecisionScope",
+    "WorkGrantRef",
+    "WorkProposalId",
+    "WorkResponsibilityId",
+    "WorkRulingId",
     "WorkWaitCondition",
     "WorkWaitEndedBy",
     "WorkWaitOn",
@@ -805,11 +876,31 @@ WORKGRAPH_TOLERANT_STATUS_WORD_TYPES = [
 
 WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     "AttentionReconciliationView",
+    # A work order's proposed subject, which `WorkOrderRead.subject` names.
+    "ProposedWorkItem",
+    # The records a register readback names: the party that made an input,
+    # the responsibility with its decider, participants and earlier tenures,
+    # a proposal with its answers, a ruling as it is read with its grant and
+    # exceptions, and a delegation.
+    "WorkActorRecord",
+    "WorkDeciderBinding",
+    "WorkDecisionGrant",
+    "WorkDelegationRead",
     "WorkEdge",
     "WorkEvidenceRef",
     "WorkGraphEvent",
     "WorkGraphEventRecord",
+    # The seat a local party of a work order is pinned to.
+    "WorkMemberSeat",
     "WorkOwnerKey",
+    "WorkParticipant",
+    "WorkProposal",
+    "WorkProposalAnswer",
+    "WorkResponsibility",
+    "WorkResponsibilityTenure",
+    "WorkRuling",
+    "WorkRulingException",
+    "WorkRulingRead",
 ]
 
 MOB_RPC_CONTRACT_ALIAS_TYPES = [
@@ -3913,6 +4004,79 @@ def _workgraph_event_kind_enum(schemas: dict) -> list[str]:
     return list(values)
 
 
+def _work_order_vocabularies(schemas: dict) -> dict[str, list[str]]:
+    """The work order vocabularies the hand-written SDK readers check against.
+
+    From the schema, so those readers list no value by hand: the order's
+    states and kinds and the refusal codes (closed: a reader fails on a value
+    outside the list), the ledger entry's kinds (tolerant: a reader keeps
+    an entry whose kind is outside the list) and the values of `carried`
+    (tolerant: a reader reads a value outside the list as `not_known`).
+    """
+    wire_schema = schemas.get("wire-types", {})
+    read = wire_schema.get("WorkOrderRead", {})
+    defs = read.get("$defs", {}) if isinstance(read, dict) else {}
+    vocabularies: dict[str, list[str]] = {}
+    for label, name, schema in (
+        ("states", "WorkOrderState", defs.get("WorkOrderState")),
+        ("kinds", "WorkOrderKind", defs.get("WorkOrderKind")),
+        ("event_kinds", "WorkOrderEventKind", wire_schema.get("WorkOrderEventKind")),
+        ("carried", "WorkOrderCarried", defs.get("WorkOrderCarried")),
+    ):
+        values = _flat_string_enum_values(schema)
+        if not values:
+            raise KeyError(f"{name} must be a string enum in wire-types.json")
+        vocabularies[label] = values
+    vocabularies["refusal_codes"] = _refusal_code_tags(wire_schema, "WireWorkOrderRefusal")
+    return vocabularies
+
+
+def _refusal_code_tags(wire_schema: dict, name: str) -> list[str]:
+    """The `code` tags of a refusal union, in the schema's order."""
+    refusal = wire_schema.get(name, {})
+    variants = refusal.get("oneOf") if isinstance(refusal, dict) else None
+    codes: list[str] = []
+    for variant in variants if isinstance(variants, list) else []:
+        properties = variant.get("properties", {}) if isinstance(variant, dict) else {}
+        code = properties.get("code", {}).get("const") if isinstance(properties, dict) else None
+        if not isinstance(code, str):
+            raise KeyError(f"every {name} variant must carry a `code` const")
+        codes.append(code)
+    if not codes or len(set(codes)) != len(codes):
+        raise KeyError(f"{name} must be a union tagged by distinct `code` consts")
+    return codes
+
+
+def _work_register_vocabularies(schemas: dict) -> dict[str, list[str]]:
+    """The register vocabularies the hand-written SDK readers hold closed.
+
+    From the schema, so those readers list no value by hand: the roles of a
+    reader and of a participant, the states of a responsibility, a proposal
+    and a ruling, a ruling's verdicts and the refusal codes. A reader fails
+    on a value outside its list.
+    """
+    wire_schema = schemas.get("wire-types", {})
+    readback = wire_schema.get("WorkRegisterReadback", {})
+    defs = readback.get("$defs", {}) if isinstance(readback, dict) else {}
+    vocabularies: dict[str, list[str]] = {}
+    for label, name in (
+        ("roles", "WorkRegisterRole"),
+        ("participant_roles", "WorkParticipantRole"),
+        ("responsibility_states", "WorkResponsibilityState"),
+        ("proposal_states", "WorkProposalState"),
+        ("ruling_states", "WorkRulingState"),
+        ("verdicts", "WorkVerdict"),
+    ):
+        values = _flat_string_enum_values(defs.get(name))
+        if not values:
+            raise KeyError(f"{name} must be a string enum in wire-types.json")
+        vocabularies[label] = values
+    vocabularies["refusal_codes"] = _refusal_code_tags(
+        wire_schema, "WireWorkRegisterRefusal"
+    )
+    return vocabularies
+
+
 def _contract_version_string(schemas: dict) -> str:
     version_info = schemas.get("version", {})
     return version_info.get("contract_version", "0.2.0")
@@ -4154,6 +4318,13 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
         emitted_python_named_types.add(name)
 
     def append_python_contract_dataclass(name: str) -> None:
+        # A struct of the fail-closed parser closure is emitted from the wire
+        # root, where its `from_wire` parser is defined, also when a request
+        # schema carries a copy of it (`WorkOwnerKey` inside
+        # `WorkOrderFilter`).
+        if parser_closure.get(name) == "struct" and _lookup_named_schema(wire_schema, name):
+            append_python_dataclass(name, wire_schema, f"Wire payload for {name}.")
+            return
         if _lookup_named_schema(params_schema, name):
             append_python_dataclass(name, params_schema, f"Request payload for {name}.")
             return
@@ -4880,13 +5051,32 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
         if name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
             append_python_tolerant_status_word(name)
             continue
-        append_python_alias(name, wire_schema, f"WorkGraph RPC helper wire type for {name}.")
+        # An alias only a request carries lives in the params root.
+        alias_root = (
+            wire_schema if _lookup_named_schema(wire_schema, name) else params_schema
+        )
+        append_python_alias(name, alias_root, f"WorkGraph RPC helper wire type for {name}.")
     # Row #256: emit the WorkGraph status/priority closed unions as named
     # generated Literal aliases derived from the WorkItem schema's closed enums.
     work_status = ", ".join(json.dumps(v) for v in _workitem_enum(schemas, "status"))
     work_priority = ", ".join(json.dumps(v) for v in _workitem_enum(schemas, "priority"))
     types_content += f"\nWorkGraphStatus = Literal[{work_status}]\n"
     types_content += f"\nWorkGraphPriority = Literal[{work_priority}]\n"
+    # Work orders: the refusal codes as a named Literal alias, derived from
+    # the `code` tags of the refusal union, for the closed check of the
+    # hand-written reader (`meerkat/work_orders.py`).
+    work_order_refusal_codes = ", ".join(
+        json.dumps(v) for v in _work_order_vocabularies(schemas)["refusal_codes"]
+    )
+    types_content += f"\nWorkOrderRefusalCode = Literal[{work_order_refusal_codes}]\n"
+    # The responsibility register: its refusal codes, likewise, for the
+    # closed check of `meerkat/work_register.py`.
+    work_register_refusal_codes = ", ".join(
+        json.dumps(v) for v in _work_register_vocabularies(schemas)["refusal_codes"]
+    )
+    types_content += (
+        f"\nWorkRegisterRefusalCode = Literal[{work_register_refusal_codes}]\n"
+    )
     append_python_alias("McpLiveOperation", wire_schema, "Shared operation kind for live MCP operations.")
     append_python_alias("McpLiveOpStatus", wire_schema, "Shared status for live MCP operations.")
     for name in MCP_CONFIG_ALIAS_TYPES:
@@ -5476,7 +5666,11 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
         if name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
             append_typescript_tolerant_status_word(name)
             continue
-        append_typescript_alias(name, wire_schema)
+        # An alias only a request carries lives in the params root.
+        alias_root = (
+            wire_schema if _lookup_named_schema(wire_schema, name) else params_schema
+        )
+        append_typescript_alias(name, alias_root)
     # Row #256: emit the WorkGraph status/priority closed unions as named
     # generated types so the hand-authored sdks/typescript/src/types.ts stops
     # re-declaring them. Derived from the WorkItem schema's closed enums. Also
@@ -5490,6 +5684,41 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
     types_content += "export type WorkGraphStatus = typeof WORK_GRAPH_STATUSES[number];\n"
     types_content += f"\nexport const WORK_GRAPH_PRIORITIES = [{priority_items}] as const;\n"
     types_content += "export type WorkGraphPriority = typeof WORK_GRAPH_PRIORITIES[number];\n"
+    # Work orders: runtime const arrays of the vocabularies the hand-written
+    # reader (`src/work-orders.ts`) checks against, so it lists no value by
+    # hand. States, kinds and refusal codes are closed there; the ledger
+    # entry's kinds and the values of `carried` are tolerant.
+    work_order_vocabularies = _work_order_vocabularies(schemas)
+    for const_name, label in (
+        ("WORK_ORDER_STATES", "states"),
+        ("WORK_ORDER_KINDS", "kinds"),
+        ("WORK_ORDER_EVENT_KINDS", "event_kinds"),
+        ("WORK_ORDER_CARRIED", "carried"),
+        ("WORK_ORDER_REFUSAL_CODES", "refusal_codes"),
+    ):
+        items = ", ".join(json.dumps(v) for v in work_order_vocabularies[label])
+        types_content += f"\nexport const {const_name} = [{items}] as const;\n"
+    types_content += (
+        "export type WorkOrderRefusalCode = typeof WORK_ORDER_REFUSAL_CODES[number];\n"
+    )
+    # The responsibility register: runtime const arrays of the vocabularies
+    # the hand-written reader (`src/work-register.ts`) holds closed, so it
+    # lists no value by hand.
+    work_register_vocabularies = _work_register_vocabularies(schemas)
+    for const_name, label in (
+        ("WORK_REGISTER_ROLES", "roles"),
+        ("WORK_PARTICIPANT_ROLES", "participant_roles"),
+        ("WORK_RESPONSIBILITY_STATES", "responsibility_states"),
+        ("WORK_PROPOSAL_STATES", "proposal_states"),
+        ("WORK_RULING_STATES", "ruling_states"),
+        ("WORK_VERDICTS", "verdicts"),
+        ("WORK_REGISTER_REFUSAL_CODES", "refusal_codes"),
+    ):
+        items = ", ".join(json.dumps(v) for v in work_register_vocabularies[label])
+        types_content += f"\nexport const {const_name} = [{items}] as const;\n"
+    types_content += (
+        "export type WorkRegisterRefusalCode = typeof WORK_REGISTER_REFUSAL_CODES[number];\n"
+    )
     # WorkGraph read parity: emit the event-kind closed union as a runtime
     # const array so the hand-authored event parser validates against the
     # generated inventory instead of an inline hand list. The type itself is

@@ -172,6 +172,35 @@ export interface TwoRootGatewayOptions {
    * that serves the method for the launch mob alone.
    */
   hostedWorkGraphChangesRefused?: boolean;
+  /** More names of `meta/capabilities.feature_capabilities`, beside the addressing capability. */
+  features?: string[];
+  /**
+   * The work order doors, one per door of a mob: `orders/pending` (role
+   * acceptor) and `orders/list` (mine acceptor) answer the door's orders
+   * as written here, the other part answers none, `orders/get` answers the
+   * order of that id, and a write answers a committed receipt for the
+   * order it names. `"unavailable"` is a door of a mob without a work
+   * graph: every order method is refused -32041 `workgraph_unavailable`.
+   * A request names the door by `mob_id`; one that names none is the
+   * launch mob's. Null: the gateway has no order doors.
+   */
+  workOrders?: { launch: unknown[] | "unavailable"; hosted: unknown[] | "unavailable" } | null;
+  /** Lose the answer of every order write that names the hosted root (HTTP 504 after the request was read). */
+  hostedWorkOrderWritesLost?: boolean;
+  /** Lose the answer of every order read that names the hosted root (HTTP 504 after the request was read): no answer at all. */
+  hostedWorkOrderReadsLost?: boolean;
+  /**
+   * Hold every read of the modules: the read of the experience made beside
+   * it is answered, and the page that waits for both takes neither until
+   * `releaseModules` lets the held reads through.
+   */
+  modulesHeld?: boolean;
+  /**
+   * Hold every order request that names the hosted root: it is read and
+   * recorded, and not served (the root is not asked, so it does not wake)
+   * until `releaseWorkOrders` lets the held requests through.
+   */
+  hostedWorkOrdersHeld?: boolean;
 }
 
 /** A work item as a door's work graph holds it. */
@@ -204,6 +233,10 @@ export interface TwoRootGateway {
   workItems(door: "launch" | "hosted"): FakeWorkItem[];
   /** Forget the recorded requests. */
   clear(): void;
+  /** Serve the order requests that were held (`hostedWorkOrdersHeld`), and hold no more. */
+  releaseWorkOrders(): void;
+  /** Serve the reads of the modules that were held (`modulesHeld`), and hold no more. */
+  releaseModules(): void;
 }
 
 interface StoredFrame extends FakeFrame {
@@ -235,6 +268,12 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     experience: {},
     workGraph: null,
     hostedWorkGraphChangesRefused: false,
+    features: [],
+    workOrders: null,
+    hostedWorkOrderWritesLost: false,
+    hostedWorkOrdersHeld: false,
+    hostedWorkOrderReadsLost: false,
+    modulesHeld: false,
     agentRecords: false,
     hostedSchedulesNeverSent: false,
     hostQuestionSets: [],
@@ -414,6 +453,29 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
       // The host's one list of the requester's held changes, whatever door holds each.
       return answer({ decisions: [], statuses: [...families.launch.decisionStatuses(), ...families.hosted.decisionStatuses()], unreadable: [] });
     }
+    if (options.workOrders && request.method.startsWith("meta/workgraph/orders/")) {
+      // One order door per door of a mob, as for the work graph.
+      const named = typeof mobId === "string" && mobId && mobId !== LAUNCH_MOB ? mobId : null;
+      if (named !== null && !(named === HOSTED_MOB && hostedLoaded())) {
+        return refuse(-32602, `the mob ${named} is not served here`, { kind: "foreign_mob_target", requested_mob_id: named });
+      }
+      const orders = named ? options.workOrders.hosted : options.workOrders.launch;
+      if (orders === "unavailable") return refuse(-32041, "workgraph is not configured on this runtime", { kind: "workgraph_unavailable" });
+      const door = request.method.slice("meta/workgraph/orders/".length);
+      if (named && options.hostedWorkOrderReadsLost && (door === "pending" || door === "list")) return json({ error: "lost" }, 504);
+      if (door === "pending" || door === "list") {
+        const part = door === "pending" ? params.role : params.mine;
+        return answer({ orders: part === "acceptor" ? orders : [], next_cursor: null });
+      }
+      if (door === "get") {
+        const order = orders.find((candidate) => (candidate as { id?: unknown }).id === params.order_id);
+        return order ? answer(order) : refuse(-32061, "work order was not found", { kind: "order_not_found" });
+      }
+      if (named && options.hostedWorkOrderWritesLost) return json({ error: "lost" }, 504);
+      const state = ({ offer: "offered", accept: "accepted", decline: "declined", withdraw: "withdrawn", close: "closed", sever: "severed" } as Record<string, string>)[door];
+      if (!state) return refuse(-32601, "Method not found");
+      return answer({ outcome: "committed", receipt: { order_id: params.order_id ?? "order-new", step: "decision", order_version: 4, state } });
+    }
     if (options.workGraph && request.method.startsWith("meta/workgraph/")) {
       // One work graph per door. A request that names no mob is the launch
       // mob's, whatever item it names: an item id can be the same in both.
@@ -463,7 +525,7 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
             "meta/console/send", "meta/console/query_timeline", "meta/console/whoami", "meta/console/inspect_identity", "meta/schedule/list",
             ...(families ? [...families.launch.methods, "meta/decisions/list"] : []),
           ],
-          feature_capabilities: options.addressing ? ["mob_addressing"] : [],
+          feature_capabilities: [...(options.addressing ? ["mob_addressing"] : []), ...options.features],
         });
       case "meta/console/query_timeline": {
         const everyMob = everyMobOf(params.mobs);
@@ -558,6 +620,8 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     }
   };
 
+  const heldWorkOrders: Array<() => void> = [];
+  const heldModules: Array<() => void> = [];
   const fetchImpl = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(String(input), "http://console.test");
     const verb = (init.method ?? "GET").toUpperCase();
@@ -580,6 +644,7 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     }
     if (url.pathname === "/console/modules") {
       if (options.modulesDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, options.modulesDelayMs));
+      if (options.modulesHeld) await new Promise<void>((resolve) => { heldModules.push(resolve); });
       return json({ modules: [] });
     }
     if (url.pathname === "/console/timeline/stream") {
@@ -614,6 +679,9 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
       if (request.method === "meta/capabilities" && options.capabilitiesFailures > 0) {
         options.capabilitiesFailures -= 1;
         return new Response("the gateway is busy", { status: 503 });
+      }
+      if (options.hostedWorkOrdersHeld && request.method.startsWith("meta/workgraph/orders/") && request.params?.mob_id === HOSTED_MOB) {
+        await new Promise<void>((resolve) => { heldWorkOrders.push(resolve); });
       }
       return rpc(request);
     }
@@ -653,6 +721,14 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     },
     clear() {
       requests.length = 0;
+    },
+    releaseWorkOrders() {
+      options.hostedWorkOrdersHeld = false;
+      for (const release of heldWorkOrders.splice(0)) release();
+    },
+    releaseModules() {
+      options.modulesHeld = false;
+      for (const release of heldModules.splice(0)) release();
     },
   };
 }

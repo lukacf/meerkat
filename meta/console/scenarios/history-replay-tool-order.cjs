@@ -15,7 +15,7 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
-const assetDirectory = path.join(__dirname, "../../crates/meerkat-meta/console-dist");
+const { browserFixtureAssetPath } = require("../generated-assets.cjs");
 const capture = require("../test-assets/routine-history-replay.json");
 const { identity, session_id: session } = capture;
 const INTERRUPTED_RUN_NOTICE_PREFIX = "A previous run was interrupted";
@@ -25,7 +25,7 @@ async function startServer(pageFrames) {
   for (const [url, name, type] of [["/console", "index.html", "text/html"],
     ["/console/assets/console-app.js", "console-app.js", "application/javascript"],
     ["/console/assets/console-app.css", "console-app.css", "text/css"]]) {
-    assets.set(url, { name, type, bytes: await fs.readFile(path.join(assetDirectory, name)) });
+    assets.set(url, { name, type, bytes: await fs.readFile(browserFixtureAssetPath(name)) });
   }
   const requests = [], streams = new Set();
   const agent = { identity, member_id: identity, agent_id: identity, session_id: session,

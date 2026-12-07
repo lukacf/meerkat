@@ -610,6 +610,8 @@ where
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MaterializationHoldPoint {
+    /// A scheduled delivery has found its session's gate and is about to take it.
+    BeforeStoredSessionGate,
     /// A schedule fire has looked at its stored session for the last time,
     /// found no live actor, and has not begun its rebuild.
     FireBeforeRebuild,

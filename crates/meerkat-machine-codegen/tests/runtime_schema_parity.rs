@@ -8,8 +8,10 @@ use meerkat_machine_schema::catalog::dsl::{
     dsl_occurrence_lifecycle_machine, dsl_schedule_lifecycle_machine,
     dsl_temporary_council_lifecycle_machine, dsl_tool_grant_lifecycle_machine_production_schema,
     dsl_work_attention_continuity_witness_machine, dsl_work_attention_lifecycle_machine,
-    dsl_work_item_admission_machine, dsl_work_wait_lifecycle_machine,
-    dsl_workgraph_lifecycle_machine,
+    dsl_work_declared_rows_lifecycle_machine, dsl_work_exchange_lifecycle_machine,
+    dsl_work_item_admission_machine, dsl_work_order_lifecycle_machine,
+    dsl_work_responsibility_lifecycle_machine, dsl_work_ruling_lifecycle_machine,
+    dsl_work_wait_lifecycle_machine, dsl_workgraph_lifecycle_machine,
     meerkat_machine::{MeerkatMachineInput, MeerkatMachineInputVariant},
     meerkat_machine_runtime_internal_input_variants,
     mob_machine::{MobMachineInput, MobMachineInputVariant},
@@ -239,6 +241,36 @@ fn phase1_schema_parity_cases() -> Vec<SchemaParityCase> {
             catalog_schema: dsl_work_wait_lifecycle_machine,
             production_schema:
                 meerkat_workgraph::machine_schema_exports::work_wait_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkOrderLifecycleMachine",
+            catalog_schema: dsl_work_order_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_order_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkRulingLifecycleMachine",
+            catalog_schema: dsl_work_ruling_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_ruling_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkResponsibilityLifecycleMachine",
+            catalog_schema: dsl_work_responsibility_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_responsibility_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkExchangeLifecycleMachine",
+            catalog_schema: dsl_work_exchange_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_exchange_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "WorkDeclaredRowsLifecycleMachine",
+            catalog_schema: dsl_work_declared_rows_lifecycle_machine,
+            production_schema:
+                meerkat_workgraph::machine_schema_exports::work_declared_rows_lifecycle_schema,
         },
     ]
 }

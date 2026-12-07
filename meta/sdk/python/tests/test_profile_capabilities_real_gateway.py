@@ -16,9 +16,10 @@ import subprocess
 
 import pytest
 
-from meerkat_meta.builder import Meta
 from meerkat_meta.errors import RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
+
+from .test_wire_cross_mob_real_gateways import _LOCAL_MODEL_FIELDS
 
 
 def _resolve_gateway_bin() -> str:
@@ -61,12 +62,12 @@ _skip_no_binary = pytest.mark.skipif(
 )
 
 
-_MOB_TOML = """\
+_MOB_TOML = f"""\
 [mob]
 id = "profile-capabilities-python-smoke"
 
 [profiles.domain]
-model = "gpt-5.5"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.domain.tools]
@@ -74,7 +75,7 @@ comms = true
 shell = false
 
 [profiles.security]
-model = "gpt-5.5"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.security.tools]
@@ -102,10 +103,11 @@ class MutableRoster:
         ]
 
 
-async def _build_runtime(mob_toml: Path, state_dir: Path, roster: MutableRoster):
+async def _build_runtime(
+    mob_toml: Path, state_dir: Path, roster: MutableRoster | _ScheduleRoster, gateway
+):
     return await (
-        Meta.builder()
-        .gateway(_GATEWAY_BIN)
+        gateway(_GATEWAY_BIN)
         .mob(str(mob_toml))
         .persistent_state(str(state_dir))
         .roster(roster)
@@ -189,14 +191,14 @@ async def _assert_stale_runtime_id_rejected(
 @_skip_no_binary
 @pytest.mark.asyncio
 @pytest.mark.timeout(90)
-async def test_real_gateway_reset_reprofile_materializes_shell_tools(tmp_path):
+async def test_real_gateway_reset_reprofile_materializes_shell_tools(tmp_path, keyless_member_gateway):
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     roster = MutableRoster(security_profile="domain")
 
-    runtime = await _build_runtime(mob_toml, state_dir, roster)
+    runtime = await _build_runtime(mob_toml, state_dir, roster, keyless_member_gateway)
     try:
         handle = runtime.mob_handle()
 
@@ -225,7 +227,7 @@ async def test_real_gateway_reset_reprofile_materializes_shell_tools(tmp_path):
         await _assert_routing_status_is_reachable_through_a_real_gateway(handle)
 
         await runtime.shutdown()
-        runtime = await _build_runtime(mob_toml, state_dir, roster)
+        runtime = await _build_runtime(mob_toml, state_dir, roster, keyless_member_gateway)
         handle = runtime.mob_handle()
         resumed_status = await runtime.status("domain:security")
         assert resumed_status.profile == "security"
@@ -241,12 +243,12 @@ async def test_real_gateway_reset_reprofile_materializes_shell_tools(tmp_path):
         await runtime.shutdown()
 
 
-_SCHEDULE_MOB_TOML = """\
+_SCHEDULE_MOB_TOML = f"""\
 [mob]
 id = "schedule-tools-python-smoke"
 
 [profiles.scheduler]
-model = "gpt-5.5"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.scheduler.tools]
@@ -254,7 +256,7 @@ comms = true
 schedule = true
 
 [profiles.plain]
-model = "gpt-5.5"
+{_LOCAL_MODEL_FIELDS}
 external_addressable = true
 
 [profiles.plain.tools]
@@ -285,14 +287,14 @@ def _schedule_tool_names(tools) -> set[str]:
 @_skip_no_binary
 @pytest.mark.asyncio
 @pytest.mark.timeout(90)
-async def test_real_gateway_schedule_tools_name_a_schedule_granted_member_surface(tmp_path):
+async def test_real_gateway_schedule_tools_name_a_schedule_granted_member_surface(tmp_path, keyless_member_gateway):
     """The listing names exactly the schedule tools a granted member resolves."""
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_SCHEDULE_MOB_TOML)
     state_dir = tmp_path / "state"
     state_dir.mkdir()
 
-    runtime = await _build_runtime(mob_toml, state_dir, _ScheduleRoster())
+    runtime = await _build_runtime(mob_toml, state_dir, _ScheduleRoster(), keyless_member_gateway)
     try:
         handle = runtime.mob_handle()
         listed = {tool.name for tool in (await handle.schedule_tools()).tools}

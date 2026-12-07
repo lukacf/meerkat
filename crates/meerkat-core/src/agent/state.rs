@@ -4049,9 +4049,14 @@ where
             // test clock cannot leave the loop re-arming forever).
             let model_call_started = crate::time_compat::Instant::now();
             let wait_outcome = 'wait: {
-                let call_fut = request_attempt
-                    .attempt
-                    .stream_response(assistant_message_id);
+                let call_fut = match self.run_model_request_counter.as_ref() {
+                    Some(counter) => request_attempt
+                        .attempt
+                        .stream_response_counted(assistant_message_id, counter),
+                    None => request_attempt
+                        .attempt
+                        .stream_response(assistant_message_id),
+                };
                 let mut call_fut = std::pin::pin!(call_fut);
                 let call_started = crate::time_compat::DeadlineInstant::now();
                 // The call runs once before any deadline is checked, and its
@@ -4224,7 +4229,11 @@ where
                             .map_or(self.client.provider(), |client| {
                                 client.selection().provider()
                             });
-                        let error = AgentError::llm_empty_response(provider.as_str());
+                        let error = AgentError::llm_empty_response_at_stop(
+                            provider.as_str(),
+                            result.stop_reason(),
+                            result.blocks(),
+                        );
                         match self
                             .recover_llm_failure_in_own_frame(
                                 error,
@@ -5440,6 +5449,7 @@ where
                                         )
                                     });
                                 let invocation = crate::agent::compact::CompactionInvocation {
+                                    model_request_counter: self.run_model_request_counter.as_ref(),
                                     authorization: self.model_request_authorization(
                                         self.tool_dispatch_context.run_id().cloned(),
                                         crate::authorization::ModelAuthorizationUse::Compaction,
@@ -6088,6 +6098,11 @@ where
                                 // run writes an assistant message again, a
                                 // provisional tail is not attributable to it.
                                 self.round_commits.note_transcript_rewrite();
+                                // A rewrite that folded away the block of a
+                                // product guidance given at a run start
+                                // returns that guidance to deferred: the
+                                // next fresh run start gives it once more.
+                                self.observe_guidance_folds();
                                 self.last_input_tokens = 0;
                                 // The anchor counted the transcript this
                                 // rewrite replaced; the next answer anchors
@@ -6560,6 +6575,9 @@ where
                 .unwrap_or(usize::MAX)
         });
         self.session = next_session;
+        // A committed rewrite that folded away the block of a product
+        // guidance given at a run start returns that guidance to deferred.
+        self.observe_guidance_folds();
         self.tool_application_observations
             .refresh(self.session.messages());
         self.durable_row_floor = self.session.messages().len();
@@ -7514,6 +7532,11 @@ where
             // A resumed run continues its own usage account. A suspension
             // this agent recorded belongs to another run and is discarded.
             Some(carried) => {
+                // A send between the last round commit and process loss has no
+                // durable witness. Even a carried turn count cannot prove it.
+                if let Some(counter) = &self.run_model_request_counter {
+                    counter.mark_unobserved();
+                }
                 self.run_usage_suspended_run = None;
                 match carried.usage.clone() {
                     Some(usage) => {
@@ -10810,7 +10833,11 @@ where
         let has_visible_or_actionable =
             turn_has_visible_or_actionable || *ctx.run_has_visible_or_actionable_output;
         if self.classify_assistant_output_terminal(has_visible_or_actionable)? {
-            let error = AgentError::llm_empty_response(self.client.provider().as_str());
+            let error = AgentError::llm_empty_response_at_stop(
+                response_provider.as_str(),
+                stop_reason,
+                &assistant_msg.blocks,
+            );
             if in_extraction {
                 return Ok(CallingLlmGate::Done(
                     self.complete_extraction_failed(
@@ -12043,6 +12070,7 @@ where
                 run_id: ctx.run_id.clone(),
                 baseline: self.run_usage_baseline.clone(),
                 rows: self.run_request_usage.clone(),
+                model_request_counter: self.run_model_request_counter.clone(),
                 reasoning_effort: self.run_reasoning_effort.clone(),
                 callback_results_applied: false,
             });
@@ -13695,6 +13723,101 @@ mod tests {
         let owner: Arc<dyn crate::ToolVisibilityOwner> =
             Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
         crate::tool_scope::generated_test_tool_visibility_owner_from(owner)
+    }
+
+    /// A scripted transport for run-account tests. Each prepared dispatch
+    /// enters once, then yields so runs sharing one client can interleave.
+    /// Unlike an opaque custom client it also observes request-local summaries.
+    #[cfg(feature = "workspace-tests")]
+    struct ObservedTestClient(Arc<dyn AgentLlmClient>);
+
+    #[cfg(feature = "workspace-tests")]
+    struct ObservedTestAttempt(Arc<dyn crate::AgentLlmRequestAttempt>);
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl crate::AgentLlmRequestAttempt for ObservedTestAttempt {
+        fn request_pressure(&self) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+            self.0.request_pressure()
+        }
+
+        async fn stream_response(
+            &self,
+            id: crate::types::AssistantMessageId,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            self.0.stream_response(id).await
+        }
+
+        async fn stream_response_counted(
+            &self,
+            id: crate::types::AssistantMessageId,
+            counter: &crate::ModelRequestCounter,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            counter.record_dispatch();
+            tokio::task::yield_now().await;
+            self.stream_response(id).await
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentLlmClient for ObservedTestClient {
+        fn prepare_request_attempt(
+            self: Arc<Self>,
+            messages: Arc<Vec<Message>>,
+            tools: Arc<[Arc<ToolDef>]>,
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<Arc<dyn crate::AgentLlmRequestAttempt>, AgentError> {
+            Ok(Arc::new(ObservedTestAttempt(
+                self.0.clone().prepare_request_attempt(
+                    messages,
+                    tools,
+                    max_tokens,
+                    temperature,
+                    params,
+                )?,
+            )))
+        }
+
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            self.0
+                .stream_response(messages, tools, max_tokens, temperature, params)
+                .await
+        }
+
+        async fn stream_response_authorized_counted(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            authorization: Option<crate::LlmRequestAuthorization>,
+            counter: &crate::ModelRequestCounter,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            assert!(authorization.is_none(), "ungoverned test transport");
+            counter.record_dispatch();
+            self.stream_response(messages, tools, max_tokens, temperature, params)
+                .await
+        }
+
+        fn provider(&self) -> crate::Provider {
+            self.0.provider()
+        }
+        fn model(&self) -> &str {
+            self.0.model()
+        }
     }
 
     struct StaticLlmClient;
@@ -20600,17 +20723,44 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn compaction_discards_are_indexed_before_history_replacement() {
-        let client = Arc::new(CompactionAwareLlmClient::new());
+        let client = Arc::new(ObservedTestClient(
+            Arc::new(CompactionAwareLlmClient::new()),
+        ));
         let compactor = Arc::new(DiscardingCompactor::new(1));
         let memory_store = Arc::new(RecordingMemoryStore::new());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .compactor(compactor)
             .memory_store(memory_store.clone())
+            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let mut independent = with_test_turn_state_handle(AgentBuilder::new())
             .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
             .await;
 
-        agent.run("first".into()).await.unwrap();
-        let second = agent.run("second".into()).await.unwrap();
+        assert_eq!(
+            agent
+                .run_counted("first".into())
+                .await
+                .unwrap()
+                .model_request_count,
+            Some(1)
+        );
+        let (second, independent) = tokio::join!(
+            agent.run_counted("second".into()),
+            independent.run_counted("other session".into())
+        );
+        assert_eq!(
+            independent.unwrap().model_request_count,
+            Some(1),
+            "shared client, separate run"
+        );
+        let second = second.unwrap();
+        assert_eq!(
+            second.model_request_count,
+            Some(2),
+            "model summary plus ordinary response"
+        );
+        let second = second.result;
         assert_eq!(
             second.request_usage.len(),
             2,
@@ -21386,15 +21536,26 @@ mod tests {
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .compactor(compactor)
             .compaction_curator(curator.clone())
-            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .build_standalone(
+                Arc::new(ObservedTestClient(client.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
             .await;
 
         agent.run("first".into()).await.unwrap();
         let (tx, mut rx) = mpsc::channel::<crate::event::AgentEvent>(128);
+        agent.default_event_tx = Some(tx);
         let second = agent
-            .run_with_events("second".into(), tx)
+            .run_counted("second".into())
             .await
             .expect("curated compaction should commit and continue the turn");
+        assert_eq!(
+            second.model_request_count,
+            Some(1),
+            "a curator sends no inference request"
+        );
+        let second = second.result;
         assert!(
             second
                 .request_usage
@@ -27893,7 +28054,7 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     async fn usage_callback_agent()
-    -> crate::agent::Agent<UsageCallbackClient, UsageCallbackDispatcher, NoopStore> {
+    -> crate::agent::Agent<ObservedTestClient, UsageCallbackDispatcher, NoopStore> {
         AgentBuilder::new()
             .with_turn_state_handle(Arc::new(
                 crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
@@ -27902,9 +28063,9 @@ mod tests {
                 crate::lifecycle::RuntimeExecutionKind::ContentTurn,
             )
             .build_standalone(
-                Arc::new(UsageCallbackClient {
+                Arc::new(ObservedTestClient(Arc::new(UsageCallbackClient {
                     calls: std::sync::atomic::AtomicUsize::new(0),
-                }),
+                }))),
                 Arc::new(UsageCallbackDispatcher {
                     tools: Arc::from([Arc::new(ToolDef::new(
                         "ask_user",
@@ -27924,10 +28085,12 @@ mod tests {
     async fn callback_resume_keeps_the_run_usage_account() {
         let mut agent = usage_callback_agent().await;
         let error = agent
-            .run("ask for approval".to_string().into())
+            .run_counted("ask for approval".to_string().into())
             .await
             .expect_err("the first entry suspends for the callback");
-        assert!(matches!(error, AgentError::CallbackPending { .. }));
+        assert!(matches!(*error.error, AgentError::CallbackPending { .. }));
+        assert_eq!(error.model_request_count, Some(1));
+        let first_id = error.model_requests[0].id;
         agent
             .apply_pending_callback_tool_results(vec![ToolResult::new(
                 "callback-call".to_string(),
@@ -27941,10 +28104,19 @@ mod tests {
             ..Default::default()
         }));
         let (tx, mut rx) = mpsc::channel(64);
-        let result = agent
-            .run_pending_with_events(tx)
+        agent.default_event_tx = Some(tx);
+        let counted = agent
+            .run_pending_counted()
             .await
             .expect("the resumed run completes");
+        assert_eq!(
+            counted.model_request_count,
+            Some(2),
+            "both callback segments sent"
+        );
+        assert_eq!(counted.model_requests[0].id, first_id);
+        assert_ne!(counted.model_requests[1].id, first_id);
+        let result = counted.result;
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
         let (start_index, started_identity) = events
             .iter()
@@ -28017,10 +28189,45 @@ mod tests {
                 false,
             )])
             .expect("the callback result applies");
-        let result = agent
-            .run("and also do this".to_string().into())
+        // Rebuild without a warm account. Only the session with the applied
+        // callback receipt is continuing an unobserved earlier segment. The
+        // same transcript used as ordinary history must not taint a fresh run.
+        let cold = agent.session().clone();
+        let mut history_only = crate::Session::new();
+        for row in cold.messages() {
+            history_only.push(row.clone());
+        }
+        for (session, expected) in [(cold, None), (history_only, Some(1))] {
+            let mut rebuilt = with_test_turn_state_handle_for_session(AgentBuilder::new(), session)
+                .build_standalone(
+                    Arc::new(ObservedTestClient(Arc::new(StaticLlmClient))),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            let counted = rebuilt.run_counted("follow up".into()).await.unwrap();
+            assert_eq!(counted.model_request_count, expected);
+            assert_eq!(
+                counted.model_requests.len(),
+                1,
+                "the new dispatch is observable in either case"
+            );
+        }
+
+        let counted = agent
+            .run_counted("and also do this".to_string().into())
             .await
             .expect("the content turn completes");
+        assert_eq!(
+            counted.model_request_count, None,
+            "the suspended segment was not counted"
+        );
+        assert_eq!(
+            counted.model_requests.len(),
+            1,
+            "the counted segment's dispatch is still visible"
+        );
+        let result = counted.result;
         assert_eq!(
             result.request_usage.len(),
             2,
@@ -31995,6 +32202,18 @@ mod tests {
 
     struct ReasoningOnlyLlmClient;
 
+    fn reasoning_continuity_block() -> AssistantBlock {
+        AssistantBlock::Reasoning {
+            text: String::new(),
+            meta: Some(Box::new(crate::types::ProviderMeta::OpenAi {
+                id: "rs_reasoning_only".to_string(),
+                encrypted_content: Some("encrypted-reasoning".to_string()),
+                phase: None,
+                response_id: None,
+            })),
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl AgentLlmClient for ReasoningOnlyLlmClient {
@@ -32007,15 +32226,7 @@ mod tests {
             _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
         ) -> Result<super::LlmStreamResult, AgentError> {
             Ok(super::LlmStreamResult::new(
-                vec![AssistantBlock::Reasoning {
-                    text: String::new(),
-                    meta: Some(Box::new(crate::types::ProviderMeta::OpenAi {
-                        id: "rs_reasoning_only".to_string(),
-                        encrypted_content: Some("encrypted-reasoning".to_string()),
-                        phase: None,
-                        response_id: None,
-                    })),
-                }],
+                vec![reasoning_continuity_block()],
                 StopReason::MaxTokens,
                 normalized_test_usage(
                     self,
@@ -32081,6 +32292,16 @@ mod tests {
             snapshot.terminal_cause_kind,
             Some(crate::TurnTerminalCauseKind::FatalFailure)
         );
+
+        // The same continuity block under a normal stop is usable even
+        // without printable text. It succeeds without an empty-output retry.
+        let blocks = vec![reasoning_continuity_block()];
+        let run = run_scripted_stop(StopReason::EndTurn, blocks.clone()).await;
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.provider_calls, 1);
+        assert_eq!(run.assistant_rows.len(), 1);
+        assert_eq!(run.assistant_rows[0].blocks, blocks);
+        assert!(run.metadata.is_none());
     }
 
     /// One scripted provider turn: these blocks under this stop reason,
@@ -32206,7 +32427,9 @@ mod tests {
                     _ => None,
                 })
                 .collect(),
-            metadata: agent.terminal_error_metadata.clone(),
+            metadata: agent
+                .take_runtime_terminal_failure_witness()
+                .expect("the scripted turn's terminal projects"),
         }
     }
 
@@ -32372,6 +32595,15 @@ mod tests {
             "{:?}",
             run.events
         );
+
+        // Without PauseTurn the same native tool record is not a final
+        // answer. The retry budget still applies, but it was not empty.
+        let run = run_scripted_stop(StopReason::EndTurn, paused).await;
+        assert!(run.result.is_err());
+        assert_eq!(run.provider_calls, 3);
+        let metadata = run.metadata.expect("the failed turn carries its cause");
+        assert_eq!(metadata.kind, crate::TurnTerminalCauseKind::RetryExhausted);
+        assert_eq!(metadata.provider_error_cause(), None);
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -32761,37 +32993,59 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn runtime_preflight_failure_cannot_reuse_prior_terminal_witness() {
-        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
-        agent.config.max_turns = Some(1);
-        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        agent
-            .run("first runtime prompt".to_string().into())
-            .await
-            .expect_err("first runtime turn should terminalize");
-        assert!(
-            agent
-                .take_runtime_terminal_failure_witness()
-                .expect("first witness projection")
-                .is_some()
-        );
+        for stamp in [
+            Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn),
+            None,
+        ] {
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .retry_policy(crate::retry::RetryPolicy {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .build_standalone(
+                    Arc::new(ScriptedExtractionClient::new(vec![
+                        super::LlmStreamResult::new(
+                            Vec::new(),
+                            StopReason::EndTurn,
+                            Usage::default(),
+                        ),
+                    ])),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            agent.config.max_turns = Some(1);
+            agent.set_runtime_execution_kind(stamp);
+            let original = agent
+                .run("first prompt".into())
+                .await
+                .expect_err("the first run reaches a hard terminal");
+            assert!(matches!(original, AgentError::EmptyProviderResponse { .. }));
+            assert!(agent.runtime_terminal_failure_witness.is_some()); // leave it unread
 
-        // `run_loop` checks the resolved turn cap before it starts a new turn
-        // machine run. The previous hard-terminal snapshot therefore remains
-        // visible, exactly reproducing the stale-post-snapshot hazard.
-        agent.config.max_turns = None;
-        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
-        let error = agent
-            .run("second runtime prompt".to_string().into())
-            .await
-            .expect_err("missing resolved turn cap should fail before run admission");
-        assert!(matches!(error, AgentError::InternalError(_)));
-        assert!(
-            agent
-                .take_runtime_terminal_failure_witness()
-                .expect("second witness projection")
-                .is_none(),
-            "a completed future without a newly admitted machine run must not reuse prior terminal truth"
-        );
+            // `run_loop` refuses the turn cap before starting a run. The
+            // machine still shows the previous hard terminal, but neither
+            // the runtime nor the direct caller can take it for this call.
+            agent.config.max_turns = None;
+            agent.set_runtime_execution_kind(stamp);
+            let error = agent
+                .run("second prompt".into())
+                .await
+                .expect_err("missing resolved turn cap should fail before admission");
+            assert!(matches!(error, AgentError::InternalError(_)));
+            assert!(
+                agent
+                    .take_runtime_terminal_failure_witness()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                agent
+                    .take_standalone_terminal_failure_witness()
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -35170,10 +35424,13 @@ mod tests {
         .await;
         agent.config.max_turns = Some(1);
 
-        let error = agent
-            .run("tiny".into())
+        let failed = agent
+            .run_counted("tiny".into())
             .await
             .expect_err("an over-capacity request must fail before provider dispatch");
+        assert_eq!(failed.model_request_count, Some(0));
+        assert!(failed.model_requests.is_empty());
+        let error = *failed.error;
 
         assert!(
             client.seen_max_tokens().is_empty(),
@@ -36749,6 +37006,33 @@ mod tests {
         let run = run_scripted_failures(vec![scripted_invalid_request_400()], 2).await;
 
         assert_eq!(run.provider_calls, 1, "a 400 is not retried");
+        let transport = Arc::new(ScriptedFailureClient {
+            script: vec![scripted_invalid_request_400()],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut counted_agent = with_test_turn_state_handle(AgentBuilder::new())
+            .build_standalone(
+                Arc::new(ObservedTestClient(transport.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
+            .await;
+        let failed = counted_agent
+            .run_counted("invalid".into())
+            .await
+            .expect_err("the dispatch failed");
+        assert_eq!(failed.error.to_string(), run.error.to_string());
+        assert!(matches!(
+            *failed.error,
+            AgentError::TerminalFailure {
+                cause_kind: crate::TurnTerminalCauseKind::LlmFailure,
+                ..
+            }
+        ));
+        assert_eq!(failed.model_request_count, Some(1));
+        assert_eq!(failed.model_requests.len(), 1);
+        assert_eq!(failed.model_requests[0].reported_usage, None);
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(run.retrying_events(), 0);
         assert_eq!(
             serde_json::to_value(&run.turn_error).expect("the turn error serializes"),
@@ -36790,6 +37074,67 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn retry_exhaustion_keeps_its_attempt_count_and_run_failed_event() {
+        // Both agents use the same transport. Their prepared sends yield so the
+        // no-retry run returns while the other run still has retries to make.
+        let transport = Arc::new(ScriptedFailureClient {
+            script: vec![scripted_overload_503()],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let client = Arc::new(ObservedTestClient(transport.clone()));
+        let counted_builder = |max_retries| {
+            with_test_turn_state_handle(AgentBuilder::new()).retry_policy(
+                crate::retry::RetryPolicy {
+                    max_retries,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    multiplier: 1.0,
+                    call_timeout: None,
+                    stream_inactivity_timeout: None,
+                },
+            )
+        };
+        let mut once = counted_builder(0)
+            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let mut retries = counted_builder(2)
+            .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        let (once, retries) = tokio::join!(
+            once.run_counted("once".into()),
+            retries.run_counted("retry".into())
+        );
+        let once = once.expect_err("no retry");
+        let retries = retries.expect_err("retry budget exhausted");
+        for (failed, sends) in [(&once, 1_u64), (&retries, 3)] {
+            assert!(matches!(
+                failed.error.as_ref(),
+                AgentError::TerminalFailure {
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(failed.model_request_count, Some(sends));
+            assert_eq!(failed.model_requests.len() as u64, sends);
+            assert!(
+                failed
+                    .model_requests
+                    .iter()
+                    .all(|row| row.reported_usage.is_none())
+            );
+        }
+        let distinct: std::collections::HashSet<_> = once
+            .model_requests
+            .iter()
+            .chain(&retries.model_requests)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "no identity occurs twice or leaks from the shared transport"
+        );
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
         for max_retries in [0_u32, 1, 3] {
             let run = run_scripted_failures(vec![scripted_overload_503()], max_retries).await;
 
@@ -39488,6 +39833,232 @@ mod tests {
             .expect("empty completed LLM response should retry and recover");
         assert_eq!(result.text, "ok after empty retry");
         assert_eq!(client.calls(), 2);
+        assert!(
+            agent
+                .take_runtime_terminal_failure_witness()
+                .unwrap()
+                .is_none()
+        );
+
+        // Only the last attempt supplies the terminal provider facts. Start
+        // on the opposite class of stop so a first-attempt marker cannot pass.
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+        use StopReason::{Cancelled, EndTurn, StopSequence};
+        let empty = Some(EmptyProviderResponse);
+        for (runtime, first, last, expected) in [
+            (true, Cancelled, EndTurn, empty),
+            (false, Cancelled, StopSequence, empty),
+            (false, EndTurn, Cancelled, None),
+        ] {
+            let client = Arc::new(ScriptedExtractionClient::new(vec![
+                super::LlmStreamResult::new(Vec::new(), first, Usage::default()),
+                super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: " \n".into(),
+                        meta: None,
+                    }],
+                    last,
+                    Usage::default(),
+                ),
+            ]));
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .retry_policy(RetryPolicy {
+                    max_retries: 1,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    ..RetryPolicy::default()
+                })
+                .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+                .await;
+            let stamp = runtime.then_some(crate::lifecycle::RuntimeExecutionKind::ContentTurn);
+            agent.set_runtime_execution_kind(stamp);
+            let error = agent
+                .run("empty completion".into())
+                .await
+                .expect_err("both attempts lack an answer");
+            assert_eq!(error.provider_error_cause(), expected);
+            assert!(matches!(
+                error.primary_error(),
+                AgentError::TerminalFailure {
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(client.calls_made(), 2);
+            assert!(
+                !agent
+                    .session()
+                    .messages()
+                    .iter()
+                    .any(|row| matches!(row, Message::BlockAssistant(_)))
+            );
+            let (wrong_owner, owner) = if runtime {
+                (
+                    agent.take_standalone_terminal_failure_witness(),
+                    agent.take_runtime_terminal_failure_witness(),
+                )
+            } else {
+                (
+                    agent.take_runtime_terminal_failure_witness(),
+                    agent.take_standalone_terminal_failure_witness(),
+                )
+            };
+            assert!(wrong_owner.unwrap().is_none());
+            let witness = owner
+                .expect("the terminal projects")
+                .expect("this run failed");
+            assert_eq!(witness.kind, crate::TurnTerminalCauseKind::RetryExhausted);
+            assert_eq!(witness.provider_error_cause(), expected);
+            let wire = serde_json::to_value(witness).unwrap();
+            assert_eq!(wire["retryable"], true);
+            assert_eq!(wire["reason"]["provider_error_kind"], "incomplete_response");
+            let code = wire["reason"]["provider_error"].get("cause");
+            assert_eq!(
+                code,
+                expected
+                    .map(|_| serde_json::json!("empty_provider_response"))
+                    .as_ref()
+            );
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    async fn ordinary_provider_run(
+        client: Arc<dyn AgentLlmClient>,
+    ) -> Result<crate::types::RunResult, AgentError> {
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .retry_policy(crate::retry::RetryPolicy {
+                max_retries: 1,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                ..crate::retry::RetryPolicy::default()
+            })
+            .build_standalone(client, Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+        agent.set_runtime_execution_kind(None);
+        agent.run("respond".into()).await
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn ordinary_run_distinguishes_empty_and_incomplete_despite_identical_terminal_text() {
+        use crate::error::LlmProviderErrorCause::EmptyProviderResponse;
+        use crate::event::AgentErrorReport;
+
+        let completed_empty =
+            || super::LlmStreamResult::new(Vec::new(), StopReason::EndTurn, Usage::default());
+        // The agent is dropped before any assertion; only its returned Err is available.
+        let normal = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![
+            completed_empty(),
+            completed_empty(),
+        ])))
+        .await
+        .expect_err("both completed responses were empty");
+        assert!(matches!(normal, AgentError::EmptyProviderResponse { .. }));
+        assert_eq!(normal.provider_error_cause(), Some(EmptyProviderResponse));
+        assert!(matches!(
+            normal.primary_error(),
+            AgentError::TerminalFailure {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                ..
+            }
+        ));
+
+        for kind in [
+            LlmProviderErrorKind::IncompleteResponse,
+            LlmProviderErrorKind::ServerOverloaded,
+        ] {
+            // Match the normal-empty producer's display exactly, but not its typed cause.
+            let client = Arc::new(ScriptedFailureClient {
+                script: vec![(
+                    "other",
+                    LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                        kind,
+                        serde_json::json!({ "body": "empty" }),
+                    )),
+                    "LLM completed without user-visible text, images, or tool calls",
+                )],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let other = ordinary_provider_run(client.clone())
+                .await
+                .expect_err("the provider error exhausted its retry");
+            assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(other.to_string(), normal.to_string());
+            assert!(matches!(
+                other,
+                AgentError::TerminalFailure {
+                    outcome: TurnTerminalOutcome::Failed,
+                    cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                    ..
+                }
+            ));
+            assert_eq!(other.provider_error_cause(), None);
+            assert_eq!(
+                AgentErrorReport::from_agent_error(&normal),
+                AgentErrorReport::from_agent_error(&other)
+            );
+            assert_eq!(
+                crate::TurnErrorMetadata::from_agent_error(&normal),
+                crate::TurnErrorMetadata::from_agent_error(&other)
+            );
+        }
+        let marker = crate::ToolDispatchSettlementFailure {
+            admission_source: crate::ToolDispatchAdmissionSource::ConfiguredGate,
+            effect_kind: crate::LiveBridgeEffectKind::ToolDispatch,
+            physical_outcome: crate::LiveBridgeEffectOutcome::Unknown,
+            failure_kind: crate::ToolDispatchTerminalErrorKind::ExecutionFailed,
+        };
+        let settled = normal.with_settlement_failures(vec![marker.clone()]);
+        assert!(settled.settlement_failures().eq([&marker]));
+        assert_eq!(settled.provider_error_cause(), Some(EmptyProviderResponse));
+        assert!(matches!(
+            crate::lifecycle::core_executor::CoreExecutorError::apply_failed_from_session_error(
+                crate::SessionError::Agent(settled)
+            ),
+            crate::lifecycle::core_executor::CoreExecutorError::TerminalFailure {
+                outcome: TurnTerminalOutcome::Failed,
+                cause_kind: crate::TurnTerminalCauseKind::RetryExhausted,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn ordinary_run_does_not_classify_refusal_or_answer_text_as_empty() {
+        let detail = crate::types::ProviderStopDetail::openai("refusal", Some("empty".into()));
+        let refusal =
+            super::LlmStreamResult::new(Vec::new(), StopReason::Refusal, Usage::default())
+                .with_stop_detail(Some(Box::new(detail.clone())));
+        let error = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![refusal])))
+            .await
+            .expect_err("a refused response is not an empty success");
+        assert_eq!(error.provider_error_cause(), None);
+        let AgentError::ContentFiltered {
+            stop,
+            detail: actual,
+            ..
+        } = error.primary_error()
+        else {
+            panic!("expected a typed refusal, got {error:?}");
+        };
+        assert_eq!(*stop, crate::types::ContentFilteredStop::Refusal);
+        assert_eq!(actual.as_deref(), Some(&detail));
+
+        let answer = super::LlmStreamResult::new(
+            vec![AssistantBlock::Text {
+                text: "empty".into(),
+                meta: None,
+            }],
+            StopReason::EndTurn,
+            Usage::default(),
+        );
+        let answered = ordinary_provider_run(Arc::new(ScriptedExtractionClient::new(vec![answer])))
+            .await
+            .expect("the nonblank answer is valid");
+        assert_eq!(answered.text, "empty");
     }
 
     // -----------------------------------------------------------------------
@@ -40116,14 +40687,23 @@ mod tests {
         ]));
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .output_schema(schema)
-            .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .build_standalone(
+                Arc::new(ObservedTestClient(client.clone())),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
             .await;
 
-        let result = agent
-            .run("What is the answer?".to_string().into())
+        let counted = agent
+            .run_counted("What is the answer?".to_string().into())
             .await
             .expect("extraction retry should succeed");
         assert_eq!(client.calls_made(), 3, "agentic + extraction + retry");
+        assert_eq!(
+            counted.model_request_count,
+            Some(u64::from(client.calls_made()))
+        );
+        let result = counted.result;
         assert_eq!(result.structured_output.as_ref().unwrap()["answer"], "42");
         assert_eq!(result.request_usage.len(), 3, "one row per provider call");
         let run_usage = result.run_usage.expect("run usage");
@@ -40169,9 +40749,15 @@ mod tests {
             .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
             .await;
 
-        let result = agent.run("What is the answer?".to_string().into()).await;
-
-        let result = result.expect("extraction happy path should succeed");
+        let counted = agent
+            .run_counted("What is the answer?".to_string().into())
+            .await
+            .expect("extraction happy path should succeed");
+        assert_eq!(
+            counted.model_request_count, None,
+            "an opaque custom client neither reports zero nor substitutes a usage-row count"
+        );
+        let result = counted.result;
         assert!(
             result.structured_output.is_some(),
             "structured_output should be populated"

@@ -43,6 +43,7 @@ import {
   parsePendingLiveChannelHandle,
 } from "../src/live.js";
 import { IdentitiesHandle, MetaRuntime, MobHandle, SseBridge } from "../src/runtime.js";
+import { workOrderTransfer } from "../src/work-orders.js";
 import { runtimeConfig } from "./runtime-config.js";
 
 // Every wire method `MobHandle` sends. A method that sends a new one adds it
@@ -51,7 +52,8 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   `
   live/webrtc/answer
   meta/agent_definitions/list
-  meta/agent_memory/forget meta/agent_memory/manifest meta/agent_memory/recall
+  meta/agent_memory/forget meta/agent_memory/forget_in_scope
+  meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
   meta/agent_memory/remember meta/agent_memory/update
   meta/attach_existing_session
   meta/blob/get meta/blob/upload
@@ -121,10 +123,18 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/workgraph/attention/resume
   meta/workgraph/block meta/workgraph/claim meta/workgraph/close
   meta/workgraph/create meta/workgraph/events meta/workgraph/evidence/add
+  meta/workgraph/exchanges/apply meta/workgraph/exchanges/get
   meta/workgraph/get
   meta/workgraph/goal/confirm meta/workgraph/goal/create
   meta/workgraph/goal/request_close meta/workgraph/goal/status
-  meta/workgraph/link meta/workgraph/list meta/workgraph/policy/escalate
+  meta/workgraph/link meta/workgraph/list
+  meta/workgraph/orders/accept meta/workgraph/orders/close
+  meta/workgraph/orders/decline meta/workgraph/orders/get
+  meta/workgraph/orders/list meta/workgraph/orders/offer
+  meta/workgraph/orders/pairs
+  meta/workgraph/orders/pending meta/workgraph/orders/sever
+  meta/workgraph/orders/withdraw
+  meta/workgraph/policy/escalate
   meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
   meta/workgraph/update
   `
@@ -324,6 +334,16 @@ const ARGS: Readonly<Record<string, Args>> = {
     { approverId: "x", presentedDigest: "x", answers: [{ questionId: "q-1", answer: "yes" }] },
   ],
   waitUntilReady: () => [["worker-1"]],
+  // An offer is an object, a version a number, and options are objects.
+  workgraphExchangesApply: () => ["x"],
+  workgraphOrdersAccept: () => ["x", "x", 1],
+  workgraphOrdersClose: () => ["x", "x", 1, "x"],
+  workgraphOrdersDecline: () => ["x", "x", 1, "x"],
+  workgraphOrdersList: () => [],
+  workgraphOrdersOffer: () => ["x", workOrderTransfer("worker-1", "item-1", 1)],
+  workgraphOrdersPending: () => [],
+  workgraphOrdersSever: () => ["x", "x", 1],
+  workgraphOrdersWithdraw: () => ["x", "x", 1],
   recoverDelivery: () => ["x", deliveryScope, { idempotencyKey: "x", correlationId: "x" }],
 };
 
@@ -653,7 +673,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 163);
+    assert.equal(WIRE_METHODS.size, 177);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
@@ -1045,6 +1065,7 @@ const IDENTITIES_ARGS: Readonly<Record<string, unknown[]>> = {
     "archive",
     { name: "worker-1", expectedSpecDigest: "digest-1", requestId: "request-1" },
   ],
+  tools: [{ name: "worker-1" }],
 };
 // A member of the class that is not a call of its own.
 const IDENTITIES_HELPERS: ReadonlySet<string> = new Set(["change"]);
@@ -1841,7 +1862,7 @@ describe("stop, resume, redefine and destroy a mob of the host", () => {
 // of them takes a `mobId` of its own. The same agent name under two handles
 // is two agents, each with its own memory.
 
-// The five memory calls: what each is given here, its wire method, and the
+// The seven memory calls: what each is given here, its wire method, and the
 // params that leave besides the mob.
 const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<string, unknown>]>> = {
   rememberAgentMemory: [
@@ -1862,6 +1883,16 @@ const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<
   forgetAgentMemory: [
     ["scribe", "m-1"],
     "meta/agent_memory/forget",
+    { identity: "scribe", memory_id: "m-1" },
+  ],
+  forgetAgentMemoryInScope: [
+    [{ kind: "mob", key: "shared" }, "m-1"],
+    "meta/agent_memory/forget_in_scope",
+    { scope: { kind: "mob", key: "shared" }, memory_id: "m-1" },
+  ],
+  purgeAgentMemory: [
+    [{ kind: "identity", key: "scribe" }, "m-1"],
+    "meta/agent_memory/purge",
     { identity: "scribe", memory_id: "m-1" },
   ],
   manifestAgentMemory: [
@@ -1888,9 +1919,9 @@ const NO_IDENTITY_CONTEXT = {
 };
 
 describe("an agent's memory and the long-term agents, mob by mob", () => {
-  it("the memory calls are the handle's five", () => {
+  it("the memory calls are the handle's seven", () => {
     assert.deepEqual(
-      NAMES.filter((name) => name.endsWith("AgentMemory")),
+      NAMES.filter((name) => name.includes("AgentMemory")),
       Object.keys(MEMORY_CALLS).sort(),
     );
   });

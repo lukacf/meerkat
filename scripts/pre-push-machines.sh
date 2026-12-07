@@ -98,8 +98,8 @@ fi
 if [[ "$run_verify" -eq 1 ]]; then
 echo "Machine files changed, running the canonical TLC lane..."
 # Route verification through the canonical TLC lane: it owns the documented
-# over-budget composition skips (meerkat_mob_seam / adaptive_mob_bundle full
-# sweeps) and the bounded adaptive witness proof. A bare `machine-verify --all`
+# over-budget composition skips (meerkat_mob_seam / adaptive_mob_bundle /
+# work_order_item_bundle full sweeps) and the bounded adaptive witness proof. A bare `machine-verify --all`
 # runs the full mob-seam ci.cfg sweep, which does not fit a pre-push budget.
 "$MAKE_BIN" -C "$ROOT" machine-verify
 fi

@@ -35,6 +35,12 @@ pub struct GeneratedProtocolFile {
 /// would let emission N+1 escape the gate; deriving both from this function
 /// makes that structurally impossible.
 pub fn protocol_emission_set() -> Result<Vec<GeneratedProtocolFile>> {
+    collect_protocol_files(|_, code| rustfmt_source(code))
+}
+
+fn collect_protocol_files(
+    contents_for: impl Fn(&Path, &str) -> Result<String>,
+) -> Result<Vec<GeneratedProtocolFile>> {
     let root = repo_root()?;
     let compositions = canonical_composition_schemas();
     let machines = canonical_machine_schemas();
@@ -45,8 +51,8 @@ pub fn protocol_emission_set() -> Result<Vec<GeneratedProtocolFile>> {
 
     let mut push = |path: std::path::PathBuf, code: &str| -> Result<()> {
         emitted.push(GeneratedProtocolFile {
+            contents: contents_for(&path, code)?,
             path,
-            contents: rustfmt_source(code)?,
         });
         Ok(())
     };
@@ -5075,6 +5081,8 @@ fn generate_session_document_authority(machine: &MachineSchema) -> Result<String
         "InstructionDeferReason",
         "InstructionFoldSource",
         "ActivationHeadOrigin",
+        "GuidanceStatus",
+        "GuidanceBuildRoad",
     ] {
         emit_session_document_named_string_enum(&mut out, machine, enum_name)?;
     }
@@ -5188,9 +5196,11 @@ fn session_document_default_variant(name: &str) -> Result<&'static str> {
         "InstructionLowering" => Ok("Unavailable"),
         "InstructionWriteOutcome" => Ok("Duplicate"),
         "InstructionWriteRefusal" => Ok("StaleRevision"),
-        "InstructionDeferReason" => Ok("LeadingPrefixOnly"),
+        "InstructionDeferReason" => Ok("LoweringUnavailable"),
         "InstructionFoldSource" => Ok("Effective"),
         "ActivationHeadOrigin" => Ok("Own"),
+        "GuidanceStatus" => Ok("UnavailableUnresolved"),
+        "GuidanceBuildRoad" => Ok("SkillsUnavailable"),
         other => bail!("unknown SessionDocumentMachine enum `{other}`"),
     }
 }
@@ -6332,10 +6342,14 @@ fn render_session_document_expr_joined(
     let rendered = items
         .iter()
         .map(|expr| {
-            Ok(format!(
-                "({})",
-                render_session_document_expr(expr, binding_types, machine)?
-            ))
+            let rendered = render_session_document_expr(expr, binding_types, machine)?;
+            // Nested disjunctions short-circuit in the same order without grouping.
+            // Redundant nesting here makes rustfmt revisit each long guard many times.
+            if separator == " || " && matches!(expr, Expr::Or(_)) {
+                Ok(rendered)
+            } else {
+                Ok(format!("({rendered})"))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(rendered.join(separator))
@@ -6470,6 +6484,8 @@ fn session_document_type_is_copy(type_name: &str) -> bool {
             | "InstructionDeferReason"
             | "InstructionFoldSource"
             | "ActivationHeadOrigin"
+            | "GuidanceStatus"
+            | "GuidanceBuildRoad"
     )
 }
 
@@ -6546,6 +6562,13 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "AuthorizeInstructionFold",
         "RecoverSessionActivationBodies",
         "AuthorizeActivationBodyRetirement",
+        "RecoverSessionGuidance",
+        "ObserveGuidanceAtBuild",
+        "GiveGuidanceAtRunStart",
+        "FoldGuidance",
+        "CarryGuidanceAtFork",
+        "ReplaceGuidancePrompt",
+        "CloseGuidanceAtRunStart",
     ] {
         machine
             .inputs
@@ -6599,6 +6622,13 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "InstructionApplicationDeferred",
         "InstructionFoldAuthorized",
         "ActivationBodyRetirementAuthorized",
+        "SessionGuidanceRecovered",
+        "GuidanceGiven",
+        "GuidanceKept",
+        "GuidanceDeferred",
+        "GuidanceUnavailable",
+        "GuidanceNotApplicable",
+        "GuidanceNotNeeded",
     ] {
         machine
             .effects
@@ -6650,6 +6680,8 @@ fn validate_session_document_authority_schema(machine: &MachineSchema) -> Result
         "InstructionDeferReason",
         "InstructionFoldSource",
         "ActivationHeadOrigin",
+        "GuidanceStatus",
+        "GuidanceBuildRoad",
     ] {
         let binding = machine
             .named_types
@@ -9265,7 +9297,8 @@ fn to_snake_case(s: &str) -> String {
 mod write_tests {
     #![allow(clippy::expect_used)]
 
-    use super::{GeneratedProtocolFile, protocol_emission_set, write_protocol_files};
+    use super::{GeneratedProtocolFile, collect_protocol_files, write_protocol_files};
+    use anyhow::Context as _;
     use std::fs::{self, File};
     use std::time::{Duration, SystemTime};
 
@@ -9274,8 +9307,13 @@ mod write_tests {
     #[test]
     fn rerunning_on_unchanged_input_keeps_mtimes_and_changed_input_writes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let relocated: Vec<GeneratedProtocolFile> = protocol_emission_set()
-            .expect("protocol emission set")
+        // Drift checks format and compare every emission. Exercise the writer on
+        // those same paths and the bytes we ship, without running rustfmt again.
+        let emitted = collect_protocol_files(|path, _| {
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
+        })
+        .expect("canonical protocol artifacts");
+        let relocated: Vec<GeneratedProtocolFile> = emitted
             .into_iter()
             .enumerate()
             .map(|(index, file)| GeneratedProtocolFile {
@@ -9287,13 +9325,17 @@ mod write_tests {
             })
             .collect();
         assert!(
-            !relocated.is_empty(),
-            "the catalog declares protocol artifacts"
+            relocated.len() > 1,
+            "the changed artifact must have at least one unchanged sibling"
         );
 
         write_protocol_files(&relocated).expect("first run");
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         for file in &relocated {
+            assert_eq!(
+                fs::read(&file.path).expect("written bytes"),
+                file.contents.as_bytes()
+            );
             File::options()
                 .write(true)
                 .open(&file.path)
@@ -9633,6 +9675,27 @@ mod expr_grouping_tests {
             render_sta_expr,
             &dsl::dsl_session_turn_admission_machine_production_schema(),
             &boolean_cases(),
+            &boolean_envs(),
+        );
+    }
+
+    #[test]
+    fn session_document_flattens_nested_or_without_reordering_or_ungrouping_and() {
+        let machine = dsl::dsl_session_document_machine_production_schema();
+        let expr = Expr::Or(vec![
+            b("a"),
+            Expr::Or(vec![b("b"), Expr::And(vec![b("c"), b("a")])]),
+        ]);
+        assert_eq!(
+            render_session_document_expr(&expr, &BTreeMap::new(), &machine)
+                .expect("render nested disjunction"),
+            "(a) || (b) || ((c) && (a))"
+        );
+        assert_rendering_preserves_grouping(
+            "SessionDocumentMachine",
+            render_session_document_expr,
+            &machine,
+            &[expr],
             &boolean_envs(),
         );
     }

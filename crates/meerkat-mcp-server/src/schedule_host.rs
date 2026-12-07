@@ -303,6 +303,12 @@ pub(crate) fn stored_session_builds(session_id: &SessionId) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+pub(crate) enum DeliveryOverlap {
+    Together,
+    DuringAttachmentCommit,
+}
+
 /// Two prompt deliveries for the exact session `session_id`, run at once
 /// through one schedule context of `state`: each admission's runtime outcome
 /// in words, or the delivery's error (tests only).
@@ -310,6 +316,7 @@ pub(crate) fn stored_session_builds(session_id: &SessionId) -> usize {
 pub(crate) async fn deliver_two_prompts_at_once(
     state: &MeerkatMcpState,
     session_id: &SessionId,
+    overlap: DeliveryOverlap,
 ) -> (Result<String, String>, Result<String, String>) {
     use meerkat::ScheduleTargetDelivery as _;
 
@@ -335,7 +342,34 @@ pub(crate) async fn deliver_two_prompts_at_once(
                 .map_err(|error| error.to_string())
         }
     };
-    tokio::join!(deliver(0), deliver(1))
+    if let DeliveryOverlap::Together = overlap {
+        return tokio::join!(deliver(0), deliver(1));
+    }
+
+    // The first delivery owns the gate and its actor is live, but its
+    // attachment is not committed. Keep it there until the second delivery
+    // reaches that gate; the ordinary join does not guarantee this order.
+    let commit =
+        crate::hold_materialization_at(session_id, crate::MaterializationHoldPoint::BeforeCommit);
+    let first = deliver(0);
+    tokio::pin!(first);
+    tokio::select! {
+        () = commit.reached() => {}
+        ended = &mut first => panic!("the first delivery ended before attachment commit: {ended:?}"),
+    }
+    let gate = crate::hold_materialization_at(
+        session_id,
+        crate::MaterializationHoldPoint::BeforeStoredSessionGate,
+    );
+    let later = deliver(1);
+    tokio::pin!(later);
+    tokio::select! {
+        () = gate.reached() => {}
+        ended = &mut later => panic!("the second delivery ended before reaching the stored-session gate: {ended:?}"),
+    }
+    gate.release();
+    commit.release();
+    tokio::join!(first, later)
 }
 
 /// A planned first attempt whose target is the exact session `session_id`
@@ -538,9 +572,8 @@ impl McpScheduleContext {
         }
     }
 
-    /// The gate of the stored session `session_id`, held: the one a delivery
-    /// that makes the session live holds from its second look at the session
-    /// until its input is admitted.
+    /// Serialize scheduled readiness checks for this session. A delivery
+    /// that rebuilds it retains the guard through input admission.
     async fn hold_stored_session_gate(
         &self,
         session_id: &SessionId,
@@ -560,6 +593,12 @@ impl McpScheduleContext {
                 }
             }
         };
+        #[cfg(test)]
+        crate::wait_at_materialization_hold(
+            session_id,
+            crate::MaterializationHoldPoint::BeforeStoredSessionGate,
+        )
+        .await;
         gate.lock_owned().await
     }
 
@@ -593,28 +632,22 @@ impl McpScheduleContext {
 
     /// Ready the session of a due delivery for its input.
     ///
-    /// A session the ingress takes an input for is ready, as before. A
-    /// session it answers `session_resume_required` for (a stored session
-    /// with no live actor in this process, after a restart) is made live
-    /// first, under the session's gate and only then: the session is looked
-    /// at again under the gate, so of two deliveries for one stored session
-    /// one builds it and the other finds it live. Nothing is authored for
-    /// it: the rebuilt session runs no turn of its own, and the due
-    /// delivery's input is admitted afterwards by the caller, which holds
-    /// the returned gate until then.
+    /// Check readiness under the session's gate: another delivery may have
+    /// created the actor without committing its MCP attachment or admitting
+    /// its input. An already-ready session needs no guard during admission.
+    /// A delivery that rebuilds a stored session runs no turn of its own;
+    /// its caller holds the returned guard through admission of the due input.
     async fn ready_session_for_delivery(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ScheduledSessionUnready> {
         self.ensure_session_target_exists(session_id).await?;
+        let gate = self.hold_stored_session_gate(session_id).await;
         let ingress = self.ingress_context();
         if self.session_takes_input(&ingress, session_id).await? {
             return Ok(None);
         }
-        let gate = self.hold_stored_session_gate(session_id).await;
-        if !self.session_takes_input(&ingress, session_id).await? {
-            self.make_stored_session_live(&ingress, session_id).await?;
-        }
+        self.make_stored_session_live(&ingress, session_id).await?;
         Ok(Some(gate))
     }
 
@@ -1268,7 +1301,7 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
         dispatch: ScheduledPromptDispatch,
     ) -> Result<WakePromptDelivery, ScheduleDomainError> {
         let context = &self.context;
-        // Held, where the delivery waited for or made a stored session live,
+        // If this delivery rebuilt the session, keep its guard
         // until the input below is admitted.
         let _gate = match context.ready_session_for_delivery(session_id).await {
             Ok(gate) => gate,
@@ -1396,7 +1429,7 @@ async fn deliver_scheduled_prompt(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledPromptDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    // Held, where the delivery waited for or made a stored session live,
+    // If this delivery rebuilt the session, keep its guard
     // until the input below is admitted.
     let _gate = match context.ready_session_for_delivery(session_id).await {
         Ok(gate) => gate,
@@ -1484,7 +1517,7 @@ async fn deliver_scheduled_event(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledEventDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    // Held, where the delivery waited for or made a stored session live,
+    // If this delivery rebuilt the session, keep its guard
     // until the input below is admitted.
     let _gate = match context.ready_session_for_delivery(session_id).await {
         Ok(gate) => gate,

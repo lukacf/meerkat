@@ -468,6 +468,16 @@ pub struct ProvisionMemberRequest {
     /// on the worker's exact registration before the worker's actor is
     /// created.
     pub(crate) continuity_intent: super::handle::SpawnContinuityIntent,
+    /// The generation of the member incarnation this provision builds, from
+    /// the mob runtime's own facts: the roster entry a restore or a wake
+    /// rebuilds, or the generation MobMachine answered for the spawn this
+    /// build belongs to. With the build's mob incarnation witness it is the
+    /// member's seat, which the backend binds the member's WorkGraph service
+    /// to (see `work_order_host::member_bound_workgraph_service`). `None`
+    /// where the caller
+    /// holds no such fact: the member's service then stays unbound, so it
+    /// can act on no work order. Never read from a request or a session.
+    pub(crate) member_generation: Option<crate::ids::Generation>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2621,6 +2631,30 @@ pub struct SessionBackend {
     // backend detaches on that actor's side holds a guard from it. A backend
     // built with no actor behind it keeps a counter of its own.
     work_guards: super::work_guard::WorkGuardCounter,
+    // The mob's answers about its members for work orders, installed once
+    // by the mob's builder as soon as a handle of the mob exists, before any
+    // member is built, and shared by this backend's clones. Each member's
+    // bound WorkGraph service asks them about the acceptor of a new offer
+    // and holds the offer's commit on them. Empty on a backend no mob
+    // builder set up: its members' services carry no answers and admit no
+    // offer to a mob member.
+    work_order_host_facts: Arc<std::sync::OnceLock<Arc<dyn meerkat::WorkOrderHostFacts>>>,
+    // Whether every member tool surface this backend builds offers the work
+    // order tools: the host's own choice
+    // (`MobBuilder::with_member_work_order_tools`), set by the mob's builder
+    // beside the answers, before any member is built, and shared by this
+    // backend's clones. Never set by the answers being there, and off on a
+    // backend no builder asked: its member surfaces offer no order tool.
+    member_work_order_tools: Arc<std::sync::atomic::AtomicBool>,
+    // What the register tools of every member tool surface this backend
+    // builds are made from: the register's store and the answers its inputs
+    // ask. The host's own choice
+    // (`MobBuilder::with_member_work_register_tools`), installed once by the
+    // mob's builder before any member is built, and shared by this backend's
+    // clones. Empty on a backend no builder asked: it builds no register
+    // service, and its member surfaces offer no register tool.
+    member_work_register_tools:
+        Arc<std::sync::OnceLock<crate::work_register_host::MemberWorkRegisterTools>>,
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -6726,6 +6760,9 @@ impl SessionBackend {
             durable_resume: None,
             member_session_authorities: Arc::default(),
             work_guards: super::work_guard::WorkGuardCounter::new(),
+            work_order_host_facts: Arc::default(),
+            member_work_order_tools: Arc::default(),
+            member_work_register_tools: Arc::default(),
         }
     }
 
@@ -6738,6 +6775,40 @@ impl SessionBackend {
         self.disposal = self.disposal.with_work_guards(work_guards.clone());
         self.work_guards = work_guards;
         self
+    }
+
+    /// Offer the responsibility register's tools on every member tool
+    /// surface this backend builds from here on, made from `tools`
+    /// (`MobBuilder::with_member_work_register_tools`), unless they are
+    /// offered: the first install stands, as for the work order answers. The
+    /// mob's builder calls it, where the host asked, before any member is
+    /// built; nothing turns it off again.
+    pub(super) fn offer_member_work_register_tools(
+        &self,
+        tools: impl FnOnce() -> crate::work_register_host::MemberWorkRegisterTools,
+    ) {
+        let _ = self.member_work_register_tools.get_or_init(tools);
+    }
+
+    /// Offer the work order tools on every member tool surface this backend
+    /// builds from here on (`MobBuilder::with_member_work_order_tools`). The
+    /// mob's builder calls it, where the host asked, before any member is
+    /// built; nothing turns it off again.
+    pub(super) fn offer_member_work_order_tools(&self) {
+        self.member_work_order_tools
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Install the mob's work order answers, unless they are installed: one
+    /// mob runtime has one set of answers, and the first install stands. A
+    /// resume installs them from its preview handle before it restores any
+    /// member, and the runtime's start asks again with the launched handle,
+    /// which reads the same roster and the same published state.
+    pub(super) fn ensure_work_order_host_facts(
+        &self,
+        facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
+    ) {
+        let _ = self.work_order_host_facts.get_or_init(facts);
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -8536,6 +8607,9 @@ impl RuntimeSessionState {
         witness: RuntimeExecutorAttachmentWitness,
         actor_witness: meerkat_session::LiveSessionActorWitness,
     ) -> Self {
+        // This exact actor is entering a mob attachment, including when a
+        // later live resume reuses this attachment without rebuilding it.
+        actor_witness.relinquish_standalone_mint();
         let queued_turn_owner = Arc::new(RuntimeQueuedTurnOwner::new(witness.clone()));
         Self {
             attachment_witness: witness,
@@ -8597,6 +8671,7 @@ impl RuntimeSessionState {
                 actor_witness.session_id()
             )));
         }
+        actor_witness.relinquish_standalone_mint();
         *self
             .actor_witness
             .lock()
@@ -15049,16 +15124,26 @@ impl SessionBackend {
         // build that resolves WorkGraph on receives this mob's scoped
         // service and its grant instead. A build with WorkGraph off ignores
         // both.
+        //
+        // The surface a member receives is the member's own: its service is
+        // bound to the member in its seat, the actor of every work order
+        // input the member makes, and carries this mob's answers about the
+        // acceptor of an offer (`work_order_host::member_bound_workgraph_service`). A build
+        // with no member binding receives the scoped service as it is. It
+        // offers the work order tools only where the host asked for them on
+        // this mob's member surfaces
+        // (`MobBuilder::with_member_work_order_tools`), and the register
+        // tools, over the member's own register service, only where the host
+        // asked for those (`MobBuilder::with_member_work_register_tools`).
         if let (Some(workgraph), Some(build)) = (
             backend.workgraph_service.as_ref(),
             req.create_session.build.as_mut(),
         ) && build.workgraph_tools.is_none()
         {
             build.workgraph_namespace_grant = Some(workgraph.namespace_grant().clone());
-            // The member's own copy of the service says who writes through
-            // it: its commit notices carry the member's key, lowered from
-            // the build's member binding, never from a tool argument. A
-            // build with no member binding writes unattributed.
+            // Commit attribution requires the member binding. The stronger
+            // order actor additionally requires a witnessed seat. Keep the
+            // writer even when that seat cannot be bound.
             let members_own = match build.mob_member_binding.as_ref().and_then(|binding| {
                 meerkat::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member).ok()
             }) {
@@ -15067,7 +15152,16 @@ impl SessionBackend {
                     .with_commit_origin(meerkat::WorkGraphCommitOrigin::Member(key)),
                 None => workgraph.clone(),
             };
-            build.workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(members_own)));
+            build.workgraph_tools = Some(crate::work_order_host::member_workgraph_tool_surface(
+                &members_own,
+                build,
+                req.member_generation,
+                backend.work_order_host_facts.get(),
+                backend
+                    .member_work_order_tools
+                    .load(std::sync::atomic::Ordering::Acquire),
+                backend.member_work_register_tools.get(),
+            ));
         }
         // Every member build carries its external tools inside this runtime's
         // receiver for its session, whatever the member's mob tools: the
@@ -18425,6 +18519,36 @@ impl MultiBackendProvisioner {
         self
     }
 
+    /// Install the mob's work order answers on the session backend, unless
+    /// they are installed: each member's bound WorkGraph service asks them
+    /// (see [`crate::MobWorkOrderHostFacts`]). The mob's builder calls this
+    /// as soon as a handle of the mob exists, before any member is built.
+    pub(super) fn ensure_work_order_host_facts(
+        &self,
+        facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
+    ) {
+        self.session.ensure_work_order_host_facts(facts);
+    }
+
+    /// Offer the work order tools on every member tool surface the session
+    /// backend builds from here on
+    /// (`MobBuilder::with_member_work_order_tools`). The mob's builder calls
+    /// it, where the host asked, before any member is built.
+    pub(super) fn offer_member_work_order_tools(&self) {
+        self.session.offer_member_work_order_tools();
+    }
+
+    /// Offer the responsibility register's tools on every member tool
+    /// surface the session backend builds from here on
+    /// (`MobBuilder::with_member_work_register_tools`). The mob's builder
+    /// calls it, where the host asked, before any member is built.
+    pub(super) fn offer_member_work_register_tools(
+        &self,
+        tools: impl FnOnce() -> crate::work_register_host::MemberWorkRegisterTools,
+    ) {
+        self.session.offer_member_work_register_tools(tools);
+    }
+
     /// Count the detached owners of this provisioner's session backend into
     /// the mob actor's shared work guard (see `work_guard`).
     pub(super) fn with_work_guards(
@@ -20081,6 +20205,7 @@ impl MobProvisioner for MultiBackendProvisioner {
                         direct_member_incarnation: None,
                         held_bound: req.held_bound,
                         continuity_intent: req.continuity_intent,
+                        member_generation: req.member_generation,
                     })
                 })
                 .await

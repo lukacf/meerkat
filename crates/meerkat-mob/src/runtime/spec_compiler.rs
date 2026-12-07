@@ -31,36 +31,45 @@ use crate::identity::{
 };
 use crate::ids::{AgentIdentity, MobId, ProfileName};
 use crate::portable_profile::{project_portable_profile, wire_runtime_mode};
-use crate::profile::Profile;
+use crate::profile::{Profile, ToolConfig};
 
 pub(crate) fn apply_tool_category_overrides(
     profile: &mut Profile,
     overrides: meerkat_core::ToolCategoryOverrides,
 ) {
-    profile.tools.builtins = overrides.builtins.resolve(profile.tools.builtins);
-    profile.tools.shell = overrides.shell.resolve(profile.tools.shell);
-    profile.tools.comms = overrides.comms.resolve(profile.tools.comms);
-    profile.tools.mob = overrides.mob.resolve(profile.tools.mob);
-    profile.tools.memory = overrides.memory.resolve(profile.tools.memory);
-    profile.tools.schedule = overrides.schedule.resolve(profile.tools.schedule);
-    profile.tools.workgraph = overrides.workgraph.resolve(profile.tools.workgraph);
-    profile.tools.image_generation = overrides
-        .image_generation
-        .resolve(profile.tools.image_generation);
+    apply_tool_category_overrides_to_tools(&mut profile.tools, overrides);
+}
+
+/// The one rule that switches the tool families of a tool configuration by
+/// category overrides: each family's override where there is one, its own
+/// switch otherwise, and a disabled family out of the configuration's own
+/// grant gate. A spawn's category overrides and a store-owned identity's
+/// tool overrides ([`crate::identity::IdentityToolOverrides`]) both apply
+/// through it, and so does the public read of what a build of such an
+/// identity runs on.
+pub(crate) fn apply_tool_category_overrides_to_tools(
+    tools: &mut ToolConfig,
+    overrides: meerkat_core::ToolCategoryOverrides,
+) {
+    tools.builtins = overrides.builtins.resolve(tools.builtins);
+    tools.shell = overrides.shell.resolve(tools.shell);
+    tools.comms = overrides.comms.resolve(tools.comms);
+    tools.mob = overrides.mob.resolve(tools.mob);
+    tools.memory = overrides.memory.resolve(tools.memory);
+    tools.schedule = overrides.schedule.resolve(tools.schedule);
+    tools.workgraph = overrides.workgraph.resolve(tools.workgraph);
+    tools.image_generation = overrides.image_generation.resolve(tools.image_generation);
     // Web search may be unset on a profile: a spawn's choice replaces the
     // profile's, and `Inherit` keeps it, unset included. The resolved value
     // rides the member's stored profile override, so the spawn's choice
     // holds at every later build of the member. (A placed member's choice
     // rides its spec's overlay instead: its resolver keeps the profile's
     // own value.)
-    profile.tools.web_search = overrides
-        .web_search
-        .to_override()
-        .or(profile.tools.web_search);
+    tools.web_search = overrides.web_search.to_override().or(tools.web_search);
     // A spawn that disables a category also drops its families from the
     // member's own grant gate: an explicit disable still means no such
     // tools, where the gate would mount a gated family closed.
-    drop_disabled_families(&mut profile.tools.grant_gated, overrides);
+    drop_disabled_families(&mut tools.grant_gated, overrides);
 }
 
 /// Take out of `gate` the built-in tool families whose category `overrides`
@@ -259,6 +268,15 @@ pub(crate) async fn compile_desired_member_material(
     ) {
         (Some(portable), None) => {
             let mut portable = portable.clone();
+            // A profile override is sealed with no council source
+            // restriction: one that repeats its role's is left out (the
+            // council tool reads the role's definition profile), one the
+            // role does not declare is refused, never dropped.
+            crate::council_restriction::seal_override_deny(
+                definition,
+                &declaration.profile_name,
+                &mut portable.tools.deny,
+            )?;
             if let Some(model) = &declaration.model_override {
                 portable.model.clone_from(model);
             }
@@ -276,6 +294,10 @@ pub(crate) async fn compile_desired_member_material(
             // placement, which would drop the gate, refused a gated profile
             // before this compile.
             profile.tools.grant_gated = meerkat_core::tool_grant::GrantGatedTools::default();
+            // Nor a council source restriction: the council tool reads it
+            // from the role's definition profile at each council, so the
+            // sealed material holds no copy that could outlive it.
+            crate::council_restriction::leave_out_of_member_record(&mut profile);
             if let Some(model) = &declaration.model_override {
                 profile.model.clone_from(model);
             }
@@ -998,6 +1020,125 @@ mod tests {
         assert_eq!(
             first.digest,
             portable_member_spec_digest(&first.spec).expect("recompute"),
+        );
+    }
+
+    /// The material an identity seals from its role's definition profile
+    /// holds no council source restriction: the council tool reads it from
+    /// the role's current definition profile at each council, so the sealed
+    /// copy carries the profile's tool names only, and no plain `council`
+    /// deny in its place (the member stays in its mob).
+    #[tokio::test]
+    async fn sealed_desired_material_holds_no_council_source_restriction() {
+        let identity = AgentIdentity::from("worker-a");
+        let mut profile = worker_profile();
+        profile.tools.deny = vec![
+            "shell".to_string(),
+            "council outside syn-a syn-b".to_string(),
+        ];
+        let definition = definition();
+        let declaration = IdentityProfileMemberDeclaration {
+            profile_name: ProfileName::from("worker"),
+            profile_override: None,
+            model_override: None,
+            external_addressable_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            system_prompt_override: Some(PortableSystemPrompt::Disable),
+            tool_access_policy: None,
+            auth_binding: None,
+            budget_limits: None,
+            runtime_mode: Some(meerkat_contracts::wire::WireMobRuntimeMode::TurnDriven),
+            required_env_keys: Vec::new(),
+            required_local_callback_tools: Vec::new(),
+            execution: DesiredExecution::ControllingSession,
+        };
+        let material = compile_desired_member_material(CompileDesiredMemberMaterialParams {
+            agent_identity: &identity,
+            declaration: &declaration,
+            resolved_profile: Some(&profile),
+            definition: &definition,
+            base_prompt: None,
+            non_portable_disabled: Vec::new(),
+        })
+        .await
+        .expect("the material seals");
+        material.validate().expect("sealed material round-trips");
+        assert_eq!(material.profile.tools.deny, ["shell"]);
+    }
+
+    /// A profile override is sealed without a council source restriction
+    /// too: one that repeats the role's is left out, and one the role does
+    /// not declare is refused, never dropped.
+    #[tokio::test]
+    async fn a_sealed_profile_override_holds_no_council_source_restriction() {
+        let identity = AgentIdentity::from("worker-a");
+        let restriction = "council outside syn-a syn-b".to_string();
+        let mut role = worker_profile();
+        role.tools.deny = vec![restriction.clone()];
+        let mut definition = definition();
+        definition.profiles.insert(
+            ProfileName::from("worker"),
+            crate::ProfileBinding::Inline(Box::new(role)),
+        );
+        let portable = project_portable_profile(
+            &worker_profile(),
+            worker_profile().runtime_mode,
+            &definition.models,
+            identity.as_str(),
+            "worker",
+            Vec::new(),
+        )
+        .expect("the override projects");
+        let seal = |deny: Vec<String>, definition: &MobDefinition| {
+            let mut portable = portable.clone();
+            portable.tools.deny = deny;
+            let declaration = IdentityProfileMemberDeclaration {
+                profile_name: ProfileName::from("worker"),
+                profile_override: Some(portable),
+                model_override: None,
+                external_addressable_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                system_prompt_override: Some(PortableSystemPrompt::Disable),
+                tool_access_policy: None,
+                auth_binding: None,
+                budget_limits: None,
+                runtime_mode: Some(meerkat_contracts::wire::WireMobRuntimeMode::TurnDriven),
+                required_env_keys: Vec::new(),
+                required_local_callback_tools: Vec::new(),
+                execution: DesiredExecution::ControllingSession,
+            };
+            let identity = identity.clone();
+            let definition = definition.clone();
+            async move {
+                compile_desired_member_material(CompileDesiredMemberMaterialParams {
+                    agent_identity: &identity,
+                    declaration: &declaration,
+                    resolved_profile: None,
+                    definition: &definition,
+                    base_prompt: None,
+                    non_portable_disabled: Vec::new(),
+                })
+                .await
+            }
+        };
+
+        let repeated = seal(vec!["shell".to_string(), restriction.clone()], &definition)
+            .await
+            .expect("an override that repeats its role's restriction seals");
+        assert_eq!(repeated.profile.tools.deny, ["shell"]);
+
+        let refused = seal(vec!["council outside syn-c".to_string()], &definition)
+            .await
+            .expect_err("an override with a restriction its role does not declare is refused")
+            .to_string();
+        assert!(
+            refused.contains("the profile override of a member of role 'worker'")
+                && refused.contains("council source restriction"),
+            "{refused}"
         );
     }
 

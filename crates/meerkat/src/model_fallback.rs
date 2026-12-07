@@ -261,6 +261,30 @@ impl AgentLlmClient for ModelFallbackClient {
             .await
     }
 
+    async fn stream_response_authorized_counted(
+        &self,
+        messages: &[meerkat_core::Message],
+        tools: &[Arc<ToolDef>],
+        max_tokens: u32,
+        temperature: Option<f32>,
+        provider_params: Option<&ProviderParamsOverride>,
+        authorization: Option<meerkat_core::LlmRequestAuthorization>,
+        counter: &meerkat_core::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        self.candidates[self.active_index()]
+            .client
+            .stream_response_authorized_counted(
+                messages,
+                tools,
+                max_tokens,
+                temperature,
+                provider_params,
+                authorization,
+                counter,
+            )
+            .await
+    }
+
     fn prepare_request_attempt_authorized(
         self: Arc<Self>,
         messages: Arc<Vec<meerkat_core::Message>>,

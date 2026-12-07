@@ -96,6 +96,7 @@ async fn companion_skills_load_from_builtin_source_by_stable_slug() {
         "mob-communication",
         "hook-authoring",
         "workgraph-workflow",
+        "work-orders",
         "schedule-workflow",
         "skill-discovery-workflow",
         "builtin-utilities-workflow",
@@ -129,6 +130,7 @@ async fn companion_skills_are_listed_only_when_capabilities_are_available() {
 
     let without_caps = embedded_skill_names_with_capabilities(&[]).await;
     assert!(!without_caps.iter().any(|name| name == "workgraph-workflow"));
+    assert!(!without_caps.iter().any(|name| name == "work-orders"));
     assert!(!without_caps.iter().any(|name| name == "schedule-workflow"));
     assert!(!without_caps.iter().any(|name| name == "mob-communication"));
 
@@ -138,6 +140,7 @@ async fn companion_skills_are_listed_only_when_capabilities_are_available() {
             .iter()
             .any(|name| name == "workgraph-workflow")
     );
+    assert!(workgraph_caps.iter().any(|name| name == "work-orders"));
     assert!(
         !workgraph_caps
             .iter()

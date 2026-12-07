@@ -78,6 +78,8 @@ pub struct AgentBuilder {
     pub(super) compaction_commit_coordinator:
         Option<Arc<dyn crate::memory::CompactionCommitCoordinator>>,
     pub(super) skill_engine: Option<Arc<crate::skills::SkillRuntime>>,
+    pub(super) product_guidance: Vec<crate::ProductGuidance>,
+    pub(super) product_guidance_road: crate::GuidanceBuildRoad,
     pub(super) checkpointer: Option<Arc<dyn crate::SessionCheckpointer>>,
     pub(super) model_routing_handoff_staging:
         Option<Arc<crate::session::model_routing_handoff_staging::ModelRoutingHandoffStagingSlot>>,
@@ -263,6 +265,10 @@ impl AgentBuilder {
             memory_store: None,
             compaction_commit_coordinator: None,
             skill_engine: None,
+            product_guidance: Vec::new(),
+            // No guidance, so no road is asked; the closed one is the
+            // fail-closed value.
+            product_guidance_road: crate::GuidanceBuildRoad::SkillsUnavailable,
             checkpointer: None,
             model_routing_handoff_staging: None,
             blob_store: None,
@@ -785,6 +791,7 @@ impl AgentBuilder {
             last_input_tokens: 0,
             run_usage_baseline: crate::types::Usage::default(),
             run_request_usage: Vec::new(),
+            run_model_request_counter: None,
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence,
@@ -798,6 +805,8 @@ impl AgentBuilder {
             in_flight_compaction_stage: None,
             skill_engine: self.skill_engine,
             pending_skill_references: None,
+            product_guidance: self.product_guidance,
+            product_guidance_road: self.product_guidance_road,
             terminal_error_detail: None,
             terminal_error_metadata: None,
             run_completed_hooks_applied: false,
@@ -965,59 +974,19 @@ impl AgentBuilder {
 
         let has_initial_visibility_state = initial_visibility_authority.is_some();
         if let Some(incoming) = initial_visibility_authority {
-            let mut incoming = incoming.into_initial_visibility_state();
-            // The handed-off ceiling is an exact witnessed upper bound, not a
-            // claim that this agent mounts the tool now: a name whose source
-            // is still connecting keeps its witness, and its tool lists only
-            // once a projection from that exact source arrives.
-            //
-            // A retained identity witness is never reinterpreted: a handoff
-            // naming a tool the durable state already witnesses under a
-            // different identity admits nothing for that name, and a handoff
-            // that is not an allow-ceiling cannot be fitted that way, so it
-            // is refused rather than merged.
-            let conflicting: Vec<crate::types::ToolName> = incoming
-                .filter_witnesses
-                .iter()
-                .filter(|(name, witness)| {
-                    visibility_state
-                        .filter_witnesses
-                        .get(*name)
-                        .is_some_and(|retained| retained != *witness)
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            if !conflicting.is_empty() {
-                let ToolFilter::Allow(names) = &incoming.inherited_base_filter else {
-                    return Err(AgentBuildPolicyError::ToolVisibilityRestore {
-                        message: format!(
-                            "inherited tool visibility handoff conflicts with the retained \
-                             identity of {conflicting:?}"
-                        ),
-                    });
-                };
-                let admitted: crate::types::ToolNameSet = names
-                    .iter()
-                    .filter(|name| !conflicting.contains(*name))
-                    .cloned()
-                    .collect();
-                incoming.inherited_base_filter = ToolFilter::Allow(admitted);
-                for name in &conflicting {
-                    incoming.filter_witnesses.remove(name);
-                }
-            }
-            // A handed-off ceiling only narrows: on a resumed session it is
-            // composed with the durable inherited ceiling, so a broader new
-            // parent snapshot never replaces the original one.
-            visibility_state.inherited_base_filter = visibility_state
-                .inherited_base_filter
-                .narrowed_by(&incoming.inherited_base_filter);
-            for (name, witness) in incoming.filter_witnesses {
-                visibility_state
-                    .filter_witnesses
-                    .entry(name)
-                    .or_insert(witness);
-            }
+            // An inherited ceiling is not a claim that the tool is mounted
+            // now. Keep its source witness even while that source connects.
+            incoming
+                .apply_to_retained(
+                    &mut visibility_state.inherited_base_filter,
+                    &mut visibility_state.filter_witnesses,
+                )
+                .map_err(|error| AgentBuildPolicyError::ToolVisibilityRestore {
+                    message: format!(
+                        "inherited tool visibility handoff conflicts with the retained identity of {:?}",
+                        error.names
+                    ),
+                })?;
         }
 
         if runtime_tool_visibility_owner_required
@@ -1181,6 +1150,23 @@ impl AgentBuilder {
     /// Set the skill engine for per-turn `/skill-ref` activation.
     pub fn with_skill_engine(mut self, engine: Arc<crate::skills::SkillRuntime>) -> Self {
         self.skill_engine = Some(engine);
+        self
+    }
+
+    /// The product guidance the build matched to this agent's session by
+    /// its composed tools. A fresh run start gives the session each one
+    /// that the session's guidance state holds as due, as one typed
+    /// skill-context block at the head of the run's input. `road` is what
+    /// the build says of the run-start road: the agent states it to the
+    /// session's document authority at every run start, which decides what
+    /// that road closes and gives.
+    pub fn with_product_guidance(
+        mut self,
+        guidance: Vec<crate::ProductGuidance>,
+        road: crate::GuidanceBuildRoad,
+    ) -> Self {
+        self.product_guidance = guidance;
+        self.product_guidance_road = road;
         self
     }
 

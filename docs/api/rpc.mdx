@@ -152,6 +152,7 @@ of this full catalog.
 | `session/revoke_instruction` | Session | `RevokeSessionInstructionParams` | `SessionInstructionWriteResult` | Revoke one session-owned operator instruction at a higher revision |
 | `session/instruction_status` | Session | `SessionInstructionStatusParams` | `SessionInstructionStatusResult` | Read a session's committed operator-instruction state without materializing the session |
 | `session/no_action_record` | Session | `SessionNoActionRecordParams` | `SessionNoActionRecordResult` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action; `record` is `null` when nothing is on record, and with `run_id` only that run's record is answered |
+| `session/guidance_status` | Session | `SessionGuidanceStatusParams` | `SessionGuidanceStatusResult` | Read where a session stands with each guidance the product gives it, without materializing the session |
 | `session/rewrite_transcript` | Session | `RewriteSessionTranscriptParams` | `SessionTranscriptRewriteResult` | Commit a same-session transcript rewrite |
 | `session/transcript_revision` | Session | `ReadSessionTranscriptRevisionParams` | `WireSessionTranscriptRevision` | Read a transcript revision by id |
 | `session/transcript_revisions` | Session | `ListSessionTranscriptRevisionsParams` | `WireSessionTranscriptRevisionList` | List retained transcript revision commits with the current head |
@@ -295,6 +296,9 @@ of this full catalog.
 | `workgraph/goal/status` | WorkGraph | `GoalStatusRequest` | `GoalStatusResult` | Read goal and attention status (workgraph feature) |
 | `workgraph/attention/list` | WorkGraph | `AttentionListRequest` | `AttentionListResult` | List attention bindings, optionally filtered by status (workgraph feature) |
 | `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
+| `workgraph/orders/get` | WorkGraph | `WorkOrderIdParams` | `WorkOrderRead` | Read one work order of the party the host bound (workgraph feature) |
+| `workgraph/orders/list` | WorkGraph | `WorkOrderFilter` | `WorkOrdersResult` | List the work orders of the party the host bound (workgraph feature) |
+| `workgraph/register/read` | WorkGraph | `WorkRegisterReadParams` | `WorkRegisterReadback` | Read one responsibility of the register as the party the host bound (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
 | `skills/list` | Skills | — | `SkillListResponse` | List skills with provenance |
@@ -1343,7 +1347,7 @@ present.
 `limit` defaults to 100, the maximum is 1,000, and `offset` is capped at
 1,000,000. The same 100/1,000 collection limits apply to
 `events/list_since`, `workgraph/list`, `workgraph/ready`,
-`workgraph/snapshot`, and `workgraph/events`.
+`workgraph/snapshot`, `workgraph/events`, and `workgraph/orders/list`.
 
 WorkGraph `workgraph/ready` and `workgraph/snapshot` read one atomic
 observation of the whole namespace and classify readiness against all of it,
@@ -1645,6 +1649,71 @@ not know. A session observes each applied entry as an
 `operator_instructions_applied` event (see [Notifications](#notifications));
 the status read is the authority.
 
+### Product guidance status
+
+`session/guidance_status` reads where a session stands with each guidance
+the product gives it. Today
+that is one text, `work-orders`: how to use work orders, given to a session
+whose tools include the work order tools (see
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders),
+which also says which sessions are not given it).
+
+<CodeGroup>
+```json Request
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "session/guidance_status",
+  "params": { "session_id": "019a2b3c-0000-7000-8000-000000000001" }
+}
+```
+
+```json Response
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "session_id": "019a2b3c-0000-7000-8000-000000000001",
+    "guidance": [
+      {
+        "guidance": "work-orders",
+        "version": 1,
+        "content_sha256": "sha256:9bbbd47562fdddb47bcfc459d62809d61aa81a2a718c52fa715a96dd3307e168",
+        "status": "given",
+        "road": "run_start"
+      }
+    ]
+  }
+}
+```
+</CodeGroup>
+
+`guidance` holds one record per guidance a build of the session observed,
+sorted by name, and is empty for a session no build matched a guidance to.
+Each record carries the `version` and `content_sha256` its status speaks of
+and a `status`:
+
+| `status` | With | Meaning |
+|----------|------|---------|
+| `given` | `road`: `birth` or `run_start` | The session's first prompt holds the text, or a fresh run carried it as one skill-context block |
+| `deferred` | `reason`: `awaiting_first_run`, `awaiting_run_start` or `folded` | The text is due and a fresh run gives it: the session's first one, on a governed runtime too, for a session created without the text in its first prompt (`awaiting_first_run`); the next one for a session that existed before (`folded`: a compaction folded the block away) |
+| `unavailable` | `reason`: `governed_host`, `skills_unavailable` or `unresolved` | The text is due and cannot be given to this session |
+| `not_applicable` | | The session's latest build composed no tool the guidance is for, and the session was never given it |
+
+The read answers from the session's committed document. It takes no turn
+boundary, wakes nothing and writes nothing, and a mob member's session is
+read through its mob. What a build of a live session observed and no run has
+committed yet is not in it: a session that existed before reads its new
+status once its next run has committed, so one that never runs again (on a
+governed runtime too) keeps answering what it answered before, an empty
+list if no build had matched a guidance to it. `status`, `road` and `reason` may
+grow: a reader keeps a value it does not know, and the SDKs read one as
+`{"unknown": <the value>}`. A session that is created and not yet
+materialized answers `SESSION_BUSY`. A stored record whose status the
+server's build has no wire form for refuses the whole read as
+`INTERNAL_ERROR`: the record is never answered as another status and never
+left out.
+
 ## Turn methods
 
 ### turn/start
@@ -1734,7 +1803,26 @@ one:
 
 `provider` and `reason` describe the attempt that ended the retries: after a
 [model fallback](/concepts/providers#model-fallback) they are the fallback
-target's.
+target's. If that attempt stopped normally (`end_turn` or `stop_sequence`)
+without usable assistant output, `data.error.reason` has `reason_type`
+`llm_provider_error`, `provider_error_kind` `incomplete_response`, and
+`provider_error.cause` `empty_provider_response`. A stream cut before its
+terminal event also has kind `incomplete_response`, but has no such cause.
+Older records do not carry the code: do not infer it from their detail text.
+
+An empty answer string is not enough to diagnose this failure. A tool call,
+image or reasoning block with continuity metadata can be the response, and
+an empty follow-up after successful tool work can finish the run. A response
+with only provider-executed tool records and no final answer does not carry
+the empty-response code. The code does not change the retry budget, fallback
+policy, or outer `retry_exhausted` cause. A Rust caller can match
+`AgentError::EmptyProviderResponse { .. }` on the error returned by
+`agent.run(...).await`, or call `error.provider_error_cause()` even when
+settlement diagnostics wrap it. Match `error.primary_error()` to read the
+original `TerminalFailure` and its machine outcome and cause. The final attempt's
+provider details, including those for other failure kinds, remain available in
+`agent.take_standalone_terminal_failure_witness()` for a standalone run.
+
 `retryable: true` names the class of the failure: a failure of that class can
 succeed on a later attempt. It does not say that this one will. It is advice
 for the caller, and Meerkat itself does not retry the turn again. Read
@@ -4143,6 +4231,498 @@ a `wait_id` asked for together with a `waiter` that is not the wait's own.
 The read is on this method, on the tool `workgraph_wait_status` and on the
 CLI. It has no REST route.
 
+### Work order reads
+
+A work order is a versioned agreement between two parties about one work
+item: an offerer offers, the intended acceptor accepts or declines, and the
+acceptor closes the order with evidence. The RPC names two reads of orders:
+`workgraph/orders/get` and `workgraph/orders/list`.
+
+- **Reads only.** Offering, accepting, declining, withdrawing and closing an
+  order are not RPC methods. Order inputs are made through the agent tools
+  and through a host's own authenticated surface.
+- **A read is made for one party.** A party reads its own orders and nobody
+  else's. The party is the one the host bound on the server's WorkGraph
+  service; no request field can name it. An order the party is no party of
+  answers exactly as one that does not exist (`order_not_found`).
+- **One exception, by the host's word.** Where the host marked the bound
+  party as an operator of work orders, `workgraph/orders/get` reads any one
+  order of the scope by its id, as a party reads it (an operator ends an
+  accepted order whose holder is gone, and that input names the version it
+  read). The mark is the host's, set at binding; no request can set it, and
+  `workgraph/orders/list` lists an operator nothing it is no party of.
+- **Served where a host binds a party.** `rkat-rpc` binds no party on its
+  WorkGraph service, so on a plain `rkat-rpc` both methods are refused
+  `actor_required` and read nothing, whatever the request selects. They
+  return orders where a host serves these methods over a service it bound
+  to a party: a gateway's own authenticated door, or a mob host for its
+  members.
+- **What a read holds.** The result is a `WorkOrderRead`: the order's
+  fields, `standing` (how the order stood when it was read), and its
+  decisions with the key and digest of an input (`identity`) only where the
+  reader made that input. The stored order record has no wire form. On an
+  order the bound party offered to the other side of an exchange, while it
+  is still `offered`, the read also holds `carried`: whether that side has
+  the offer yet (`carried`, `not_yet`, `not_known`), as the host answered
+  at the read, with no cause. An operator of work orders is given it too on
+  its read by id. It is absent on every other order, where it says that
+  nothing was asked and never that the offer arrived.
+- **A refusal is typed.** A refused order call answers `-32602` with the
+  refusal as `error.data`: `{"work_order_refusal": {"code": ..., ...}}`
+  (`WorkOrderErrorData`). `code` is the stable error code string; the fields
+  beside it are those of that refusal (`order_not_found` carries `order_id`).
+  Branch on `code`, never on the message. The code set is closed: an SDK
+  rejects a code it does not know.
+- A server whose WorkGraph backend does not serve orders answers `-32020`
+  (capability unavailable).
+
+An order's `state` (`offered`, `accepted`, `declined`, `withdrawn`,
+`superseded`, `expired`, `closed`, `lapsed`, `severed`), its `kind`
+(`transfer`, `assign`) and a party's `kind` (`local`, `counterpart`) are
+closed vocabularies: the SDKs fail a read that carries another value. The
+kind of an order ledger entry (`WorkOrderEventKind`) is tolerant: a reader
+keeps a kind it does not know and passes over it. An order's `carried`
+(`WorkOrderCarried`) is tolerant too: the SDKs read a value they do not
+know as `not_known`, never as a failure and never as `carried`. No RPC
+method reads the order ledger.
+
+### workgraph/orders/get
+
+Read one order by id, as the bound party may have it. Params are a
+`WorkOrderIdParams`; the result is a `WorkOrderRead`.
+
+<CodeGroup>
+```json Request
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "method": "workgraph/orders/get",
+  "params": {"order_id": "order_0199c3a1-6f0e-7c11-9d53-2f6c1f0b7a10"}
+}
+```
+
+```json Response
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "result": {
+    "id": "order_0199c3a1-6f0e-7c11-9d53-2f6c1f0b7a10",
+    "realm_id": "home",
+    "namespace": "default",
+    "protocol": 1,
+    "version": 2,
+    "kind": "transfer",
+    "offerer": {
+      "kind": "local",
+      "key": {"kind": "agent", "id": "mob/release/agent/lead"},
+      "seat": {"mob_incarnation": "0190a7c8-1111-4222-8333-444455556666", "member_generation": 3}
+    },
+    "acceptor": {
+      "kind": "local",
+      "key": {"kind": "agent", "id": "mob/release/agent/reviewer"},
+      "seat": {"mob_incarnation": "0190a7c8-1111-4222-8333-444455556666", "member_generation": 1}
+    },
+    "subject": {"item": {"item_id": "work_release_notes", "item_revision": 8}},
+    "state": "accepted",
+    "decisions": [
+      {
+        "step": "offer",
+        "input": "offer",
+        "actor": {
+          "party": {
+            "kind": "local",
+            "key": {"kind": "agent", "id": "mob/release/agent/lead"},
+            "seat": {"mob_incarnation": "0190a7c8-1111-4222-8333-444455556666", "member_generation": 3}
+          },
+          "source": "mob_member"
+        },
+        "authority": {"kind": "namespace_grant", "realm_id": "home", "namespace": "default"},
+        "order_version": 1,
+        "at": "2026-11-24T17:18:00Z"
+      },
+      {
+        "step": "decision",
+        "input": "accept",
+        "actor": {
+          "party": {
+            "kind": "local",
+            "key": {"kind": "agent", "id": "mob/release/agent/reviewer"},
+            "seat": {"mob_incarnation": "0190a7c8-1111-4222-8333-444455556666", "member_generation": 1}
+          },
+          "source": "mob_member"
+        },
+        "authority": {"kind": "namespace_grant", "realm_id": "home", "namespace": "default"},
+        "identity": {"key": "accept-release-notes", "request_digest": "v1:sha256:9f2c..."},
+        "order_version": 2,
+        "item_revision_before": 7,
+        "item_revision_after": 8,
+        "at": "2026-11-24T17:18:30Z"
+      }
+    ],
+    "created_at": "2026-11-24T17:18:00Z",
+    "updated_at": "2026-11-24T17:18:30Z",
+    "standing": "current"
+  }
+}
+```
+
+```json Refused: no party bound
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "error": {
+    "code": -32602,
+    "message": "this operation needs a host-bound actor",
+    "data": {"work_order_refusal": {"code": "actor_required"}}
+  }
+}
+```
+
+```json Refused: not found
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "error": {
+    "code": -32602,
+    "message": "work order order_0199c3a1-6f0e-7c11-9d53-2f6c1f0b7a10 not found",
+    "data": {
+      "work_order_refusal": {
+        "code": "order_not_found",
+        "order_id": "order_0199c3a1-6f0e-7c11-9d53-2f6c1f0b7a10"
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+<ParamField body="order_id" type="string" required>
+  The order's id, as an offer's receipt or a page of `workgraph/orders/list`
+  returned it. The request takes no other field.
+</ParamField>
+
+The response above is the read of the order's acceptor: its own acceptance
+carries `identity`, the offerer's offer does not. `standing` is `current`
+when the stored state is the present state; `offer_expired_unobserved`,
+`holder_lapsed_unobserved` and `item_ended_unobserved` say that the order is
+still stored as `offered` or `accepted` and no longer stands so (a read
+records nothing). `not_classified` says that the stored record is one the
+order's lifecycle cannot classify (a damaged store): the read answers the
+record's `state` and `version` as stored and says nothing of how the order
+stands; it never answers `current` for such a record, and every input on the
+order fails as a store error.
+
+### workgraph/orders/list
+
+List one page of the bound party's orders, newest first. Params are a
+`WorkOrderFilter`; an empty object selects every order the party is a party
+of.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 38,
+  "method": "workgraph/orders/list",
+  "params": {
+    "mine": "acceptor",
+    "states": ["offered"],
+    "limit": 50
+  }
+}
+```
+
+<ParamField body="mine" type="string">
+  Orders in which the bound party itself is `acceptor` (their intended
+  acceptor), `offerer`, or `holder` (their acceptor, while the order is
+  accepted). Resolved from the bound party, never from the request.
+</ParamField>
+
+<ParamField body="realm_id" type="string">
+  Defaults to the server's realm.
+</ParamField>
+
+<ParamField body="namespace" type="string">
+  Defaults to the server's namespace.
+</ParamField>
+
+<ParamField body="acceptor" type="WorkOrderDesignation">
+  Orders whose intended acceptor has this designation, in any seat:
+  `{"kind": "local", "key": {...}}` or `{"kind": "counterpart", "exchange": ..., "party_ref": ...}`.
+</ParamField>
+
+<ParamField body="offerer" type="WorkOrderDesignation">
+  Orders offered under this designation, in any seat.
+</ParamField>
+
+<ParamField body="item_id" type="string">
+  Orders about this work item.
+</ParamField>
+
+<ParamField body="parent_item_id" type="string">
+  Orders delegated under this parent item.
+</ParamField>
+
+<ParamField body="exchange" type="string">
+  Orders that are a half of this exchange.
+</ParamField>
+
+<ParamField body="counterpart_order" type="string">
+  The order that is the receiving half of this order of the other side.
+</ParamField>
+
+<ParamField body="states" type="string[]">
+  Orders in one of these states; every state when empty or absent.
+</ParamField>
+
+<ParamField body="limit" type="integer" default="100">
+  Maximum orders returned; above 1,000 is `INVALID_PARAMS`.
+</ParamField>
+
+<ParamField body="cursor" type="string">
+  The `next_cursor` of the previous page. A cursor grants nothing: every
+  page is scoped to the bound party like the first.
+</ParamField>
+
+The result is `{"orders": [WorkOrderRead, ...], "next_cursor": "..."}`
+(`WorkOrdersResult`). Only orders one of whose two parties is the bound
+party are ever listed, whatever the filter names. `next_cursor` is present
+exactly when orders remain after the page; pass it back as `cursor`. A
+filter field the server does not know is `INVALID_PARAMS`.
+
+### Register readback
+
+The responsibility register records who answers for a work item and what
+stands decided about it (see the
+[WorkGraph reference](/reference/workgraph-reference#responsibility-register)).
+It is unstable while it is built. The RPC names one method of it, the
+readback: `workgraph/register/read`.
+
+- **One read, nothing else.** Opening a responsibility, delegating, naming
+  a participant, binding a decider, proposing, answering, ruling and taking
+  over are not RPC methods, and neither is a list of responsibilities or
+  the succession read. Register inputs are made through the agent tools.
+- **Made for one party.** The readback answers a party that takes part in
+  the responsibility (its responsible party, its decider, a consulted or an
+  informed participant) and nobody else. The party is the one the host
+  bound on the server's register service. No request field, header or
+  connection can name or change it: a request that carries any field other
+  than the two below is `INVALID_PARAMS`.
+- **The binding is the server's.** A host binds a register service on the
+  server (`SessionRuntime::set_work_register_service` in `meerkat-rpc`,
+  host code only), and every connection of that server then reads as that
+  one party. A host therefore binds one only on a server whose every caller
+  is that party. `rkat-rpc` binds none, and no stock host declares a
+  decision grant: on a plain `rkat-rpc` the method is refused
+  `actor_required` and reads nothing, whatever the request names.
+- **A binding does not outlive its seat.** A service bound for a mob member
+  is bound for one seat. At each call, before any record is read, that seat
+  is judged against the seat the host seats the member in now. Once the
+  host has moved the member to another seat, or seats it nowhere, the
+  server answers every read as it answers a party with no part
+  (`responsibility_not_found`, the same code, message and data), until the
+  host binds the member's present seat. While the host cannot read its
+  roster the read answers `authority_not_known` and reads nothing; that
+  answer says nothing about any responsibility. Ask again.
+- **No part, no answer.** A responsibility the bound party takes no part in
+  answers exactly as one that does not exist
+  (`responsibility_not_found`). A later seat under a member's name is such
+  a party: the name alone reads nothing.
+- **The tool's answer.** The result is a `WorkRegisterReadback`, the
+  document the tool `workgraph_register_read` answers the same party, in
+  the same bytes.
+- **A refusal is typed.** A refused call answers `-32602` with the refusal
+  as `error.data`: `{"work_register_refusal": {"code": ...}}`
+  (`WorkRegisterErrorData`). `code` is the stable error code string. Branch
+  on `code`, never on the message. The code set is closed: an SDK rejects a
+  code it does not know. This method answers three of the register's codes:
+  `actor_required`, `responsibility_not_found` and `authority_not_known`.
+
+### workgraph/register/read
+
+Read one responsibility as the bound party. Params are a
+`WorkRegisterReadParams`: exactly one of `responsibility_id` and `work_id`.
+
+<CodeGroup>
+```json Request
+{
+  "jsonrpc": "2.0",
+  "id": 41,
+  "method": "workgraph/register/read",
+  "params": {"work_id": "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"}
+}
+```
+
+```json Response
+{
+  "jsonrpc": "2.0",
+  "id": 41,
+  "result": {
+    "operative": [
+      {
+        "ruling": {
+          "affects": ["work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"],
+          "decider": {
+            "party": {
+              "key": {"id": "mob/alpha/agent/chair", "kind": "agent"},
+              "kind": "local",
+              "seat": {"member_generation": 5, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+            },
+            "source": "mob_member"
+          },
+          "exceptions": [{"text": "The notes may follow on Tuesday."}],
+          "grant": {
+            "reference": "grant-release-chair",
+            "source": {"kind": "host_declaration", "reference": "mob-definition/alpha"}
+          },
+          "id": "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8",
+          "proposal": "proposal_01a22f26-03b4-708c-980b-9ebb225e7c32",
+          "responsibility": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+          "ruled_at": "2026-12-01T01:09:10.196887837Z",
+          "scope": ["release.cut"],
+          "state": "operative",
+          "statement": "Cut on Monday.",
+          "supersedes": "ruling_01a22f26-03b4-708c-980b-9eba72063ce7",
+          "verdict": "approved"
+        }
+      }
+    ],
+    "proposals": [
+      {
+        "affects": ["work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"],
+        "created_at": "2026-12-01T01:09:10.196849820Z",
+        "id": "proposal_01a22f26-03b4-708c-980b-9ebb225e7c32",
+        "proposer": {
+          "party": {
+            "key": {"id": "mob/alpha/agent/lead", "kind": "agent"},
+            "kind": "local",
+            "seat": {"member_generation": 3, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+          },
+          "source": "mob_member"
+        },
+        "proposer_role": "responsible",
+        "question": "Cut on Monday instead?",
+        "responsibility": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+        "ruling": "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8",
+        "scope": ["release.cut"],
+        "state": "ruled"
+      }
+    ],
+    "reader_role": "responsible",
+    "responsibility": {
+      "created_at": "2026-12-01T01:09:10.196410361Z",
+      "decider": {
+        "at": "2026-12-01T01:09:10.196643240Z",
+        "bound_by": {
+          "party": {
+            "key": {"id": "mob/alpha/agent/lead", "kind": "agent"},
+            "kind": "local",
+            "seat": {"member_generation": 3, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+          },
+          "source": "mob_member"
+        },
+        "grant": {
+          "reference": "grant-release-chair",
+          "source": {"kind": "host_declaration", "reference": "mob-definition/alpha"}
+        },
+        "party": {
+          "key": {"id": "mob/alpha/agent/chair", "kind": "agent"},
+          "kind": "local",
+          "seat": {"member_generation": 5, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+        },
+        "scope": ["release.cut"]
+      },
+      "id": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+      "namespace": "default",
+      "realm_id": "realm-a",
+      "responsible": {
+        "key": {"id": "mob/alpha/agent/lead", "kind": "agent"},
+        "kind": "local",
+        "seat": {"member_generation": 3, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+      },
+      "state": "held",
+      "updated_at": "2026-12-01T01:09:10.196887837Z",
+      "version": 7,
+      "work": "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"
+    },
+    "superseded": [
+      {
+        "ruling": {
+          "affects": ["work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"],
+          "decider": {
+            "party": {
+              "key": {"id": "mob/alpha/agent/chair", "kind": "agent"},
+              "kind": "local",
+              "seat": {"member_generation": 5, "mob_incarnation": "0190a7c8-1111-4222-8333-444455556666"}
+            },
+            "source": "mob_member"
+          },
+          "exceptions": [{"text": "Not while the audit is open."}],
+          "grant": {
+            "reference": "grant-release-chair",
+            "source": {"kind": "host_declaration", "reference": "mob-definition/alpha"}
+          },
+          "id": "ruling_01a22f26-03b4-708c-980b-9eba72063ce7",
+          "proposal": "proposal_01a22f26-03b4-708c-980b-9eb965b9ebee",
+          "responsibility": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+          "ruled_at": "2026-12-01T01:09:10.196788178Z",
+          "scope": ["release.cut"],
+          "state": "superseded",
+          "statement": "Cut on Friday.",
+          "superseded_by": "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8",
+          "verdict": "approved"
+        }
+      }
+    ]
+  }
+}
+```
+
+```json Refused: no party bound
+{
+  "jsonrpc": "2.0",
+  "id": 41,
+  "error": {
+    "code": -32602,
+    "message": "a register input needs the actor the host bound",
+    "data": {"work_register_refusal": {"code": "actor_required"}}
+  }
+}
+```
+
+```json Refused: no part, or no such responsibility
+{
+  "jsonrpc": "2.0",
+  "id": 41,
+  "error": {
+    "code": -32602,
+    "message": "no such responsibility for this caller",
+    "data": {"work_register_refusal": {"code": "responsibility_not_found"}}
+  }
+}
+```
+</CodeGroup>
+
+<ParamField body="responsibility_id" type="string">
+  The responsibility's id (`resp_...`), as a register tool's receipt
+  returned it.
+</ParamField>
+
+<ParamField body="work_id" type="string">
+  The work item the responsibility stands for. Give this or
+  `responsibility_id`, never both and never neither; the request takes no
+  other field.
+</ParamField>
+
+The response above is what the responsible party reads, shortened by one
+proposal and by the responsibility's `participants`. `reader_role` is the
+role the bound party has. `operative` holds the rulings that stand, each
+with its `exceptions`, the `grant` the decider's right rested on at the
+commit and that grant's `source` as the host answered them; a ruling made
+on a responsibility this one was delegated under carries `inherited_from`.
+`superseded` holds every replaced ruling as it was ruled, with
+`superseded_by`. `delegated` lists the work delegated under the
+responsibility. A list with no entry is left out.
+
 ## Live channel methods
 
 Live channels provide low-latency audio and text streaming plus model-gated still-image input on sessions that use a realtime-capable model. Create a session with a model like `gpt-realtime-2`, then call `live/open` to start the channel explicitly. Start `rkat-rpc` with `--live-ws <addr>` for WebSocket transport, or with the feature-gated `--live-webrtc` flag for WebRTC signaling. At least one live transport must be enabled for the `live/*` family to be advertised. See the [Live Channels guide](/guides/realtime) for the full flow.
@@ -4279,7 +4859,7 @@ must use pagination instead of relying on socket buffering.
     "channel_id": "ch_01936f8a-...",
     "chunk": {
       "kind": "image",
-      "idempotency_key": "turn-42-diagram",
+      "idempotency_key": "diagram-1",
       "mime": "image/png",
       "data": "iVBORw0KGgo..."
     }

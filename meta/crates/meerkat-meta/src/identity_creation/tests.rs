@@ -279,6 +279,7 @@ fn golden_spec() -> CreatedSpec {
                 },
             ),
         ]),
+        tool_overrides: AgentToolOverrides::default(),
     }
 }
 
@@ -345,6 +346,7 @@ fn golden_runtime_create() -> IdentityRequest {
             identities: vec![CreatedSpec {
                 spec,
                 peers: BTreeMap::new(),
+                tool_overrides: AgentToolOverrides::default(),
             }],
         },
         consequences: BTreeSet::new(),
@@ -379,6 +381,7 @@ fn golden_update() -> IdentityRequest {
                 },
             )]),
             peers_remove: strings(["core-1"]),
+            tool_overrides: None,
         })),
         consequences: BTreeSet::new(),
     }
@@ -463,6 +466,7 @@ fn entry_with(profile: &str, authority: &[(&str, &str)]) -> IdentityEntryFacts {
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect(),
         labels: BTreeMap::new(),
+        tool_overrides: AgentToolOverrides::default(),
     }
 }
 
@@ -3487,6 +3491,7 @@ fn every_refusal_kind() -> Vec<IdentityRefusalKind> {
         IdentityRefusalKind::ChangeDenied {
             change: ChangeClass::Create,
         },
+        IdentityRefusalKind::ToolsChangeDenied,
         IdentityRefusalKind::InvalidRequest {
             problem: RequestProblem::Empty,
         },
@@ -3570,6 +3575,7 @@ fn every_refusal_kind() -> Vec<IdentityRefusalKind> {
             | IdentityRefusalKind::BatchTooLarge { .. }
             | IdentityRefusalKind::ValidationRefused { .. }
             | IdentityRefusalKind::ChangeDenied { .. }
+            | IdentityRefusalKind::ToolsChangeDenied
             | IdentityRefusalKind::InvalidRequest { .. }
             | IdentityRefusalKind::Unsupported { .. }
             | IdentityRefusalKind::IdentityUnknown
@@ -3645,6 +3651,7 @@ fn every_refusal_token_is_the_closed_vocabulary() {
             "batch_too_large",
             "validation_refused",
             "change_denied",
+            "change_denied", // ToolsChangeDenied shares the released wire token.
             "invalid_request",
             "unsupported",
             // Identities and operations.

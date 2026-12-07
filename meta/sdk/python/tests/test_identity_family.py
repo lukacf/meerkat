@@ -1111,16 +1111,48 @@ def _rust(name):
     return (_IDENTITY_CREATION / name).read_text(encoding="utf-8")
 
 
+_TOKEN_ROW = re.compile(r'^\s*[A-Z][A-Za-z]+ => "([a-z_]+)",$', flags=re.MULTILINE)
+
+
 def _closed_tokens(source, type_name):
     """The wire tokens of a closed vocabulary, as the family lists them once:
-    ``closed_tokens!(<type_name> { Variant => "token", ... });``."""
+    ``closed_tokens!(<type_name> { Variant => "token", ... });``.
+
+    The listing may have a second list, ``} also { Variant => "token", ... }``:
+    values of the type that write a token the first list holds already. They
+    add nothing to the vocabulary, so the first list alone is returned, and a
+    token of the second list that the first does not hold fails here."""
     listed = source.split(f"closed_tokens!({type_name} {{")
     assert len(listed) == 2, f"closed_tokens!({type_name}) is not listed exactly once"
-    body = listed[1].split("});", 1)[0]
-    tokens = re.findall(r'^\s*[A-Z][A-Za-z]+ => "([a-z_]+)",$', body, flags=re.MULTILINE)
+    lists = listed[1].split("});", 1)[0].split("} also {")
+    assert len(lists) <= 2, f"closed_tokens!({type_name}) has more than one second list"
+    tokens = _TOKEN_ROW.findall(lists[0])
     assert tokens, f"closed_tokens!({type_name}) lists no token"
     assert len(tokens) == len(set(tokens)), f"{type_name}: a token is listed twice"
+    for second in lists[1:]:
+        for token in _TOKEN_ROW.findall(second):
+            assert token in tokens, f"{type_name}: the second list adds the token {token}"
     return tokens
+
+
+def test_the_reader_of_a_closed_vocabulary_takes_the_second_list_as_no_new_token():
+    """The reader's own row: a second list repeats tokens of the first and
+    adds none, and a second list that names a new token fails."""
+    listing = (
+        "closed_tokens!(Kind {\n"
+        '    One => "one",\n'
+        '    Two => "two",\n'
+        "} also {\n"
+        '    Second => "TOKEN",\n'
+        "});\n"
+    )
+    assert _closed_tokens(listing.replace("TOKEN", "two"), "Kind") == ["one", "two"]
+    with pytest.raises(AssertionError, match="the second list adds the token three"):
+        _closed_tokens(listing.replace("TOKEN", "three"), "Kind")
+    plain = 'closed_tokens!(Kind {\n    One => "one",\n    Two => "two",\n});\n'
+    assert _closed_tokens(plain, "Kind") == ["one", "two"]
+    with pytest.raises(AssertionError, match="a token is listed twice"):
+        _closed_tokens(plain.replace('"two"', '"one"'), "Kind")
 
 
 def test_the_refusal_kinds_are_the_gateways_closed_vocabulary():

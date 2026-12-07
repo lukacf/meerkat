@@ -43,7 +43,8 @@ use crate::identity_creation::{
     AgentRef, AgentSummary, ChangeRequester, ChangesHoldRequest, CreateAgents, GetAgent,
     IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityOutcome, IdentityRead,
     IdentityReadAnswer, IdentityRefusal, IdentityRefusalKind, ListAgents, OperationId,
-    OperationRef, OperationState, ReadDirectory, RequestProblem, UpdateAgent, WithdrawRequest,
+    OperationRef, OperationState, ReadDirectory, ReadTools, RequestProblem, ToolsChangeRefusal,
+    UpdateAgent, WithdrawRequest,
 };
 use crate::identity_creation::{SettlePreparation, SettlePreparationCall};
 
@@ -77,6 +78,234 @@ pub(crate) const IDENTITY_PLAN: &str = "meta/identity/plan";
 /// Settle the preparation of an agent that awaits it: the host's
 /// operator's.
 pub(crate) const IDENTITY_SETTLE_PREPARATION: &str = "meta/identity/settle_preparation";
+/// The tool units of an agent, or of a profile alone: what is stored, what
+/// the next build mounts, what is mounted now and whether it can be used.
+pub(crate) const IDENTITY_TOOLS_READ: &str = "meta/identity/tools";
+
+/// The kind a surface gives the read of an agent's tools for a caller its
+/// read-only Console refuses every change of.
+pub(crate) const TOOLS_CHANGE_READ_ONLY: &str = "read_only";
+/// The kind a surface gives the read of an agent's tools on a candidate
+/// launch, which refuses every change of agents.
+pub(crate) const TOOLS_CHANGE_CANDIDATE_LAUNCH: &str = "candidate_launch";
+/// The kind a surface gives the read of an agent's tools for a caller its
+/// access layer refuses a change of tool overrides: every such change, or
+/// a change of the agent the read names. The family's own read gives the
+/// same kind for an agent the caller's view gives it no right on
+/// (`ToolsChangeRefusal::access_denied`).
+pub(crate) const TOOLS_CHANGE_ACCESS_DENIED: &str = "access_denied";
+
+/// What a surface answers a change of tool overrides its caller may not
+/// make: its own refusal, for the agent an update names (`None` for a
+/// create).
+pub(crate) type ToolsDenied = fn(Option<&str>) -> JsonRpcError;
+
+/// How a surface judges a change of tool overrides by its caller.
+#[derive(Clone, Copy)]
+pub(crate) enum SurfaceTools {
+    /// It judges none: the family alone does. The stdio gateway's host,
+    /// and an administrator of the Console's access configuration.
+    Left,
+    /// It refuses its caller every one, with this refusal, before the
+    /// family reads the request: a Console whose access rules are not
+    /// enforced, or that has no access configuration, for every caller
+    /// who is no administrator. No rule says which agents such a caller
+    /// is given. The launch's own family is told so, and refuses an update
+    /// that carries a stored set.
+    Refused(ToolsDenied),
+    /// It refuses its caller every one, with this refusal, and nobody
+    /// else is told: the mob is served by a family that is not the
+    /// launch's own, which is handed no view of the caller and reads
+    /// nothing of the caller's surface. So the surface refuses by itself,
+    /// before that family is called, a request that names tool overrides
+    /// and an update that moves or relabels an agent whose record holds
+    /// some. A Console says this for every caller who is no administrator
+    /// where such a family serves the mob, with access rules enforced or
+    /// not.
+    RefusedAlone(ToolsDenied),
+    /// It judges each by the caller's right on the agent the change is
+    /// about, under its access rules: the family asks the caller's view
+    /// ([`crate::identity_creation::PeerVisibility::may_change_tools`])
+    /// of the agent as it is, as an update leaves it and as a create
+    /// makes it, and the surface answers a change the view refuses with
+    /// this refusal. Only where the launch's own family serves the mob:
+    /// no other family is handed the caller's view.
+    ByRight(ToolsDenied),
+}
+
+impl SurfaceTools {
+    /// The surface's refusal of every change of tools by its caller, where
+    /// it refuses them all.
+    fn refuses_every_change(self) -> Option<ToolsDenied> {
+        match self {
+            Self::Refused(denied) | Self::RefusedAlone(denied) => Some(denied),
+            Self::Left | Self::ByRight(_) => None,
+        }
+    }
+
+    /// The surface's own refusal of a change of tools, where it has one:
+    /// what it answers a change the family refused for it.
+    fn denied(self) -> Option<ToolsDenied> {
+        match self {
+            Self::Refused(denied) | Self::RefusedAlone(denied) | Self::ByRight(denied) => {
+                Some(denied)
+            }
+            Self::Left => None,
+        }
+    }
+
+    /// What the family is told of the surface with a change.
+    fn as_the_family_reads_it(self) -> crate::identity_creation::ToolsBySurface {
+        use crate::identity_creation::ToolsBySurface;
+        match self {
+            Self::Left => ToolsBySurface::Left,
+            Self::Refused(_) | Self::RefusedAlone(_) => ToolsBySurface::Refused,
+            Self::ByRight(_) => ToolsBySurface::ByRight,
+        }
+    }
+}
+
+/// Whether the access rules of `view` give its caller `action` on the
+/// agent `name` as this record reads it: its profile as its role, and its
+/// labels.
+fn view_allows_record(
+    view: &AccessView,
+    action: &str,
+    name: &str,
+    profile: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    view.decide_agent_with_attributes(
+        action,
+        &crate::access::AgentResourceAttributes {
+            identity: name.to_owned(),
+            agent_id: None,
+            role: Some(profile.to_owned()),
+            labels: labels.clone(),
+        },
+    )
+    .is_allow()
+}
+
+/// The refusal of a create, or of the plan of one, that would make an
+/// agent with tool overrides its caller has no right on, on a surface that
+/// judges by that right ([`SurfaceTools::ByRight`]): the surface's own
+/// refusal. The surface asks its own view of each such agent AS THE FAMILY
+/// READS THE REQUEST (its name, its profile and its labels), before the
+/// family is asked. A surface that has no view to ask refuses such a
+/// create.
+///
+/// The access rules read an agent's lineage and its owner from labels only
+/// Meta writes (`spawned_by`, `side_chat_of`, the private owner). A
+/// request that writes one of Meta's own label keys could steer the ask,
+/// so such a create is refused first, with the refusal the family gives
+/// it: `reserved_key` at the agent's labels.
+///
+/// `None` for every other request, for one the family cannot read (which
+/// it refuses itself), and on every other surface. The family asks its
+/// caller's view the same of the agent as it normalizes it, and of an
+/// update.
+fn create_refused_for_its_tools(
+    surface: &IdentityFamilySurface<'_>,
+    method: &str,
+    params: &Value,
+) -> Option<JsonRpcError> {
+    let SurfaceTools::ByRight(denied) = surface.tools else {
+        return None;
+    };
+    let change = match method {
+        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_PLAN => planned_change(params).ok()?,
+        _ => return None,
+    };
+    let IdentityChangeSpec::Create(create) = change else {
+        return None;
+    };
+    if !create
+        .agents
+        .iter()
+        .any(|agent| agent.tool_overrides.is_some())
+    {
+        return None;
+    }
+    let written_by_meta_alone = create.agents.iter().enumerate().find_map(|(index, agent)| {
+        agent
+            .labels
+            .keys()
+            .find(|key| crate::identity_creation::META_RESERVED_LABEL_KEYS.contains(&key.as_str()))
+            .map(|key| (index, key.clone()))
+    });
+    if let Some((index, key)) = written_by_meta_alone {
+        return Some(refused(
+            &IdentityRefusal::new(IdentityRefusalKind::ReservedKey { key })
+                .at(format!("agents[{index}].labels")),
+        ));
+    }
+    let given = |agent: &crate::identity_creation::AgentSpec| {
+        surface.access.is_some_and(|view| {
+            view_allows_record(
+                view,
+                crate::access::ACTION_AGENT_TOOL_GRANTS_MANAGE,
+                &agent.name,
+                &agent.profile,
+                &agent.labels,
+            )
+        })
+    };
+    create
+        .agents
+        .iter()
+        .any(|agent| agent.tool_overrides.is_some() && !given(agent))
+        .then(|| denied(None))
+}
+
+/// The refusal of an update, or of the plan of one, that would carry the
+/// tool overrides an agent's record holds, on a surface that refuses its
+/// caller every change of tools by itself ([`SurfaceTools::RefusedAlone`]):
+/// the surface's own refusal, for the agent the update names. The update
+/// names no tool overrides (one that does is refused before this); it
+/// moves the agent or changes its labels, and the agent's row in the mob's
+/// identity store holds a set. No family is told on such a surface to
+/// refuse the carried set, so the surface reads the row itself. A row it
+/// cannot read is refused as one that holds a set. `None` for every other
+/// request, for one the family cannot read, and on every other surface.
+async fn carried_set_refused_by_the_surface_alone(
+    surface: &IdentityFamilySurface<'_>,
+    method: &str,
+    params: &Value,
+) -> Option<JsonRpcError> {
+    let SurfaceTools::RefusedAlone(denied) = surface.tools else {
+        return None;
+    };
+    let change = match method {
+        IDENTITY_UPDATE => IdentityChangeSpec::Update(parse::<UpdateAgent>(params).ok()?),
+        IDENTITY_PLAN => planned_change(params).ok()?,
+        _ => return None,
+    };
+    let IdentityChangeSpec::Update(update) = change else {
+        return None;
+    };
+    let set = &update.set;
+    if set.profile.is_none() && set.labels.is_none() && set.labels_remove.is_empty() {
+        return None;
+    }
+    // An agent the caller may not view is answered as a name no agent
+    // holds, without its row being read: the surface's own refusal names
+    // the agent, and given only where the row holds a set it would tell
+    // such a caller that the agent exists and holds one.
+    if surface
+        .access
+        .is_some_and(|view| !view.can_view_agent(&update.name))
+    {
+        return Some(refused(
+            &IdentityRefusal::new(IdentityRefusalKind::IdentityUnknown).at("name"),
+        ));
+    }
+    match crate::identity_creation::agent_holds_tool_overrides(surface.mob, &update.name).await {
+        Ok(false) => None,
+        Ok(true) | Err(_) => Some(denied(Some(&update.name))),
+    }
+}
 
 /// The family, one registry every surface derives its dispatch arm, its
 /// read/write split and its advertised methods from.
@@ -95,6 +324,7 @@ pub(crate) const IDENTITY_FAMILY_METHODS: &[&str] = &[
     IDENTITY_DIRECTORY,
     IDENTITY_PLAN,
     IDENTITY_SETTLE_PREPARATION,
+    IDENTITY_TOOLS_READ,
 ];
 
 /// The JSON-RPC code of every refusal of the family. Its `data` is the
@@ -112,6 +342,140 @@ pub const HOST_RPC_SURFACE: &str = "rpc";
 /// `update`, `archive`, `unarchive`, `remove` or `adopt`. The other members
 /// are that change's own params.
 const PLAN_CHANGE_MEMBER: &str = "change";
+
+/// The member of a create's agent and of an update's `set` that carries the
+/// agent's tool overrides.
+pub(crate) const TOOL_OVERRIDES_MEMBER: &str = "tool_overrides";
+
+/// Whether the params of a create, of an update, or of the plan of either
+/// carry tool overrides: an agent of `agents`, or the update's `set`, has
+/// the member with any value but null. An empty value counts: it returns
+/// the agent to its profile's tools, which changes them. A surface's access
+/// layer asks this before the family reads the request, so it reads the
+/// params as written and judges nothing else of them.
+///
+/// It reads the params as written, and the family reads them through typed
+/// requests, which serde also reads from a JSON array, by position: a `set`
+/// written as an array has no key to find and still spells the member. So
+/// the answer never depends on the spelling: a `set` or an agent that is
+/// present and is no JSON object, and an `agents` that is no list, counts
+/// as carrying them. (The family refuses each as malformed,
+/// [`written_by_position`]; a caller who may not set tool overrides is
+/// refused for the attempt first.) A null is absent, as the typed request
+/// reads it.
+#[must_use]
+pub(crate) fn carries_tool_overrides(params: &Value) -> bool {
+    let carried = |holder: &Value| match holder {
+        Value::Null => false,
+        Value::Object(members) => members
+            .get(TOOL_OVERRIDES_MEMBER)
+            .is_some_and(|overrides| !overrides.is_null()),
+        _ => true,
+    };
+    params.get("set").is_some_and(carried)
+        || params.get("agents").is_some_and(|agents| match agents {
+            Value::Null => false,
+            Value::Array(agents) => agents.iter().any(carried),
+            _ => true,
+        })
+}
+
+/// The refusal of a create, an update or the plan of either that writes
+/// `set`, an agent of `agents`, or the `tool_overrides` of either, as
+/// anything but a JSON object: `invalid_request` (`malformed`) at that
+/// member. Asked before anything else is read of the request, on every
+/// surface. A typed request is also read from a JSON array, by position,
+/// so such a value could spell members that no key names; the family
+/// reads these from objects alone. A null is left to the typed request,
+/// which refuses it or reads it as absent.
+fn written_by_position(method: &str, params: &Value) -> Option<IdentityRefusal> {
+    if !matches!(method, IDENTITY_CREATE | IDENTITY_UPDATE | IDENTITY_PLAN) {
+        return None;
+    }
+    let no_object = |value: &Value| !matches!(value, Value::Null | Value::Object(_));
+    let malformed = |field: String| {
+        IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+            problem: RequestProblem::Malformed,
+        })
+        .with_detail(format!(
+            "{field} is a JSON object, with its members by name: write it as one."
+        ))
+        .at(field)
+    };
+    // The first member of `holder`, written at `path`, that is no object:
+    // the holder itself, then its tool overrides.
+    let first_in = |holder: &Value, path: String| {
+        if no_object(holder) {
+            return Some(malformed(path));
+        }
+        holder
+            .get(TOOL_OVERRIDES_MEMBER)
+            .filter(|overrides| no_object(overrides))
+            .map(|_| malformed(format!("{path}.{TOOL_OVERRIDES_MEMBER}")))
+    };
+    if let Some(refusal) = params
+        .get("set")
+        .and_then(|set| first_in(set, "set".to_owned()))
+    {
+        return Some(refusal);
+    }
+    params
+        .get("agents")
+        .and_then(Value::as_array)
+        .and_then(|agents| {
+            agents
+                .iter()
+                .enumerate()
+                .find_map(|(index, agent)| first_in(agent, format!("agents[{index}]")))
+        })
+}
+
+/// Whose tool overrides a request carries, as the family reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CarriedToolOverrides {
+    /// Those of the agent an update names.
+    OfAgent(String),
+    /// Those of an agent a create makes.
+    OfNewAgent,
+}
+
+impl CarriedToolOverrides {
+    /// The agent an update names; none for a create.
+    fn agent(&self) -> Option<&str> {
+        match self {
+            Self::OfAgent(name) => Some(name),
+            Self::OfNewAgent => None,
+        }
+    }
+}
+
+/// Whose tool overrides a create, an update or the plan of either carries,
+/// AS THE FAMILY READS THE REQUEST. `None` for a request that carries none,
+/// and for one the family cannot read, which it refuses itself. The
+/// decision whether a surface's caller may set tool overrides is taken on
+/// this, the typed request, so it does not rest on how the params were
+/// spelled.
+fn typed_tool_overrides(method: &str, params: &Value) -> Option<CarriedToolOverrides> {
+    let change = match method {
+        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_UPDATE => IdentityChangeSpec::Update(parse::<UpdateAgent>(params).ok()?),
+        IDENTITY_PLAN => planned_change(params).ok()?,
+        _ => return None,
+    };
+    match change {
+        IdentityChangeSpec::Create(create) => create
+            .agents
+            .iter()
+            .any(|agent| agent.tool_overrides.is_some())
+            .then_some(CarriedToolOverrides::OfNewAgent),
+        IdentityChangeSpec::Update(update) => update
+            .set
+            .tool_overrides
+            .is_some()
+            .then_some(CarriedToolOverrides::OfAgent(update.name)),
+        _ => None,
+    }
+}
 
 /// The `outcome` of an operation no change committed under and no decision
 /// is held for.
@@ -140,6 +504,7 @@ pub(crate) fn answers_an_unviewed_agent_itself(method: &str) -> bool {
             | IDENTITY_UNARCHIVE
             | IDENTITY_REMOVE
             | IDENTITY_ADOPT
+            | IDENTITY_TOOLS_READ
     )
 }
 
@@ -192,8 +557,24 @@ pub(crate) fn console_requester(person: Option<&str>) -> ChangeRequester {
 /// agent holds. An agent the family read is decided again as its own record
 /// reads it (its profile as its role, and its labels), so a rule about a
 /// role or a label, and the rule about an agent private to a person, hold
-/// for an agent no member is seated for.
+/// for an agent no member is seated for. The same view answers whose tools
+/// the caller may change: the agents its rules give it
+/// `agent.tool_grants.manage` on, each decided on a record too.
 pub(crate) struct ViewedAgents(pub(crate) AccessView);
+
+impl ViewedAgents {
+    /// Whether the caller's rules give it `action` on the agent `name` as
+    /// this record reads it: its profile as its role, and its labels.
+    fn allows_record(
+        &self,
+        action: &str,
+        name: &str,
+        profile: &str,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        view_allows_record(&self.0, action, name, profile, labels)
+    }
+}
 
 impl crate::identity_creation::PeerVisibility for ViewedAgents {
     fn sees(&self, name: &str) -> bool {
@@ -210,17 +591,39 @@ impl crate::identity_creation::PeerVisibility for ViewedAgents {
         profile: &str,
         labels: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        self.0
-            .decide_agent_with_attributes(
-                crate::access::ACTION_AGENT_VIEW,
-                &crate::access::AgentResourceAttributes {
-                    identity: name.to_owned(),
-                    agent_id: None,
-                    role: Some(profile.to_owned()),
-                    labels: labels.clone(),
-                },
-            )
-            .is_allow()
+        self.allows_record(crate::access::ACTION_AGENT_VIEW, name, profile, labels)
+    }
+
+    fn may_change_tools(
+        &self,
+        name: &str,
+        profile: &str,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        self.allows_record(
+            crate::access::ACTION_AGENT_TOOL_GRANTS_MANAGE,
+            name,
+            profile,
+            labels,
+        )
+    }
+
+    fn may_assign_tool(
+        &self,
+        name: &str,
+        profile: &str,
+        labels: &std::collections::BTreeMap<String, String>,
+        unit: &str,
+    ) -> bool {
+        self.0.allows_tool_unit(
+            &crate::access::AgentResourceAttributes {
+                identity: name.to_owned(),
+                agent_id: None,
+                role: Some(profile.to_owned()),
+                labels: labels.clone(),
+            },
+            unit,
+        )
     }
 }
 
@@ -235,6 +638,21 @@ pub(crate) struct IdentityFamilySurface<'a> {
     /// The Console caller's access view: a list leaves out the agents the
     /// caller may not view. `None` on the stdio gateway.
     pub(crate) access: Option<&'a AccessView>,
+    /// Why this surface refuses a change of tool overrides by this caller
+    /// before the family is asked, as the kind its refusal carries
+    /// ([`TOOLS_CHANGE_READ_ONLY`], [`TOOLS_CHANGE_CANDIDATE_LAUNCH`],
+    /// [`TOOLS_CHANGE_ACCESS_DENIED`]); `None` where it hands such a change
+    /// to the family. The read of an agent's tools says it, so that it
+    /// never tells a caller it may change what the surface would refuse.
+    /// Where the surface judges by the caller's right on an agent, it is
+    /// said of the agent the read names.
+    pub(crate) tools_change_refused: Option<&'static str>,
+    /// How this surface judges a create, an update or the plan of either
+    /// that carries tool overrides, and what it answers one its caller may
+    /// not make. Where it refuses its caller every one, the family asks it
+    /// of the request as it reads it ([`typed_tool_overrides`]), whatever
+    /// the surface's own check of the params answered before.
+    pub(crate) tools: SurfaceTools,
 }
 
 /// Serve `method` of the family: `None` for a method outside it.
@@ -244,6 +662,33 @@ pub(crate) async fn handle_identity_family_rpc(
     response_id: Value,
     params: &Value,
 ) -> Option<JsonRpcResponse> {
+    // Before anything else is read of a change: it is written as objects,
+    // and a caller its surface refuses every change of tool overrides sets
+    // none, however the request spelled them. A surface that judges by
+    // the caller's right on the agent asks it here of each agent a create
+    // would make with tool overrides, before the family is asked. A
+    // surface that refuses by itself, its mob served by a family that is
+    // not the launch's own, also refuses an update that would carry a
+    // stored set, which no family is told to refuse there.
+    let refused_first = written_by_position(method, params)
+        .map(|refusal| refused(&refusal))
+        .or_else(|| {
+            let denied = surface.tools.refuses_every_change()?;
+            typed_tool_overrides(method, params).map(|carried| denied(carried.agent()))
+        })
+        .or_else(|| create_refused_for_its_tools(surface, method, params));
+    let refused_first = match refused_first {
+        Some(error) => Some(error),
+        None => carried_set_refused_by_the_surface_alone(surface, method, params).await,
+    };
+    if let Some(error) = refused_first {
+        return Some(JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result: None,
+            error: Some(error),
+        });
+    }
     let answer = match method {
         IDENTITY_ADOPT => {
             change_of(surface, params, |agent: AgentRef| {
@@ -279,14 +724,26 @@ pub(crate) async fn handle_identity_family_rpc(
         IDENTITY_DIRECTORY => directory(surface, params).await,
         IDENTITY_PLAN => plan(surface, params).await,
         IDENTITY_SETTLE_PREPARATION => settle_preparation(surface, params).await,
+        IDENTITY_TOOLS_READ => tools(surface, params).await,
         _ => return None,
     };
-    let (result, error) = match answer {
-        Ok(result) => (Some(result), None),
+    let (result, error) = match (answer, surface.tools.denied()) {
+        (Ok(result), _) => (Some(result), None),
+        // A change of tools the family refused because this surface
+        // refuses its caller that change, named in the request or carried
+        // by it (every change of tools, or this agent's): the surface's
+        // own refusal, as for a request it refused itself.
+        (Err(refusal), Some(denied)) if refusal.by_the_surface => {
+            let agent = named_agent(method, params);
+            (
+                None,
+                Some(answered_by_the_surface(denied, agent.as_deref(), &refusal)),
+            )
+        }
         // A caller that is not given lists is told how many mobs an agent
         // owns, and not which: they are another agent's.
-        Err(refusal) if surface.lists_schedules() => (None, Some(refused(&refusal))),
-        Err(refusal) => (None, Some(refused(&refusal.without_mob_list()))),
+        (Err(refusal), _) if surface.lists_schedules() => (None, Some(refused(&refusal))),
+        (Err(refusal), _) => (None, Some(refused(&refusal.without_mob_list()))),
     };
     Some(JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION.to_string(),
@@ -349,7 +806,47 @@ fn change_call(
     change: IdentityChangeSpec,
 ) -> Result<IdentityChangeCall, IdentityRefusal> {
     let operation_id = named_request(surface, change.request_id())?;
-    Ok(IdentityChangeCall::new(operation_id, change))
+    Ok(IdentityChangeCall::from_surface(
+        operation_id,
+        change,
+        surface.tools.as_the_family_reads_it(),
+    ))
+}
+
+/// The surface's own answer to a change of tools the family refused for
+/// it (`refusal`), about `agent`: the surface's refusal as it gives it for
+/// a request it refused itself, and, where the family refused one entry of
+/// the choice (a family asked by a caller who adds single tools alone),
+/// that entry's place in the request as the `field` of the refusal's data.
+/// A refusal of the member as a whole says no field.
+fn answered_by_the_surface(
+    denied: ToolsDenied,
+    agent: Option<&str>,
+    refusal: &IdentityRefusal,
+) -> JsonRpcError {
+    let mut error = denied(agent);
+    if let (Some(entry), Some(Value::Object(data))) =
+        (refusal.entry_the_surface_names(), error.data.as_mut())
+    {
+        data.insert("field".to_owned(), Value::String(entry.to_owned()));
+    }
+    error
+}
+
+/// The agent an update, or the plan of one, names: the agent the surface's
+/// refusal of a change of tools is about. `None` for a create.
+fn named_agent(method: &str, params: &Value) -> Option<String> {
+    let updates = method == IDENTITY_UPDATE
+        || (method == IDENTITY_PLAN
+            && params.get("change").and_then(Value::as_str) == Some("update"));
+    updates
+        .then(|| {
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten()
 }
 
 /// The answer of a change: its typed outcome, or its refusal. A caller
@@ -600,6 +1097,53 @@ async fn directory(
     }
 }
 
+/// The read of an agent's tools, or of a profile's alone: `{name?,
+/// profile?}`. What the surface refuses before the family is asked stands
+/// before the family's own answer of whether the caller may change them.
+/// A surface that judges a change of tools by its caller's right holds
+/// none for a decision: where the family says the host's rules would hold
+/// the change, such a surface answers what the change itself would,
+/// `approval_unavailable`.
+async fn tools(
+    surface: &IdentityFamilySurface<'_>,
+    params: &Value,
+) -> Result<Value, IdentityRefusal> {
+    let params: ReadTools = parse(params)?;
+    match read(surface, IdentityRead::Tools(params)).await? {
+        IdentityReadAnswer::Tools(mut page) => {
+            // Whether somebody can be given a tool here: the stdio
+            // gateway's host always; on a Console, once its access
+            // configuration lists an administrator.
+            page.access_configured = match (surface.access, surface.tools) {
+                (Some(view), _) => view.names_an_administrator(),
+                (None, SurfaceTools::Left) => true,
+                (None, _) => false,
+            };
+            if let Some(kind) = surface.tools_change_refused {
+                page.refuse_change(ToolsChangeRefusal::of(kind));
+                page.refuse_entries(if page.access_configured {
+                    TOOLS_CHANGE_ACCESS_DENIED
+                } else {
+                    crate::identity_creation::NO_ACCESS_CONFIGURATION
+                });
+            } else if matches!(surface.tools, SurfaceTools::ByRight(_)) {
+                // A caller this surface judges by right adds single tools
+                // alone: a set that changes an agent's families is refused
+                // it, so the read offers it no family's enable.
+                page.refuse_family_enables(TOOLS_CHANGE_ACCESS_DENIED);
+                if page.change == crate::identity_creation::ToolsChange::Held {
+                    page.refuse_change(ToolsChangeRefusal::of(
+                        IdentityRefusalKind::ApprovalUnavailable.token(),
+                    ));
+                    page.refuse_entries(TOOLS_CHANGE_ACCESS_DENIED);
+                }
+            }
+            serialized(&page)
+        }
+        _ => Err(unexpected_answer()),
+    }
+}
+
 /// The change a plan's params name: `change` is its token, and the other
 /// members are that change's own params.
 fn planned_change(params: &Value) -> Result<IdentityChangeSpec, IdentityRefusal> {
@@ -635,6 +1179,9 @@ async fn plan(
     match read(surface, IdentityRead::Plan(Box::new(call))).await? {
         IdentityReadAnswer::Plan(plan) if surface.lists_schedules() => serialized(&plan),
         IdentityReadAnswer::Plan(plan) => serialized(&plan.without_schedule_list()),
+        // A change of an agent's tools alone: its plan names no change
+        // class, and has the same members on the wire.
+        IdentityReadAnswer::ToolsPlan(plan) => serialized(&plan),
         _ => Err(unexpected_answer()),
     }
 }
@@ -653,6 +1200,209 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Tool overrides gave the family no method that changes anything:
+    /// its methods are the fourteen it had and one read
+    /// (`meta/identity/tools`), and the member rides the params of three of
+    /// the fourteen, the create, the update and the plan of either. So no
+    /// door, the stdio gateway's included, gained a path to a change it
+    /// lacked: it sets them where it already creates or updates the agent,
+    /// and is refused where those are refused.
+    #[test]
+    fn tool_overrides_ride_existing_methods_and_add_none() {
+        assert!(!is_identity_family_mutating_method(IDENTITY_TOOLS_READ));
+        assert!(!is_identity_family_operator_method(IDENTITY_TOOLS_READ));
+        assert_eq!(
+            IDENTITY_FAMILY_METHODS,
+            [
+                "meta/identity/adopt",
+                "meta/identity/get",
+                "meta/identity/list",
+                "meta/identity/operation",
+                "meta/identity/create",
+                "meta/identity/update",
+                "meta/identity/archive",
+                "meta/identity/unarchive",
+                "meta/identity/remove",
+                "meta/identity/withdraw",
+                "meta/identity/changes_hold",
+                "meta/identity/directory",
+                "meta/identity/plan",
+                "meta/identity/settle_preparation",
+                "meta/identity/tools",
+            ]
+        );
+        let overrides = json!({ "families": { "memory": "enable" } });
+        // Where the member is: a create's agent and an update's `set`, as
+        // the method and as the plan of it.
+        let created =
+            json!({ "agents": [{ "name": "a", "profile": "p", "tool_overrides": overrides }] });
+        let updated = json!({ "name": "a", "set": { "tool_overrides": overrides } });
+        assert!(carries_tool_overrides(&created));
+        assert!(carries_tool_overrides(&updated));
+        let mut planned = updated;
+        planned[PLAN_CHANGE_MEMBER] = json!("update");
+        assert!(carries_tool_overrides(&planned));
+        // An empty value still carries them (it resets); a null one and an
+        // absent one carry none, and neither does the member anywhere else.
+        assert!(carries_tool_overrides(
+            &json!({ "name": "a", "set": { "tool_overrides": {} } })
+        ));
+        for params in [
+            json!({ "name": "a", "set": { "tool_overrides": null } }),
+            json!({ "name": "a", "set": { "display_name": "A" } }),
+            json!({ "agents": [{ "name": "a", "profile": "p" }] }),
+            json!({ "name": "a", "tool_overrides": overrides }),
+            json!({ "tool_overrides": overrides }),
+            json!({}),
+        ] {
+            assert!(!carries_tool_overrides(&params), "{params}");
+        }
+    }
+
+    /// The params as written never say "carries none" of a request the
+    /// family reads as carrying tool overrides, however it is spelled: a
+    /// `set` or an agent written as an array, by position, is read by the
+    /// typed request as the members its positions spell, and the lookup on
+    /// the params counts it as carrying. The family then refuses the
+    /// spelling itself, at its path. The object forms are read alike by
+    /// both, and a request without the member by neither.
+    #[test]
+    fn however_a_request_spells_tool_overrides_the_params_say_no_less_than_the_typed_request() {
+        let overrides = json!({ "families": { "shell": "enable" } });
+        let set_by_position = json!([null, null, null, null, [], null, null, null, overrides]);
+        let agent_by_position = json!([
+            "pilot",
+            "worker",
+            null,
+            [],
+            null,
+            {},
+            null,
+            [],
+            null,
+            null,
+            overrides
+        ]);
+        let update = |set: Value| {
+            json!({
+                "name": "scout",
+                "expected_spec_digest":
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "set": set,
+            })
+        };
+        let planned = |mut params: Value, change: &str| {
+            params[PLAN_CHANGE_MEMBER] = json!(change);
+            params
+        };
+        let scout = Some(CarriedToolOverrides::OfAgent("scout".to_owned()));
+        let new_agent = Some(CarriedToolOverrides::OfNewAgent);
+        // (method, params, what the typed request reads, where the family
+        // refuses the spelling)
+        let forms = [
+            (
+                IDENTITY_UPDATE,
+                update(json!({ "tool_overrides": overrides })),
+                scout.clone(),
+                None,
+            ),
+            (
+                IDENTITY_UPDATE,
+                update(json!({ "tool_overrides": {} })),
+                scout.clone(),
+                None,
+            ),
+            (
+                IDENTITY_UPDATE,
+                update(set_by_position.clone()),
+                scout.clone(),
+                Some("set"),
+            ),
+            (
+                IDENTITY_PLAN,
+                planned(update(set_by_position), "update"),
+                scout.clone(),
+                Some("set"),
+            ),
+            (
+                IDENTITY_UPDATE,
+                update(json!({ "tool_overrides": [{ "shell": "enable" }] })),
+                scout,
+                Some("set.tool_overrides"),
+            ),
+            (
+                IDENTITY_CREATE,
+                json!({ "agents": [{ "name": "pilot", "profile": "worker",
+                                      "tool_overrides": overrides }] }),
+                new_agent.clone(),
+                None,
+            ),
+            (
+                IDENTITY_CREATE,
+                json!({ "agents": [{ "name": "copilot", "profile": "worker" },
+                                   agent_by_position] }),
+                new_agent.clone(),
+                Some("agents[1]"),
+            ),
+            (
+                IDENTITY_PLAN,
+                planned(json!({ "agents": [agent_by_position] }), "create"),
+                new_agent,
+                Some("agents[0]"),
+            ),
+            // No member: neither reads one, and nothing is refused.
+            (
+                IDENTITY_UPDATE,
+                update(json!({ "display_name": "Scout" })),
+                None,
+                None,
+            ),
+            (
+                IDENTITY_UPDATE,
+                update(json!({ "tool_overrides": null })),
+                None,
+                None,
+            ),
+            (
+                IDENTITY_CREATE,
+                json!({ "agents": [{ "name": "pilot", "profile": "worker" }] }),
+                None,
+                None,
+            ),
+        ];
+        for (method, params, typed, refused_at) in forms {
+            assert_eq!(
+                typed_tool_overrides(method, &params),
+                typed,
+                "{method} {params}"
+            );
+            assert!(
+                carries_tool_overrides(&params) || typed.is_none(),
+                "the params say none where the typed request reads one: {method} {params}"
+            );
+            assert_eq!(
+                written_by_position(method, &params)
+                    .map(|refusal| (refusal.kind_token(), refusal.field)),
+                refused_at.map(|field| ("invalid_request", Some(field.to_owned()))),
+                "{method} {params}"
+            );
+        }
+        // A request the typed request cannot read is refused by the family
+        // itself, and the lookup still counts a holder that is no object.
+        let unreadable = update(json!("display_name"));
+        assert_eq!(typed_tool_overrides(IDENTITY_UPDATE, &unreadable), None);
+        assert!(carries_tool_overrides(&unreadable));
+        assert!(written_by_position(IDENTITY_UPDATE, &unreadable).is_some());
+        assert!(carries_tool_overrides(
+            &json!({ "agents": { "0": { "name": "pilot" } } })
+        ));
+        // Only a create, an update and a plan are read for it.
+        assert_eq!(
+            written_by_position(IDENTITY_GET, &json!({ "name": "scout", "set": [] })),
+            None
+        );
+    }
 
     /// A Console caller may name as a peer exactly the agents its access
     /// rules let it view: every agent while access control is not
@@ -768,6 +1518,378 @@ mod tests {
         let other = ViewedAgents(enforced.view_for_subject(Some("other@example.test")));
         assert!(other.sees_record("vault", "worker", &sealed));
     }
+
+    /// The same view answers whose tools its caller may change: the agents
+    /// the access rules give the caller `agent.tool_grants.manage` on,
+    /// each decided on the record it is asked of, by its name, its profile
+    /// and its labels. An administrator is given every agent's, and so is
+    /// every caller where the rules are not enforced (the Console refuses
+    /// such a caller itself). Viewing an agent gives nothing of its tools.
+    #[test]
+    fn a_console_callers_view_gives_it_the_tools_its_rules_give_it() {
+        use crate::access::{
+            ACTION_AGENT_TOOL_GRANTS_MANAGE, ACTION_AGENT_VIEW, AccessControlConfig,
+            AccessController, AccessRule,
+        };
+        use crate::identity_creation::PeerVisibility;
+
+        let configured = |enabled: bool| {
+            let tools_of = |id: &str, subject: &str| AccessRule {
+                id: id.to_string(),
+                subjects: vec![subject.to_string()],
+                actions: vec![ACTION_AGENT_TOOL_GRANTS_MANAGE.to_string()],
+                ..AccessRule::default()
+            };
+            AccessController::new(AccessControlConfig {
+                enabled,
+                admins: vec!["root@example.test".to_string()],
+                rules: vec![
+                    AccessRule {
+                        id: "everyone-views".to_string(),
+                        actions: vec![ACTION_AGENT_VIEW.to_string()],
+                        ..AccessRule::default()
+                    },
+                    AccessRule {
+                        agents: vec!["scout".to_string()],
+                        ..tools_of("by-name", "name@example.test")
+                    },
+                    AccessRule {
+                        roles: vec!["worker".to_string()],
+                        ..tools_of("by-profile", "profile@example.test")
+                    },
+                    AccessRule {
+                        match_labels: std::collections::BTreeMap::from([(
+                            "team".to_string(),
+                            "north".to_string(),
+                        )]),
+                        ..tools_of("by-label", "label@example.test")
+                    },
+                    // No selector: every agent of the view's mob.
+                    tools_of("of-every-agent", "every@example.test"),
+                    // Given in another mob: no agent of this one.
+                    AccessRule {
+                        mobs: vec!["another-mob".to_string()],
+                        ..tools_of("in-another-mob", "elsewhere@example.test")
+                    },
+                ],
+                ..AccessControlConfig::default()
+            })
+            .expect("controller")
+        };
+        let plain = std::collections::BTreeMap::new();
+        let north = std::collections::BTreeMap::from([("team".to_string(), "north".to_string())]);
+        let south = std::collections::BTreeMap::from([("team".to_string(), "south".to_string())]);
+        // Each record with who the rules give its tools to, beside the
+        // person whose right names no selector, who is given every one.
+        type Record<'a> = (
+            &'a str,
+            &'a str,
+            &'a std::collections::BTreeMap<String, String>,
+            &'a [&'a str],
+        );
+        let records: [Record<'_>; 6] = [
+            (
+                "scout",
+                "worker",
+                &plain,
+                &["name@example.test", "profile@example.test"],
+            ),
+            ("scout", "reviewer", &plain, &["name@example.test"]),
+            ("ledger", "worker", &plain, &["profile@example.test"]),
+            ("ledger", "reviewer", &north, &["label@example.test"]),
+            ("ledger", "reviewer", &south, &[]),
+            ("ledger", "reviewer", &plain, &[]),
+        ];
+        let people = [
+            "name@example.test",
+            "profile@example.test",
+            "label@example.test",
+            "views@example.test",
+            "elsewhere@example.test",
+        ];
+
+        let enforced = configured(true);
+        for (name, profile, labels, given) in records {
+            for person in people {
+                let view = ViewedAgents(enforced.view_for_subject(Some(person)));
+                assert_eq!(
+                    view.may_change_tools(name, profile, labels),
+                    given.contains(&person),
+                    "{person}: {name} of {profile} with {labels:?}"
+                );
+                assert!(
+                    view.sees_record(name, profile, labels),
+                    "{person} views every agent"
+                );
+            }
+            let every = ViewedAgents(enforced.view_for_subject(Some("every@example.test")));
+            assert!(
+                every.may_change_tools(name, profile, labels),
+                "a right with no selector: {name} of {profile} with {labels:?}"
+            );
+            let admin = ViewedAgents(enforced.view_for_subject(Some("root@example.test")));
+            assert!(admin.may_change_tools(name, profile, labels));
+            // A caller the Console does not know is given nothing.
+            let unknown = ViewedAgents(enforced.view_for_subject(None));
+            assert!(!unknown.may_change_tools(name, profile, labels));
+        }
+
+        // Rules not enforced: the view refuses nothing, and the Console
+        // refuses every caller who is no administrator before it is asked.
+        let open = configured(false);
+        for (name, profile, labels, _given) in records {
+            for person in people {
+                let view = ViewedAgents(open.view_for_subject(Some(person)));
+                assert!(view.may_change_tools(name, profile, labels), "{person}");
+            }
+        }
+    }
+
+    /// The same view answers which single tools its caller may add to an
+    /// agent: only a tool that a rule of the caller names as a unit of
+    /// `agent.tools.assign`, on the agents that rule selects, and never one
+    /// a deny rule covers. No rule shape written before the action existed
+    /// gives a tool: not `*`, not `agent.*`, not the bare action, not the
+    /// administrative actions a rule can give. An administrator the
+    /// configuration lists may add every tool; where the rules are not
+    /// enforced nobody else may add any.
+    #[test]
+    fn a_console_callers_view_gives_it_only_the_tools_a_rule_names() {
+        use crate::access::{
+            ACTION_AGENT_TOOL_GRANTS_MANAGE, ACTION_AGENT_TOOLS_ASSIGN, AccessControlConfig,
+            AccessController, AccessEffect, AccessRule, validate_access_config,
+        };
+        use crate::identity_creation::PeerVisibility;
+
+        let unit = |tool: &str| format!("{ACTION_AGENT_TOOLS_ASSIGN}:{tool}");
+        let rule = |id: &str, subject: &str, actions: Vec<String>| AccessRule {
+            id: id.to_string(),
+            subjects: vec![subject.to_string()],
+            actions,
+            ..AccessRule::default()
+        };
+        let config = |enabled: bool| AccessControlConfig {
+            enabled,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![
+                rule("everything", "star@example.test", vec!["*".to_string()]),
+                rule(
+                    "every-agent-action",
+                    "agents@example.test",
+                    vec!["agent.*".to_string()],
+                ),
+                rule(
+                    "bare",
+                    "bare@example.test",
+                    vec![ACTION_AGENT_TOOLS_ASSIGN.to_string()],
+                ),
+                rule(
+                    "administrative",
+                    "ruled@example.test",
+                    vec![
+                        "runtime.admin".to_string(),
+                        "access.admin".to_string(),
+                        ACTION_AGENT_TOOL_GRANTS_MANAGE.to_string(),
+                    ],
+                ),
+                rule("one-unit", "one@example.test", vec![unit("task_list")]),
+                AccessRule {
+                    roles: vec!["worker".to_string()],
+                    ..rule(
+                        "two-units-on-workers",
+                        "two@example.test",
+                        vec![unit("task_list"), unit("task_create")],
+                    )
+                },
+                rule(
+                    "two-units",
+                    "denied@example.test",
+                    vec![unit("task_list"), unit("task_create")],
+                ),
+                AccessRule {
+                    effect: AccessEffect::Deny,
+                    ..rule(
+                        "deny-one-unit",
+                        "denied@example.test",
+                        vec![unit("task_create")],
+                    )
+                },
+                rule(
+                    "unit-under-a-wide-deny",
+                    "barred@example.test",
+                    vec![unit("task_list")],
+                ),
+                AccessRule {
+                    effect: AccessEffect::Deny,
+                    ..rule(
+                        "deny-every-agent-action",
+                        "barred@example.test",
+                        vec!["agent.*".to_string()],
+                    )
+                },
+            ],
+            ..AccessControlConfig::default()
+        };
+        validate_access_config(&config(true)).expect("a unit entry is a known action");
+        let mut unnamed = config(true);
+        unnamed.rules[4].actions = vec![format!("{ACTION_AGENT_TOOLS_ASSIGN}:")];
+        assert!(
+            validate_access_config(&unnamed).is_err(),
+            "an entry that names no tool is no action"
+        );
+
+        let plain = std::collections::BTreeMap::new();
+        let gives =
+            |controller: &AccessController, person: Option<&str>, role: &str, tool: &str| {
+                ViewedAgents(controller.view_for_subject(person))
+                    .may_assign_tool("scout", role, &plain, tool)
+            };
+        let enforced = AccessController::new(config(true)).expect("controller");
+        // (person, the agent's profile, tool, given)
+        for (person, role, tool, given) in [
+            ("star@example.test", "worker", "task_list", false),
+            ("agents@example.test", "worker", "task_list", false),
+            ("bare@example.test", "worker", "task_list", false),
+            ("ruled@example.test", "worker", "task_list", false),
+            ("one@example.test", "worker", "task_list", true),
+            ("one@example.test", "reviewer", "task_list", true),
+            ("one@example.test", "worker", "task_create", false),
+            ("two@example.test", "worker", "task_list", true),
+            ("two@example.test", "worker", "task_create", true),
+            ("two@example.test", "reviewer", "task_list", false),
+            ("denied@example.test", "worker", "task_list", true),
+            ("denied@example.test", "worker", "task_create", false),
+            ("barred@example.test", "worker", "task_list", false),
+            ("nobody@example.test", "worker", "task_list", false),
+            ("root@example.test", "worker", "task_list", true),
+            ("root@example.test", "reviewer", "any_tool_at_all", true),
+        ] {
+            assert_eq!(
+                gives(&enforced, Some(person), role, tool),
+                given,
+                "{person}: {tool} on an agent of {role}"
+            );
+        }
+        assert!(
+            !gives(&enforced, None, "worker", "task_list"),
+            "a caller nobody knows"
+        );
+
+        // Rules not enforced: no rule gives anybody a tool; the listed
+        // administrator still holds every one.
+        let open = AccessController::new(config(false)).expect("controller");
+        for person in ["one@example.test", "two@example.test", "star@example.test"] {
+            assert!(
+                !gives(&open, Some(person), "worker", "task_list"),
+                "{person}"
+            );
+        }
+        assert!(gives(
+            &open,
+            Some("root@example.test"),
+            "worker",
+            "task_list"
+        ));
+        assert!(
+            enforced
+                .view_for_subject(Some("one@example.test"))
+                .names_an_administrator()
+        );
+        let nobody_listed =
+            AccessController::new(AccessControlConfig::default()).expect("controller");
+        assert!(
+            !nobody_listed
+                .view_for_subject(None)
+                .names_an_administrator()
+        );
+    }
+
+    /// How a surface judges a change of tools is told to the family as it
+    /// is, so the family refuses a change from a surface that judges by
+    /// right when the call has no view to ask. Only a surface that refuses
+    /// its caller every change answers a request before the family reads
+    /// it for that; a surface that refuses every change, or judges by
+    /// right, has a refusal of its own to answer with, and a surface that
+    /// leaves the change to the family has none.
+    #[test]
+    fn the_family_is_told_how_its_surface_judges_a_change_of_tools() {
+        use crate::identity_creation::ToolsBySurface;
+        fn denied(_agent: Option<&str>) -> JsonRpcError {
+            JsonRpcError {
+                code: -32030,
+                message: String::new(),
+                data: None,
+            }
+        }
+        let left = SurfaceTools::Left;
+        let refused = SurfaceTools::Refused(denied);
+        let refused_alone = SurfaceTools::RefusedAlone(denied);
+        let by_right = SurfaceTools::ByRight(denied);
+        assert_eq!(left.as_the_family_reads_it(), ToolsBySurface::Left);
+        assert_eq!(refused.as_the_family_reads_it(), ToolsBySurface::Refused);
+        assert_eq!(
+            refused_alone.as_the_family_reads_it(),
+            ToolsBySurface::Refused
+        );
+        assert_eq!(by_right.as_the_family_reads_it(), ToolsBySurface::ByRight);
+        assert!(refused.refuses_every_change().is_some());
+        assert!(refused_alone.refuses_every_change().is_some());
+        assert!(by_right.refuses_every_change().is_none());
+        assert!(left.refuses_every_change().is_none());
+        assert!(refused.denied().is_some());
+        assert!(refused_alone.denied().is_some());
+        assert!(by_right.denied().is_some());
+        assert!(left.denied().is_none());
+    }
+
+    /// The surface's own answer to a change of tools the family refused
+    /// for it names the entry of the choice the family refused, and only
+    /// that. A family asked by a caller who adds single tools alone is
+    /// answered with the family's place in the request as `field`, on an
+    /// update and on a create; a refusal of the member as a whole says no
+    /// field, as before, though the family's refusal holds one.
+    #[test]
+    fn the_surfaces_answer_names_the_entry_of_the_choice_the_family_refused() {
+        fn denied(agent: Option<&str>) -> JsonRpcError {
+            JsonRpcError {
+                code: -32030,
+                message: "access denied".to_owned(),
+                data: Some(json!({"kind": "access_denied", "resource": agent})),
+            }
+        }
+        let refusal =
+            |field: &str| IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied).at(field);
+        let of_a_family =
+            refusal("set.tool_overrides.families.builtins").refused_by_the_surface_at_its_entry();
+        let of_a_created_agents_family = refusal("agents[1].tool_overrides.families.memory")
+            .refused_by_the_surface_at_its_entry();
+        let of_the_member = refusal("set.tool_overrides").refused_by_the_surface();
+
+        let answered = answered_by_the_surface(denied, Some("scout"), &of_a_family);
+        assert_eq!(answered.code, -32030);
+        assert_eq!(answered.message, "access denied");
+        assert_eq!(
+            answered.data,
+            Some(json!({
+                "kind": "access_denied",
+                "resource": "scout",
+                "field": "set.tool_overrides.families.builtins",
+            }))
+        );
+        assert_eq!(
+            answered_by_the_surface(denied, None, &of_a_created_agents_family).data,
+            Some(json!({
+                "kind": "access_denied",
+                "resource": null,
+                "field": "agents[1].tool_overrides.families.memory",
+            }))
+        );
+        assert_eq!(
+            answered_by_the_surface(denied, Some("scout"), &of_the_member).data,
+            Some(json!({"kind": "access_denied", "resource": "scout"})),
+            "the member as a whole: no field"
+        );
+    }
     use crate::identity_creation::{AgentChangeState, AgentOutcome, Requester, Sha256Digest};
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
@@ -775,7 +1897,7 @@ mod tests {
     /// The 14 methods, in the order an application needs them: the four it
     /// moves its existing agents with first.
     #[test]
-    fn the_family_registry_is_the_fourteen_methods_and_its_write_split() {
+    fn the_family_registry_is_the_fifteen_methods_and_its_write_split() {
         assert_eq!(
             IDENTITY_FAMILY_METHODS,
             &[
@@ -793,6 +1915,7 @@ mod tests {
                 "meta/identity/directory",
                 "meta/identity/plan",
                 "meta/identity/settle_preparation",
+                "meta/identity/tools",
             ]
         );
         let writers: Vec<&str> = IDENTITY_FAMILY_METHODS
@@ -817,6 +1940,7 @@ mod tests {
         // The identity reads the family does not own stay outside it.
         for method in [
             "meta/identity/warm",
+            "meta/identity/guidance_status",
             "meta/identity/resolved_tools",
             "meta/identity/routing_status",
         ] {

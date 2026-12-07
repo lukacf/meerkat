@@ -229,6 +229,54 @@ pub struct ApprovalConfig {
     pub default: ApprovalOutcomeConfig,
     /// The decision timeouts per change, and their maximum.
     pub timeouts_ms: TimeoutsConfig,
+    /// The rules for a change of an agent's tools (`approval.tools`). A
+    /// policy that does not hold the member admits no such change, whatever
+    /// its other rules and its default outcome say, and has nothing written
+    /// for it: a policy written before the member existed loads as it did
+    /// and keeps its revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolsApprovalConfig>,
+}
+
+/// `approval.tools`: which outcome a change of an agent's tools gets, that
+/// is of its tool overrides: which tool families and single tools it mounts
+/// beyond its profile's. Such a change is no change class: `approval.rules`
+/// never govern it and `approval.default` is never read for it. Only a rule
+/// of this member admits it; where none governs it, it is refused. So a
+/// host that never ruled on it does not open it by a rule it wrote for
+/// something else or by a permissive default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ToolsApprovalConfig {
+    /// The rules; every matching rule applies and the strictest outcome
+    /// wins.
+    pub rules: Vec<ToolsRuleConfig>,
+    /// The timeout of a decision on a change of tools, for a rule that
+    /// gives none of its own. Absent, it is the smaller of four hours and
+    /// `approval.timeouts_ms.max`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// One rule for a change of an agent's tools. It governs such a change
+/// asked by a requester its requester selector selects, of an identity its
+/// target selects. It names no change class: it governs nothing else.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ToolsRuleConfig {
+    /// Who asks, as the transport attributed it; empty selects any
+    /// requester.
+    #[serde(default, deserialize_with = "requester_selector")]
+    pub requester: RequesterSelectorConfig,
+    /// The identities whose change of tools it governs, by identity,
+    /// profile and authority labels; empty selects any.
+    #[serde(default)]
+    pub target: SelectorConfig,
+    /// The outcome it gives.
+    #[serde(default)]
+    pub outcome: ApprovalOutcomeConfig,
 }
 
 /// One approval rule. It governs a change of one of its classes, asked by a

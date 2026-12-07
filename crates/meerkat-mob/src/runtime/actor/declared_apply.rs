@@ -93,6 +93,7 @@ impl MobActor {
                     DeclaredChangeKind::StoreOwnedUpdate {
                         spec,
                         expected_spec_digest,
+                        tool_choice_gate,
                         ..
                     },
                 ..
@@ -149,6 +150,7 @@ impl MobActor {
                     seat_trails,
                     current,
                     roster_owned,
+                    *tool_choice_gate,
                 ) {
                     Ok((row, stale)) => (
                         Some(Ok((spec.identity.clone(), from, row))),

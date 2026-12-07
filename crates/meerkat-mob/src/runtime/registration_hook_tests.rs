@@ -276,6 +276,7 @@ fn fresh_request(session: Session) -> ProvisionMemberRequest {
         runtime_revival_intent: RuntimeRevivalIntent::None,
         held_bound: None,
         continuity_intent: crate::runtime::SpawnContinuityIntent::Ephemeral,
+        member_generation: None,
     };
     stamp_identity(&mut request);
     request

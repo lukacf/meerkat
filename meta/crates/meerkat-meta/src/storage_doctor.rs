@@ -71,12 +71,32 @@
 //!   version 2 and later in the same mob stores
 //!   (`meerkat_mob::MobStorage::read_identity_record_rows`).
 //!
+//! And what a host counts before going back to any earlier release:
+//!
+//! - [`FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION`]: the sessions
+//!   of `runtime.sqlite` whose stored transcript holds the session's own
+//!   operator-instruction entry after a conversation row
+//!   (`meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions`),
+//!   with the models their stored metadata names. An earlier release refuses
+//!   to resume such a session when its model takes a system instruction only
+//!   ahead of the conversation. The store records no model capability, so
+//!   the count names the models and cannot tell which of the sessions such
+//!   a release refuses.
+//!
 //! Each census reports one finding for the state directory (its `path`) with
 //! the total, 0 included, and one more for each file that counts above 0 or
 //! could not be counted (its `path` is that file). Every finding is Info and
 //! carries counts only, never a session id, an identity or a mob name, so the
 //! census never fails the doctor. The census ignores the identity filter:
 //! these stores carry no identity column it could narrow by.
+//!
+//! The read of the identity-store rows also counts, for the same mob
+//! stores, the rows that hold a tool choice of their own and the rows this
+//! build cannot read, for which that is not known
+//! ([`FINDING_IDENTITY_TOOL_CHOICES`]): one finding for the state directory
+//! with the two totals, 0 included, and one for each mob store that holds
+//! identity-store rows. It names no rollback target: it is a count of what
+//! the stores hold.
 //!
 //! One more census belongs to a later rollback target, a release from
 //! before a gateway hosted mobs beside its launch mob:
@@ -236,6 +256,15 @@ pub const FINDING_CONSOLE_SESSION_RECORD_UNREADABLE: &str = "console-session-rec
 /// only. Core's code and census rule, shared with `rkat storage doctor`.
 pub const FINDING_OPERATOR_INSTRUCTION_ENVELOPE: &str =
     meerkat_store::doctor::FINDING_OPERATOR_INSTRUCTION_ENVELOPE;
+/// The count of the sessions in `runtime.sqlite` whose stored transcript
+/// holds the session's own operator-instruction entry after a conversation
+/// row, with the models their stored metadata names. An earlier release
+/// refuses to resume such a session when its model takes a system
+/// instruction only ahead of the conversation, so a host counts them before
+/// going back (see the module docs). Info, counts only. Core's code and
+/// census rule, shared with `rkat storage doctor`.
+pub const FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION: &str =
+    meerkat_store::doctor::FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION;
 /// The rollback census of the mob events at the operator-instruction mob
 /// event schema in the state directory's own mob journal and its child mob
 /// journals, which a release on Core 0.9.8 or earlier refuses (see the
@@ -249,6 +278,14 @@ pub const FINDING_OPERATOR_INSTRUCTION_MOB_EVENTS: &str =
 /// docs' rollback census). Info, counts only. Core's code, shared with
 /// `rkat storage doctor`; Core's mob store reader counts the rows.
 pub const FINDING_IDENTITY_STORE_ROWS: &str = meerkat_store::doctor::FINDING_IDENTITY_STORE_ROWS;
+/// The census of the identity-store rows that hold a tool choice of their
+/// own (a store-owned identity's spec whose tool overrides are not empty)
+/// in the state directory's own mob store and its child mob stores, and of
+/// the rows this build cannot read, for which that is not known (see the
+/// module docs). Info, the two counts only. Core's code, shared with
+/// `rkat storage doctor`; Core's mob store reader counts the rows.
+pub const FINDING_IDENTITY_TOOL_CHOICES: &str =
+    meerkat_store::doctor::FINDING_IDENTITY_TOOL_CHOICES;
 /// The rollback census of the mobs the host created beside its launch mob:
 /// the mob stores under `mobs/` whose creation record names the host. A
 /// release from before a gateway hosted such mobs restores each of them as
@@ -2570,16 +2607,21 @@ const ROLLBACK_TARGET: &str = "a release on Core 0.9.8 or earlier (Meta 0.9.7 or
 const ROLLBACK_TARGET_SENTENCE: &str = "A release on Core 0.9.8 or earlier (Meta 0.9.7 or earlier)";
 
 /// The rollback census of one state directory (see the module docs): the
-/// sessions at the operator-instruction envelope, then, over the
-/// directory's own mob store and its child mob journals, the events at the
-/// operator-instruction mob event schema and the identity-store rows of
-/// schema version 2 and later, then the mobs the host created beside its
-/// launch mob. Read-only, Info, counts only. A child mob's journal that
-/// `left_out` names is not among the stores the three censuses over mob
-/// stores read, so each of their totals is of the stores the diagnosis
-/// holds.
+/// sessions at the operator-instruction envelope and the sessions of the
+/// runtime store that hold their own operator-instruction entry after a
+/// conversation row, then, over the directory's own mob store and its
+/// child mob journals, the events at the operator-instruction mob event
+/// schema and the identity-store rows of schema version 2 and later, then
+/// the mobs the host created beside its launch mob. Read-only, Info, counts
+/// only. The census of entries after a conversation row gives its count
+/// and, per model the sessions' stored metadata names, the count over all
+/// those sessions; it names no member, mob or session. A child mob's
+/// journal that `left_out` names is not among the stores the three censuses
+/// over mob stores read, so each of their totals is of the stores the
+/// diagnosis holds.
 fn census_rollback(state_dir: &Path, left_out: &MobStoresLeftOut, out: &mut StorageDiagnosis) {
     census_operator_instruction_envelope(state_dir, out);
+    census_operator_instruction_late_entries(state_dir, out);
     let stores = RollbackCensusStores::of(state_dir, left_out);
     census_operator_instruction_mob_events(state_dir, &stores, out);
     census_identity_store_rows(state_dir, &stores, out);
@@ -2719,6 +2761,97 @@ fn count_operator_instruction_sessions(db_path: &Path) -> Result<usize, String> 
         .map_err(|error| error.to_string())
 }
 
+/// The count of the sessions in `runtime.sqlite` that hold their own
+/// operator-instruction entry after a conversation row, by Core's census
+/// rule: one finding on the runtime store when it holds any, with the
+/// count and the count per recorded model, and one when the store could not
+/// be read. A directory without such a session, or without a runtime store,
+/// gets no finding.
+fn census_operator_instruction_late_entries(state_dir: &Path, out: &mut StorageDiagnosis) {
+    let runtime = state_dir.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+    if !runtime.is_file() {
+        return;
+    }
+    let message = match late_entry_sessions_by_model(&runtime) {
+        Ok((current, provisional)) => {
+            let mut descriptions = Vec::new();
+            if !current.is_empty() {
+                descriptions.push(format!(
+                    "{} session(s) of this runtime store hold their own operator-instruction entry after a conversation row ({}): current transcripts.",
+                    current.values().sum::<usize>(), census_map_display(&current)
+                ));
+            }
+            if !provisional.is_empty() {
+                descriptions.push(format!(
+                    "{} session(s) have provisional content with their own operator-instruction entry after a conversation row ({}). This is not a committed boundary; its model matters if recovery adopts it. The two counts may overlap.",
+                    provisional.values().sum::<usize>(), census_map_display(&provisional)
+                ));
+            }
+            if descriptions.is_empty() {
+                return;
+            }
+            format!(
+                "{} An earlier release that does not place such an entry ahead of the conversation refuses to resume a session with that entry in its current transcript when its model takes System rows only ahead of the conversation (`supports_mid_conversation_system_messages` is false or the catalog does not know the model). The store records no model capability, so this census cannot tell which sessions that release refuses.",
+                descriptions.join(" ")
+            )
+        }
+        Err(error) => format!(
+            "the sessions of this runtime store that hold their own operator-instruction entry \
+             after a conversation row could not be counted: {error}"
+        ),
+    };
+    out.findings.push(
+        StorageFinding::new(
+            FindingSeverity::Info,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+            message,
+        )
+        .with_path(runtime),
+    );
+}
+
+/// The sessions of the runtime store at `db_path` that hold their own
+/// operator-instruction entry after a conversation row, counted per model
+/// their heads or documents record (a gateway's sessions are heads of the
+/// co-tenant session store, with their metadata out of line), in one read
+/// snapshot. By Core's census rule a session is counted from its current
+/// record: a kept document is counted only for a session that has no
+/// current record and no authority row. Where the live rows of a session
+/// cannot be read as the session store serves them, Core's census counts
+/// nothing for the store and names the session; this finding names no
+/// session, so the error says that a session could not be read and keeps
+/// its id and its strand out.
+type LateEntryModels = BTreeMap<String, usize>;
+
+fn late_entry_sessions_by_model(
+    db_path: &Path,
+) -> Result<(LateEntryModels, LateEntryModels), String> {
+    let conn = meerkat_sqlite::open(db_path, meerkat_sqlite::ConnectionProfile::ReadOnly)
+        .map_err(|error| error.to_string())?;
+    let snapshot = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let sessions =
+        meerkat_store::doctor::operator_instruction_entry_after_conversation_sessions(&snapshot)
+            .map_err(|error| match error {
+                meerkat_store::doctor::LateEntryCensusError::Sql(error) => error.to_string(),
+                meerkat_store::doctor::LateEntryCensusError::UnresolvedLiveRows { .. } => {
+                    "the live rows of one session cannot be read as the session store serves \
+                     them, so no session of the store is counted"
+                        .to_string()
+                }
+                _ => "the sessions of the store could not be counted".to_string(),
+            })?;
+    let counts = |group: &BTreeMap<String, meerkat_store::doctor::LateEntrySessionModel>| {
+        let mut models = BTreeMap::new();
+        for model in group.values() {
+            *models.entry(model.label().to_owned()).or_insert(0) += 1;
+        }
+        models
+    };
+    Ok((counts(sessions.current()), counts(sessions.provisional())))
+}
+
 /// The census of the mob events at the operator-instruction mob event
 /// schema, by Core's census rule.
 fn census_operator_instruction_mob_events(
@@ -2821,16 +2954,23 @@ fn count_operator_instruction_mob_events(db_path: &Path) -> Result<u64, String> 
 }
 
 /// The census of the identity-store rows of schema version 2 and later,
-/// counted by Core's mob store reader.
+/// counted by Core's mob store reader, and from the same read the census of
+/// the rows that hold a tool choice of their own
+/// ([`FINDING_IDENTITY_TOOL_CHOICES`]).
 fn census_identity_store_rows(
     state_dir: &Path,
     stores: &RollbackCensusStores,
     out: &mut StorageDiagnosis,
 ) {
     let mut total = meerkat_mob::IdentityRecordRows::default();
+    let mut choices = 0_usize;
+    let mut with_choices = 0_usize;
     let mut counted = 0_usize;
     let mut with_rows = 0_usize;
     let mut uncounted = 0_usize;
+    // The findings of the tool choice census, reported after the row
+    // census's own.
+    let mut tool_choices = Vec::new();
     if let Err(detail) = &stores.own {
         uncounted += 1;
         out.findings.push(
@@ -2853,14 +2993,29 @@ fn census_identity_store_rows(
     };
     for ((store, _), rows) in found.into_iter().zip(rows) {
         let message = match rows {
-            Ok(rows) if rows.created_rows == 0 => {
+            Ok(census) if census.rows.created_rows == 0 => {
                 counted += 1;
                 continue;
             }
-            Ok(rows) => {
+            Ok(census) => {
+                let rows = census.rows;
                 counted += 1;
                 with_rows += 1;
+                with_choices += usize::from(census.tool_choices != 0);
+                choices += census.tool_choices;
                 total += rows;
+                tool_choices.push(
+                    StorageFinding::new(
+                        FindingSeverity::Info,
+                        FINDING_IDENTITY_TOOL_CHOICES,
+                        format!(
+                            "{} identity-store row(s) of this mob store hold a tool choice of \
+                             their own ({} unreadable, for which that is not known)",
+                            census.tool_choices, rows.unreadable
+                        ),
+                    )
+                    .with_path(store.clone()),
+                );
                 format!(
                     "{} identity-store row(s) of schema version 2 or later in this mob store ({} \
                      archived, {} tombstone(s), {} unreadable): {ROLLBACK_TARGET} does not read \
@@ -2896,6 +3051,26 @@ fn census_identity_store_rows(
         StorageFinding::new(FindingSeverity::Info, FINDING_IDENTITY_STORE_ROWS, message)
             .with_path(state_dir.to_path_buf()),
     );
+
+    out.findings.append(&mut tool_choices);
+    let mut message = format!(
+        "identity tool choice census: {} identity-store row(s) hold a tool choice of their own \
+         in {with_choices} of {counted} mob store(s) ({} unreadable, for which that is not known)",
+        choices, total.unreadable
+    );
+    if choices > 0 {
+        message
+            .push_str(". These are saved choices, not a count of tools available to live members");
+    }
+    message.push_str(&partial_note(uncounted, "mob store(s)"));
+    out.findings.push(
+        StorageFinding::new(
+            FindingSeverity::Info,
+            FINDING_IDENTITY_TOOL_CHOICES,
+            message,
+        )
+        .with_path(state_dir.to_path_buf()),
+    );
 }
 
 /// The identity-store rows of each mob store in `stores`, summed over its
@@ -2903,7 +3078,7 @@ fn census_identity_store_rows(
 /// ([`block_on_core_read`]), in order.
 fn count_identity_store_rows(
     stores: Vec<PathBuf>,
-) -> Result<Vec<Result<meerkat_mob::IdentityRecordRows, String>>, String> {
+) -> Result<Vec<Result<meerkat_mob::IdentityStoreRowCensus, String>>, String> {
     block_on_core_read(
         "storage-doctor-identity-rows",
         "the identity-store row reader",
@@ -2911,9 +3086,12 @@ fn count_identity_store_rows(
             let mut counted = Vec::with_capacity(stores.len());
             for store in &stores {
                 counted.push(
-                    meerkat_mob::MobStorage::read_identity_record_rows(store)
+                    meerkat_mob::MobStorage::read_identity_store_row_census(store)
                         .await
-                        .map(|mobs| mobs.into_values().sum::<meerkat_mob::IdentityRecordRows>())
+                        .map(|mobs| {
+                            mobs.into_values()
+                                .sum::<meerkat_mob::IdentityStoreRowCensus>()
+                        })
                         .map_err(|error| error.to_string()),
                 );
             }
@@ -4688,12 +4866,12 @@ mod tests {
     /// The session-bearing tables of a runtime store the envelope census
     /// reads, as Core's census reads them, without rows.
     fn create_census_runtime_tables(path: &Path) -> Connection {
+        drop(meerkat_store::SqliteSessionStore::open(path).unwrap());
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE session_heads (session_id TEXT PRIMARY KEY, version INTEGER);
-             CREATE TABLE sessions (session_id TEXT PRIMARY KEY, session_json BLOB);
-             CREATE TABLE runtime_session_authority (
-                 runtime_id TEXT PRIMARY KEY, session_id TEXT, boundary_head_json BLOB);
+            "CREATE TABLE runtime_session_authority (
+                 runtime_id TEXT PRIMARY KEY, session_id TEXT, boundary_head_json BLOB,
+                 authority_version INTEGER, store_revision INTEGER, committed_head_token TEXT);
              CREATE TABLE runtime_whole_blob_authority (
                  runtime_id TEXT PRIMARY KEY, session_id TEXT, blob_sha256 TEXT);
              CREATE TABLE runtime_whole_blob_bodies (
@@ -4705,67 +4883,120 @@ mod tests {
         conn
     }
 
+    fn insert_census_document(conn: &Connection, session: &str, count: usize, bytes: &[u8]) {
+        conn.execute(
+            "INSERT INTO sessions (session_id, created_at_ms, updated_at_ms, message_count, \
+             total_tokens, metadata_json, session_json) VALUES (?1, 0, 0, ?2, 0, '{}', ?3)",
+            rusqlite::params![session, count, bytes],
+        )
+        .unwrap();
+    }
+
+    fn insert_census_body(conn: &Connection, bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = format!("row-sha256:{:x}", Sha256::digest(bytes));
+        conn.execute(
+            "INSERT INTO runtime_whole_blob_bodies (blob_sha256, session_snapshot) VALUES (?1, ?2)",
+            rusqlite::params![digest, bytes],
+        )
+        .unwrap();
+        digest
+    }
+
     /// A runtime store with a session at the operator-instruction envelope in
     /// each source the census reads (a head row, a head-less document, a
     /// committed boundary head, a WholeBlob body, a provisional tail's
     /// candidate body: 5 sessions), and sessions it leaves out (a head row and
     /// a body at the envelope before, and a document at the envelope that a
     /// head row at the envelope before shadows).
-    fn write_census_runtime_store(path: &Path) {
-        let envelope = census_envelope();
-        let conn = create_census_runtime_tables(path);
-        let document = |version: u32| format!(r#"{{"version":{version},"messages":[]}}"#);
-        for (session, version) in [
-            ("s-head-at", envelope),
-            ("s-head-before", envelope - 1),
-            ("s-shadowed", envelope - 1),
-        ] {
-            conn.execute(
-                "INSERT INTO session_heads (session_id, version) VALUES (?1, ?2)",
-                rusqlite::params![session, version],
-            )
-            .unwrap();
+    fn write_census_runtime_store(path: &Path) -> [String; 8] {
+        use meerkat_core::session_store::PreparedHeadCanonicalMutation;
+        use meerkat_store::sqlite_store::{
+            apply_prepared_head_canonical_mutation_in_txn,
+            retain_runtime_boundary_head_metadata_in_txn,
+        };
+
+        // A pending target requires the instruction envelope but is not a transcript entry.
+        let mark = |session: &mut Session| {
+            session
+                .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                    slot: meerkat_core::InstructionSlot {
+                        namespace: meerkat_core::types::InstructionNamespace::new("app.example")
+                            .unwrap(),
+                        key: meerkat_core::types::InstructionKey::new("tone").unwrap(),
+                    },
+                    revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                    change: meerkat_core::SessionInstructionChange::Activate {
+                        body: "Answer formally.".to_owned(),
+                        content_sha256: None,
+                    },
+                })
+                .unwrap();
+        };
+        let instructed = || {
+            let mut session = Session::new();
+            mark(&mut session);
+            session
+        };
+        let (head, before, mut shadowed) = (instructed(), Session::new(), Session::new());
+        let (headless, boundary) = (instructed(), instructed());
+        let (body, older_body, mut tail) = (instructed(), Session::new(), Session::new());
+        let mut conn = create_census_runtime_tables(path);
+        let tx = conn.transaction().unwrap();
+        for session in [&head, &before, &shadowed, &boundary] {
+            let root = PreparedHeadCanonicalMutation::prepare_root(session).unwrap();
+            apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap();
+            if session.id() == boundary.id() {
+                let head = root.successor_head();
+                retain_runtime_boundary_head_metadata_in_txn(&tx, head).unwrap();
+                let id = session.id().to_string();
+                tx.execute(
+                    "INSERT INTO runtime_session_authority (runtime_id, session_id, boundary_head_json, \
+                     authority_version, store_revision, committed_head_token) VALUES (?1, ?2, ?3, 1, 1, ?4)",
+                    rusqlite::params![format!("rt:session:{id}"), id, serde_json::to_vec(head).unwrap(), root.successor_head_token()],
+                ).unwrap();
+                // Only the retained boundary represents this session in the census.
+                // Leave its verified metadata and strand rows available to that reader.
+                tx.execute("DELETE FROM session_heads WHERE session_id = ?1", [&id])
+                    .unwrap();
+            }
         }
-        for session in ["s-headless-at", "s-shadowed"] {
-            conn.execute(
-                "INSERT INTO sessions (session_id, session_json) VALUES (?1, ?2)",
-                rusqlite::params![session, document(envelope).as_bytes()],
-            )
-            .unwrap();
+        mark(&mut shadowed);
+        for session in [&headless, &shadowed] {
+            insert_census_document(
+                &tx,
+                &session.id().to_string(),
+                0,
+                &session.to_persisted_bytes().unwrap(),
+            );
         }
-        conn.execute(
-            "INSERT INTO runtime_session_authority (runtime_id, session_id, boundary_head_json) \
-             VALUES ('rt:session:s-boundary-at', 's-boundary-at', ?1)",
-            rusqlite::params![document(envelope).as_bytes()],
-        )
-        .unwrap();
-        for (blob, version) in [
-            ("body-at", envelope),
-            ("body-before", envelope - 1),
-            ("candidate-at", envelope),
-        ] {
-            conn.execute(
-                "INSERT INTO runtime_whole_blob_bodies (blob_sha256, session_snapshot) \
-                 VALUES (?1, ?2)",
-                rusqlite::params![blob, document(version).as_bytes()],
-            )
-            .unwrap();
+        for session in [&body, &older_body, &tail] {
+            let digest = insert_census_body(&tx, &session.to_persisted_bytes().unwrap());
+            let id = session.id().to_string();
+            tx.execute(
+                "INSERT INTO runtime_whole_blob_authority (runtime_id, session_id, blob_sha256) VALUES (?1, ?2, ?3)",
+                rusqlite::params![format!("rt:session:{id}"), id, digest],
+            ).unwrap();
         }
-        for (session, blob) in [("s-blob-at", "body-at"), ("s-blob-before", "body-before")] {
-            conn.execute(
-                "INSERT INTO runtime_whole_blob_authority (runtime_id, session_id, blob_sha256) \
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![format!("rt:session:{session}"), session, blob],
-            )
-            .unwrap();
-        }
-        conn.execute(
-            "INSERT INTO runtime_whole_blob_provisional_tails \
-             (runtime_id, session_id, candidate_blob_sha256) \
-             VALUES ('rt:session:s-tail-at', 's-tail-at', 'candidate-at')",
-            [],
-        )
-        .unwrap();
+        mark(&mut tail);
+        let candidate = insert_census_body(&tx, &tail.to_persisted_bytes().unwrap());
+        let id = tail.id().to_string();
+        tx.execute(
+            "INSERT INTO runtime_whole_blob_provisional_tails (runtime_id, session_id, candidate_blob_sha256) VALUES (?1, ?2, ?3)",
+            rusqlite::params![format!("rt:session:{id}"), id, candidate],
+        ).unwrap();
+        tx.commit().unwrap();
+        [
+            &head,
+            &before,
+            &shadowed,
+            &headless,
+            &boundary,
+            &body,
+            &older_body,
+            &tail,
+        ]
+        .map(|session| session.id().to_string())
     }
 
     /// Append raw events at mob event schema `versions` to the journal of the
@@ -4825,6 +5056,340 @@ mod tests {
             .collect()
     }
 
+    /// Before going back to an earlier release a host counts the sessions
+    /// such a release may refuse to resume. The doctor reports, by Core's
+    /// census rule, the sessions of runtime.sqlite whose stored transcript
+    /// holds the session's OWN operator-instruction entry after a
+    /// conversation row: one finding on the runtime store, Info, with the
+    /// count, the models their stored metadata names and how many sessions
+    /// of each, and the sentence that the store cannot tell which of them
+    /// such a release refuses. It names no session. A session whose entry
+    /// stands ahead of the conversation and a session that holds another
+    /// session's entry are not counted; a directory without such a session
+    /// has no such finding; and the doctor changes no file.
+    #[test]
+    fn the_doctor_counts_the_sessions_with_their_own_late_instruction_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("with");
+        std::fs::create_dir_all(&state).unwrap();
+        let runtime = state.join("runtime.sqlite");
+        let id = || Session::new().id().to_string();
+        let (late, unnamed, leading, copied, other) = (id(), id(), id(), id(), id());
+        let prompt =
+            || serde_json::json!({"role": "system", "content": "You are a careful assistant."});
+        let question = || serde_json::json!({"role": "user", "content": "hello"});
+        let entry = |origin: &str| {
+            serde_json::json!({
+                "role": "system",
+                "content": "[meerkat-operator-instructions-v1]",
+                "instruction_entry": {
+                    "render_version": 1,
+                    "origin_session_id": origin,
+                    "entry_sequence": 1,
+                    "kind": "delta",
+                    "target_generation": 1,
+                },
+            })
+        };
+        let document = |id: &str, rows: Vec<serde_json::Value>, metadata: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "version": census_envelope(),
+                "messages": rows,
+                "metadata": metadata,
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let naming = |provider: &str, model: &str| serde_json::json!({"session_metadata": {"provider": provider, "model": model}});
+        {
+            let conn = create_census_runtime_tables(&runtime);
+            // Head-less documents: one with its own late entry on a named
+            // model, one with its entry ahead of the conversation.
+            for (session, body) in [
+                (
+                    &late,
+                    document(
+                        &late,
+                        vec![prompt(), question(), entry(&late)],
+                        naming("gemini", "gemini-3.5-flash"),
+                    ),
+                ),
+                (
+                    &leading,
+                    document(
+                        &leading,
+                        vec![prompt(), entry(&leading), question()],
+                        naming("gemini", "gemini-3.5-flash"),
+                    ),
+                ),
+            ] {
+                insert_census_document(&conn, session, 3, &body);
+            }
+            // The copied entry keeps its origin, not the owner of the document containing it.
+            for (session, body) in [
+                (
+                    &unnamed,
+                    document(
+                        &unnamed,
+                        vec![prompt(), question(), entry(&unnamed)],
+                        serde_json::json!({}),
+                    ),
+                ),
+                (
+                    &copied,
+                    document(
+                        &copied,
+                        vec![prompt(), question(), entry(&other)],
+                        naming("gemini", "gemini-3.5-flash"),
+                    ),
+                ),
+            ] {
+                let digest = insert_census_body(&conn, &body);
+                conn.execute(
+                    "INSERT INTO runtime_whole_blob_authority (runtime_id, session_id, \
+                     blob_sha256) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![format!("rt:session:{session}"), session, digest],
+                )
+                .unwrap();
+            }
+            let candidate = document(
+                &unnamed,
+                vec![prompt(), question(), entry(&unnamed)],
+                naming("openai", "gpt-5.5"),
+            );
+            let digest = insert_census_body(&conn, &candidate);
+            conn.execute(
+                "INSERT INTO runtime_whole_blob_provisional_tails (runtime_id, session_id, candidate_blob_sha256) VALUES (?1, ?2, ?3)",
+                rusqlite::params![format!("rt:session:{unnamed}"), unnamed, digest],
+            ).unwrap();
+        }
+        let before = file_facts(&state);
+
+        let diagnosis = diagnose_state_dir_blocking(&scope(&[&state]), None);
+
+        assert_eq!(file_facts(&state), before, "the doctor changes no file");
+        let findings = census_findings(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].0, runtime);
+        let message = &findings[0].1;
+        assert!(
+            message.starts_with(
+                "2 session(s) of this runtime store hold their own operator-instruction entry \
+                 after a conversation row (gemini/gemini-3.5-flash: 1, model not recorded: 1): "
+            ),
+            "{message}"
+        );
+        for said in [
+            "1 session(s) have provisional content with their own operator-instruction entry after a conversation row (openai/gpt-5.5: 1)",
+            "if recovery adopts it",
+            "refuses to resume",
+            "supports_mid_conversation_system_messages",
+            "cannot tell",
+        ] {
+            assert!(
+                message.contains(said),
+                "the finding says {said:?}: {message}"
+            );
+        }
+        for session in [&late, &unnamed, &leading, &copied, &other] {
+            assert!(
+                !message.contains(session.as_str()),
+                "the finding names no session: {message}"
+            );
+        }
+
+        // A directory whose sessions hold no late entry of their own.
+        let quiet = temp.path().join("without");
+        std::fs::create_dir_all(&quiet).unwrap();
+        write_census_runtime_store(&quiet.join("runtime.sqlite"));
+        let diagnosis = diagnose_state_dir_blocking(&scope(&[&quiet]), None);
+        assert!(
+            census_findings(
+                &diagnosis,
+                FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION
+            )
+            .is_empty(),
+            "no such session, no such finding"
+        );
+    }
+
+    /// On a gateway a member's session stands in runtime.sqlite as a head of
+    /// the co-tenant session store: `open_native_session_pair` opens the
+    /// session store on that file and the runtime store head-canonical on the
+    /// same file, so such a session is neither a head-less document nor a
+    /// WholeBlob body (the forms the row above writes by hand). A head keeps
+    /// its row's own metadata map empty and holds the session's metadata out
+    /// of line, so the model is read from the head's metadata cells. This row
+    /// writes one session through the store's head path after a real run
+    /// start applied a change behind a conversation row, and the doctor
+    /// counts it under its model, without its session id.
+    #[tokio::test]
+    async fn the_doctor_names_the_model_of_a_session_written_through_the_head_path() {
+        use meerkat_core::session_store::{IncrementalSessionStore, PreparedHeadCanonicalMutation};
+        use meerkat_core::types::{InstructionKey, InstructionNamespace};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("gateway");
+        std::fs::create_dir_all(&state).unwrap();
+        let runtime = state.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+        let mut session = Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "claude-haiku-4-5".to_string(),
+                max_tokens: 8_192,
+                structured_output_retries: 2,
+                provider: meerkat_core::Provider::Anthropic,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: None,
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .unwrap();
+        session.append_system_message("You are a careful assistant.");
+        session.push(Message::User(UserMessage::text("hello")));
+        session
+            .set_session_instruction(meerkat_core::SessionInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: InstructionNamespace::new("app.example").unwrap(),
+                    key: InstructionKey::new("tone").unwrap(),
+                },
+                revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                change: meerkat_core::SessionInstructionChange::Activate {
+                    body: "Answer formally.".to_string(),
+                    content_sha256: None,
+                },
+            })
+            .unwrap();
+        let outcome = session
+            .apply_run_start_instructions(
+                meerkat_core::InstructionRunStart::FreshRun,
+                meerkat_core::InstructionLowering::LeadingPrefixOnly,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                meerkat_core::RunStartInstructionOutcome::Applied { .. }
+            ),
+            "the run start applies the change: {outcome:?}"
+        );
+        session.push(Message::User(UserMessage::text("next")));
+        {
+            let store = meerkat_store::SqliteSessionStore::open(runtime.clone()).unwrap();
+            let root = PreparedHeadCanonicalMutation::prepare_root(&session).unwrap();
+            store
+                .apply_prepared_head_canonical_mutation(&root)
+                .await
+                .unwrap();
+        }
+
+        let diagnosis = diagnose_state_dir(&scope(&[&state])).await;
+
+        let findings = census_findings(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].0, runtime);
+        let message = &findings[0].1;
+        assert!(
+            message.starts_with(
+                "1 session(s) of this runtime store hold their own operator-instruction entry \
+                 after a conversation row (anthropic/claude-haiku-4-5: 1): "
+            ),
+            "the count, and the model read from the head's out-of-line metadata: {message}"
+        );
+        assert!(
+            !message.contains(&session.id().to_string()),
+            "the finding names no session: {message}"
+        );
+    }
+
+    /// A head of the runtime store counts three live rows and its strand holds
+    /// two, so whether the session holds its own late entry is not known.
+    /// Core's census counts nothing for the store and names the session;
+    /// this finding names no session, so it says that the sessions could not
+    /// be counted because one session's rows cannot be read, and keeps that
+    /// session's id out.
+    #[test]
+    fn the_doctor_says_a_session_could_not_be_read_without_naming_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("gateway");
+        std::fs::create_dir_all(&state).unwrap();
+        let runtime = state.join(crate::storage_layout::RUNTIME_DB_FILE_NAME);
+        let id = Session::new().id().to_string();
+        {
+            let conn = Connection::open(&runtime).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_heads (
+                     session_id TEXT PRIMARY KEY, version INTEGER, strand TEXT,
+                     message_count INTEGER, metadata_json TEXT, head_json BLOB);
+                 CREATE TABLE session_strand_messages (
+                     session_id TEXT, strand TEXT, seq INTEGER, message_json BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_heads (session_id, version, strand, message_count, \
+                 metadata_json, head_json) VALUES (?1, ?2, 'root', 3, '{}', '{}')",
+                rusqlite::params![id, census_envelope()],
+            )
+            .unwrap();
+            for (seq, row) in [
+                serde_json::json!({"role": "system", "content": "You are a careful assistant."}),
+                serde_json::json!({"role": "user", "content": "hello"}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO session_strand_messages (session_id, strand, seq, message_json) \
+                     VALUES (?1, 'root', ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        i64::try_from(seq).unwrap(),
+                        row.to_string().into_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let diagnosis = diagnose_state_dir_blocking(&scope(&[&state]), None);
+
+        let findings = census_findings(
+            &diagnosis,
+            FINDING_OPERATOR_INSTRUCTION_ENTRY_AFTER_CONVERSATION,
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].0, runtime);
+        let message = &findings[0].1;
+        assert!(
+            message.contains(
+                "could not be counted: the live rows of one session cannot be read as the \
+                 session store serves them"
+            ),
+            "the finding says that a session could not be read: {message}"
+        );
+        assert!(
+            !message.contains(&id),
+            "the finding names no session: {message}"
+        );
+    }
+
     /// Row (RED): the rollback census of a state directory counts, by Core's
     /// rules, what a release on Core 0.9.8 or earlier does not read: the 5
     /// sessions of runtime.sqlite at the operator-instruction envelope (one in
@@ -4858,7 +5423,7 @@ mod tests {
         )
         .unwrap();
         let runtime = state.join("runtime.sqlite");
-        write_census_runtime_store(&runtime);
+        let session_ids = write_census_runtime_store(&runtime);
         let before = file_facts(state);
 
         let diagnosis = diagnose_state_dir_blocking(&scope(&[state]), None);
@@ -4939,16 +5504,13 @@ mod tests {
             .chain(&event_findings)
             .chain(&row_findings)
         {
-            for name in [
-                "s-head-at",
-                "s-boundary-at",
-                "s-tail-at",
+            for name in session_ids.iter().map(String::as_str).chain([
                 "store-present",
                 "roster-removed",
                 meerkat_mob::IDENTITY_CENSUS_TEST_MOB,
                 meerkat_mob::IDENTITY_CENSUS_TEST_OTHER_MOB,
                 "mob--child",
-            ] {
+            ]) {
                 assert!(!message.contains(name), "{name} in {message}");
             }
         }
@@ -5194,6 +5756,14 @@ mod tests {
                          {stores} mob store(s): 0 archived, 0 tombstone(s), 0 unreadable"
                     ),
                 ),
+                (
+                    FINDING_IDENTITY_TOOL_CHOICES,
+                    format!(
+                        "identity tool choice census: 0 identity-store row(s) hold a tool \
+                         choice of their own in 0 of {stores} mob store(s) (0 unreadable, for \
+                         which that is not known)"
+                    ),
+                ),
             ] {
                 assert_eq!(
                     census_findings(&diagnosis, code),
@@ -5201,6 +5771,81 @@ mod tests {
                     "{}",
                     state.display()
                 );
+            }
+        }
+    }
+
+    /// Row: the census of tool choices counts, for each mob store of a
+    /// state directory that holds identity-store rows, the rows that hold a
+    /// tool choice of their own and the rows this build cannot read, for
+    /// which that is not known, and the two totals for the directory. The
+    /// directory's own store holds rows that follow their profiles and a
+    /// tombstone: 0 and 0. One child store holds two rows that switch a
+    /// family on, one of them archived: 2 and 0. Another holds such a row
+    /// and a row this build cannot read: 1 and 1. A child store with no
+    /// rows gets no finding of its own. Every finding is Info and carries
+    /// counts only, and the doctor changes no file.
+    #[test]
+    fn the_tool_choice_census_counts_each_mob_store_and_writes_nothing() {
+        use meerkat_mob::IdentityToolChoiceTestRow as Row;
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let children = state.join("mobs");
+        std::fs::create_dir_all(&children).unwrap();
+        let seeded = |path: PathBuf, rows: &[Row]| {
+            meerkat_mob::seed_identity_tool_choice_rows_for_test(&path, rows).unwrap();
+            path
+        };
+        let own = seeded(
+            state.join("event_log.sqlite3"),
+            &[Row::NoChoice, Row::NoChoice, Row::Tombstone],
+        );
+        let chosen = seeded(
+            children.join("mob--chosen.db"),
+            &[Row::NoChoice, Row::Choice, Row::ArchivedChoice],
+        );
+        seeded(children.join("mob--no-rows.db"), &[]);
+        let unreadable = seeded(
+            children.join("mob--unreadable.db"),
+            &[Row::Choice, Row::Unreadable, Row::NoChoice],
+        );
+        let before = file_facts(state);
+
+        let diagnosis = diagnose_state_dir_blocking(&scope(&[state]), None);
+
+        assert_eq!(file_facts(state), before, "the doctor changes no file");
+        let loud: Vec<&StorageFinding> = diagnosis
+            .findings
+            .iter()
+            .filter(|finding| finding.severity != FindingSeverity::Info)
+            .collect();
+        assert!(loud.is_empty(), "{loud:#?}");
+        let per_store = |tool_choices: usize, unreadable: usize| {
+            format!(
+                "{tool_choices} identity-store row(s) of this mob store hold a tool choice of \
+                 their own ({unreadable} unreadable, for which that is not known)"
+            )
+        };
+        let findings = census_findings(&diagnosis, FINDING_IDENTITY_TOOL_CHOICES);
+        assert_eq!(
+            findings,
+            vec![
+                (own, per_store(0, 0)),
+                (chosen, per_store(2, 0)),
+                (unreadable, per_store(1, 1)),
+                (
+                    state.to_path_buf(),
+                    "identity tool choice census: 3 identity-store row(s) hold a tool choice \
+                     of their own in 2 of 4 mob store(s) (1 unreadable, for which that is not \
+                     known). These are saved choices, not a count of tools available to live members"
+                        .to_string()
+                ),
+            ]
+        );
+        // Counts only: no identity or mob name.
+        for (_, message) in &findings {
+            for name in ["row-", meerkat_mob::IDENTITY_TOOL_CHOICE_TEST_MOB] {
+                assert!(!message.contains(name), "{message}");
             }
         }
     }

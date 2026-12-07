@@ -207,6 +207,25 @@ work through their WorkGraph tools; SDK callers inspect the current graph.
 - `await client.list_workgraph_events(filter=None)`
 - `await client.get_workgraph_goal_status(GoalStatusRequest(...))`
 - `await client.list_workgraph_attention(AttentionListRequest(...))`
+- `await client.get_workgraph_order(order_id)`
+- `await client.list_workgraph_orders(filter=None)`
+- `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+
+The two work order methods read the orders of the party the host bound on the
+server's WorkGraph service (`WorkOrderRead`); a plain `rkat-rpc` binds none
+and refuses `actor_required`, and no order input is an RPC method. An order's
+`state` and `kind`, a party's `kind` and a refusal's `code` are closed
+(`work_order_refusal(error)` reads the typed refusal); the kind of an order
+ledger entry is tolerant (`parse_work_order_event_kind`), and so is an
+order's `carried` (a value the SDK does not know reads as `not_known`).
+
+`read_workgraph_register` reads one responsibility of the responsibility
+register (`WorkRegisterReadback`), named by exactly one of its id and its
+work item, for the party the host bound; a plain `rkat-rpc` binds none and
+refuses `actor_required`, and no register input is an RPC method. The roles,
+the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` are
+closed (`work_register_refusal(error)` reads the typed refusal); the source
+of a decision grant is kept as sent. The register is unstable.
 
 ### Jobs, approvals, artifacts, and projected event replay
 

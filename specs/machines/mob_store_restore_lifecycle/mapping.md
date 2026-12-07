@@ -28,11 +28,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_store_create_only_on_a_record_that_stands_for_nothing` — mob_store_restore_lifecycle_machine.rs::a_record_that_stands_for_a_store_refuses_a_create admits a create on the record filed for it, which has admitted nothing before, and refuses it, changing nothing, on a record a census listed, on one whose mob was loaded and unloaded again, and on one whose mob the set created and unloaded
 - `mob_store_create_in_flight` — mob_store_restore_lifecycle_machine.rs::nothing_else_moves_a_record_whose_create_is_in_flight refuses a census, a registration (a host's handle included), a declaration, a load, a re-attempt, an unload, a release and a destroy of a record whose create is in flight, each unchanged, and ends the wait for the launch once while the launch's create runs
 - `mob_store_stop_of_a_mob_that_is_not_loaded` — mob_store_restore_lifecycle_machine.rs::a_mob_that_is_not_loaded_keeps_its_stop_and_no_demand_loads_a_stopped_one keeps what the mob answered about its stop when its actor closed at an unload, takes a read of the stored stop only while dormant and unread, refuses a demand's load of a stopped mob and of one whose stop is unread while a lookup, a pass and the launch load it, and clears the stop in every step that leaves dormant and loading
+- `mob_store_begin_number` — mob_store_restore_lifecycle_machine.rs::a_begin_whose_number_is_not_ahead_of_the_records_is_refused_and_changes_nothing gives a record with no number its number at a listing and at a declaration, refuses each of them with no number, refuses a registration, a registration in the place of a mob the set ran that has ended, a registration in the place of a handle a host inserted before, a load, a load on demand, a re-attempt, a release as managed, a create and the launch's create whose number is not ahead of the record's, each by an arm of its own that changes nothing, and admits the same input with a number ahead, which the record then holds; a_record_keeps_its_number_until_something_of_it_begins and a_record_made_again_after_its_mob_was_destroyed_holds_another_number keep the number through a later listing and declaration, raise it at every begin and give no two records one number
 
 ### Transitions
 - `CensusDormant`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_census`, `mob_store_create_only_on_a_record_that_stands_for_nothing`
+  - scenarios: `mob_store_census`, `mob_store_create_only_on_a_record_that_stands_for_nothing`, `mob_store_begin_number`
+- `CensusDormantBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `CensusQuarantined`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_census`
@@ -59,19 +63,28 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `RegisterDormant`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_registration`, `mob_store_handed_out`
+  - scenarios: `mob_store_registration`, `mob_store_handed_out`, `mob_store_begin_number`
+- `RegisterDormantBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RegisterDormantLaunchOwned`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_declared_launch`
 - `RegisterManagedHostHandle`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_registration`
+  - scenarios: `mob_store_registration`, `mob_store_begin_number`
+- `RegisterManagedHostHandleBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RegisterManagedHostHandleSetRun`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_registration`
 - `RegisterManagedHostHandleOverEnded`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_registration`
+  - scenarios: `mob_store_registration`, `mob_store_begin_number`
+- `RegisterManagedHostHandleOverEndedBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RegisterManagedLaunchOwned`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_declared_launch`
@@ -98,7 +111,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `DeclareDormant`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_declared_launch`
+  - scenarios: `mob_store_declared_launch`, `mob_store_begin_number`
+- `DeclareDormantBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `DeclareDormantDeclared`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_declared_launch`
@@ -176,7 +192,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `RequestLoadDormant`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_single_flight_load`
+  - scenarios: `mob_store_single_flight_load`, `mob_store_begin_number`
+- `RequestLoadDormantBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RequestLoadDormantAwaitsLaunch`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_declared_launch`
@@ -188,7 +207,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_declared_launch`
 - `RequestLoadDormantDemand`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_stop_of_a_mob_that_is_not_loaded`
+  - scenarios: `mob_store_stop_of_a_mob_that_is_not_loaded`, `mob_store_begin_number`
+- `RequestLoadDormantDemandBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RequestLoadDormantStopped`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_stop_of_a_mob_that_is_not_loaded`
@@ -260,7 +282,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `RequestRetryQuarantined`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_single_flight_retry`, `mob_store_retry_eligibility`
+  - scenarios: `mob_store_single_flight_retry`, `mob_store_retry_eligibility`, `mob_store_begin_number`
+- `RequestRetryQuarantinedBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RequestRetryQuarantinedNotRetryable`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_retry_eligibility`
@@ -392,7 +417,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `ReleaseHeldManaged`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_handed_out`, `mob_store_held_release`
+  - scenarios: `mob_store_handed_out`, `mob_store_held_release`, `mob_store_begin_number`
+- `ReleaseHeldManagedBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `ReleaseHeldSettled`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_held_release`
@@ -458,7 +486,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_in_flight`
 - `RequestCreateDormant`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_create_takes_the_id`, `mob_store_create_only_on_a_record_that_stands_for_nothing`
+  - scenarios: `mob_store_create_takes_the_id`, `mob_store_create_only_on_a_record_that_stands_for_nothing`, `mob_store_begin_number`
+- `RequestCreateDormantBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RequestCreateDormantKnown`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_create_only_on_a_record_that_stands_for_nothing`
@@ -467,7 +498,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_create_takes_the_id`
 - `RequestCreateDormantLaunch`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_create_takes_the_id`
+  - scenarios: `mob_store_create_takes_the_id`, `mob_store_begin_number`
+- `RequestCreateDormantLaunchBeginNotAhead`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 - `RequestCreateDormantLaunchHoldsAMob`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_create_takes_the_id`
@@ -574,7 +608,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 ### Effects
 - `StoreListed`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_census`, `mob_store_create_only_on_a_record_that_stands_for_nothing`
+  - scenarios: `mob_store_census`, `mob_store_create_only_on_a_record_that_stands_for_nothing`, `mob_store_begin_number`
 - `StoreRegistered`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_registration`, `mob_store_handed_out`, `mob_store_create_takes_the_id`
@@ -628,7 +662,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `mob_store_stop_of_a_mob_that_is_not_loaded`
 - `RequestRefused`
   - anchors: `mob_store_restore_lifecycle`
-  - scenarios: `mob_store_census`, `mob_store_registration`, `mob_store_single_flight_load`, `mob_store_load_outcomes`, `mob_store_single_flight_retry`, `mob_store_retry_eligibility`, `mob_store_retry_outcomes`, `mob_store_unload_admission`, `mob_store_unload_outcomes`, `mob_store_held_release`, `mob_store_destroy`, `mob_store_declared_launch`, `mob_store_create_takes_the_id`, `mob_store_create_only_on_a_record_that_stands_for_nothing`, `mob_store_create_in_flight`, `mob_store_stop_of_a_mob_that_is_not_loaded`
+  - scenarios: `mob_store_census`, `mob_store_registration`, `mob_store_single_flight_load`, `mob_store_load_outcomes`, `mob_store_single_flight_retry`, `mob_store_retry_eligibility`, `mob_store_retry_outcomes`, `mob_store_unload_admission`, `mob_store_unload_outcomes`, `mob_store_held_release`, `mob_store_destroy`, `mob_store_declared_launch`, `mob_store_create_takes_the_id`, `mob_store_create_only_on_a_record_that_stands_for_nothing`, `mob_store_create_in_flight`, `mob_store_stop_of_a_mob_that_is_not_loaded`, `mob_store_begin_number`
 
 ### Invariants
 - `only_a_quarantine_holds_a_class`
@@ -661,6 +695,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `a_record_that_stands_for_nothing_is_as_it_was_filed`
   - anchors: `mob_store_restore_lifecycle`
   - scenarios: `mob_store_create_only_on_a_record_that_stands_for_nothing`
+- `a_record_that_began_holds_its_number`
+  - anchors: (unclaimed)
+  - scenarios: `mob_store_begin_number`
 
 
 <!-- GENERATED_COVERAGE_END -->

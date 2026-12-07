@@ -712,11 +712,14 @@ pub enum InstructionWriteRefusal {
     ActiveSetBudgetExceeded,
 }
 
-/// Why a fresh run start leaves pending changes pending.
+/// Why a fresh run start leaves pending changes pending: the wire of the
+/// session's model carries no System row an entry can take. A model that
+/// carries System rows only inside the leading System prefix defers nothing:
+/// its entry is appended like any other and its model request places it
+/// inside that prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum InstructionDeferReason {
     #[default]
-    LeadingPrefixOnly,
     LoweringUnavailable,
 }
 
@@ -752,6 +755,63 @@ pub enum ActivationHeadOrigin {
     #[default]
     Own,
     Copied,
+}
+
+// ---------------------------------------------------------------------------
+// Product-guidance region typed vocabulary.
+//
+// Product guidance is a text of the product's own (a compiled-in skill) that
+// a session is given when its build's composed tools include the tools the
+// text is for. The machine holds, per session and per guidance (the skill's
+// name), the version and the digest of the text the session's status speaks
+// of, and that status. The shell recovers them from its durable projection
+// of this state, tells the machine what each build of the session observed,
+// tells it at a run start that the text is in the input of the run that
+// starts, and tells it when a compaction folded the text away. Whether the
+// session was given the text, is owed it or cannot be given it, and that an
+// existing session is given it only at a fresh run start, is decided here.
+// The text, its resolution and its rendering stay in the shell.
+// ---------------------------------------------------------------------------
+
+/// Where a session stands with one guidance. `GivenAtBirth`: the first
+/// prompt holds the text. `GivenAtRunStart`: a fresh run's input carried it.
+/// `DeferredAwaitingRunStart` and `DeferredFolded`: the text is due at the
+/// next fresh run start of a session that existed before (the latter after
+/// a compaction folded it away); a road that is not open closes them.
+/// `DeferredAwaitingFirstRun`: the session was created under the guidance
+/// and its first prompt does not hold the text, so its first fresh run
+/// start, which is its birth, gives it on every road.
+/// `UnavailableGovernedHost`, `UnavailableSkillsUnavailable` and
+/// `UnavailableUnresolved`: the text is due and cannot be given, with the
+/// reason. `NotApplicable`: the latest build composed no tool the guidance
+/// is for. `UnavailableUnresolved` is the fail-closed Rust `Default`: no
+/// default ever reads as given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum GuidanceStatus {
+    GivenAtBirth,
+    GivenAtRunStart,
+    DeferredAwaitingRunStart,
+    DeferredFolded,
+    UnavailableGovernedHost,
+    UnavailableSkillsUnavailable,
+    #[default]
+    UnavailableUnresolved,
+    NotApplicable,
+    DeferredAwaitingFirstRun,
+}
+
+/// What a build says of the road by which a session that existed before is
+/// given a guidance at a fresh run start: open; closed because the
+/// session's runtime is governed (content nobody authorized is not added to
+/// a turn of a session that already exists); or closed because the build
+/// has no skill engine. `SkillsUnavailable` is the fail-closed Rust
+/// `Default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum GuidanceBuildRoad {
+    Open,
+    GovernedHost,
+    #[default]
+    SkillsUnavailable,
 }
 
 machine! {
@@ -808,6 +868,15 @@ machine! {
             session_activation_rows: Map<SessionId, Map<String, u64>>,
             session_activation_retired: Map<SessionId, Map<String, u64>>,
             session_activation_head_origin: Map<SessionId, Map<String, Enum<ActivationHeadOrigin>>>,
+            // Product-guidance region. One entry per session the shell
+            // recovered, keyed by guidance: the version and the digest of
+            // the text the status speaks of, and the status.
+            session_guidance_version: Map<SessionId, Map<String, u64>>,
+            session_guidance_digest: Map<SessionId, Map<String, String>>,
+            // Only an actual run-start delivery can bind this rendering. A
+            // legacy given record without the witness cannot certify a block.
+            session_guidance_rendering: Map<SessionId, Map<String, Option<String>>>,
+            session_guidance_status: Map<SessionId, Map<String, Enum<GuidanceStatus>>>,
         }
 
         init(Ready) {
@@ -843,6 +912,10 @@ machine! {
             session_activation_rows = EmptyMap,
             session_activation_retired = EmptyMap,
             session_activation_head_origin = EmptyMap,
+            session_guidance_version = EmptyMap,
+            session_guidance_digest = EmptyMap,
+            session_guidance_rendering = EmptyMap,
+            session_guidance_status = EmptyMap,
         }
 
         terminal []
@@ -1391,7 +1464,6 @@ machine! {
                 session_id: SessionId,
                 run_start: Enum<InstructionRunStart>,
                 lowering: Enum<InstructionLowering>,
-                transcript_is_system_prefix: bool,
             },
             // A compaction that folds the entry rows into one snapshot.
             AuthorizeInstructionFold {
@@ -1415,6 +1487,82 @@ machine! {
             },
             AuthorizeActivationBodyRetirement {
                 session_id: SessionId,
+            },
+
+            // -----------------------------------------------------------
+            // Product-guidance region. The shell recovers a session's
+            // guidance state from its durable projection, and then tells
+            // the machine one fact: what a build observed, that a run
+            // start carries the text, that a compaction folded it away, or
+            // what a fork's rows hold. No input carries a verdict.
+            // -----------------------------------------------------------
+            // `records`: how many guidance records the shell recovers; the
+            // maps must hold exactly that many.
+            RecoverSessionGuidance {
+                session_id: SessionId,
+                records: u64,
+                version: Map<String, u64>,
+                digest: Map<String, String>,
+                rendering: Map<String, Option<String>>,
+                status: Map<String, Enum<GuidanceStatus>>,
+            },
+            // A build of the session. `applicable`: the build's composed
+            // tools include the tools the guidance is for. `born_with`: the
+            // build creates the session and its first prompt holds the
+            // text. `road`: what the build says of the run-start road.
+            // `creates`: the build creates the session (it did not exist
+            // before), whether or not its first prompt holds the text.
+            ObserveGuidanceAtBuild {
+                session_id: SessionId,
+                guidance: String,
+                version: u64,
+                digest: String,
+                applicable: bool,
+                born_with: bool,
+                road: Enum<GuidanceBuildRoad>,
+                creates: bool,
+            },
+            // The digest of the complete rendering in this run's new input,
+            // or None if its shell could not resolve it. `road`: the run-start road
+            // of the build whose agent starts the run.
+            GiveGuidanceAtRunStart {
+                session_id: SessionId,
+                guidance: String,
+                run_start: Enum<InstructionRunStart>,
+                rendering: Option<String>,
+                road: Enum<GuidanceBuildRoad>,
+            },
+            // A compaction folded away the block that carried the text.
+            FoldGuidance {
+                session_id: SessionId,
+                guidance: String,
+            },
+            // A fork copied the session's guidance state with its rows.
+            // `carried`: the fork's rows hold what gave the text (the first
+            // prompt for a text given at birth, the typed block for a text
+            // given at a run start).
+            CarryGuidanceAtFork {
+                session_id: SessionId,
+                guidance: String,
+                carried: bool,
+            },
+            // A host replaced a system prompt of the session.
+            // `birth_prompt`: the replaced prompt is the one the session
+            // was born with, which holds a text given at birth.
+            ReplaceGuidancePrompt {
+                session_id: SessionId,
+                guidance: String,
+                birth_prompt: bool,
+            },
+            // A run is about to start, before anything is resolved for its
+            // input. `road`: the run-start road of the build whose agent
+            // starts the run. A road that is not open closes a text that is
+            // due to a session which existed before.
+            CloseGuidanceAtRunStart {
+                session_id: SessionId,
+                guidance: String,
+                run_start: Enum<InstructionRunStart>,
+                road: Enum<GuidanceBuildRoad>,
             },
         }
 
@@ -1726,6 +1874,17 @@ machine! {
             // nothing, and the shell reads how many rows of each key are
             // retired from the machine's state.
             ActivationBodyRetirementAuthorized,
+
+            // Product-guidance region effects. Each names the verdict and
+            // nothing else: the shell reads the version, the digest and the
+            // status of each guidance from the machine's state.
+            SessionGuidanceRecovered,
+            GuidanceGiven,
+            GuidanceKept,
+            GuidanceDeferred,
+            GuidanceUnavailable,
+            GuidanceNotApplicable,
+            GuidanceNotNeeded,
         }
 
         helper phase_allows_initial_turn_overrides(phase: Enum<SessionFirstTurnPhase>) -> bool {
@@ -1948,17 +2107,15 @@ machine! {
                 && target_revision.contains_key(slot) == false)
         }
 
-        // A run start may append an entry on this lowering: a model that
-        // lowers System rows mid-conversation takes one anywhere; a
-        // leading-prefix-only model takes one only while the transcript is
-        // still a leading System prefix.
-        helper instruction_entry_lowers(
-            lowering: Enum<InstructionLowering>,
-            transcript_is_system_prefix: bool
-        ) -> bool {
-            lowering == InstructionLowering::MidConversation
-                || (lowering == InstructionLowering::LeadingPrefixOnly
-                    && transcript_is_system_prefix)
+        // A run start may append an entry on this lowering: every model
+        // whose wire carries an entry takes one. A model that lowers System
+        // rows mid-conversation is asked with the entry where it stands; a
+        // leading-prefix-only model is asked with the session's own entries
+        // placed inside the leading System prefix, whatever the transcript
+        // holds, so its entry is appended at the transcript tail like any
+        // other. Only a wire that carries no entry takes none.
+        helper instruction_entry_lowers(lowering: Enum<InstructionLowering>) -> bool {
+            lowering != InstructionLowering::Unavailable
         }
 
         // Activation-body retirement region helper. One session's recovered
@@ -1981,6 +2138,57 @@ machine! {
                             != ActivationHeadOrigin::Own
                         || retired.get_cloned(activation_key).get("value")
                             < rows.get_cloned(activation_key).get("value")))
+        }
+
+        // Product-guidance region helpers.
+        //
+        // One session's recovered guidance state is consistent when its
+        // maps name the same guidance, every version is at least 1, each
+        // source digest is set and only a run-start receipt names a rendering.
+        helper guidance_maps_consistent(
+            version: Map<String, u64>,
+            digest: Map<String, String>,
+            rendering: Map<String, Option<String>>,
+            status: Map<String, Enum<GuidanceStatus>>
+        ) -> bool {
+            version.keys() == digest.keys()
+                && version.keys() == rendering.keys()
+                && version.keys() == status.keys()
+                && for_all(guidance in version.keys(),
+                    version.get_cloned(guidance).get("value") >= 1
+                    && digest.get_cloned(guidance).get("value") != ""
+                    && (rendering.get_cloned(guidance).get("value") == None
+                        || (status.get_cloned(guidance).get("value") == GuidanceStatus::GivenAtRunStart
+                            && rendering.get_cloned(guidance).get("value") != Some(""))))
+        }
+
+        // The session was given the text: in its first prompt, or at a
+        // fresh run start.
+        helper guidance_status_given(status: Enum<GuidanceStatus>) -> bool {
+            status == GuidanceStatus::GivenAtBirth
+                || status == GuidanceStatus::GivenAtRunStart
+        }
+
+        // The text is due to a session that existed before: a road that is
+        // not open closes it. A text awaiting the first run of a session
+        // created under the guidance is not of this kind.
+        helper guidance_status_closable(status: Enum<GuidanceStatus>) -> bool {
+            status == GuidanceStatus::DeferredAwaitingRunStart
+                || status == GuidanceStatus::DeferredFolded
+        }
+
+        // A fresh run start on this road gives a text in this status: the
+        // first run of a session created under the guidance on every road,
+        // and a text due to a session that existed before on an open road
+        // only.
+        helper guidance_due_on_road(
+            status: Enum<GuidanceStatus>,
+            road: Enum<GuidanceBuildRoad>
+        ) -> bool {
+            status == GuidanceStatus::DeferredAwaitingFirstRun
+                || (road == GuidanceBuildRoad::Open
+                    && (status == GuidanceStatus::DeferredAwaitingRunStart
+                        || status == GuidanceStatus::DeferredFolded))
         }
 
         disposition SessionFirstTurnPhaseResolved => local seam NoOwnerRealization,
@@ -2036,6 +2244,13 @@ machine! {
         disposition InstructionApplicationDeferred => local seam NoOwnerRealization,
         disposition InstructionFoldAuthorized => local seam NoOwnerRealization,
         disposition ActivationBodyRetirementAuthorized => local seam NoOwnerRealization,
+        disposition SessionGuidanceRecovered => local seam NoOwnerRealization,
+        disposition GuidanceGiven => local seam NoOwnerRealization,
+        disposition GuidanceKept => local seam NoOwnerRealization,
+        disposition GuidanceDeferred => local seam NoOwnerRealization,
+        disposition GuidanceUnavailable => local seam NoOwnerRealization,
+        disposition GuidanceNotApplicable => local seam NoOwnerRealization,
+        disposition GuidanceNotNeeded => local seam NoOwnerRealization,
 
         invariant live_interaction_transcript_binding_is_complete {
             self.session_live_channel_id.keys() == self.session_live_interaction_id.keys()
@@ -2208,6 +2423,34 @@ machine! {
                                 .get_cloned(activation_key).get("value")
                             < self.session_activation_rows.get_cloned(session_id).get("value")
                                 .get_cloned(activation_key).get("value"))))
+        }
+
+        // Product-guidance region invariant, written out here rather than
+        // through the recovery guard's helper. A session's guidance
+        // maps are recovered and written together and name the same
+        // guidance, each with a version of at least 1 and a digest.
+        invariant guidance_state_maps_lockstep {
+            self.session_guidance_version.keys() == self.session_guidance_digest.keys()
+            && self.session_guidance_version.keys() == self.session_guidance_rendering.keys()
+            && self.session_guidance_version.keys() == self.session_guidance_status.keys()
+            && for_all(session_id in self.session_guidance_version.keys(),
+                self.session_guidance_version.get_cloned(session_id).get("value").keys()
+                    == self.session_guidance_digest.get_cloned(session_id).get("value").keys()
+                && self.session_guidance_version.get_cloned(session_id).get("value").keys()
+                    == self.session_guidance_status.get_cloned(session_id).get("value").keys()
+                && self.session_guidance_version.get_cloned(session_id).get("value").keys()
+                    == self.session_guidance_rendering.get_cloned(session_id).get("value").keys()
+                && for_all(guidance in self.session_guidance_version.get_cloned(session_id).get("value").keys(),
+                    self.session_guidance_version.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") >= 1
+                    && self.session_guidance_digest.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != ""
+                    && (self.session_guidance_rendering.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value") == None
+                        || (self.session_guidance_status.get_cloned(session_id).get("value")
+                                .get_cloned(guidance).get("value") == GuidanceStatus::GivenAtRunStart
+                            && self.session_guidance_rendering.get_cloned(session_id).get("value")
+                                .get_cloned(guidance).get("value") != Some("")))))
         }
 
         // ---------------------------------------------------------------
@@ -6407,16 +6650,18 @@ machine! {
             }
         }
 
-        // A fresh run start with pending changes, on a lowering that can
-        // carry the entry here, applies all of them in one entry: the
-        // target's Active slots become effective when the run commits, and a
-        // revoked slot leaves the slots in effect.
+        // A fresh run start with pending changes, on a lowering that carries
+        // an entry, applies all of them in one entry: the target's Active
+        // slots become effective when the run commits, and a revoked slot
+        // leaves the slots in effect. The transcript's shape does not
+        // matter: the entry is appended at its tail, and the model request
+        // of a leading-prefix-only model places the session's own entries
+        // inside the leading System prefix.
         transition ResolveRunStartInstructionsApply {
             on input ResolveRunStartInstructions {
                 session_id,
                 run_start,
-                lowering,
-                transcript_is_system_prefix
+                lowering
             }
             guard {
                 self.lifecycle_phase == Phase::Ready
@@ -6432,7 +6677,7 @@ machine! {
                 run_start == InstructionRunStart::FreshRun
             }
             guard "lowers" {
-                instruction_entry_lowers(lowering, transcript_is_system_prefix)
+                instruction_entry_lowers(lowering)
             }
             update {
                 self.session_instruction_effective_revision.insert(
@@ -6476,8 +6721,7 @@ machine! {
             on input ResolveRunStartInstructions {
                 session_id,
                 run_start,
-                lowering,
-                transcript_is_system_prefix
+                lowering
             }
             guard {
                 self.lifecycle_phase == Phase::Ready
@@ -6497,44 +6741,13 @@ machine! {
             emit InstructionEntryNotNeeded
         }
 
-        // A leading-prefix-only model after conversation rows: the changes
-        // stay pending until a fresh session's first run or a run-start
-        // fold carries them in the leading prefix.
-        transition ResolveRunStartInstructionsDeferredLeadingPrefix {
-            on input ResolveRunStartInstructions {
-                session_id,
-                run_start,
-                lowering,
-                transcript_is_system_prefix
-            }
-            guard {
-                self.lifecycle_phase == Phase::Ready
-                && run_start == InstructionRunStart::FreshRun
-                && instruction_change_pending(
-                    self.session_instruction_target_revision.get_cloned(session_id).get("value"),
-                    self.session_instruction_target_effect.get_cloned(session_id).get("value"),
-                    self.session_instruction_target_digest.get_cloned(session_id).get("value"),
-                    self.session_instruction_effective_revision.get_cloned(session_id).get("value"),
-                    self.session_instruction_effective_effect.get_cloned(session_id).get("value"),
-                    self.session_instruction_effective_digest.get_cloned(session_id).get("value"))
-                && lowering == InstructionLowering::LeadingPrefixOnly
-                && transcript_is_system_prefix == false
-            }
-            update {}
-            to Ready
-            emit InstructionApplicationDeferred {
-                reason: InstructionDeferReason::LeadingPrefixOnly
-            }
-        }
-
         // A wire that carries no System row after its single leading one:
         // the changes are never lowered as anything else and stay pending.
         transition ResolveRunStartInstructionsDeferredUnavailable {
             on input ResolveRunStartInstructions {
                 session_id,
                 run_start,
-                lowering,
-                transcript_is_system_prefix
+                lowering
             }
             guard {
                 self.lifecycle_phase == Phase::Ready
@@ -6686,6 +6899,744 @@ machine! {
             }
             to Ready
             emit ActivationBodyRetirementAuthorized
+        }
+
+        // ===============================================================
+        // Product-guidance region. The shell recovers one session's
+        // guidance state, then tells the machine one fact. Every arm below
+        // answers only for a recovered session, and no arm ever gives a
+        // text on a run start that is not fresh.
+        // ===============================================================
+
+        // A consistent projection replaces the session's guidance maps. A
+        // torn one (maps naming different guidance, a version of zero, an
+        // empty digest, another number of records than the shell states)
+        // is taken by no arm, so the step that recovered it fails closed.
+        transition RecoverSessionGuidance {
+            on input RecoverSessionGuidance { session_id, records, version, digest, rendering, status }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && version.len() == records
+                && guidance_maps_consistent(version, digest, rendering, status)
+            }
+            update {
+                self.session_guidance_version.insert(session_id, version);
+                self.session_guidance_digest.insert(session_id, digest);
+                self.session_guidance_rendering.insert(session_id, rendering);
+                self.session_guidance_status.insert(session_id, status);
+            }
+            to Ready
+            emit SessionGuidanceRecovered
+        }
+
+        // A build that creates the session with the text in its first
+        // prompt: the session is given it at birth, at this version.
+        transition ObserveGuidanceAtBuildBorn {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with
+                && version >= 1
+                && digest != ""
+            }
+            update {
+                self.session_guidance_version.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_version.get_cloned(session_id).get("value"),
+                        guidance,
+                        version));
+                self.session_guidance_digest.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_digest.get_cloned(session_id).get("value"),
+                        guidance,
+                        digest));
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::GivenAtBirth));
+            }
+            to Ready
+            emit GuidanceGiven
+        }
+
+        // A build that continues a session which was given the text at this
+        // digest: nothing changes, whatever the build's road. (A build
+        // without a skill engine that says it creates the session is read
+        // the same way: it has no first run to owe.) The case of a build
+        // that does not create the session states the given status inside
+        // the case itself, so that this arm and
+        // `ObserveGuidanceAtBuildOwedAtFirstRun` are apart by one conjunct
+        // of each in every case.
+        transition ObserveGuidanceAtBuildHeld {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && self.session_guidance_digest.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") == digest
+                && guidance_status_given(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"))
+                && ((creates == false
+                        && guidance_status_given(
+                            self.session_guidance_status.get_cloned(session_id).get("value")
+                                .get_cloned(guidance).get("value")))
+                    || road == GuidanceBuildRoad::SkillsUnavailable)
+            }
+            update {}
+            to Ready
+            emit GuidanceKept
+        }
+
+        // A build that continues a session whose text at this digest a
+        // compaction folded away, on an open road: it stays deferred with
+        // that reason.
+        transition ObserveGuidanceAtBuildOwedAfterFold {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && creates == false
+                && road == GuidanceBuildRoad::Open
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && self.session_guidance_digest.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") == digest
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") == GuidanceStatus::DeferredFolded
+            }
+            update {}
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A build that continues a session which does not hold the text at
+        // this digest, on an open road: the text is due at the session's
+        // next fresh run start. (A session created under the guidance that
+        // has not had its first run yet stays as it is; see
+        // `ObserveGuidanceAtBuildOwedAtFirstRun`.)
+        transition ObserveGuidanceAtBuildOwed {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && creates == false
+                && road == GuidanceBuildRoad::Open
+                && version >= 1
+                && digest != ""
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value")
+                        != GuidanceStatus::DeferredAwaitingFirstRun)
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_digest.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != digest
+                    || (guidance_status_given(
+                            self.session_guidance_status.get_cloned(session_id).get("value")
+                                .get_cloned(guidance).get("value")) == false
+                        && self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value") != GuidanceStatus::DeferredFolded))
+            }
+            update {
+                self.session_guidance_version.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_version.get_cloned(session_id).get("value"),
+                        guidance,
+                        version));
+                self.session_guidance_digest.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_digest.get_cloned(session_id).get("value"),
+                        guidance,
+                        digest));
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::DeferredAwaitingRunStart));
+            }
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A build that continues a session which was not given the text at
+        // this digest, on a governed runtime: content nobody authorized is
+        // not added to a turn of a session that already exists, so the text
+        // is unavailable to this session. (A session created under the
+        // guidance that has not had its first run yet stays as it is; see
+        // `ObserveGuidanceAtBuildOwedAtFirstRun`.)
+        transition ObserveGuidanceAtBuildGovernedHost {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && creates == false
+                && road == GuidanceBuildRoad::GovernedHost
+                && version >= 1
+                && digest != ""
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value")
+                        != GuidanceStatus::DeferredAwaitingFirstRun)
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_digest.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != digest
+                    || guidance_status_given(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value")) == false)
+            }
+            update {
+                self.session_guidance_version.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_version.get_cloned(session_id).get("value"),
+                        guidance,
+                        version));
+                self.session_guidance_digest.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_digest.get_cloned(session_id).get("value"),
+                        guidance,
+                        digest));
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::UnavailableGovernedHost));
+            }
+            to Ready
+            emit GuidanceUnavailable
+        }
+
+        // The same on a build without a skill engine: the text cannot be
+        // resolved, so it is unavailable to this session.
+        transition ObserveGuidanceAtBuildSkillsUnavailable {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && road == GuidanceBuildRoad::SkillsUnavailable
+                && version >= 1
+                && digest != ""
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_digest.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != digest
+                    || guidance_status_given(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value")) == false)
+            }
+            update {
+                self.session_guidance_version.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_version.get_cloned(session_id).get("value"),
+                        guidance,
+                        version));
+                self.session_guidance_digest.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_digest.get_cloned(session_id).get("value"),
+                        guidance,
+                        digest));
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::UnavailableSkillsUnavailable));
+            }
+            to Ready
+            emit GuidanceUnavailable
+        }
+
+        // A build whose tools include no tool the guidance is for, of a
+        // session that has a record of it and was never given it: nothing
+        // is due. The version and the digest stay as recorded.
+        transition ObserveGuidanceAtBuildNotApplicable {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable == false
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_status_given(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value")) == false
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") != GuidanceStatus::NotApplicable
+            }
+            update {
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::NotApplicable));
+            }
+            to Ready
+            emit GuidanceNotApplicable
+        }
+
+        // The same build of a session that has no record of the guidance,
+        // was given it, or already reads not applicable: nothing changes. A
+        // text a session was given stays given.
+        transition ObserveGuidanceAtBuildNothingDue {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable == false
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || guidance_status_given(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value"))
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") == GuidanceStatus::NotApplicable)
+            }
+            update {}
+            to Ready
+            emit GuidanceNotNeeded
+        }
+
+        // A fresh run start whose input carries the text of a guidance that
+        // is due on the road of the build whose agent starts the run: the
+        // session is given it. A text awaiting the first run of a session
+        // created under the guidance is due on every road; a text due to a
+        // session that existed before only on an open one.
+        transition GiveGuidanceAtRunStart {
+            on input GiveGuidanceAtRunStart { session_id, guidance, run_start, rendering, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_due_on_road(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"),
+                    road)
+            }
+            guard "fresh_run" {
+                run_start == InstructionRunStart::FreshRun
+            }
+            guard "resolved" { rendering != None && rendering != Some("") }
+            update {
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        rendering));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::GivenAtRunStart));
+            }
+            to Ready
+            emit GuidanceGiven
+        }
+
+        // A fresh run start whose shell could not resolve the text of a
+        // guidance that is due: it is unavailable until a later build
+        // observes it again.
+        transition GiveGuidanceAtRunStartUnresolved {
+            on input GiveGuidanceAtRunStart { session_id, guidance, run_start, rendering, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_due_on_road(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"),
+                    road)
+                && run_start == InstructionRunStart::FreshRun
+                && rendering == None
+            }
+            update {
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::UnavailableUnresolved));
+            }
+            to Ready
+            emit GuidanceUnavailable
+        }
+
+        // Not a fresh run start, or nothing due on this road: a resumed run
+        // and a turn that runs nothing are given no text, a session is
+        // given a text once, and a session that existed before is given
+        // nothing on a road that is not open.
+        transition GiveGuidanceAtRunStartNothingDue {
+            on input GiveGuidanceAtRunStart { session_id, guidance, run_start, rendering, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && (run_start != InstructionRunStart::FreshRun
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || guidance_due_on_road(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value"),
+                        road) == false)
+            }
+            update {}
+            to Ready
+            emit GuidanceNotNeeded
+        }
+
+        // A compaction folded away the block of a text given at a run
+        // start: the text is due again at the next fresh run start. A text
+        // given at birth is in the first prompt, which no compaction folds.
+        transition FoldGuidance {
+            on input FoldGuidance { session_id, guidance }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") == GuidanceStatus::GivenAtRunStart
+            }
+            update {
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::DeferredFolded));
+            }
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A fold of a guidance that was not given at a run start changes
+        // nothing.
+        transition FoldGuidanceNothingFolded {
+            on input FoldGuidance { session_id, guidance }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && (self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != GuidanceStatus::GivenAtRunStart)
+            }
+            update {}
+            to Ready
+            emit GuidanceNotNeeded
+        }
+
+        // A fork whose rows do not hold what gave the text (its selection
+        // dropped the rows of the run that carried the block, or the first
+        // prompt): the fork is a session created now, so it is owed the
+        // text once, at its first fresh run start, on every road.
+        transition CarryGuidanceAtForkOwed {
+            on input CarryGuidanceAtFork { session_id, guidance, carried }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && carried == false
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_status_given(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"))
+            }
+            update {
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::DeferredAwaitingFirstRun));
+            }
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A fork whose rows hold what gave the text, or a guidance the
+        // source was not given: the fork stands where its source stood, and
+        // a text its rows hold is not given a second time.
+        transition CarryGuidanceAtForkKept {
+            on input CarryGuidanceAtFork { session_id, guidance, carried }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && (carried
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || guidance_status_given(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value")) == false)
+            }
+            update {}
+            to Ready
+            emit GuidanceKept
+        }
+
+        // A host replaced the prompt the session was born with, and a text
+        // given at birth was in it: the new prompt is the host's own, so the
+        // text is due again, once, at the next fresh run start.
+        transition ReplaceGuidancePromptOwed {
+            on input ReplaceGuidancePrompt { session_id, guidance, birth_prompt }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && birth_prompt
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .get_cloned(guidance).get("value") == GuidanceStatus::GivenAtBirth
+            }
+            update {
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::DeferredAwaitingRunStart));
+            }
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A replacement of another prompt, or of the birth prompt of a
+        // session whose text was not given at birth (a text given at a run
+        // start is in a block of the transcript, which no prompt replacement
+        // touches): nothing changes.
+        transition ReplaceGuidancePromptKept {
+            on input ReplaceGuidancePrompt { session_id, guidance, birth_prompt }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && (birth_prompt == false
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value") != GuidanceStatus::GivenAtBirth)
+            }
+            update {}
+            to Ready
+            emit GuidanceKept
+        }
+
+        // A build that creates the session without the text in its first
+        // prompt (a first prompt built from a member's portable spec
+        // alone), or that continues such a session before its first run:
+        // the session was created under the guidance and has not been
+        // given it, so its first fresh run start, which is its birth, owes
+        // it on every road, a governed runtime's included. A build without
+        // a skill engine cannot give it (`...SkillsUnavailable`).
+        transition ObserveGuidanceAtBuildOwedAtFirstRun {
+            on input ObserveGuidanceAtBuild {
+                session_id, guidance, version, digest, applicable, born_with, road, creates
+            }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && applicable
+                && born_with == false
+                && road != GuidanceBuildRoad::SkillsUnavailable
+                && version >= 1
+                && digest != ""
+                && (creates
+                    || (self.session_guidance_status.get_cloned(session_id).get("value")
+                            .contains_key(guidance)
+                        && self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value")
+                            == GuidanceStatus::DeferredAwaitingFirstRun))
+            }
+            update {
+                self.session_guidance_version.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_version.get_cloned(session_id).get("value"),
+                        guidance,
+                        version));
+                self.session_guidance_digest.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_digest.get_cloned(session_id).get("value"),
+                        guidance,
+                        digest));
+                self.session_guidance_rendering.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_rendering.get_cloned(session_id).get("value"),
+                        guidance,
+                        None));
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::DeferredAwaitingFirstRun));
+            }
+            to Ready
+            emit GuidanceDeferred
+        }
+
+        // A fresh run is about to start on a governed runtime, and a text
+        // is due to a session that existed before (it awaits a run start,
+        // or a compaction folded it away): content nobody authorized is not
+        // added to a turn there, so the text is unavailable, exactly as a
+        // build of that session on that runtime records it. The shell asks
+        // before it resolves anything, so no block is added.
+        transition CloseGuidanceAtRunStartGovernedHost {
+            on input CloseGuidanceAtRunStart { session_id, guidance, run_start, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && run_start == InstructionRunStart::FreshRun
+                && road == GuidanceBuildRoad::GovernedHost
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_status_closable(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"))
+            }
+            update {
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::UnavailableGovernedHost));
+            }
+            to Ready
+            emit GuidanceUnavailable
+        }
+
+        // The same on a build without a skill engine.
+        transition CloseGuidanceAtRunStartSkillsUnavailable {
+            on input CloseGuidanceAtRunStart { session_id, guidance, run_start, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && run_start == InstructionRunStart::FreshRun
+                && road == GuidanceBuildRoad::SkillsUnavailable
+                && self.session_guidance_status.get_cloned(session_id).get("value")
+                    .contains_key(guidance)
+                && guidance_status_closable(
+                    self.session_guidance_status.get_cloned(session_id).get("value")
+                        .get_cloned(guidance).get("value"))
+            }
+            update {
+                self.session_guidance_status.insert(
+                    session_id,
+                    session_document_instruction_slot_after_set(
+                        self.session_guidance_status.get_cloned(session_id).get("value"),
+                        guidance,
+                        GuidanceStatus::UnavailableSkillsUnavailable));
+            }
+            to Ready
+            emit GuidanceUnavailable
+        }
+
+        // An open road, a run start that is not fresh, or nothing that a
+        // road closes (no record, a text that was given, a text awaiting
+        // the first run of a session created under the guidance): nothing
+        // changes.
+        transition CloseGuidanceAtRunStartNothingClosed {
+            on input CloseGuidanceAtRunStart { session_id, guidance, run_start, road }
+            guard {
+                self.lifecycle_phase == Phase::Ready
+                && self.session_guidance_status.contains_key(session_id)
+                && (run_start != InstructionRunStart::FreshRun
+                    || road == GuidanceBuildRoad::Open
+                    || self.session_guidance_status.get_cloned(session_id).get("value")
+                        .contains_key(guidance) == false
+                    || guidance_status_closable(
+                        self.session_guidance_status.get_cloned(session_id).get("value")
+                            .get_cloned(guidance).get("value")) == false)
+            }
+            update {}
+            to Ready
+            emit GuidanceKept
         }
     }
 }

@@ -365,6 +365,19 @@ test("console contract route and method names stay synchronized with Rust http c
       dispatchedRpcMethods.add(method);
     }
   }
+  // The work order doors dispatch through one guard arm of their own
+  // (`method if work_order_methods::is_work_order_method(method)`), whose
+  // method lists live in rpc/work_order_methods.rs: union them in only
+  // while http_console.rs routes through that guard.
+  if (/work_order_methods::is_work_order_method\(method\)/.test(rustSource)) {
+    const workOrderSource = readFileSync(
+      resolve(process.cwd(), "../crates/meerkat-meta/src/rpc/work_order_methods.rs"),
+      "utf8",
+    );
+    for (const method of parseWorkOrderMethodLists(workOrderSource)) {
+      dispatchedRpcMethods.add(method);
+    }
+  }
   // Topology dispatch uses named constants so the same method identities are
   // shared by stdio and HTTP. Resolve those constants when the HTTP dispatcher
   // references the topology module instead of weakening the source contract
@@ -523,6 +536,20 @@ function parseJsonRpcDispatchMethods(source: string): Set<string> {
 function parseWorkGraphMethodLists(source: string): Set<string> {
   const methods = new Set<string>();
   const listPattern = /const WORKGRAPH_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
+  for (const list of source.matchAll(listPattern)) {
+    for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
+      methods.add(entry[1]!);
+    }
+  }
+  return methods;
+}
+
+/** The methods of the work order doors: the two lists the door's access
+ *  check and its dispatch read (`WORK_ORDER_READ_METHODS`,
+ *  `WORK_ORDER_MUTATE_METHODS`). */
+function parseWorkOrderMethodLists(source: string): Set<string> {
+  const methods = new Set<string>();
+  const listPattern = /const WORK_ORDER_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
   for (const list of source.matchAll(listPattern)) {
     for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
       methods.add(entry[1]!);
@@ -1595,6 +1622,7 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/workgraph/goal/create",
   "meta/workgraph/link",
   "meta/workgraph/list",
+  "meta/workgraph/orders/pairs",
   "meta/workgraph/policy/escalate",
   "meta/workgraph/ready",
   "meta/workgraph/update",

@@ -96,6 +96,7 @@ pub mod claim_token;
 pub mod continuation;
 pub mod control_policy;
 pub mod coordination;
+mod council_restriction;
 pub mod definition;
 pub mod error;
 pub mod event;
@@ -123,6 +124,8 @@ pub mod storage;
 pub mod store;
 pub mod temporary_council;
 pub mod validate;
+pub mod work_order_host;
+pub mod work_register_host;
 pub mod workgraph_attention;
 pub mod workgraph_flow;
 
@@ -172,10 +175,11 @@ pub use identity::{
     DesiredExternalAddress, DesiredIdentityEdge, DesiredInitialDelivery, DesiredLocalCallbackTool,
     DesiredMemberMaterial, DesiredMemberOverlay, DesiredMemberSpec, DesiredProfileSource,
     DesiredSessionAuthorityPolicy, DesiredSessionTarget, IDENTITY_CHANGE_BATCH_MAX,
-    IDENTITY_CHANGE_RECEIPT_SCHEMA_VERSION, IdentityActuationPermit, IdentityActuatorTarget,
-    IdentityAddressability, IdentityAdoptedFrom, IdentityAdoptionId, IdentityAdoptionOutcome,
-    IdentityAdoptionPrecondition, IdentityAdoptionReceipt, IdentityAuthorityCondition,
-    IdentityChangeConsent, IdentityChangeEntryOutcome, IdentityChangeKind, IdentityChangeReceipt,
+    IDENTITY_CHANGE_RECEIPT_SCHEMA_VERSION, IDENTITY_TOOL_CHOICE_NOT_TAKEN,
+    IdentityActuationPermit, IdentityActuatorTarget, IdentityAddressability, IdentityAdoptedFrom,
+    IdentityAdoptionId, IdentityAdoptionOutcome, IdentityAdoptionPrecondition,
+    IdentityAdoptionReceipt, IdentityAuthorityCondition, IdentityChangeConsent,
+    IdentityChangeEntryOutcome, IdentityChangeKind, IdentityChangeReceipt,
     IdentityChangeReceiptEntry, IdentityChangeReceiptObservation, IdentityChangeRequester,
     IdentityConvergenceCondition, IdentityConvergenceDirective, IdentityConvergenceMode,
     IdentityConvergenceResolutionId, IdentityConvergenceResolutionOutcome,
@@ -191,11 +195,13 @@ pub use identity::{
     IdentityRemovalRecord, IdentityResourceCondition, IdentityResourceObservation,
     IdentityRetirementPlan, IdentitySessionCondition, IdentitySessionObservation,
     IdentitySessionStoreAuthority, IdentitySourceEvidence, IdentityStoredObservation,
-    IdentityTargetObservationVersion, MemberToolAccessConstraint, MemberToolAccessDeclaration,
-    MemberToolCommitOutcome, MemberToolDeclaration, MemberToolMutationId, OwnedEdgeAdmission,
-    OwnedIdentityEdge, PendingRoleMigration, ResolveIdentityConvergenceBlock,
-    ResolveIdentityConvergenceBlockResult, classify_created_identity_row,
-    classify_identity_reconciliation,
+    IdentityTargetObservationVersion, IdentityToolChoiceGate, IdentityToolFamily,
+    IdentityToolOverrides, IdentityToolSwitch, MemberToolAccessConstraint,
+    MemberToolAccessDeclaration, MemberToolCommitOutcome, MemberToolDeclaration,
+    MemberToolMutationId, OwnedEdgeAdmission, OwnedIdentityEdge, PendingRoleMigration,
+    ResolveIdentityConvergenceBlock, ResolveIdentityConvergenceBlockResult,
+    classify_created_identity_row, classify_identity_reconciliation, identity_single_tool_family,
+    identity_single_tool_names,
 };
 // The downgrade cycle's export (0.9.11).
 pub use identity::{
@@ -237,6 +243,14 @@ pub use storage::{
     MobDefinitionSnapshotReadError, MobEventsPage, MobStorage, MobStoredCreationReadError,
     MobStoredEventsReadError, MobStoredOwnerReadError, StoredMobCreation, StoredMobOwner,
     StoredRosterMember, StoredSeatedMember,
+};
+pub use work_order_host::{
+    MobWorkOrderHostFacts, MobWorkOrderMemberAnswer, WorkOrderHostFactsSupply,
+};
+pub use work_register_host::{
+    MobWorkDeclaredRowNotInForce, MobWorkDeclaredRowStanding, MobWorkDeclaredRowsWriter,
+    MobWorkRegisterHostError, MobWorkRegisterHostFacts, MobWorkSuccessionUses,
+    WorkRegisterHostFactsSupply,
 };
 pub use workgraph_attention::{
     lower_agent_identity_attention_target, lower_agent_identity_owner_key,
@@ -332,10 +346,12 @@ pub use runtime::DeliveryInputSettleTestRelease;
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::FactoryChainSpawnBasePromptSource;
 pub use runtime::HeldSpawnDeadline;
+pub use runtime::MemberGenerationEnd;
 pub use runtime::MemberGrantGate;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub use runtime::MemberInstructionActivationError;
 pub use runtime::RestoreIncompatible;
+pub use runtime::RosterGuard;
 pub use runtime::bridge::{MobBoundMemberRuntimeBridge, MobMemberRuntimeBridge};
 pub use runtime::bridge_protocol::{
     BridgeAck, BridgeBindPayload, BridgeBindResponse, BridgeCapabilities, BridgeCommand,
@@ -471,10 +487,10 @@ pub use runtime::{
     EntryStanding, HistoryUnavailable, HostPreparationCause, IDENTITY_ENTRY_PAGE_MAX,
     IdentityCensus, IdentityEntryOrigin, IdentityEntryPage, IdentityEntryRead, IdentityEntryView,
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
-    IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact, MemberLifecycleEvent,
-    MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause, MobJournalCursor,
-    RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause, UnseatedEntryCounts,
-    WorkerMember,
+    IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
+    MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
+    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
+    UnseatedEntryCounts, WorkerMember,
 };
 pub use runtime::{FlowFrameKernel, FlowFrameMutator};
 pub use runtime::{
@@ -555,10 +571,12 @@ pub use store::{
 #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub use store::{
-    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, KeepAppendFaultForTest,
-    ParkedStoreReadForTest, StoreReadReleaseForTest,
-    fail_next_owner_archive_cleanup_cleared_append_for_test, park_next_store_read_for_test,
-    seed_identity_census_rows_for_test, seed_store_that_predates_creation_records_for_test,
+    IDENTITY_CENSUS_TEST_MOB, IDENTITY_CENSUS_TEST_OTHER_MOB, IDENTITY_TOOL_CHOICE_TEST_MOB,
+    IdentityToolChoiceTestRow, KeepAppendFaultForTest, ParkedStoreReadForTest,
+    StoreReadReleaseForTest, fail_next_owner_archive_cleanup_cleared_append_for_test,
+    leave_identity_row_unreadable_for_test, park_next_store_read_for_test,
+    seed_identity_census_rows_for_test, seed_identity_tool_choice_rows_for_test,
+    seed_store_that_predates_creation_records_for_test,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{

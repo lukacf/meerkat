@@ -33,6 +33,7 @@ from .generated.types import (
     StopRunResult,
     WireNoActionRecord,
 )
+from .guidance import SessionGuidanceStatus
 from .instructions import SessionInstructionStatus, SessionInstructionWriteResult
 from .reasoning_effort import ReasoningEffortLevel
 from .types import (
@@ -567,6 +568,11 @@ class Session:
     async def instruction_status(self) -> SessionInstructionStatus:
         """Read this session's committed operator-instruction state."""
         return await self._client.session_instruction_status(self._id)  # noqa: SLF001
+
+    async def guidance_status(self) -> SessionGuidanceStatus:
+        """Read where this session stands with each guidance the product
+        gives it."""
+        return await self._client.session_guidance_status(self._id)  # noqa: SLF001
 
     async def subscribe_events(self) -> EventSubscription:
         """Open a standalone session-wide event subscription."""

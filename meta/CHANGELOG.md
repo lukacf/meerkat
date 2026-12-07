@@ -7,6 +7,337 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- Behaviour-only (not measured by the gate): `meta/identity/create`,
+  `meta/identity/update` and `meta/identity/plan` take `set`, each agent
+  of `agents` and the `tool_overrides` of either as JSON objects. One
+  written as anything else is refused `-32058` `invalid_request`
+  (`malformed`) at `set`, at `agents[i]` or at the member's path, and
+  nothing is changed. Affected: a host that writes one of them as a JSON
+  array; write the members by name.
+
+- Behaviour-only (not measured by the gate), Rust embedders: the agent
+  memory customizer reads an agent's tool overrides from its record at
+  every build, through the mob handle the host gave
+  `AgentRuntimeServices::new`. A handle bound to a principal that does not
+  hold the mob's list scope is refused that read, and the build with it:
+  every agent build under the customizer, roster agents included, since
+  the scope is asked before any record is looked up. Affected: a host that
+  hands the runtime services a handle rebound to such a principal; hand
+  the mob's own handle, or grant that principal the scope. A host composed
+  by Meta's gateways or its runtime builder hands the mob's own handle and
+  sees no change.
+
+### Added
+
+- A long-term agent can use changed instructions on its next fresh run without starting a new conversation. This includes model routes that require all System rows before the conversation. Reading history and resuming an interrupted run do not apply the edit. If the route cannot carry the change, the update says a new conversation is required. See [Long-term agents](docs/guides/long-term-agents.mdx).
+- To remove shared memory from future recall, use `meta/agent_memory/forget_in_scope` for the mob or realm. Forgetting retires a record; it does not erase it. The separate `meta/agent_memory/purge` call blanks stored content in the bundled SQLite store for the exact retired revision. Use the retired `memory_id`, not a stable record ID as a substitute. Purge does not erase backups, journals, transcripts or independent derived records. See [Removing and purging records](docs/concepts/memory.mdx#removing-and-purging-records).
+- Set `agent_memory.steward.write_scopes` to `identity` to keep the steward from writing mob or realm memory. `own_identity` also requires the sources of an identity create or supersede to belong to that identity. The default, `all`, preserves existing writes. This limits writes, not what the steward reads during a dream; operator memory keeps its separate setting. See [Where the memory steward writes](docs/concepts/memory.mdx#where-the-memory-steward-writes).
+- Agents can offer and accept work orders and look up who holds a responsibility in a register. Closing an order as completed requires evidence already recorded on its work item; a result message alone does not complete it. See [Work orders and responsibility registers](docs/guides/work-orders.mdx).
+
+- Identity policy: the rules for a change of an agent's tools,
+  `approval.tools`, `{"rules": [{requester, target, outcome}],
+  "timeout_ms"}`. A rule has the selectors and the outcome of an approval
+  rule and names no change class. Only such a rule admits a change of an
+  agent's tool overrides: where the member is absent, or no rule of it
+  governs the change for the requester and the agent, the change is
+  refused `change_denied` (with `change: "tools"`) whatever
+  `approval.rules` and `approval.default` say, so a policy written before
+  the member existed opens nothing, and it keeps its revision. A policy
+  that gives no `timeout_ms` takes the smaller of 4 hours and
+  `approval.timeouts_ms.max`; a value outside 1 to
+  `approval.timeouts_ms.max` is refused at
+  `approval.tools.timeout_ms`. The nine change classes are unchanged:
+  `tools` in `approval.rules[].change` is refused when
+  the policy is loaded, and `approval.timeouts_ms` has no `tools`. In a
+  mob created beside the launch mob, a tools rule that selects by an
+  agent's name admits nothing by itself: a tools rule that names no agent
+  must govern the change first, and the rule by name then takes part only
+  where its outcome is stricter. A change of tools held for a person is a
+  durable decision of kind `identity.update`. See
+  [Identity policy](docs/reference/identity-policy.mdx).
+- Rust API of `meerkat-meta`, `identity_creation`: a change of an agent's
+  tools is judged in types of its own, and `ChangeClass` is unchanged.
+  New: `ToolsApprovalConfig` and `ToolsRuleConfig` (the policy's
+  `approval.tools`), `ToolsApprovalPlan`, `ToolsChangePlan`,
+  `NormalizedToolsUpdate`, `NormalizedUpdate` and `normalize_any_update`;
+  every new type is non-exhaustive. `IdentityRefusalKind` gains
+  `ToolsChangeDenied` and `IdentityReadAnswer` gains `ToolsPlan`.
+  `normalize_update` refuses an update that changes tools alone
+  (`unsupported`, `tools_alone_has_its_own_normal_form`): call
+  `normalize_any_update` for it.
+
+- Tools for one agent: `tool_overrides` on an agent of
+  `meta/identity/create` and in the `set` of `meta/identity/update`,
+  `{"families": {"<family>": "enable"}, "tools": ["<tool name>", ...]}`,
+  both members optional. An agent created at run time, or adopted, is
+  given more than its profile gives: single tools, each added and handed
+  back by its name (the single tool is the unit), and whole tool families
+  switched on, the latter from an administrator of the Console's access
+  configuration or the host's own caller only. Single tools are added
+  from the task and utility tools; where the profile has built-ins off,
+  the build denies every other tool the built-in switch can mount, the
+  skill tools and the model switch tool included, and those come with the
+  whole family only. Nothing a profile gives is
+  taken from one agent: no stored or sent form removes anything, and a
+  family value other than `enable` is refused (`unsupported`,
+  `tool_family_not_removed_per_agent`). What the agent does not name
+  follows the profile, and the shared profile is never written. The
+  member is the agent's whole choice: an update without it leaves the
+  choice as it is, a tool is handed back by sending the choice without
+  its name, and `{}` hands everything back. A tool the profile gives
+  already is not refused in a save: its name is left out, and the read
+  after the save shows it as `tool_given_by_profile`. A `tools` value
+  that is not an array of strings fails the request's decode as a whole.
+  The choice is stored in the agent's own record, read back by
+  `meta/identity/get`, and takes effect at the agent's next build; a
+  running agent keeps what it has mounted until then. Limit: on a host
+  that records the tool surface of its members (the host of an installed
+  application does), and for a member it holds a record for, a choice
+  takes effect only for the native tools the member's record names; a
+  tool the record does not name is left out of the build with one
+  warning logged (`meerkat::tools::left_out`), the save is not refused,
+  and what a build has is read from `active` of `meta/identity/tools`,
+  which is given for a family and not for a single tool. The comms family
+  is not switched, the mob and WorkGraph families are not switched on
+  (they come with a grant), and a profile's deny list, read-only flag
+  and tool grant gate hold whatever an agent's record says.
+  Two things go by the name `memory`: the memory family, whose switch
+  mounts `memory_search` by the profile's switch and the stored choice
+  like every family (`memory_handover` is mounted with compaction outside
+  the switch and is no part of the family's judgment); and the
+  agent's own memory, the memory it is given when it is built and the
+  `memory` recorder tool, which the host's answer for the profile governs
+  (the notes added to each turn are a separate, gateway-wide setting).
+  Where the host said no agent memory for a profile, or a profile is
+  bound to a realm profile and the host gave no answer for it, an
+  `enable` of `memory` is refused (`tool_family_not_offered_by_host`), a
+  reset is taken, and an agent whose record already stores the `enable`
+  gets `memory_search` and neither the memory given at the build nor
+  the recorder tool.
+  The identity policy must hold a rule for a change of tools
+  (`approval.tools`). A create that
+  carries the member is a create and a change of tools: the rules of the
+  class and the rules for a change of tools are both
+  asked when it is requested and again when an approved one is carried
+  out, the stricter outcome holds, and its switches are judged again
+  then, of the mob as it is, so a
+  switch the record may no longer hold refuses the whole change. A move to
+  another profile keeps the stored set; the new profile's deny list,
+  read-only flag and tool grant gate hold as for every agent of it, and a
+  stored `enable` is mounted only while the mob's current definition
+  offers the family (the shell, image generation and WorkGraph, each
+  while a profile of the mob has it switched on). An update that
+  moves an agent, or changes its authority labels, while its record holds
+  overrides is also a change of tools for the agent as the update leaves
+  it: the rules for a change of tools (`approval.tools`) are asked there,
+  at the request and
+  again when a held update is carried out, so a policy whose tools rules
+  admit one profile or one label only refuses (`change_denied`) an update
+  that would carry an agent's overrides past it; it is refused to a
+  requester who may not change the agent's tools (an agent; on the
+  Console a signed-in person its access configuration gives no right on
+  them), as an update that names the member is, so such a requester
+  cannot move or relabel an agent that holds an override, nor reset it
+  first. The
+  checks of each switch are made when a switch is written, not when a
+  stored set is carried, and a decision held for such an update lists
+  what it carries: each family it overrides (`"<family>" = enable`), then
+  each single tool it adds (`tool "<name>" = add`). An update that hands
+  everything back is asked for the
+  agent as it is only, so a move or a label removal together with that
+  reset is one step, and such a reset beside a move needs no tools rule
+  for the new profile. A plan (`meta/identity/plan`) of an update that
+  changes tools alone answers `change: "tools"`; the plan of a request
+  that is of a change class and also changes tools, or carries a stored
+  choice, answers the class as `change` and what the tools rules give as
+  the new member `tools_outcome`, its `outcome` the stricter of the two
+  and its `timeout_ms` that of whichever decided.
+  On the Console the member is taken from an administrator of the access
+  configuration and, where its access rules are enforced, from a person
+  the rules give `agent.tool_grants.manage` on the agent beside the
+  change's own action: on the agent an update names, as it is and as the
+  update leaves it, and on each agent a create would make. Such a person
+  hands a tool back with that right alone, and adds a tool only where a
+  rule also names the tool in the new access action,
+  `agent.tools.assign:<tool name>`. An allow rule gives a tool only by
+  that tool's own entry: the bare action, `agent.*` and `*` give no
+  tool. A deny rule denies a tool when it names the tool's entry, the
+  bare action or a wildcard that covers it. A tool's name in an entry is
+  compared as written. An entry whose name has space at either end, or is
+  only space, is refused when the access configuration is validated
+  (`unknown_action`, with the entry as written in the detail). A misspelt
+  name is accepted and names no tool: an allow rule with it gives
+  nothing, and a deny rule with it denies nothing. A person who holds the right
+  on the agent and no entry for a tool is refused that tool
+  (`unsupported`, `tool_grant_required`, at `set.tool_overrides.tools[i]`,
+  on a create `agents[i].tool_overrides.tools[j]`), and a person under a
+  rule who asks for a family is refused (`access_denied` at the family's
+  field): a family is an administrator's only. Such a person
+  needs the same right, before and after, for any change of the labels of
+  an agent that holds an override. An interim limit of that path: such a
+  person's change of tools is not held for a decision. Where the identity
+  policy would hold it, the request and its plan are refused
+  `approval_unavailable`, the read of the agent's tools says the same,
+  and nothing is held; where the policy allows it at once it is made. An
+  administrator's request is held and carried out on its decision. Every other
+  caller is refused (`-32030`, `access_denied`), and so is every caller
+  who is no administrator where the rules are not enforced, the
+  Console has no access configuration, or a host composition attached a
+  family of its own for the mob (`IdentityRuntime::attach_identity_family`).
+  Where the host lists no administrator, nobody adds a tool or hands one
+  back on the Console. A rule that gives
+  `agent.tool_grants.manage` on an agent (also through `agent.*` or `*`)
+  so gives handing back that agent's added tools too, where the
+  identity policy's rules for a change of tools (`approval.tools`) admit
+  the requester (`human` for
+  a signed-in person). A host whose access rules select agents by a
+  label must declare that label an authority field: a label that is none
+  is written by whoever may create or update the agent (see
+  [Access control](docs/concepts/access-control.mdx)). One
+  caller is not served: an agent's own request is refused (`unsupported`,
+  `tool_overrides_by_an_agent`). A roster row carries none: a JSON roster
+  row that names the member refuses the roster.
+  `meta/identity/tools` is the read of an agent's tools, or of a
+  profile's alone. For each family it says what the agent's record stores,
+  what its next build mounts, what its member has mounted now and whether
+  that can be used, and whether the caller may change it. Each family
+  carries `entries`, one per tool: `{name, title, description?, profile,
+  stored?, add: {allowed, reason?}, hand_back: {allowed, reason?}}` (in
+  this release `title` equals `name` and `description` is absent). `add`
+  says whether this caller can add the tool; it is not allowed, with no
+  reason, where the record already holds the tool or enables its family.
+  `hand_back` speaks of the caller's right, so it is allowed also on an
+  entry the record holds nothing for. The page says `access_configured`
+  (`false`: the host lists no administrator) and
+  `removal: "not_supported"`. A reason, and the `feature` of a refused
+  save, is one of a closed set of ten tokens:
+  `tool_choices_not_taken_by_this_build`, `access_denied`,
+  `no_access_configuration`, `tool_grant_required`,
+  `tool_family_has_no_table`, `tool_given_by_profile`,
+  `tool_not_offered_by_host`, `tool_held_by_a_member` (reserved: nothing
+  produces it yet), `tool_overrides_of_a_placed_agent` and
+  `tool_overrides_by_an_agent`. An entry of a family the profile has
+  switched on reads `tool_given_by_profile`, whatever the family. Under a
+  family the profile has off, only the built-in family has its table of
+  single tools so far, and the entries of the other seven
+  families read `tool_family_has_no_table`. The read wakes no agent
+  and writes nothing. `not_offered_by_host` says that no profile of the
+  mob has the family's switch on, so an enable of it is not accepted (the
+  shell, image generation and WorkGraph). Where the family is also not
+  mounted, the read shows it off with that lock; where a profile's tool
+  grant gate mounts it, the read shows it on, locked `grant_required`,
+  and for the shell and image generation gives `not_offered_by_host` as
+  the reason the switch cannot be turned on. For WorkGraph the switch's
+  reason is `grants_authority`, so for WorkGraph `not_offered_by_host`
+  is only ever the lock. For an agent whose record this build cannot
+  read, the read, and an update that names `tool_overrides`, answer
+  `identity_unknown`; a caller that is shown every agent reads in the
+  refusal's `detail` that the record exists and cannot be read.
+  The Console serves it under `agent.view` on the named agent. On the
+  Console a read of a profile alone, which names no agent, says a person
+  who is no administrator may choose a new agent's tools only where that
+  person may create an agent and holds `agent.tool_grants.manage` under a
+  rule with no resource selector; a person whose right is given by a
+  selector reads `access_denied` there, creates the agent with the
+  profile's defaults and sets its tools afterwards, where the read names
+  the agent.
+  In the Console, the New agent and Edit agent forms have a Tools
+  section. It lists each tool family of the agent (for a new agent, of
+  the chosen profile) with what the profile says, what is stored for
+  this agent, what its next build mounts and what the agent has now; for
+  an agent that is not running it says so, with what its last build
+  recorded where one is on record. Under a family are its single tools.
+  A person who may can add a single tool to this one agent and hand it
+  back; where the gateway offers a family's switch, an administrator can
+  switch that family on; nothing is removed. A stored choice reaches the
+  agent at its next build. Where the host lists no administrator the
+  section says that nobody can add a tool yet. A person who may see the
+  agent but not change its tools is shown the same list read-only, with
+  a sentence that says why and no control. A save that is refused is
+  said in a sentence, with the gateway's own words under Details. The
+  section is shown only where the gateway serves `meta/identity/tools`.
+  An agent that holds no choice is unchanged. See
+  [the RPC reference](docs/api/rpc.mdx) and
+  [the Console guide](docs/guides/console.mdx).
+
+### Upgrade notes
+
+- Identity policy, back to an earlier release. A policy that gives the
+  rules for a change of tools (`approval.tools`) is refused at launch by a
+  release that does not know the member. Remove it from the policy before
+  running an earlier release. A policy without it loads as it did, with
+  the revision it had, in both directions.
+
+- Single tools for one agent. Read this if you run Meta with a Console, or
+  call the `meta/identity/*` methods yourself. The upgrade changes no
+  agent: an agent keeps exactly the tools its profile gives until someone
+  adds one for it. A person can now add single tools to one long-term
+  agent, beyond what its profile gives, and hand them back. The single
+  tool is the unit. An administrator can also switch a whole tool family
+  on for one agent. Nothing a profile gives can be removed from one agent:
+  there is no control for it and no value in a request that would do it.
+
+  **Operators.** On the Console nobody can add a tool or hand one back
+  until the host lists an administrator in the Console's access
+  configuration. Until then the agent's Tools section says that nobody can
+  yet, and the read of an agent's tools answers `access_configured: false`.
+
+  - **Do:** give the identity policy rules for a change of tools
+    (`approval.tools`, see
+    [Identity policy](docs/reference/identity-policy.mdx)). Without a rule
+    that governs the change for the requester and the agent, every change
+    of an agent's tools is refused `change_denied`, an administrator's
+    included.
+  - **Do:** list at least one administrator under `admins` (see the
+    section "Configuration" of
+    [Access control](docs/concepts/access-control.mdx)). An administrator
+    can add any tool the host makes available.
+  - **Do:** to let someone else add tools, give them the new access action
+    with the tool's name in it, `agent.tools.assign:<tool name>`, one entry
+    for each tool, and `agent.tool_grants.manage` on the agent. The action
+    without a tool name gives no tool, and neither do `agent.*` and `*`. A
+    deny rule that names the tool's entry, the bare action or a wildcard
+    that covers it denies the tool. Write the tool's name exactly: a name
+    with space at either end is refused when the configuration is
+    validated, and a misspelt name names no tool, so such a deny denies
+    nothing.
+  - Handing a tool back needs `agent.tool_grants.manage` on the agent, and
+    no grant for the tool.
+  - Only the built-in tools can be added one by one. The tools of the
+    other families are listed and cannot be added singly yet. An
+    administrator can switch such a family on whole; a person an access
+    rule gives rights to cannot.
+
+  **SDK and RPC callers.**
+
+  - `meta/identity/tools` is a new method: the read of an agent's
+    tools, or of a profile's alone. Its page says `access_configured` and
+    `removal` (always `"not_supported"`), and every unit carries
+    `entries`: one entry per tool, with whether this caller
+    can add it (`add.allowed`) or hand it back (`hand_back.allowed`) and,
+    where not, a `reason`. The reasons are a closed set of ten tokens;
+    handle each one. An entry's `title` equals its `name`, and no entry
+    has a `description` yet.
+  - `tool_overrides`, on an agent of `meta/identity/create` and in the
+    `set` of `meta/identity/update`, is
+    `{"families": {"<family>": "enable"}, "tools": ["<tool name>", ...]}`.
+    Both members are optional. It is the agent's whole choice. To hand a
+    tool back, send the choice without its name; `{}` hands everything
+    back. An update that leaves the member out leaves the choice as it is,
+    so a caller that never sends the member changes no agent's tools. A
+    family is taken from an administrator or the host's own caller only,
+    and a family value other than `enable` is refused `unsupported`
+    (`tool_family_not_removed_per_agent`).
+  - A refused save answers `unsupported` with one of the ten tokens as its
+    `feature` and the tool's place as its `field`
+    (`set.tool_overrides.tools[i]`), or `access_denied`. A `tools` value
+    that is not an array of strings fails the request's decode as a whole.
+
+  The members, the tokens and the access rule are in the section "Tool
+  overrides" of [the RPC reference](docs/api/rpc.mdx).
+
 ## [0.9.20] - 2026-12-05
 
 ### Breaking

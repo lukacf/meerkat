@@ -21,6 +21,9 @@ mod entered_operation;
 #[cfg(test)]
 mod entered_operation_tests;
 mod extraction;
+mod guidance_run_start;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod guidance_run_start_tests;
 mod hook_impl;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod hooks_behavior_tests;
@@ -181,6 +184,18 @@ pub trait AgentLlmRequestAttempt: Send + Sync {
         &self,
         assistant_message_id: crate::types::AssistantMessageId,
     ) -> Result<LlmStreamResult, AgentError>;
+
+    /// Dispatch with a run-local counter. An implementation that cannot
+    /// observe physical sends still serves the request, but cannot report an
+    /// exact count. A decorator forwards both the id and the counter.
+    async fn stream_response_counted(
+        &self,
+        assistant_message_id: crate::types::AssistantMessageId,
+        counter: &crate::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        counter.mark_unobserved();
+        self.stream_response(assistant_message_id).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +429,32 @@ pub trait AgentLlmClient: Send + Sync {
         }
         self.stream_response(messages, tools, max_tokens, temperature, provider_params)
             .await
+    }
+
+    /// The request-local (non-transcript) path with physical dispatch accounting.
+    /// A wrapper forwards the counter with the request to its selected client.
+    /// Legacy clients still run, but do not invent physical transport evidence.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_response_authorized_counted(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_tokens: u32,
+        temperature: Option<f32>,
+        provider_params: Option<&ProviderParamsOverride>,
+        authorization: Option<crate::LlmRequestAuthorization>,
+        counter: &crate::ModelRequestCounter,
+    ) -> Result<LlmStreamResult, AgentError> {
+        counter.mark_unobserved();
+        self.stream_response_authorized(
+            messages,
+            tools,
+            max_tokens,
+            temperature,
+            provider_params,
+            authorization,
+        )
+        .await
     }
 
     /// Measure the exact provider-lowered JSON request body for this invocation.
@@ -5737,6 +5778,8 @@ pub(crate) struct SuspendedRunUsage {
     pub(crate) run_id: RunId,
     pub(crate) baseline: crate::types::Usage,
     pub(crate) rows: Vec<crate::types::TurnUsage>,
+    /// The dispatch account for a counted warm continuation. Never persisted.
+    pub(crate) model_request_counter: Option<crate::ModelRequestCounter>,
     /// The suspended run's `reasoning_effort` report so far.
     pub(crate) reasoning_effort: Option<crate::ReasoningEffortReport>,
     /// Set once this run's staged callback results are applied.
@@ -5940,6 +5983,8 @@ where
     pub(crate) run_usage_baseline: crate::types::Usage,
     /// Per-request usage recorded during the current run.
     pub(crate) run_request_usage: Vec<crate::types::TurnUsage>,
+    /// Present only while a counted run owns this agent. Not stored on a client.
+    pub(crate) run_model_request_counter: Option<crate::ModelRequestCounter>,
     /// What the current run sent for the session's provider-neutral
     /// `reasoning_effort` level: one row per distinct resolution with its
     /// request count. `None` until a request carries the level.
@@ -5988,6 +6033,14 @@ where
     /// Skill references to resolve and inject for the next turn.
     /// Set by surfaces before calling `run()`, consumed on run start.
     pub pending_skill_references: Option<Vec<crate::skills::SkillKey>>,
+    /// The product guidance this agent's build matched to its session by
+    /// its composed tools (`agent::guidance_run_start`): what a fresh run
+    /// start gives the session while the session's guidance state says it
+    /// is due. Empty for a build that matched none.
+    pub(crate) product_guidance: Vec<crate::ProductGuidance>,
+    /// What this agent's build says of the run-start road, stated to the
+    /// session's document authority at every run start.
+    pub(crate) product_guidance_road: crate::GuidanceBuildRoad,
     /// Per-interaction event tap for streaming events to subscribers.
     pub(crate) event_tap: crate::event_tap::EventTap,
     /// Per-instance measurement callback, absent from ordinary builds and
@@ -6152,12 +6205,10 @@ where
     /// (`Agent::conclude_run_start_operator_instructions`).
     pub(crate) unconcluded_run_start_instructions:
         Option<Box<instruction_run_start::UnconcludedRunStartInstructions>>,
-    /// Machine-terminal failure observed for the exact runtime run above.
-    /// Kept separate from the public `AgentError` so direct session surfaces
-    /// preserve their original typed errors while the runtime can commit a
-    /// failed-but-applied turn atomically.
-    pub(crate) runtime_terminal_failure_witness:
-        Option<Result<crate::TurnErrorMetadata, crate::error::AgentError>>,
+    /// Machine-terminal failure observed for this call, kept separate from
+    /// its returned `AgentError`. Only runtime-dispatched evidence can be
+    /// taken by the session runtime to commit a failed-but-applied turn.
+    runtime_terminal_failure_witness: Option<runner::RunTerminalFailureWitness>,
     /// Stable transcript identity for the active runtime-owned turn.
     pub(crate) active_transcript_identity: Option<crate::types::TranscriptMessageIdentity>,
     /// Request-only host context for the active runtime-owned logical turn.

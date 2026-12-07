@@ -653,10 +653,44 @@ pub(crate) struct HostedStores {
     managed_epoch: tokio::sync::watch::Sender<u64>,
     /// Bumped on every record transition and when an attempt ends.
     changes: tokio::sync::watch::Sender<u64>,
+    /// The last number taken from the set's one increasing sequence of
+    /// begins ([`Self::take_begin`]). It starts again with the process, as
+    /// every record does.
+    begins: u64,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl HostedStores {
+    /// The next number of the set's one sequence of begins, which begins at
+    /// one. The sequence is a source of numbers and no fact of the set: the
+    /// facts are each record's own number, which the record's machine
+    /// holds. A number is taken here, under the set's write side, by the
+    /// step that hands it to a record with the input that makes the record
+    /// or begins a load, a re-attempt, a create, a registration or a
+    /// release of it.
+    /// The record's own transition writes it, and nothing else does: what a
+    /// record's number is, is read from the record
+    /// ([`Self::begin_of`]), never from this counter. A number a record
+    /// refused is not used again.
+    fn take_begin(&mut self) -> u64 {
+        self.begins = self.begins.saturating_add(1);
+        self.begins
+    }
+
+    /// The highest number the live records of `mob_id` hold: `None` where
+    /// no live record names the id, or none of them was made with a number
+    /// yet. No two records hold the same number, and every record that is
+    /// made and every begin takes a number above all earlier ones: two
+    /// readings that are equal are of the same record, which began nothing
+    /// between them.
+    pub(crate) fn begin_of(&self, mob_id: &MobId) -> Option<u64> {
+        self.stores_of(mob_id)
+            .filter(|store| store.phase() != Phase::Gone)
+            .map(|store| store.record.state().begin)
+            .filter(|begin| *begin > 0)
+            .max()
+    }
+
     fn note_changed(&self) {
         self.changes
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -1239,6 +1273,21 @@ impl HostedStores {
             .and_then(|store| store.path.clone())
     }
 
+    /// The sole unserved store a caller can read to exclude a membership.
+    /// A duplicate, loading, or declared store cannot supply that proof.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn member_reservation_store(&self, mob_id: &MobId) -> Option<&Path> {
+        let mut candidates = self.stores_of(mob_id).filter(|store| store.is_unloaded());
+        let store = candidates.next()?;
+        if candidates.next().is_some()
+            || store.phase() != Phase::Dormant
+            || self.is_the_declared(store)
+        {
+            return None;
+        }
+        store.storage_path()
+    }
+
     /// Whether the store at `path` is dormant now.
     pub(crate) fn is_dormant_at(&self, path: &Path) -> bool {
         self.stores()
@@ -1367,9 +1416,10 @@ impl HostedStores {
     /// declares the store again.
     pub(crate) fn declare(&mut self, mob_id: &MobId, path: Option<PathBuf>) {
         let vacant = path.is_none();
+        let begin = self.take_begin();
         self.declared = Some((mob_id.clone(), path.clone()));
         let mut store = HostedStore::new(mob_id.clone(), path);
-        store.apply(Input::Declare { vacant });
+        store.apply(Input::Declare { vacant, begin });
         self.push(store);
         self.note_changed();
     }
@@ -1432,6 +1482,10 @@ impl HostedStores {
     /// when a mob that runs here holds its id already: that mob keeps the
     /// id for this process, and no record is filed for the store.
     pub(crate) fn list(&mut self, path: &Path, mob_id: &MobId) -> bool {
+        // The number of this listing: written only where the listing makes
+        // a record. A record that has its number keeps it, so a pass over
+        // a store the set knows moves no number.
+        let begin = self.take_begin();
         if let Some(store) = self.live_at_mut(path) {
             // A load or re-attempt that ended without an outcome (its future
             // was dropped, or it panicked) is resolved as failed first: the
@@ -1455,7 +1509,7 @@ impl HostedStores {
                 }
             }
             let listed = store
-                .apply(Input::Census)
+                .apply(Input::Census { begin })
                 .iter()
                 .any(|effect| matches!(effect, Effect::StoreListed));
             if listed {
@@ -1476,7 +1530,10 @@ impl HostedStores {
         if let Some(creating) = self
             .stores_of_mut(mob_id)
             .find(|store| store.phase() == Phase::Creating)
-            && HostedStore::refused(&creating.apply(Input::Census), Refusal::AlreadyHosted)
+            && HostedStore::refused(
+                &creating.apply(Input::Census { begin }),
+                Refusal::AlreadyHosted,
+            )
         {
             return false;
         }
@@ -1490,7 +1547,10 @@ impl HostedStores {
         if let Some(holder) = self
             .stores_of_mut(mob_id)
             .find(|store| store.loaded_handle().is_some())
-            && HostedStore::refused(&holder.apply(Input::Census), Refusal::AlreadyHosted)
+            && HostedStore::refused(
+                &holder.apply(Input::Census { begin }),
+                Refusal::AlreadyHosted,
+            )
         {
             tracing::warn!(
                 mob_id = %mob_id,
@@ -1502,7 +1562,7 @@ impl HostedStores {
         }
         let mut store = HostedStore::new(mob_id.clone(), Some(path.to_path_buf()));
         let listed = store
-            .apply(Input::Census)
+            .apply(Input::Census { begin })
             .iter()
             .any(|effect| matches!(effect, Effect::StoreListed));
         self.push(store);
@@ -1514,10 +1574,11 @@ impl HostedStores {
     /// the state that loads stores on its own.
     pub(crate) fn admit_load_at(&mut self, path: &Path) -> LoadAdmission {
         let changes = self.changes.clone();
+        let begin = self.take_begin();
         let Some(store) = self.live_at_mut(path) else {
             return LoadAdmission::NotDormant;
         };
-        let admission = Self::admit_load_of(store, changes, dsl::MobStoreLoadTrigger::Pass);
+        let admission = Self::admit_load_of(store, changes, dsl::MobStoreLoadTrigger::Pass, begin);
         self.note_changed();
         admission
     }
@@ -1530,10 +1591,11 @@ impl HostedStores {
         trigger: dsl::MobStoreLoadTrigger,
     ) -> LoadAdmission {
         let changes = self.changes.clone();
+        let begin = self.take_begin();
         let Some(store) = self.stores_of_mut(mob_id).find(|store| store.is_unloaded()) else {
             return LoadAdmission::NotDormant;
         };
-        let admission = Self::admit_load_of(store, changes, trigger);
+        let admission = Self::admit_load_of(store, changes, trigger, begin);
         self.note_changed();
         admission
     }
@@ -1563,6 +1625,7 @@ impl HostedStores {
         store: &mut HostedStore,
         changes: tokio::sync::watch::Sender<u64>,
         trigger: dsl::MobStoreLoadTrigger,
+        begin: u64,
     ) -> LoadAdmission {
         // A load that ended without an outcome (its future was dropped, or
         // it panicked) is resolved as failed: the store could not be served
@@ -1594,7 +1657,7 @@ impl HostedStores {
             if trigger == dsl::MobStoreLoadTrigger::Launch {
                 return LoadAdmission::NotDormant;
             }
-            let effects = store.apply(Input::RequestLoad { trigger });
+            let effects = store.apply(Input::RequestLoad { trigger, begin });
             if effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::LoadAdmitted))
@@ -1614,7 +1677,7 @@ impl HostedStores {
                 LoadAdmission::NotDormant
             };
         };
-        let effects = store.apply(Input::RequestLoad { trigger });
+        let effects = store.apply(Input::RequestLoad { trigger, begin });
         if effects
             .iter()
             .any(|effect| matches!(effect, Effect::LoadAdmitted))
@@ -1654,6 +1717,7 @@ impl HostedStores {
         trigger: dsl::MobStoreRetryTrigger,
     ) -> Option<Result<(PathBuf, Arc<AttemptToken>), MobError>> {
         let changes = self.changes.clone();
+        let begin = self.take_begin();
         let store = self
             .stores_of_mut(mob_id)
             .find(|store| store.is_quarantined())?;
@@ -1669,7 +1733,7 @@ impl HostedStores {
             });
         }
         let admitted = store
-            .apply(Input::RequestRetry { trigger })
+            .apply(Input::RequestRetry { trigger, begin })
             .iter()
             .any(|effect| matches!(effect, Effect::RetryAdmitted { .. }));
         let answer = match (admitted, store.path.clone()) {
@@ -1705,6 +1769,10 @@ impl HostedStores {
         if self.destroy_cleanup_owed(mob_id) {
             return Err(Box::new((handle, ManagedRefused::CleanupOwed)));
         }
+        // A held mob that resumes begins to run in this step: its record
+        // takes the number. A load and a re-attempt took theirs at their
+        // admission.
+        let begin = self.take_begin();
         let Some(store) = self.live_at_mut(path) else {
             return Err(Box::new((handle, ManagedRefused::NotAdmitted)));
         };
@@ -1720,6 +1788,7 @@ impl HostedStores {
             },
             Phase::Held => Input::ReleaseHeld {
                 outcome: Outcome::Managed,
+                begin,
             },
             Phase::Dormant
             | Phase::Managed
@@ -1753,11 +1822,15 @@ impl HostedStores {
         let mob_id = held.mob_id.clone();
         if self.live_at_mut(&path).is_none() {
             // A store first seen held (no census listed it): list it and
-            // admit the load its hold resolves.
+            // admit the load its hold resolves. The listing makes the
+            // record under one number, and the load begins under the next.
+            let listed = self.take_begin();
+            let begin = self.take_begin();
             let mut store = HostedStore::new(mob_id.clone(), Some(path.clone()));
-            store.apply(Input::Census);
+            store.apply(Input::Census { begin: listed });
             store.apply(Input::RequestLoad {
                 trigger: dsl::MobStoreLoadTrigger::Lookup,
+                begin,
             });
             self.push(store);
         }
@@ -1923,6 +1996,15 @@ impl HostedStores {
         handle: MobHandle,
         path: Option<PathBuf>,
     ) -> Registration {
+        // The number of this registration: written by the record the handle
+        // joins under while that record is dormant (one filed for this
+        // registration included), by the record of a mob the set ran that
+        // has ended, in whose place the handle is put (another mob stands
+        // under the id from there on), and by the record of a host's own
+        // mob whose handle the host inserts again (the record cannot tell
+        // whether that is the same mob). A record that refuses keeps its
+        // number.
+        let begin = self.take_begin();
         // The record of an admitted unload is asked first: it refuses, so
         // what the unload was admitted for does not change under it.
         if let Some(store) = self
@@ -1931,6 +2013,7 @@ impl HostedStores {
             && HostedStore::refused(
                 &store.apply(Input::Register {
                     holder_ended: false,
+                    begin,
                 }),
                 Refusal::UnloadInFlight,
             )
@@ -1955,6 +2038,7 @@ impl HostedStores {
             {
                 store.apply(Input::Register {
                     holder_ended: false,
+                    begin,
                 });
             }
             return Registration::LaunchOwned;
@@ -1978,6 +2062,7 @@ impl HostedStores {
         }) && HostedStore::refused(
             &store.apply(Input::Register {
                 holder_ended: false,
+                begin,
             }),
             Refusal::AlreadyHosted,
         ) {
@@ -2021,7 +2106,10 @@ impl HostedStores {
                 && held.status_observation_snapshot() != MobState::Destroyed
         });
         let registered = store
-            .apply(Input::Register { holder_ended })
+            .apply(Input::Register {
+                holder_ended,
+                begin,
+            })
             .iter()
             .any(|effect| matches!(effect, Effect::StoreRegistered { .. }));
         if !registered {
@@ -2061,6 +2149,8 @@ impl HostedStores {
     pub(crate) fn reserve_create(&mut self, mob_id: &MobId, launch: bool) -> CreateReservation {
         self.release_abandoned_creates(mob_id);
         let changes = self.changes.clone();
+        // The number of this create: written by the record that admits it.
+        let begin = self.take_begin();
         if let Some((_, place)) = self
             .declared
             .clone()
@@ -2072,7 +2162,7 @@ impl HostedStores {
             else {
                 return CreateReservation::Taken;
             };
-            let effects = store.apply(Input::RequestCreate { launch });
+            let effects = store.apply(Input::RequestCreate { launch, begin });
             if effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CreateAdmitted))
@@ -2116,7 +2206,7 @@ impl HostedStores {
         let Some(store) = asked else {
             return CreateReservation::Taken;
         };
-        let effects = store.apply(Input::RequestCreate { launch });
+        let effects = store.apply(Input::RequestCreate { launch, begin });
         if effects
             .iter()
             .any(|effect| matches!(effect, Effect::CreateAdmitted))
@@ -2370,6 +2460,9 @@ impl HostedStores {
     /// elsewhere and the store was swept), or another store's mob owns the
     /// id: the hold is settled and its record dropped.
     pub(crate) fn settle_held(&mut self, mob_id: &MobId) {
+        // A hold that is settled begins nothing: the number is carried
+        // because the input has it, and no record writes it here.
+        let begin = self.take_begin();
         for store in self.stores_of_mut(mob_id) {
             // Every record under the id is asked. Only a held one releases
             // its hold: the record refuses the input in every other phase,
@@ -2377,6 +2470,7 @@ impl HostedStores {
             // released is Gone and is dropped below.
             store.apply(Input::ReleaseHeld {
                 outcome: Outcome::Settled,
+                begin,
             });
         }
         let recorded = self.stores().count();
@@ -2469,13 +2563,17 @@ impl HostedStores {
             // lost. It was a mob of the set: its record is filed as a
             // create's is and resolved as created, in memory (the path of
             // its storage is taken from the destroy's report below).
+            let begin = self.take_begin();
             self.push(HostedStore::new(mob_id.clone(), None));
             if let Some(store) = self
                 .by_id
                 .get_mut(mob_id)
                 .and_then(|stores| stores.last_mut())
             {
-                store.apply(Input::RequestCreate { launch: false });
+                store.apply(Input::RequestCreate {
+                    launch: false,
+                    begin,
+                });
                 store.apply(Input::ResolveCreate {
                     outcome: CreateOutcome::Created,
                     in_memory: true,
@@ -2551,6 +2649,58 @@ struct DeclaredDefault {
     canonical_store: std::sync::OnceLock<PathBuf>,
 }
 
+/// The number of a hosted mob's latest begin, held still: while this value
+/// lives, no record of the hosted set is made and nothing of a hosted mob
+/// begins (no load, no re-attempt, no create, no registration of a host's
+/// handle, no release of a held mob). Each of those waits until the value
+/// is dropped, whether the holder's own work then ended well, failed or
+/// panicked.
+///
+/// A host that read a fact from a mob that was not loaded, with the number
+/// the mob had then, compares the two numbers under this value and keeps it
+/// across its own commit: equal numbers say that the record the fact was
+/// read from still stands, began nothing since, and has the same mob under
+/// its id (a host's handle put in the place of a mob that ended moves the
+/// number too). The value carries the number and nothing else: it gives no
+/// way into the set.
+#[non_exhaustive]
+pub struct MobBeginGuard<'a> {
+    number: u64,
+    _still: tokio::sync::RwLockReadGuard<'a, HostedStores>,
+}
+
+impl MobBeginGuard<'_> {
+    /// The number of the mob's latest begin. It is from one increasing
+    /// sequence of the hosted set that starts again with the process, so it
+    /// is compared only with a number read in the same process.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+}
+
+impl std::fmt::Debug for MobBeginGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobBeginGuard")
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a read of a hosted mob's latest begin answered
+/// ([`crate::MobMcpState::try_guard_mob_begin`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MobBeginRead<'a> {
+    /// The number, held still while the guard lives.
+    Guarded(MobBeginGuard<'a>),
+    /// An admission of the hosted set is under way or waits its turn:
+    /// nothing was read and nothing is held. The read never waits.
+    SetBusy,
+    /// No record of the hosted set that holds a number names the mob.
+    NoRecord,
+}
+
 /// The hosted set of one [`crate::MobMcpState`]: the records behind one
 /// lock, with the two change signals over them.
 pub(crate) struct HostedSet {
@@ -2579,6 +2729,7 @@ impl HostedSet {
                 declared: None,
                 managed_epoch: managed_epoch.clone(),
                 changes: changes.clone(),
+                begins: 0,
             }),
             set,
             declared: None,
@@ -2859,6 +3010,27 @@ impl HostedSet {
         self.stores.write().await
     }
 
+    /// Read the number of `mob_id`'s latest begin and hold it still, taking
+    /// the set's read side WITHOUT WAITING. While the answered guard lives
+    /// no record of the set is made and nothing of a hosted mob begins: a
+    /// load, a re-attempt, a create, a registration and a release each take
+    /// the write side and wait for the guard. Where an admission holds the
+    /// write side, or waits for it, nothing is read and nothing is held
+    /// ([`MobBeginRead::SetBusy`]): the caller answers that it could not
+    /// hold, and asks again.
+    pub(crate) fn try_guard_begin(&self, mob_id: &MobId) -> MobBeginRead<'_> {
+        let Ok(stores) = self.stores.try_read() else {
+            return MobBeginRead::SetBusy;
+        };
+        match stores.begin_of(mob_id) {
+            Some(number) => MobBeginRead::Guarded(MobBeginGuard {
+                number,
+                _still: stores,
+            }),
+            None => MobBeginRead::NoRecord,
+        }
+    }
+
     /// The lock itself, for a test that must not wait for it.
     #[cfg(test)]
     pub(crate) fn lock(&self) -> &tokio::sync::RwLock<HostedStores> {
@@ -2874,5 +3046,207 @@ impl HostedSet {
     /// subscribes before it reads and waits here to read again.
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+}
+
+/// Rows of the number a record holds and of its read: the set's one
+/// sequence, and the read that holds the number still. The record's own
+/// rule (a number is written where a record is made and where something of
+/// it begins, and only a number ahead of the record's is taken) has its
+/// rows beside the machine.
+#[cfg(test)]
+mod begin_number_rows {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use meerkat_mob::MobId;
+
+    use super::{HostedSet, HostedStores, LoadAdmission, MobBeginGuard, MobBeginRead, Phase};
+    #[cfg(target_arch = "wasm32")]
+    use crate::tokio;
+
+    /// The numbers the live records hold, each record's own.
+    fn numbers(stores: &HostedStores) -> Vec<u64> {
+        stores
+            .stores()
+            .filter(|store| store.phase() != Phase::Gone)
+            .map(|store| store.record.state().begin)
+            .collect()
+    }
+
+    fn held<'a>(hosted: &'a HostedSet, mob_id: &MobId) -> MobBeginGuard<'a> {
+        match hosted.try_guard_begin(mob_id) {
+            MobBeginRead::Guarded(guard) => guard,
+            other => panic!("the number of {mob_id} is read and held: {other:?}"),
+        }
+    }
+
+    /// Every record is numbered from the set's ONE sequence where it is
+    /// made, so no two records hold one number: a count that each record
+    /// kept for itself from zero would give two records listed one after
+    /// the other the same number. A later pass over a record the set knows
+    /// moves no number; a begin of the record takes a number above every
+    /// number taken before, in whichever record.
+    #[tokio::test]
+    async fn every_record_is_numbered_from_the_sets_one_sequence() {
+        let hosted = HostedSet::new();
+        let ids: Vec<MobId> = ["first-mob", "second-mob", "third-mob"]
+            .into_iter()
+            .map(MobId::from)
+            .collect();
+        let path_of = |mob_id: &MobId| format!("/stores/{mob_id}.sqlite");
+        assert!(matches!(
+            hosted.try_guard_begin(&ids[0]),
+            MobBeginRead::NoRecord
+        ));
+
+        let mut stores = hosted.write().await;
+        for mob_id in &ids {
+            assert!(stores.list(Path::new(&path_of(mob_id)), mob_id));
+        }
+        let listed = numbers(&stores);
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|number| *number > 0), "{listed:?}");
+        assert_eq!(
+            listed.iter().collect::<BTreeSet<_>>().len(),
+            3,
+            "no two records hold one number: {listed:?}"
+        );
+        let first = stores.begin_of(&ids[0]).expect("a number");
+
+        // A second store under an id the set knows is another record, with
+        // another number; the id answers the latest.
+        assert!(stores.list(Path::new("/stores/first-mob-again.sqlite"), &ids[0]));
+        let again = stores.begin_of(&ids[0]).expect("a number");
+        assert!(
+            again > *listed.iter().max().expect("three numbers"),
+            "{again} {listed:?}"
+        );
+        assert_ne!(again, first);
+
+        // A later pass over the records the set knows moves no number.
+        let before = numbers(&stores);
+        for mob_id in &ids {
+            assert!(stores.list(Path::new(&path_of(mob_id)), mob_id));
+        }
+        assert_eq!(numbers(&stores), before);
+
+        // A load of a dormant record begins something of it: its number is
+        // then above every number taken before.
+        let highest = *before.iter().max().expect("four numbers");
+        assert!(matches!(
+            stores.admit_load_as_a_lookup(&ids[1]),
+            LoadAdmission::Admitted { .. }
+        ));
+        let loading = stores.begin_of(&ids[1]).expect("a number");
+        assert!(loading > highest, "{loading} {highest}");
+        let after = numbers(&stores);
+        assert_eq!(
+            after.iter().collect::<BTreeSet<_>>().len(),
+            after.len(),
+            "no two records hold one number: {after:?}"
+        );
+    }
+
+    /// A read made while an admission of the set holds the write side reads
+    /// nothing and holds nothing: it answers that the set is busy, and never
+    /// waits.
+    #[tokio::test]
+    async fn a_read_during_a_begin_answers_that_the_set_is_busy() {
+        let hosted = HostedSet::new();
+        let mob_id = MobId::from("busy-mob");
+        let mut stores = hosted.write().await;
+        assert!(stores.list(Path::new("/stores/busy-mob.sqlite"), &mob_id));
+        assert!(matches!(
+            hosted.try_guard_begin(&mob_id),
+            MobBeginRead::SetBusy
+        ));
+        let number = stores.begin_of(&mob_id).expect("a number");
+        drop(stores);
+        assert_eq!(held(&hosted, &mob_id).number(), number);
+    }
+
+    /// While a number is held, nothing of the set begins: a begin waits for
+    /// the hold, and proceeds when the hold ends, whether the holder's own
+    /// work returned, failed or panicked. The begin then moves the number.
+    #[tokio::test]
+    async fn a_begin_waits_for_a_hold_and_proceeds_when_it_ends_however_it_ends() {
+        for ending in ["returned", "failed", "panicked"] {
+            let hosted = Arc::new(HostedSet::new());
+            let mob_id = MobId::from("held-mob");
+            assert!(
+                hosted
+                    .write()
+                    .await
+                    .list(Path::new("/stores/held-mob.sqlite"), &mob_id)
+            );
+            let hold = held(&hosted, &mob_id);
+            let number = hold.number();
+            // A second read is held beside the first; the write side is not
+            // to be had.
+            assert_eq!(held(&hosted, &mob_id).number(), number, "{ending}");
+            assert!(hosted.lock().try_write().is_err(), "{ending}");
+
+            let begin = tokio::spawn({
+                let hosted = Arc::clone(&hosted);
+                let mob_id = mob_id.clone();
+                async move {
+                    let mut stores = hosted.write().await;
+                    let admitted = matches!(
+                        stores.admit_load_as_a_lookup(&mob_id),
+                        LoadAdmission::Admitted { .. }
+                    );
+                    (admitted, stores.begin_of(&mob_id))
+                }
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !begin.is_finished(),
+                "{ending}: the begin waits while the number is held"
+            );
+            // A read made while the begin waits for the write side reads
+            // nothing and holds nothing: the waiting begin is not passed by
+            // a later read.
+            assert!(
+                matches!(hosted.try_guard_begin(&mob_id), MobBeginRead::SetBusy),
+                "{ending}: a read behind a waiting begin answers that the set is busy"
+            );
+            assert!(!begin.is_finished(), "{ending}");
+
+            match ending {
+                "returned" => drop(hold),
+                "failed" => {
+                    let commit = move || -> Result<(), &'static str> {
+                        let _hold = hold;
+                        Err("the holder's commit failed")
+                    };
+                    assert!(commit().is_err());
+                }
+                _ => {
+                    let unwound =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _hold = hold;
+                            panic!("the holder's commit panicked");
+                        }));
+                    assert!(unwound.is_err());
+                }
+            }
+
+            let (admitted, after) = begin.await.expect("the begin ran");
+            assert!(admitted, "{ending}: the load is admitted behind the hold");
+            assert!(
+                after.expect("a number") > number,
+                "{ending}: the begin moved the number"
+            );
+            assert!(
+                held(&hosted, &mob_id).number() > number,
+                "{ending}: a later read is of the later begin"
+            );
+        }
     }
 }

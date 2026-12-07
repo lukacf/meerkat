@@ -26,14 +26,17 @@ use crate::unified_runtime::{EventQuery, MobEntryRef, UnifiedRuntime};
 
 pub(crate) mod alert_methods;
 mod console_ingress;
+pub(crate) mod forget_methods;
 mod gating_methods;
 pub(crate) mod identity_methods;
 pub(crate) mod memory_methods;
+pub(crate) mod memory_scope_methods;
 pub(crate) mod mob_addressing;
 pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
 pub(crate) mod params;
+pub(crate) mod purge_methods;
 pub(crate) mod question_set_methods;
 pub(crate) mod realm_mcp_methods;
 mod routing_delivery_methods;
@@ -43,6 +46,9 @@ pub(crate) mod storage_methods;
 mod subscribe_methods;
 pub(crate) mod tool_grant_methods;
 pub(crate) mod topology_methods;
+pub(crate) mod work_order_exchange_methods;
+pub(crate) mod work_order_methods;
+pub(crate) mod work_register_methods;
 pub(crate) mod workgraph_methods;
 
 pub use console_ingress::handle_console_ingress_json;
@@ -2269,9 +2275,11 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/routing/routes/delete",
     "meta/memory/index",
     "meta/memory/quarantine/decide",
+    "meta/agent_memory/purge",
     "meta/agent_memory/remember",
     "meta/agent_memory/update",
     "meta/agent_memory/forget",
+    "meta/agent_memory/forget_in_scope",
     "meta/mob_labels/set",
     "meta/mob_labels/delete",
     "meta/run_labels/set",
@@ -2321,7 +2329,10 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
 /// mob's long-term agents
 /// ([`identity_methods::is_identity_family_mutating_method`]), which writes
 /// the mob's identity store, its seats and its held decisions; a WorkGraph
-/// write ([`workgraph_methods::is_workgraph_mutating_method`]); the
+/// write ([`workgraph_methods::is_workgraph_mutating_method`]); a change of
+/// what the host declared for the responsibility register
+/// ([`work_register_methods::is_work_register_host_mutating_method`]), which
+/// only the launch that speaks for its composition records; the
 /// host-executing or externally writing arm of a method a candidate
 /// otherwise serves ([`candidate_launch_refuses_host_execution`]); or a
 /// Flow Editor change ([`candidate_launch_refuses_mobpack_change`]); or a
@@ -2342,6 +2353,7 @@ pub(crate) fn candidate_launch_refuses(
         || realm_mcp_methods::is_realm_mcp_mutating_method(method)
         || identity_methods::is_identity_family_mutating_method(method)
         || workgraph_methods::is_workgraph_mutating_method(method)
+        || work_register_methods::is_work_register_host_mutating_method(method)
         || mob_hosting::is_mob_hosting_mutating_method(method)
         || candidate_launch_refuses_host_execution(method, params)
         || candidate_launch_refuses_mobpack_change(method, params, state_dir)
@@ -2845,7 +2857,8 @@ async fn handle_unified_rpc_json_inner(
     // methods of `identity_methods::IDENTITY_FAMILY_METHODS`) is not such
     // a method: each mob has the family of its own agents, and its arm
     // takes the family of the mob the request names.
-    // `meta/identity/warm`, `meta/identity/resolved_tools` and
+    // `meta/identity/warm`, `meta/identity/guidance_status`,
+    // `meta/identity/resolved_tools` and
     // `meta/identity/routing_status` are not of the family and are served
     // for the mob a request names too.
     // A request that names no mob, or the launch mob, never meets this.
@@ -3207,6 +3220,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/cross_mob/unwire_local",
                 "meta/peer_pubkey",
                 "meta/member_status",
+                "meta/identity/guidance_status",
                 "meta/identity/resolved_tools",
                 "meta/identity/routing_status",
                 "meta/force_cancel_member",
@@ -3270,6 +3284,19 @@ async fn handle_unified_rpc_json_inner(
             if workgraph_configured {
                 methods.extend_from_slice(workgraph_methods::WORKGRAPH_READ_METHODS);
                 methods.extend_from_slice(workgraph_methods::WORKGRAPH_MUTATE_METHODS);
+                // The host's declarations for the responsibility register,
+                // which is kept in the same WorkGraph, on this door alone.
+                methods.extend_from_slice(work_register_methods::WORK_REGISTER_HOST_READ_METHODS);
+                methods.extend_from_slice(work_register_methods::WORK_REGISTER_HOST_MUTATE_METHODS);
+                // The work order doors act through the same service; the
+                // host's exchange declaration is applied and read beside
+                // them, on this door.
+                methods.extend_from_slice(work_order_methods::WORK_ORDER_READ_METHODS);
+                methods.extend_from_slice(work_order_methods::WORK_ORDER_MUTATE_METHODS);
+                methods.extend_from_slice(&[
+                    work_order_exchange_methods::EXCHANGES_GET_METHOD,
+                    work_order_exchange_methods::EXCHANGES_APPLY_METHOD,
+                ]);
             }
             // Mob announcement methods are advertised only when the host
             // enabled them.
@@ -3353,6 +3380,14 @@ async fn handle_unified_rpc_json_inner(
                 {
                     methods.push("meta/agent_memory/forget");
                 }
+                // A record of a shared scope is retired through the
+                // provider's authored forget.
+                if identity_ctx
+                    .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                    .is_some_and(|provider| provider.supports_authored_writes())
+                {
+                    methods.push(memory_scope_methods::FORGET_IN_SCOPE_METHOD);
+                }
                 if identity_ctx
                     .and_then(|ctx| ctx.agent_memory_provider.as_ref())
                     .is_some_and(|provider| provider.supports_supersede())
@@ -3364,6 +3399,12 @@ async fn handle_unified_rpc_json_inner(
                     .is_some_and(|provider| provider.supports_manifest())
                 {
                     methods.push("meta/agent_memory/manifest");
+                }
+                if identity_ctx
+                    .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                    .is_some_and(|provider| provider.supports_purge())
+                {
+                    methods.push(purge_methods::PURGE_METHOD);
                 }
             }
             // Cross-mob directory always advertised when configured
@@ -3503,6 +3544,26 @@ async fn handle_unified_rpc_json_inner(
                     name = mob_addressing::MOB_ADDRESSING_FEATURE,
                     "mob addressing feature capability refused"
                 ),
+            }
+            // The gateway serves work orders for this mob (it has a
+            // WorkGraph), and says whether its launch carries the applied
+            // exchange declaration. A client checks for the first before it
+            // shows work orders.
+            if methods.contains(&"meta/workgraph/orders/list") {
+                let mut names = vec![work_order_methods::WORK_ORDERS_FEATURE];
+                if work_order_exchange_methods::launch_declaration_stands(runtime.work_order_host())
+                    .await
+                {
+                    names.push(work_order_exchange_methods::WORK_ORDER_LAUNCH_DECLARATION_FEATURE);
+                }
+                for name in names {
+                    match crate::live_contracts::FeatureCapability::new(name) {
+                        Ok(capability) => feature_capabilities.push(capability),
+                        Err(error) => {
+                            tracing::error!(error, name, "work order feature capability refused");
+                        }
+                    }
+                }
             }
             // The gateway serves the methods over the mobs of its host
             // (`meta/mobs/*`): it lists them, and names the feature a
@@ -4317,28 +4378,24 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             match parse_agent_memory_forget_params(&params) {
-                Ok(forget_request) => match identity_runtime
-                    .forget_agent_memory_target_by(
-                        &forget_request.realm,
-                        &forget_request.identity,
-                        &forget_request.target,
-                        crate::memory::records::MemoryAuthor::Application,
-                    )
-                    .await
-                {
-                    Ok(forgotten) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(agent_memory_forget_answer(&forgotten)),
-                        error: None,
-                    },
-                    Err(err) => JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: None,
-                        error: Some(agent_memory_target_rpc_error("forget", err)),
-                    },
-                },
+                Ok(forget_request) => {
+                    match forget_methods::forget_as_the_host(identity_runtime, &forget_request)
+                        .await
+                    {
+                        Ok(forgotten) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(agent_memory_forget_answer(&forgotten)),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(agent_memory_target_rpc_error("forget", err)),
+                        },
+                    }
+                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -4350,6 +4407,25 @@ async fn handle_unified_rpc_json_inner(
                     }),
                 },
             }
+        }
+        "meta/agent_memory/forget_in_scope" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            memory_scope_methods::handle_forget_in_scope(identity_runtime, &params, response_id)
+                .await
         }
         "meta/agent_memory/recall" => {
             let identity_ctx = request_identity!();
@@ -4447,6 +4523,24 @@ async fn handle_unified_rpc_json_inner(
                     }),
                 },
             }
+        }
+        "meta/agent_memory/purge" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            purge_methods::handle_purge(identity_runtime, &params, response_id).await
         }
         "meta/agent_memory/manifest" => {
             let identity_ctx = request_identity!();
@@ -4995,6 +5089,13 @@ async fn handle_unified_rpc_json_inner(
                         family: family.as_ref(),
                         requester: identity_methods::stdio_requester(),
                         access: None,
+                        // The stdio host's change is refused before the
+                        // family only on a candidate launch.
+                        tools_change_refused: (!speaks_for_composition)
+                            .then_some(identity_methods::TOOLS_CHANGE_CANDIDATE_LAUNCH),
+                        // The stdio host is the operator: its tool
+                        // overrides are the family's to judge.
+                        tools: identity_methods::SurfaceTools::Left,
                     };
                     identity_methods::handle_identity_family_rpc(
                         &surface,
@@ -5310,6 +5411,26 @@ async fn handle_unified_rpc_json_inner(
                 "the identity status read and the session tool-scope snapshot",
                 response_id.clone(),
                 mob_methods::handle_identity_resolved_tools(
+                    &mob,
+                    identity_ctx.map(|ctx| ctx.runtime.runtime()),
+                    response_id,
+                    &request.params,
+                ),
+            )
+            .await
+        }
+        // The read of where a member's current session stands with each
+        // guidance the product gives it. Same deadline posture: it crosses
+        // the identity-runtime status read, then reads the session's
+        // committed document, and wakes nothing.
+        "meta/identity/guidance_status" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            with_read_deadline(
+                "meta/identity/guidance_status",
+                "the identity status read and the session's committed guidance state",
+                response_id.clone(),
+                mob_methods::handle_identity_guidance_status(
                     &mob,
                     identity_ctx.map(|ctx| ctx.runtime.runtime()),
                     response_id,
@@ -8063,6 +8184,99 @@ async fn handle_unified_rpc_json_inner(
                 },
             }
         }
+        // The host's declarations of the register's host facts act on the
+        // mob the request names, through the host's one record of them. The
+        // register is kept in the mob's WorkGraph: where the mob has none,
+        // these methods answer as the WorkGraph's own do.
+        method if work_register_methods::is_work_register_host_method(method) => {
+            let mob = request_mob!();
+            let served = if mob.workgraph_service().is_some() {
+                work_register_methods::handle_work_register_host_method(
+                    &runtime.work_register_declarations(),
+                    &mob.mob_handle(),
+                    method,
+                    &request.params,
+                )
+                .await
+            } else {
+                Err(workgraph_methods::workgraph_unavailable_error())
+            };
+            match served {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // The exchange is the host's own, one for all its mobs: its doors
+        // address no mob, and this is the host's door.
+        method if work_order_exchange_methods::is_exchange_method(method) => {
+            match work_order_exchange_methods::handle_exchange_method(
+                runtime.work_order_host(),
+                true,
+                method,
+                &request.params,
+            )
+            .await
+            {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // The order doors act on the mob the request names, as the caller,
+        // with the host's answers about an offer's acceptor.
+        method if work_order_methods::is_work_order_method(method) => {
+            let mob = request_mob!();
+            let service = mob.workgraph_service();
+            let admission = mob.workgraph_admission();
+            let facts = runtime.work_order_host_facts(mob.mob_handle());
+            match work_order_methods::handle_work_order_method(
+                service.as_ref(),
+                &admission,
+                Some(facts),
+                Some(runtime.work_order_host()),
+                workgraph_methods::WorkgraphSurface::HostStdin,
+                method,
+                &request.params,
+            )
+            .await
+            {
+                Ok(result) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
+        // This arm stays after the arms of the register's host methods, the
+        // exchange and the order doors: the WorkGraph family is told by the
+        // prefix `meta/workgraph/`, which their names share, so an arm of
+        // theirs placed after this one would never be reached.
         method if workgraph_methods::is_workgraph_method(method) => {
             let mob = request_mob!();
             let service = mob.workgraph_service();
@@ -9803,6 +10017,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    mod scoped_memory;
+
     /// A candidate launch refuses each roster change, each member input and
     /// each operator mutation typed, with the refusal a candidate answers
     /// for an announcement change; a launch that speaks for its composition,
@@ -10082,6 +10298,26 @@ mod tests {
             assert!(
                 super::candidate_launch_refusal(true, None, method, params, json!(7)).is_none(),
                 "an authoritative launch serves {method}"
+            );
+        }
+    }
+
+    /// The guidance read changes nothing and wakes nothing: a candidate
+    /// launch answers it, as an authoritative launch does.
+    #[test]
+    fn a_candidate_launch_answers_the_guidance_read() {
+        let read = json!({ "identity": "review:singleton" });
+        for authoritative in [false, true] {
+            assert!(
+                super::candidate_launch_refusal(
+                    authoritative,
+                    None,
+                    "meta/identity/guidance_status",
+                    &read,
+                    json!(7)
+                )
+                .is_none(),
+                "authoritative {authoritative}: the launch serves meta/identity/guidance_status"
             );
         }
     }
@@ -10653,6 +10889,10 @@ mod tests {
         }
     }
 
+    mod forget_owner_kept;
+    mod purge;
+    mod set_aside_reach;
+
     #[derive(Debug, Default)]
     struct EmptyRosterProvider;
 
@@ -10987,6 +11227,9 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )
     }
+
+    mod forget_in_scope_realm;
+    mod purge_realm;
 
     pub(super) fn rpc_test_mob_spec(
         temp_dir: &tempfile::TempDir,
@@ -20112,5 +20355,314 @@ comms = true
             .resolve_mob(None)
             .await
             .expect("the default mob resolves")
+    }
+}
+
+#[cfg(test)]
+mod memory_operator_contract {
+    //! The Console contract for retiring and purging shared memory. Only setup and
+    //! readback use the store directly; every operation under test is an HTTP RPC.
+
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp};
+    use meerkat_mob::MobDefinition;
+    use ring::rand::{SecureRandom, SystemRandom};
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::access::{AccessControlConfig, AccessController, AccessRule};
+    use crate::console_auth_config::parse_console_auth_config;
+    use crate::identity_first::{
+        AgentMemoryConfig, AgentMemoryForgetResult, AgentMemoryProvider, AgentMemoryPurgeResult,
+        MutableRosterProvider,
+    };
+    use crate::memory::{
+        MemoryAuthor, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope, NewMemoryRecord,
+        RecordStatus, SqliteAgentMemoryStore,
+    };
+    use crate::rpc::{JsonRpcError, JsonRpcResponse};
+    use crate::{RuntimeDecisionState, UnifiedRuntime};
+
+    const REALM: &str = "default";
+    const RETIRER: &str = "retirer@example.invalid";
+    const PURGER: &str = "purger@example.invalid";
+    const ISSUER: &str = "http://127.0.0.1/memory-contract";
+    const AUDIENCE: &str = "console-memory-contract";
+
+    fn access_controller() -> AccessController {
+        let allow = |id: &str, subject: &str, action: &str| AccessRule {
+            id: id.into(),
+            subjects: vec![subject.into()],
+            actions: vec![action.into()],
+            ..Default::default()
+        };
+        AccessController::new(AccessControlConfig {
+            enabled: true,
+            // Neither caller is an access administrator.
+            admins: vec!["access-owner@example.invalid".into()],
+            rules: vec![
+                allow("retire-mob-records", RETIRER, "mob.memory.delete"),
+                AccessRule {
+                    agents: vec!["*".into()],
+                    ..allow("purge-agent-records", RETIRER, "agent.memory.admin")
+                },
+                allow("purge-shared-records", PURGER, "agent.memory.admin"),
+            ],
+            ..Default::default()
+        })
+        .expect("valid access rules")
+    }
+
+    fn console_logins() -> (RuntimeDecisionState, String, String) {
+        let mut bytes = [0; 32];
+        SystemRandom::new().fill(&mut bytes).expect("test entropy");
+        let secret = URL_SAFE_NO_PAD.encode(bytes);
+        let decisions = parse_console_auth_config(&json!({
+            "provider": "jwt", "accounts": "personal", "shared_secret": secret,
+            "issuer": ISSUER, "audience": AUDIENCE, "email_allowlist": [RETIRER, PURGER],
+        }))
+        .expect("configure the in-process test issuer");
+        let sign = |subject: &str| {
+            let now = get_current_timestamp();
+            encode(
+                &Header::default(),
+                &json!({"iss": ISSUER, "aud": AUDIENCE, "sub": subject, "email": subject,
+                    "iat": now, "exp": now + 3600}),
+                &EncodingKey::from_secret(secret.as_bytes()),
+            )
+            .expect("sign the test caller's token")
+        };
+        (decisions, sign(RETIRER), sign(PURGER))
+    }
+
+    struct Operator<'a> {
+        router: &'a Router,
+        token: String,
+    }
+
+    impl Operator<'_> {
+        async fn rpc<R: DeserializeOwned>(
+            &self,
+            method: &str,
+            params: &Value,
+        ) -> Result<R, JsonRpcError> {
+            let request = Request::post("/console/rpc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                .body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                        .to_string(),
+                ))
+                .expect("build the Console request");
+            let response = self
+                .router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("serve RPC");
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            let body = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read bounded reply");
+            let reply: JsonRpcResponse = serde_json::from_slice(&body).expect("JSON-RPC reply");
+            assert_eq!(reply.jsonrpc, "2.0");
+            assert_eq!(reply.id, 1);
+            match (reply.result, reply.error) {
+                (Some(result), None) => {
+                    Ok(serde_json::from_value(result).expect("typed memory receipt"))
+                }
+                (None, Some(error)) => Err(error),
+                other => panic!("expected exactly one result or error for {method}, got {other:?}"),
+            }
+        }
+
+        async fn forget(&self, params: &Value) -> Result<AgentMemoryForgetResult, JsonRpcError> {
+            self.rpc("meta/agent_memory/forget_in_scope", params).await
+        }
+
+        async fn purge(&self, params: &Value) -> Result<AgentMemoryPurgeResult, JsonRpcError> {
+            self.rpc("meta/agent_memory/purge", params).await
+        }
+    }
+
+    fn assert_denied(error: JsonRpcError, action: &str) {
+        assert_eq!(error.code, -32030, "{error:?}");
+        let data = error.data.expect("structured access refusal");
+        assert_eq!(data["kind"], "access_denied");
+        assert_eq!(data["action"], action);
+    }
+
+    async fn seed(store: &SqliteAgentMemoryStore, scope: &MemoryScope, title: &str) -> String {
+        let receipt = store
+            .remember_authored(
+                scope,
+                NewMemoryRecord {
+                    kind: MemoryKind::Fact,
+                    title: title.into(),
+                    description: format!("Description of {title}"),
+                    body: format!("Body of {title}"),
+                    tags: vec!["contract".into()],
+                    evidence: vec![],
+                    verification: None,
+                },
+                MemoryAuthor::Application,
+            )
+            .await
+            .expect("seed a shared record");
+        assert_eq!(receipt.status, RecordStatus::Active);
+        receipt.memory_id
+    }
+
+    async fn read_record(store: &SqliteAgentMemoryStore, id: &str) -> MemoryRecord {
+        store
+            .record_by_id(REALM, id)
+            .await
+            .expect("read SQLite")
+            .expect("record must still exist")
+    }
+
+    #[tokio::test]
+    async fn console_shared_memory_forget_and_purge_enforce_distinct_grants_and_exact_scope() {
+        let dir = tempfile::tempdir().expect("disposable state");
+        let memory_root = dir.path().join("memory");
+        let store =
+            Arc::new(SqliteAgentMemoryStore::open(&memory_root).expect("open runtime store"));
+        let observer =
+            SqliteAgentMemoryStore::open(&memory_root).expect("independent SQLite handle");
+        let definition = MobDefinition::from_toml(
+            r#"
+        [mob]
+        id = "memory-contract"
+        [profiles.worker]
+        model = "gpt-5.5"
+        runtime_mode = "turn_driven"
+    "#,
+        )
+        .expect("turn-driven profile");
+        let mob = MemoryScope::Mob {
+            realm: REALM.into(),
+            mob: definition.id.to_string(),
+        };
+        let realm = MemoryScope::Realm {
+            realm: REALM.into(),
+        };
+        let mob_id = seed(&store, &mob, "Mob note").await;
+        let realm_id = seed(&store, &realm, "Realm note").await;
+        let original = read_record(&observer, &mob_id).await;
+        let sentinel = read_record(&observer, &realm_id).await;
+        assert_eq!(original.scope, mob);
+        assert_eq!(sentinel.scope, realm);
+        assert_eq!(original.body, "Body of Mob note");
+
+        let runtime = Box::pin(
+            UnifiedRuntime::builder()
+                .definition(definition)
+                .persistent_state(dir.path().join("runtime"))
+                .roster_provider(Arc::new(MutableRosterProvider::new(vec![])))
+                .agent_memory(store, AgentMemoryConfig::default())
+                .access_controller(access_controller())
+                .build(),
+        )
+        .await
+        .expect("build the idle identity runtime");
+        let (decisions, retire_token, purge_token) = console_logins();
+        let router = runtime.build_console_json_router(decisions);
+        let retirer = Operator {
+            router: &router,
+            token: retire_token,
+        };
+        let purger = Operator {
+            router: &router,
+            token: purge_token,
+        };
+        let in_mob =
+            |id: &str| json!({"scope": {"kind": "mob", "key": mob.key()}, "memory_id": id});
+        let in_realm = |id: &str| json!({"scope": {"kind": "realm"}, "memory_id": id});
+
+        // Same caller and same live realm record: a mob grant permits the call in
+        // mob scope but not a realm mutation. Neither outcome retires the record.
+        let miss = retirer
+            .forget(&in_mob(&realm_id))
+            .await
+            .expect("allowed mob forget");
+        assert_eq!(miss.memory_id, realm_id);
+        assert!(!miss.deleted);
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+        assert_denied(
+            retirer.forget(&in_realm(&realm_id)).await.unwrap_err(),
+            "agent.memory.delete",
+        );
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+
+        let active_error = purger.purge(&in_mob(&mob_id)).await.unwrap_err();
+        assert_eq!(active_error.code, -32602);
+        let data = active_error.data.expect("typed active-record refusal");
+        assert_eq!(data["kind"], "record_not_tombstoned");
+        assert_eq!(data["memory_id"], mob_id);
+        assert_eq!(data["status"], "active");
+        assert_eq!(read_record(&observer, &mob_id).await, original);
+
+        let forgotten = retirer
+            .forget(&in_mob(&mob_id))
+            .await
+            .expect("mob delete grant");
+        assert!(forgotten.deleted);
+        assert_eq!(forgotten.memory_id, mob_id);
+        let revision = &forgotten.memory_id;
+        let retired = read_record(&observer, revision).await;
+        assert_eq!(retired.id, original.id);
+        assert_eq!(retired.status, RecordStatus::Tombstoned);
+        assert_eq!(retired.title, original.title);
+        assert_eq!(retired.description, original.description);
+        assert_eq!(retired.body, original.body);
+        assert_eq!(retired.tags, original.tags);
+        assert_eq!(retired.provenance, original.provenance);
+        let retry = retirer
+            .forget(&in_mob(revision))
+            .await
+            .expect("forget retry");
+        assert!(!retry.deleted);
+
+        // The caller holds agent.memory.admin on agents, not on shared records.
+        assert_denied(
+            retirer.purge(&in_mob(revision)).await.unwrap_err(),
+            "agent.memory.admin",
+        );
+        assert_eq!(read_record(&observer, revision).await, retired);
+        let wrong_scope = purger
+            .purge(&in_realm(revision))
+            .await
+            .expect("allowed realm purge");
+        assert_eq!(wrong_scope.memory_id, *revision);
+        assert!(!wrong_scope.purged);
+        assert!(wrong_scope.purged_ids.is_empty());
+        assert_eq!(read_record(&observer, revision).await, retired);
+
+        let purged = purger
+            .purge(&in_mob(revision))
+            .await
+            .expect("unscoped memory admin grant");
+        assert!(purged.purged);
+        assert_eq!(purged.memory_id, *revision);
+        assert_eq!(purged.purged_ids.as_slice(), std::slice::from_ref(revision));
+        let blank = read_record(&observer, revision).await;
+        assert_eq!(blank.id, retired.id);
+        assert_eq!(blank.scope, mob);
+        assert_eq!(blank.status, RecordStatus::Tombstoned);
+        assert!(blank.title.is_empty());
+        assert!(blank.description.is_empty());
+        assert!(blank.body.is_empty());
+        assert!(blank.tags.is_empty());
+        assert_eq!(read_record(&observer, &realm_id).await, sentinel);
+
+        drop(router);
+        let report = runtime.shutdown().await;
+        assert!(report.cleanup_completed(), "{report:?}");
     }
 }

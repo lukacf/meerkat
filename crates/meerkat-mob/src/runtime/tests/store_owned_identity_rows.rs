@@ -34,6 +34,15 @@ mod definition_update;
 // consent.
 mod lineage;
 mod owned_edges;
+// Controls on the removing entry of a row's tool overrides: no spec, row or
+// export holds a `disable`, whichever writer builds it.
+mod removing_entry_controls;
+// The gate on tool choices: closed wherever it is not opened, at each of
+// the four writers of a row, and opened by no shipped source.
+mod tool_choice_gate;
+// A store-owned identity's tool overrides: who may set them, and how each
+// build of its member takes them from its row.
+mod tool_overrides;
 
 const STEP: Duration = Duration::from_mins(1);
 
@@ -8466,9 +8475,27 @@ async fn a_pre_adopt_roster_generation_retires_nothing() {
 
 impl StoreOwnedMob {
     /// A host surface's update of `name` to `spec` as `operation_id`,
-    /// decided against the spec whose digest is `expected`.
+    /// decided against the spec whose digest is `expected`, under the gate
+    /// on tool choices as the update's constructor leaves it: closed.
     async fn update(
         &self,
+        operation_id: &str,
+        spec: CreatedIdentitySpec,
+        expected: &str,
+    ) -> Result<crate::runtime::IdentityUpdateOutcome, MobError> {
+        self.update_under(
+            crate::identity::IdentityToolChoiceGate::closed(),
+            operation_id,
+            spec,
+            expected,
+        )
+        .await
+    }
+
+    /// [`Self::update`], under the gate on tool choices `gate`.
+    async fn update_under(
+        &self,
+        gate: crate::identity::IdentityToolChoiceGate,
         operation_id: &str,
         spec: CreatedIdentitySpec,
         expected: &str,
@@ -8481,7 +8508,8 @@ impl StoreOwnedMob {
                     IdentityChangeRequesterInput::host("console"),
                     spec,
                     expected,
-                ),
+                )
+                .with_tool_choice_gate(gate),
                 ALLOW,
             ),
         )

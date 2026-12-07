@@ -1,0 +1,822 @@
+#![cfg(all(feature = "skills", feature = "workgraph"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::large_futures
+)]
+//! The work order guidance, as the agent factory gives it.
+//!
+//! The guidance is the product's own text: the builtin skill `work-orders`.
+//! The factory matches it to a build that composes the native WorkGraph
+//! operations named in the text. No host, mob or caller passes the text:
+//!
+//! - a session the build creates reads it in its first prompt;
+//! - a session the build continues, whose tools now include the order tools,
+//!   is given it once, as one typed skill-context block at the head of the
+//!   input of its next fresh run, and never again;
+//! - a build whose tools do not include the order tools is given nothing.
+
+use std::sync::Arc;
+
+use meerkat::{AgentBuildConfig, AgentFactory};
+use meerkat_client::TestClient;
+use meerkat_core::skills::{SkillKey, SkillName};
+use meerkat_core::{
+    AgentToolDispatcher, Config, ContentBlock, Message, Provider, RealmId, Session,
+    ToolCategoryOverride,
+};
+
+/// The skill key of the guidance.
+fn guidance_key() -> SkillKey {
+    SkillKey::builtin(SkillName::parse(meerkat::WORK_ORDER_GUIDANCE_SKILL).unwrap())
+}
+
+/// A sentence only the guidance text holds.
+const GUIDANCE_SENTENCE: &str = "It applies when your tools include";
+
+/// The WorkGraph tools of a build, with or without the nine order tools.
+fn workgraph_tools(order_tools: bool) -> Arc<dyn AgentToolDispatcher> {
+    let surface = meerkat::WorkGraphToolSurface::new(meerkat::WorkGraphService::new(Arc::new(
+        meerkat::MemoryWorkGraphStore::new(),
+    )));
+    if order_tools {
+        Arc::new(surface.with_order_tools())
+    } else {
+        Arc::new(surface)
+    }
+}
+
+/// A build with the WorkGraph tools on, on `session` when it continues one.
+fn build(session: Option<Session>, order_tools: bool) -> AgentBuildConfig {
+    AgentBuildConfig {
+        provider: Some(Provider::Anthropic),
+        llm_client_override: Some(Arc::new(TestClient::for_provider(Provider::Anthropic))),
+        override_builtins: ToolCategoryOverride::Disable,
+        override_workgraph: ToolCategoryOverride::Enable,
+        realm_id: Some(RealmId::parse("dev").expect("a realm")),
+        workgraph_namespace_grant: Some(
+            meerkat::WorkGraphNamespaceGrant::new("dev", "default").unwrap(),
+        ),
+        workgraph_tools: Some(workgraph_tools(order_tools)),
+        resume_session: session,
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    }
+}
+
+fn factory(temp: &tempfile::TempDir) -> AgentFactory {
+    AgentFactory::new(temp.path().join("sessions"))
+}
+
+/// The first prompt of a session.
+fn first_prompt(session: &Session) -> String {
+    match session.messages().first() {
+        Some(Message::System(system)) => system.content.clone(),
+        other => panic!("a session starts with its prompt, got {other:?}"),
+    }
+}
+
+/// For each user message of the transcript, in order, how many guidance
+/// blocks it holds.
+fn guidance_blocks_per_user_message(session: &Session) -> Vec<usize> {
+    let key = guidance_key();
+    session
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(
+                user.content
+                    .iter()
+                    .filter(|block| {
+                        matches!(block, ContentBlock::SkillContext { skill_key, .. } if *skill_key == key)
+                    })
+                    .count(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A session created by a build whose tools include the order tools reads
+/// the guidance in its first prompt, and its build records the skill.
+#[tokio::test]
+async fn a_new_session_whose_tools_include_the_order_tools_reads_the_guidance_in_its_first_prompt()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let agent = factory(&temp)
+        .build_agent(build(None, true), &Config::default())
+        .await
+        .expect("a build with the order tools");
+    let prompt = first_prompt(agent.session());
+    assert!(
+        prompt.contains(GUIDANCE_SENTENCE),
+        "the first prompt holds the guidance"
+    );
+    assert!(
+        agent
+            .session()
+            .session_metadata()
+            .unwrap()
+            .tooling
+            .active_skills
+            .is_some_and(|skills| skills.contains(&guidance_key())),
+        "the build records the guidance among the session's skills"
+    );
+}
+
+/// A build whose WorkGraph tools hold no order tool is given no guidance:
+/// neither in its first prompt nor at a run.
+#[tokio::test]
+async fn a_session_whose_tools_hold_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(build(None, false), &Config::default())
+        .await
+        .expect("a build without the order tools");
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    agent.run("one turn".to_string().into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(agent.session()),
+        vec![0],
+        "no guidance block reaches a session without the order tools"
+    );
+}
+
+/// A session that ran before its tools included the order tools is given
+/// the guidance once: the first fresh run of the build that gains them
+/// carries one guidance block at the head of its input, and the next run
+/// carries none. Its first prompt is not rewritten.
+#[tokio::test]
+async fn a_continued_session_that_gains_the_order_tools_is_given_the_guidance_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let mut before = factory
+        .build_agent(build(None, false), &config)
+        .await
+        .expect("the first build, without the order tools");
+    before
+        .run("a turn before".to_string().into())
+        .await
+        .unwrap();
+    let prompt_before = first_prompt(before.session());
+    assert!(!prompt_before.contains(GUIDANCE_SENTENCE));
+
+    let mut after = factory
+        .build_agent(build(Some(before.session().clone()), true), &config)
+        .await
+        .expect("the build that continues the session with the order tools");
+    assert_eq!(
+        first_prompt(after.session()),
+        prompt_before,
+        "the first prompt of a continued session is not rewritten"
+    );
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0],
+        "a build gives nothing: only a fresh run start does"
+    );
+
+    after
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0, 1],
+        "the first fresh run carries the guidance once"
+    );
+    let given = after
+        .session()
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User(user) => Some(user),
+            _ => None,
+        })
+        .expect("the run's user message");
+    assert!(
+        matches!(
+            given.content.first(),
+            Some(ContentBlock::SkillContext { skill_key, text })
+                if *skill_key == guidance_key() && text.contains(GUIDANCE_SENTENCE)
+        ),
+        "the guidance block is the head of the run's input and holds the text"
+    );
+
+    after
+        .run("the second run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0, 1, 0],
+        "the next run carries none: the guidance is given once"
+    );
+
+    // A later build that continues the session finds it given.
+    let mut later = factory
+        .build_agent(build(Some(after.session().clone()), true), &config)
+        .await
+        .expect("a later build of the same session");
+    later
+        .run("a run of a later build".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(later.session()),
+        vec![0, 1, 0, 0],
+        "a later build does not give it again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Where a session stands with the guidance: the typed state its document
+// authority holds, which the factory's observation and the agent's run start
+// move.
+// ---------------------------------------------------------------------------
+
+use meerkat_core::skills::{
+    ResolvedSkill, SkillCollection, SkillDescriptor, SkillEngine, SkillError, SkillFilter,
+    SkillRuntime,
+};
+use meerkat_core::{
+    AgentEvent, GuidanceDeferReason, GuidanceRoad, GuidanceUnavailableReason, RuntimeBuildMode,
+    SessionGuidance, SessionGuidanceStatus,
+};
+
+/// The session's record of the guidance, if a build observed it.
+fn guidance_record(session: &Session) -> Option<SessionGuidance> {
+    session
+        .guidance_state()
+        .expect("the guidance state reads")
+        .and_then(|state| state.of(meerkat::WORK_ORDER_GUIDANCE_SKILL).cloned())
+}
+
+fn guidance_status(session: &Session) -> Option<SessionGuidanceStatus> {
+    guidance_record(session).map(|record| record.status)
+}
+
+const GIVEN_AT_BIRTH: SessionGuidanceStatus = SessionGuidanceStatus::Given {
+    road: GuidanceRoad::Birth,
+};
+const GIVEN_AT_RUN_START: SessionGuidanceStatus = SessionGuidanceStatus::Given {
+    road: GuidanceRoad::RunStart,
+};
+const AWAITING_RUN_START: SessionGuidanceStatus = SessionGuidanceStatus::Deferred {
+    reason: GuidanceDeferReason::AwaitingRunStart,
+};
+const AWAITING_FIRST_RUN: SessionGuidanceStatus = SessionGuidanceStatus::Deferred {
+    reason: GuidanceDeferReason::AwaitingFirstRun,
+};
+
+fn unavailable(reason: GuidanceUnavailableReason) -> Option<SessionGuidanceStatus> {
+    Some(SessionGuidanceStatus::Unavailable { reason })
+}
+
+/// A session that ran one turn before its tools included the order tools.
+async fn session_that_ran_without_the_order_tools(factory: &AgentFactory) -> Session {
+    let mut before = factory
+        .build_agent(build(None, false), &Config::default())
+        .await
+        .expect("the first build, without the order tools");
+    before
+        .run("a turn before".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(guidance_record(before.session()), None);
+    before.session().clone()
+}
+
+/// The registry supplies the actual rendering input. A matching key alone
+/// cannot make a shortened rendering proof of full delivery.
+#[tokio::test]
+async fn the_delivery_proof_matches_the_complete_registered_skill() {
+    use meerkat_core::skills::SkillSource;
+    use meerkat_skills::renderer::render_injection_with_limit;
+
+    let guidance = meerkat::work_order_product_guidance().expect("product guidance");
+    let key = guidance.skill_key();
+    let document = meerkat_skills::EmbeddedSkillSource::new()
+        .load(&key)
+        .await
+        .expect("registered builtin");
+    let full = render_injection_with_limit(&key, &document.body, usize::MAX);
+    assert!(guidance.matches_rendering(&key, &full));
+    let short = render_injection_with_limit(&key, &document.body, full.len() - 1);
+    assert!(!guidance.matches_rendering(&key, &short));
+}
+
+/// A session born with the text reads given at birth, at the product's
+/// current version and the digest of its text.
+#[tokio::test]
+async fn a_new_session_reads_given_at_birth_at_the_products_version_and_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = factory(&temp)
+        .build_agent(build(None, true), &Config::default())
+        .await
+        .unwrap();
+    let record = guidance_record(agent.session()).expect("a record of the guidance");
+    assert_eq!(record.status, GIVEN_AT_BIRTH);
+    assert_eq!(
+        record.version,
+        u64::from(meerkat::WORK_ORDER_GUIDANCE_VERSION)
+    );
+    let current = meerkat::WORK_ORDER_GUIDANCE_VERSIONS
+        .last()
+        .expect("the version table has a row");
+    assert_eq!(record.content_sha256, current.content_sha256);
+}
+
+/// A session whose builds never composed an order tool holds no guidance
+/// state at all.
+#[tokio::test]
+async fn a_session_without_the_order_tools_holds_no_guidance_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let agent = factory
+        .build_agent(build(Some(session), false), &Config::default())
+        .await
+        .unwrap();
+    assert_eq!(guidance_record(agent.session()), None);
+    assert!(
+        agent
+            .session()
+            .metadata()
+            .get(meerkat_core::SESSION_GUIDANCE_STATE_KEY)
+            .is_none()
+    );
+}
+
+/// A session a build continues with the order tools reads deferred until its
+/// first fresh run, and given at a run start after it; the run announces the
+/// block as the typed skill activation it is, once.
+#[tokio::test]
+async fn a_continued_session_reads_deferred_until_its_first_fresh_run_and_given_after() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    let mut after = factory
+        .build_agent(
+            AgentBuildConfig {
+                event_tx: Some(tx),
+                ..build(Some(session), true)
+            },
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(after.session()), Some(AWAITING_RUN_START));
+
+    after
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
+    after
+        .run("the second run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
+
+    let mut activations = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::SkillsResolved { skills, .. } = event {
+            activations.push(skills);
+        }
+    }
+    assert_eq!(
+        activations,
+        vec![vec![guidance_key()]],
+        "the block is announced once, as a skill activation"
+    );
+}
+
+/// A session that was owed the text and never given it is no longer owed it
+/// once a build composes no order tool; nothing reaches its runs.
+#[tokio::test]
+async fn a_build_that_loses_the_order_tools_owes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let owed = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(owed.session()), Some(AWAITING_RUN_START));
+
+    let mut without = factory
+        .build_agent(build(Some(owed.session().clone()), false), &config)
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_status(without.session()),
+        Some(SessionGuidanceStatus::NotApplicable)
+    );
+    without.run("a run".to_string().into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(without.session()),
+        vec![0, 0]
+    );
+}
+
+/// A spec-pinned build keeps its first prompt a function of the member's
+/// portable spec: the text is not in it, the session is owed it, and its
+/// first fresh run gives it.
+#[tokio::test]
+async fn a_spec_pinned_new_session_keeps_its_prompt_and_is_given_the_text_at_its_first_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(
+            AgentBuildConfig {
+                host_prompt_sections: meerkat_core::service::HostPromptSections::SpecPinned,
+                ..build(None, true)
+            },
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_status(agent.session()), Some(AWAITING_FIRST_RUN));
+
+    agent.run("the first run".to_string().into()).await.unwrap();
+    assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![1]);
+    assert_eq!(guidance_status(agent.session()), Some(GIVEN_AT_RUN_START));
+}
+
+/// A prefix can include a caller's byte-limited skill block but end before
+/// the run that first received the complete guidance. The full fork and the
+/// prefix must not inherit the same delivery fact.
+#[tokio::test]
+async fn a_fork_that_keeps_only_a_shorter_rendering_is_owed_the_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let mut before = factory
+        .build_agent(build(None, false), &config)
+        .await
+        .unwrap();
+    before
+        .run(meerkat_core::ContentInput::Blocks(vec![
+            ContentBlock::SkillContext {
+                skill_key: guidance_key(),
+                text: "[truncated]".into(),
+            },
+            ContentBlock::Text {
+                text: "before order tools".into(),
+            },
+        ]))
+        .await
+        .unwrap();
+    let prefix = before.session().messages().len();
+    assert_eq!(guidance_blocks_per_user_message(before.session()), vec![1]);
+    assert!(guidance_record(before.session()).is_none());
+
+    let mut after = factory
+        .build_agent(build(Some(before.session().clone()), true), &config)
+        .await
+        .unwrap();
+    after.run("giving turn".to_owned().into()).await.unwrap();
+    assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![1, 1]
+    );
+    let restored: Session =
+        serde_json::from_slice(&serde_json::to_vec(after.session()).unwrap()).unwrap();
+    assert_eq!(guidance_status(&restored.fork()), Some(GIVEN_AT_RUN_START));
+    assert_eq!(
+        guidance_status(&restored.fork_at(prefix)),
+        Some(AWAITING_FIRST_RUN)
+    );
+}
+
+/// A fork that carried the text is a session its first build continues.
+/// The session service commits the source's session metadata onto a fork
+/// before the fork is built, and the factory refuses a resumed session
+/// without it, so no build creates a session that already holds the text.
+/// The fork's first build keeps the record as given and the fork's first
+/// run carries no second text, with a pinned first prompt too.
+#[tokio::test]
+async fn a_fork_that_carried_the_text_is_given_nothing_again_by_its_first_build_and_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let pinned = |session: Option<Session>| AgentBuildConfig {
+        host_prompt_sections: meerkat_core::service::HostPromptSections::SpecPinned,
+        ..build(session, true)
+    };
+    let mut source = factory.build_agent(pinned(None), &config).await.unwrap();
+    source
+        .run("the giving run".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(guidance_blocks_per_user_message(source.session()), vec![1]);
+
+    let bare = source.session().fork();
+    assert_eq!(guidance_status(&bare), Some(GIVEN_AT_RUN_START));
+    let refused = factory
+        .build_agent(pinned(Some(bare.clone())), &config)
+        .await
+        .err()
+        .expect("a fork without its source's session metadata is not built");
+    assert!(
+        refused
+            .to_string()
+            .contains("missing durable session metadata"),
+        "the refusal names the missing session metadata: {refused}"
+    );
+
+    let mut fork = bare;
+    fork.set_session_metadata(
+        source
+            .session()
+            .session_metadata()
+            .expect("the source's session metadata"),
+    )
+    .expect("the fork takes its source's session metadata");
+    let mut forked = factory
+        .build_agent(pinned(Some(fork)), &config)
+        .await
+        .expect("the fork's first build");
+    assert_eq!(
+        guidance_status(forked.session()),
+        Some(GIVEN_AT_RUN_START),
+        "the fork's first build continues a session and keeps what it holds"
+    );
+    forked
+        .run("the fork's first run".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(forked.session()),
+        vec![1, 0],
+        "the fork is given no second text"
+    );
+    assert_eq!(guidance_status(forked.session()), Some(GIVEN_AT_RUN_START));
+}
+
+/// A skill engine that holds no skill.
+struct EmptySkillEngine;
+
+// The mock mirrors the `SkillEngine` trait's `-> impl Future + Send` method
+// shapes verbatim.
+#[allow(clippy::manual_async_fn)]
+impl SkillEngine for EmptySkillEngine {
+    fn inventory_section(
+        &self,
+    ) -> impl std::future::Future<Output = Result<String, SkillError>> + Send {
+        async move { Ok(String::new()) }
+    }
+
+    fn resolve_and_render(
+        &self,
+        keys: &[SkillKey],
+    ) -> impl std::future::Future<Output = Result<Vec<ResolvedSkill>, SkillError>> + Send {
+        let missing = keys.first().cloned().unwrap_or_else(guidance_key);
+        async move { Err(SkillError::NotFound { key: missing }) }
+    }
+
+    fn collections(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<SkillCollection>, SkillError>> + Send {
+        async move { Ok(Vec::new()) }
+    }
+
+    fn list_skills(
+        &self,
+        _filter: &SkillFilter,
+    ) -> impl std::future::Future<Output = Result<Vec<SkillDescriptor>, SkillError>> + Send {
+        async move { Ok(Vec::new()) }
+    }
+
+    fn quarantined_diagnostics(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<Vec<meerkat_core::skills::SkillQuarantineDiagnostic>, SkillError>,
+    > + Send {
+        async move { Ok(Vec::new()) }
+    }
+
+    fn health_snapshot(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<meerkat_core::skills::SourceHealthSnapshot, SkillError>,
+    > + Send {
+        async move { Ok(meerkat_core::skills::SourceHealthSnapshot::default()) }
+    }
+
+    fn list_artifacts(
+        &self,
+        key: &SkillKey,
+    ) -> impl std::future::Future<
+        Output = Result<Vec<meerkat_core::skills::SkillArtifact>, SkillError>,
+    > + Send {
+        let missing = key.clone();
+        async move { Err(SkillError::NotFound { key: missing }) }
+    }
+
+    fn read_artifact(
+        &self,
+        key: &SkillKey,
+        _artifact_path: &str,
+    ) -> impl std::future::Future<
+        Output = Result<meerkat_core::skills::SkillArtifactContent, SkillError>,
+    > + Send {
+        let missing = key.clone();
+        async move { Err(SkillError::NotFound { key: missing }) }
+    }
+
+    fn invoke_function(
+        &self,
+        key: &SkillKey,
+        _function_name: &meerkat_core::skills::SkillFunctionName,
+        _arguments: meerkat_core::event::ToolCallArguments,
+    ) -> impl std::future::Future<
+        Output = Result<meerkat_core::skills::SkillFunctionOutput, SkillError>,
+    > + Send {
+        let missing = key.clone();
+        async move { Err(SkillError::NotFound { key: missing }) }
+    }
+}
+
+/// A text the build's skill engine does not hold fails neither the build nor
+/// a run: a new session is built without it and owed it, its first run goes
+/// on without a block, and the session then reads unavailable, unresolved.
+#[tokio::test]
+async fn a_text_that_does_not_resolve_fails_no_build_and_no_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(
+            AgentBuildConfig {
+                skill_engine_override: Some(Arc::new(SkillRuntime::new(Arc::new(
+                    EmptySkillEngine,
+                )))),
+                ..build(None, true)
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("a build whose engine does not hold the text");
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_status(agent.session()), Some(AWAITING_FIRST_RUN));
+
+    agent
+        .run("a run".to_string().into())
+        .await
+        .expect("the run goes on without the text");
+    assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![0]);
+    assert_eq!(
+        guidance_status(agent.session()),
+        unavailable(GuidanceUnavailableReason::Unresolved)
+    );
+}
+
+/// A byte-limited rendering, even one explicitly preloaded by key, is not
+/// evidence that the member received the version's complete guidance.
+#[tokio::test]
+async fn a_truncated_preload_never_acknowledges_the_full_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.skills.max_injection_bytes = 128;
+    for explicit in [false, true] {
+        let mut agent = factory(&temp)
+            .build_agent(
+                AgentBuildConfig {
+                    preload_skills: explicit.then(|| vec![guidance_key()]),
+                    ..build(None, true)
+                },
+                &config,
+            )
+            .await
+            .unwrap();
+        assert_eq!(guidance_status(agent.session()), Some(AWAITING_FIRST_RUN));
+        agent.run("first run".to_string().into()).await.unwrap();
+        assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![0]);
+        assert_eq!(
+            guidance_status(agent.session()),
+            unavailable(GuidanceUnavailableReason::Unresolved)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_continued_session_does_not_acknowledge_a_truncated_rendering() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let mut config = Config::default();
+    config.skills.max_injection_bytes = 128;
+    let mut agent = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(agent.session()), Some(AWAITING_RUN_START));
+    agent.run("fresh run".to_string().into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(agent.session()),
+        vec![0, 0]
+    );
+    assert_eq!(
+        guidance_status(agent.session()),
+        unavailable(GuidanceUnavailableReason::Unresolved)
+    );
+}
+
+/// A build with skills off has no engine to resolve the text: its session
+/// reads unavailable with that reason, and its runs go on.
+#[tokio::test]
+async fn a_build_with_skills_off_reads_skills_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.skills.enabled = false;
+    let mut agent = factory(&temp)
+        .build_agent(build(None, true), &config)
+        .await
+        .expect("a build with skills off");
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(
+        guidance_status(agent.session()),
+        unavailable(GuidanceUnavailableReason::SkillsUnavailable)
+    );
+    agent.run("a run".to_string().into()).await.unwrap();
+    assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![0]);
+    assert_eq!(
+        guidance_status(agent.session()),
+        unavailable(GuidanceUnavailableReason::SkillsUnavailable)
+    );
+}
+
+/// A governed host's authority for configured MCP servers: its presence on a
+/// session's runtime bindings is what makes the runtime governed.
+struct AllowConfigured;
+
+impl meerkat_core::mcp_attachment::ConfiguredMcpAttachmentAuthority for AllowConfigured {
+    fn authorize_configured(
+        &self,
+        _server: &meerkat_core::McpServerConfig,
+    ) -> Result<(), meerkat_core::mcp_attachment::McpAttachmentRefusal> {
+        Ok(())
+    }
+}
+
+/// A build of `session` on a runtime that owns it, governed or not.
+async fn session_owned_build(session: Session, governed: bool) -> AgentBuildConfig {
+    let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+    let mut bindings = runtime
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("session runtime bindings");
+    if governed {
+        bindings = bindings.__with_configured_mcp_attachment(Arc::new(AllowConfigured));
+    }
+    AgentBuildConfig {
+        runtime_build_mode: RuntimeBuildMode::SessionOwned(bindings),
+        ..build(Some(session), true)
+    }
+}
+
+/// A governed runtime adds nothing to a turn of a session that already
+/// exists: the session reads unavailable, governed host, and holds no block.
+/// The same session on a runtime that is not governed is owed the text, and
+/// a session a governed runtime creates is born with it.
+#[tokio::test]
+async fn a_governed_runtimes_existing_session_reads_unavailable_governed_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let existing = session_that_ran_without_the_order_tools(&factory).await;
+
+    let governed = factory
+        .build_agent(session_owned_build(existing.clone(), true).await, &config)
+        .await
+        .expect("a governed build of the existing session");
+    assert_eq!(
+        guidance_status(governed.session()),
+        unavailable(GuidanceUnavailableReason::GovernedHost)
+    );
+    assert_eq!(
+        guidance_blocks_per_user_message(governed.session()),
+        vec![0]
+    );
+
+    let ungoverned = factory
+        .build_agent(session_owned_build(existing, false).await, &config)
+        .await
+        .expect("a build of the existing session on a runtime that is not governed");
+    assert_eq!(
+        guidance_status(ungoverned.session()),
+        Some(AWAITING_RUN_START)
+    );
+
+    let born = factory
+        .build_agent(session_owned_build(Session::new(), true).await, &config)
+        .await
+        .expect("a governed build of a new session");
+    assert!(first_prompt(born.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_status(born.session()), Some(GIVEN_AT_BIRTH));
+}

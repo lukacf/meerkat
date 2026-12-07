@@ -3174,8 +3174,10 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// the schedule door (those rows need a frame
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
-/// (its row asks for a member only one of the two mobs has), and the row
-/// of the topology methods.
+/// (its row asks for a member only one of the two mobs has), the row of
+/// the topology methods, and the row of the work order doors (it needs a
+/// console of people under access rules over a launch that binds the
+/// host's part of work orders).
 const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/console/inspect_identity",
@@ -3298,6 +3300,46 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/topology/plan",
         "the_console_topology_methods_tell_two_mobs_apart",
+    ),
+    (
+        "meta/workgraph/orders/accept",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/close",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/decline",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/get",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/list",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/offer",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/pairs",
+        "unified_runtime::work_order_console_door_tests::the_pairs_read_lists_what_the_caller_follows_and_nothing_else",
+    ),
+    (
+        "meta/workgraph/orders/pending",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/sever",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/orders/withdraw",
+        "unified_runtime::work_order_console_door_tests::the_order_doors_serve_the_mob_a_request_names",
     ),
 ];
 

@@ -1103,6 +1103,7 @@ fn is_compaction_capacity_error(error: &crate::error::AgentError) -> bool {
 
 pub(crate) struct CompactionInvocation<'a> {
     pub(crate) authorization: Option<crate::LlmRequestAuthorization>,
+    pub(crate) model_request_counter: Option<&'a crate::ModelRequestCounter>,
     /// The run's budget: a summary call waiting for an owner change never
     /// waits past it.
     pub(crate) budget: Option<&'a crate::budget::Budget>,
@@ -2002,6 +2003,7 @@ where
     } = calls;
     let CompactionInvocation {
         authorization,
+        model_request_counter,
         budget,
         model_messages,
         observation_source,
@@ -2153,16 +2155,26 @@ where
             } else {
                 None
             };
-            let result = client
-                .stream_response_authorized(
+            let result = match model_request_counter {
+                Some(counter) => client.stream_response_authorized_counted(
                     &compaction_messages,
                     &[],
                     max_summary_tokens,
                     None,
                     request_params.as_ref(),
                     authorization.clone(),
-                )
-                .await;
+                    counter,
+                ),
+                None => client.stream_response_authorized(
+                    &compaction_messages,
+                    &[],
+                    max_summary_tokens,
+                    None,
+                    request_params.as_ref(),
+                    authorization.clone(),
+                ),
+            }
+            .await;
             // A summary request that was handed to the provider reports the
             // level it was sent with; one refused before it was sent (an
             // authorization refusal, a route that changed) reports nothing.
@@ -2921,6 +2933,7 @@ mod tests {
             CompactionInvocation {
                 summary_model: None,
                 session_reasoning_effort: None,
+                model_request_counter: None,
                 authorization: None,
                 budget: None,
                 model_messages: &model_messages,
@@ -3552,6 +3565,7 @@ mod tests {
             CompactionInvocation {
                 summary_model: None,
                 session_reasoning_effort: None,
+                model_request_counter: None,
                 authorization: None,
                 budget: None,
                 model_messages: &model_messages,

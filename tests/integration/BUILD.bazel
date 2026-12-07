@@ -2136,6 +2136,8 @@ rust_test(
     ],
     srcs = [
         "tests/smoke_shared_realm.rs",
+        "tests/support/smoke_instruction_delivery.rs",
+        "tests/support/smoke_order_evidence.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {

@@ -57,7 +57,12 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     use dsl::tool_grant_lifecycle::ToolGrantLifecycleMachineState;
     use dsl::work_attention_continuity_witness::WorkAttentionContinuityWitnessMachineState;
     use dsl::work_attention_lifecycle::WorkAttentionLifecycleMachineState;
+    use dsl::work_declared_rows_lifecycle::WorkDeclaredRowsLifecycleMachineState;
+    use dsl::work_exchange_lifecycle::WorkExchangeLifecycleMachineState;
     use dsl::work_item_admission::WorkItemAdmissionMachineState;
+    use dsl::work_order_lifecycle::WorkOrderLifecycleMachineState;
+    use dsl::work_responsibility_lifecycle::WorkResponsibilityLifecycleMachineState;
+    use dsl::work_ruling_lifecycle::WorkRulingLifecycleMachineState;
     use dsl::work_wait_lifecycle::WorkWaitLifecycleMachineState;
     use dsl::workgraph_lifecycle::WorkGraphLifecycleMachineState;
 
@@ -144,6 +149,26 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     assert_construction_is_cached(
         SessionPersistenceVersionAuthorityMachineState::schema_static,
         "SessionPersistenceVersionAuthorityMachine",
+    );
+    assert_construction_is_cached(
+        WorkOrderLifecycleMachineState::schema_static,
+        "WorkOrderLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        WorkRulingLifecycleMachineState::schema_static,
+        "WorkRulingLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        WorkResponsibilityLifecycleMachineState::schema_static,
+        "WorkResponsibilityLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        WorkExchangeLifecycleMachineState::schema_static,
+        "WorkExchangeLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        WorkDeclaredRowsLifecycleMachineState::schema_static,
+        "WorkDeclaredRowsLifecycleMachine",
     );
 }
 

@@ -6966,6 +6966,11 @@ pub struct MobHandle {
     /// by every handle of the mob: a handle's own tasks that hand an item
     /// to a member's inbox, or start a flow run's turn, record it there.
     pub(super) idle_marks: Arc<super::idle_marks::IdleScanMarks>,
+    /// The table of declared rows of the responsibility register this load
+    /// of the mob holds, shared by every handle of the load; see
+    /// [`MobHandle::work_register_host_facts`] and
+    /// [`MobHandle::work_declared_rows_writer`].
+    pub(super) work_register_records: Arc<crate::work_register_host::MobWorkRegisterRecords>,
 }
 
 /// Per-member retained per-spawn tool overlays (`SpawnMemberSpec::external_tools`)
@@ -7646,6 +7651,12 @@ impl ResumedMemberView {
 ///   each member whose live actor the stop kept: the actor is kept only when
 ///   it runs the auth binding the answer names, and otherwise the member is
 ///   rebuilt on that binding.
+/// - When [`MobHandle::reload_member_registration`] rebuilds an ordinary
+///   member, it asks [`customize_resume`](Self::customize_resume) once for
+///   that rebuild. For a store-owned member the build combines the returned
+///   [`SpawnMemberSpec::inherited_tool_filter`] with the session's recorded
+///   ceiling before choosing tool categories. Omitting the filter keeps the
+///   recorded ceiling; a new filter cannot widen it.
 /// - The first build of a dormant seat's member, which creates the session
 ///   its seat named: [`customize_resume`](Self::customize_resume) too, with
 ///   the build inputs of the seat's spec already on the request, as a
@@ -8811,6 +8822,32 @@ impl MobHandle {
             .await
             .get(agent_identity)
             .cloned()
+    }
+
+    /// Whether this composition of the mob may act on the mob's shared
+    /// store, as the mob's machine holds it.
+    ///
+    /// It is the value the mob was built with
+    /// ([`super::MobBuilder::with_composition_authority`]): the builder
+    /// seeds it into the machine on a create and on a resume before any
+    /// handle of the mob exists, and no input changes it afterwards. So
+    /// a handle that may read it answers it from the first moment a host
+    /// can hold one, the read handle given to the pre-activation hook
+    /// included, and a host that needs the fact reads it here and keeps no
+    /// copy of its own. The read asks no actor and waits for nothing.
+    ///
+    /// It is a read of the machine's state and stands on the same right as
+    /// the other reads of it ([`Self::member_generation_ended`] among them):
+    /// the handle's principal must hold the List scope in the state the
+    /// actor last published.
+    ///
+    /// # Errors
+    /// [`MobError::ScopeDenied`], naming the List scope, where the handle's
+    /// principal does not hold it: nothing of the state is answered.
+    pub fn composition_authority(&self) -> Result<crate::MobCompositionAuthority, MobError> {
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            crate::MobCompositionAuthority::from_machine_kind(state.composition_authority)
+        })
     }
 
     /// The custody restore a start deferred for `agent_identity`, as
@@ -10544,6 +10581,9 @@ impl MobHandle {
     /// Per-spawn profile and model overrides are applied. A definition-level
     /// realm reference without a captured override is refused because
     /// re-resolving mutable realm state would not prove what built the source.
+    /// A council source restriction of the member's role (`council outside
+    /// <mob> ...` in `tools.deny`) is answered as the plain `council` deny:
+    /// the profile is for a fork that runs outside this mob's definition.
     pub async fn effective_member_profile(
         &self,
         identity: &AgentIdentity,
@@ -10585,6 +10625,19 @@ impl MobHandle {
         profile.image_generation_provider = profile
             .image_generation_provider
             .or(self.definition.image_generation_provider);
+        // The profile is handed to a fork of the member, which runs in
+        // another mob: a council source restriction of the member's role in
+        // this mob's definition goes with it as the plain `council` deny, so
+        // the fork convenes nothing where the member is restricted. The
+        // role's current profile is asked, since a member's recorded profile
+        // holds no copy of the restriction.
+        crate::council_restriction::hand_out_of_role(
+            &mut profile,
+            self.definition
+                .profiles
+                .get(&entry.role)
+                .and_then(crate::profile::ProfileBinding::as_inline),
+        );
         Ok(MemberExecutionProfileWitness {
             generation: entry.generation,
             profile,
@@ -10712,6 +10765,110 @@ impl MobHandle {
     /// reaches a later one.
     pub fn incarnation(&self) -> meerkat_core::service::MobIncarnationId {
         self.incarnation
+    }
+
+    /// This mob's answers about its members for work orders
+    /// ([`meerkat::WorkOrderHostFacts`]): a member's current seat, whether
+    /// a seat has ended, and that a member the mob places is named by no
+    /// declaration (a mob holds none). Every answer is read, at the call,
+    /// from the machine state this mob's actor publishes; nothing is kept
+    /// between calls. An order input's commit is held on them through the
+    /// publication of that state and the roster's guards
+    /// ([`Self::while_member_generation`],
+    /// [`Self::while_member_generation_known_ended`]). The mob runtime
+    /// installs the same answers on each member's WorkGraph service it
+    /// binds, unless its host supplied others
+    /// ([`super::MobBuilder::with_work_order_host_facts`]); a host installs
+    /// them on the service another party of this mob uses. They hold a
+    /// clone of this handle that does not keep the mob open for its owners.
+    /// See [`crate::MobWorkOrderHostFacts`].
+    pub fn work_order_host_facts(&self) -> crate::MobWorkOrderHostFacts {
+        crate::MobWorkOrderHostFacts::new(self.non_owning(), self.machine_state_watch_rx.clone())
+    }
+
+    /// This mob's answers for the responsibility register
+    /// ([`meerkat::WorkRegisterHostFacts`]): a member's current seat, and
+    /// the decision grants and the successions of the host's record of
+    /// declared rows, as the table this load of the mob holds gives them
+    /// ([`Self::work_declared_rows_writer`] writes it). A register input's
+    /// commit is held on them. Where the host asked for the register tools
+    /// on member surfaces
+    /// ([`super::MobBuilder::with_member_work_register_tools`]) the mob
+    /// runtime installs the same answers on each member's register
+    /// service, unless its host supplied others
+    /// ([`super::MobBuilder::with_work_register_host_facts`]); a host
+    /// installs them on the register service another party of this mob
+    /// uses. See [`crate::MobWorkRegisterHostFacts`].
+    pub fn work_register_host_facts(&self) -> crate::MobWorkRegisterHostFacts {
+        crate::MobWorkRegisterHostFacts::new(
+            self.work_order_host_facts(),
+            Arc::clone(&self.work_register_records),
+        )
+    }
+
+    /// The writer of the table this load of the mob answers its declared
+    /// rows from ([`crate::MobWorkDeclaredRowsWriter`]): the decision grants
+    /// and the successions of the host's record
+    /// ([`meerkat::WorkDeclaredRows`]). The host takes it ONCE for a load
+    /// and hands it every image the declared rows machine states
+    /// ([`crate::MobWorkDeclaredRowsWriter::bring_to`]); nothing else
+    /// changes what [`Self::work_register_host_facts`] answers about a grant
+    /// or a succession. A mob that is created or resumed holds no image, and
+    /// answers "not known" until its host has brought one.
+    ///
+    /// Host code only: through a handle on the owner's lane that acts for
+    /// no agent ([`crate::MobWorkRegisterHostError::NotTheHost`]
+    /// otherwise). A member's own tools, a console principal and a surface
+    /// acting for an agent hold other handles and are given no writer. The
+    /// writer is the capability: the lane is read here, at the take, and
+    /// no call of the writer reads one.
+    ///
+    /// A load gives ONE writer: a second take is refused
+    /// ([`crate::MobWorkRegisterHostError::WriterTaken`]), whoever asks.
+    /// The table is as true as the one holder of its writer, and an image
+    /// proves a machine, not whose record it was; so the host takes the
+    /// writer where it loads the mob, before any other code it runs on the
+    /// owner's lane can, and keeps it for the life of the load: where the
+    /// writer is dropped the table is left with no image and the load
+    /// answers "not known".
+    ///
+    /// The check tells lanes apart, not holders. Any Rust code that holds a
+    /// handle of this mob can rebind it to the owner's lane
+    /// ([`Self::with_command_authority`] with
+    /// `CommandAuthority::principal(MobControlPrincipal::Owner)`), as the
+    /// builder does for the handle it returns. So "only the host writes"
+    /// means: only code the host runs on the owner's lane. A surface that
+    /// carries an agent's request must bind the lane that says so
+    /// (`CommandAuthority::principal_for_agent`, or the agent lane, as the
+    /// mob's own member tools do), and is then refused here.
+    ///
+    /// The mob writes no event for a row; the host that keeps the record
+    /// emits its own.
+    ///
+    /// # Errors
+    /// [`crate::MobWorkRegisterHostError::NotTheHost`] where the handle is
+    /// not on the owner's lane or acts for an agent, and
+    /// [`crate::MobWorkRegisterHostError::WriterTaken`] where the writer of
+    /// this load was taken before.
+    pub fn work_declared_rows_writer(
+        &self,
+    ) -> Result<crate::MobWorkDeclaredRowsWriter, crate::MobWorkRegisterHostError> {
+        crate::MobWorkDeclaredRowsWriter::take(
+            self.mob_id().clone(),
+            Arc::clone(&self.work_register_records),
+            self,
+        )
+    }
+
+    /// Whether this handle is on the owner's lane and acts for no agent:
+    /// the lane a host takes the writer of the mob's table of declared
+    /// rows on.
+    pub(crate) fn on_the_hosts_lane(&self) -> bool {
+        let owner = matches!(
+            self.command_authority.control_principal(),
+            Some(crate::control_policy::MobControlPrincipal::Owner)
+        );
+        owner && !self.command_authority.acts_for_agent()
     }
 
     /// What the member plan of this mob's latest start (its resume, or the
@@ -11727,6 +11884,111 @@ impl MobHandle {
             .await?)
     }
 
+    /// The names of the tools `identity`'s member has by its row's tool
+    /// overrides alone, beyond what its profile gives
+    /// ([`crate::identity::IdentityToolOverrides::tool_names_beyond_the_profile`]),
+    /// under the member's effective profile
+    /// ([`Self::effective_member_profile`]) and the mob's definition. None
+    /// for an identity with no row in the mob's identity store, for a row
+    /// with no spec, and for a row whose spec holds no tool overrides: the
+    /// profile is not read for those. It answers what the row gives now.
+    ///
+    /// A row this build cannot read, a store read that fails, and a
+    /// profile that cannot be read for a row that holds overrides (the
+    /// identity holds no member, or its role is bound to a realm profile
+    /// with no captured override) are this function's error: what the row
+    /// gives beyond the profile is then not known, and it is never
+    /// answered as nothing. A store read, as [`Self::identity_record`] is.
+    ///
+    /// The row is read as it stands at the call, while the member keeps
+    /// what it was built with until its next build. What is kept from a
+    /// child the member spawns is therefore not these names: see
+    /// [`Self::tool_names_kept_from_a_child_of`].
+    pub async fn tool_names_beyond_the_profile(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<std::collections::BTreeSet<&'static str>, MobError> {
+        let overrides = match self.identity_record(identity).await? {
+            None => return Ok(std::collections::BTreeSet::new()),
+            Some(crate::identity::CreatedIdentityObservation::Created(record)) => {
+                match record.spec {
+                    Some(spec) if !spec.tool_overrides.is_inherit() => spec.tool_overrides,
+                    Some(_) | None => return Ok(std::collections::BTreeSet::new()),
+                }
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity store holds a row of '{identity}' that this build cannot read: \
+                     the tools its row gives beyond its profile are not known"
+                )));
+            }
+        };
+        let profile = self.effective_member_profile(identity).await?;
+        Ok(overrides.tool_names_beyond_the_profile(&profile.tools, &self.definition))
+    }
+
+    /// The names kept from a child `identity`'s member spawns under a
+    /// ceiling of its own visible tools: every tool a row of the mob's
+    /// identity store could give the member beyond its profile
+    /// ([`crate::identity::IdentityToolOverrides::tool_names_overrides_can_give_beyond`]),
+    /// whatever the row names at the call. A tool choice is the one
+    /// identity's, so the ceiling of a child is what the identity's
+    /// profile gives. The set holds what the row gives in every state of
+    /// the row, so a row that handed a tool back while its member still
+    /// runs on its earlier build changes nothing for a child: the tool was
+    /// never within its ceiling.
+    ///
+    /// None for an identity with no row in the mob's identity store and
+    /// for a row with no spec: no row gives such a member a tool, and its
+    /// profile is not read. For every other identity the profile is the
+    /// one the member's next build resolves: the profile its seating
+    /// captured, else its role's through the mob's definition, a realm
+    /// profile included.
+    ///
+    /// A row this build cannot read, a store read that fails, an identity
+    /// that holds no member and a profile that cannot be resolved are this
+    /// function's error: what a row could give beyond the profile is then
+    /// not known, and it is never answered as nothing.
+    pub async fn tool_names_kept_from_a_child_of(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<std::collections::BTreeSet<&'static str>, MobError> {
+        match self.identity_record(identity).await? {
+            None => return Ok(std::collections::BTreeSet::new()),
+            Some(crate::identity::CreatedIdentityObservation::Created(record)) => {
+                if record.spec.is_none() {
+                    return Ok(std::collections::BTreeSet::new());
+                }
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity store holds a row of '{identity}' that this build cannot read: \
+                     the tools a row gives its member beyond its profile are not known"
+                )));
+            }
+        }
+        let entry = self
+            .roster
+            .read()
+            .await
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| MobError::MemberNotFound(identity.clone()))?;
+        let profile = match entry.effective_profile_override {
+            Some(profile) => profile,
+            None => {
+                self.definition
+                    .resolve_profile(&entry.role, self.realm_profile_store.as_ref())
+                    .await?
+            }
+        };
+        Ok(
+            crate::identity::IdentityToolOverrides::tool_names_overrides_can_give_beyond(
+                &profile.tools,
+            ),
+        )
+    }
+
     /// [`Self::identity_record`] for many identities at once: each named
     /// identity's row in the mob's identity store, absent from the answer
     /// when the store holds no row of the name. The names are read in pages
@@ -12266,6 +12528,189 @@ impl MobHandle {
                 return false;
             }
         }
+    }
+
+    /// Run `operation` once while the roster holds `identity` at
+    /// `generation`, and answer its result.
+    ///
+    /// The roster's read side is held across the operation, so the roster
+    /// AS LOADED does not change while it runs: a host uses it to commit
+    /// something that is pinned to the seat. With the operation not run:
+    /// [`RosterGuard::NotSo`] when the roster holds no such member at that
+    /// generation, which it read under its read side, and
+    /// [`RosterGuard::RosterChanging`] when the read side could not be
+    /// taken at this moment, which says nothing about the member. It asks
+    /// the actor nothing and waits for nothing, and the operation must not
+    /// wait for this mob.
+    ///
+    /// What it orders against is the loaded roster, which TRAILS the mob's
+    /// event log: the actor appends a seat's event (a spawn, a retirement,
+    /// a respawn) first and takes the roster's write side afterwards. So
+    /// the operation can run after a member's retirement or respawn is
+    /// already durable and before the roster shows it. That direction is
+    /// the safe one for a write pinned to a seat: it lands pinned to a
+    /// placement that has ended, which nobody can ever be again. The other
+    /// direction does not occur: the roster never shows a generation whose
+    /// event is not yet durable (every site that changes a seat folds
+    /// stored events, and a spawn's row is appended before its activation
+    /// adds the member), so nothing is pinned to a placement that never
+    /// came to exist.
+    ///
+    /// A roster change of ANY member refuses meanwhile, not only one of
+    /// `identity`: the answer is [`RosterGuard::RosterChanging`] though
+    /// nothing about this member changed. A caller treats that as "not
+    /// now" and may try again; it is never "the member is not there".
+    pub fn while_member_generation<T>(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        operation: impl FnOnce() -> T,
+    ) -> RosterGuard<T> {
+        let Ok(roster) = self.roster.try_read() else {
+            return RosterGuard::RosterChanging;
+        };
+        match roster.get_by_identity(identity) {
+            Some(entry) if entry.generation == generation => RosterGuard::Ran(operation()),
+            _ => RosterGuard::NotSo,
+        }
+    }
+
+    /// Whether this mob KNOWS that the placement of `identity` at
+    /// `generation` has ended: [`MemberGenerationEnd::Ended`] it has,
+    /// [`MemberGenerationEnd::Stands`] it stands,
+    /// [`MemberGenerationEnd::CannotTell`] this mob read its record and the
+    /// record does not say, and [`MemberGenerationEnd::RosterChanging`] the
+    /// roster's read side could not be taken at this moment, so nothing
+    /// was read.
+    ///
+    /// "Ended" is said on positive knowledge only, never from a member's
+    /// absence. The knowledge is MobMachine's, as the actor last published
+    /// it: the machine keeps the last generation it placed an identity in
+    /// after the identity's retirement (and through a reset of the mob, as
+    /// the identity's high-water), writes it in the same step as the
+    /// identity's binding to its runtime, and removes that binding only at
+    /// the terminal step of a retirement. So:
+    ///
+    /// - it STANDS where the roster holds the member at that generation, or
+    ///   the machine binds the identity at that generation;
+    /// - it has ENDED where the machine binds the identity at a later
+    ///   generation, or binds it to nothing and has placed it at that
+    ///   generation or a later one (a retirement on record). Every later
+    ///   placement mints above the last, so that generation never stands
+    ///   again in this incarnation of the mob;
+    /// - it CANNOT TELL of an identity the machine never placed, of a
+    ///   generation above every one it placed, and where the handle's
+    ///   principal may not read the machine's state. Those are what its
+    ///   record decides; a later call answers the same;
+    /// - while the roster is being changed it read NOTHING
+    ///   ([`MemberGenerationEnd::RosterChanging`]): that is not "cannot
+    ///   tell", and the same call can be made again.
+    ///
+    /// Ask it only of a generation that was READ from this mob (a seat a
+    /// host answered from this roster, as a work order's pin is). For an
+    /// identity bound to nothing it says "ended" of EVERY generation at or
+    /// below the last one placed, whether that generation was ever held or
+    /// not: it does not know which numbers below the last were minted.
+    ///
+    /// It says nothing of another incarnation of the mob (a destroy and a
+    /// create under the same id start the counts again): a caller compares
+    /// [`Self::incarnation`] first. A log written before the high-water
+    /// existed may have reused a generation across a reset; this reads the
+    /// current state and is right for it.
+    pub fn member_generation_ended(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+    ) -> MemberGenerationEnd {
+        let Ok(roster) = self.roster.try_read() else {
+            return MemberGenerationEnd::RosterChanging;
+        };
+        match self.generation_ended_under(&roster, identity, generation) {
+            Some(true) => MemberGenerationEnd::Ended,
+            Some(false) => MemberGenerationEnd::Stands,
+            None => MemberGenerationEnd::CannotTell,
+        }
+    }
+
+    /// Run `operation` once while this mob knows that the placement of
+    /// `identity` at `generation` was once held and has since ended
+    /// ([`Self::member_generation_ended`] answers "ended"), and answer
+    /// its result. The roster's read side is held across the operation and
+    /// the answer is read under it. With the operation not run:
+    /// [`RosterGuard::NotSo`] where the placement stands and where this mob
+    /// cannot tell, both read under the read side, and
+    /// [`RosterGuard::RosterChanging`] while the roster is being changed,
+    /// when nothing was read.
+    ///
+    /// A host uses it to commit something that stands on a seat having
+    /// ended: the end of a work order whose holder is gone.
+    pub fn while_member_generation_known_ended<T>(
+        &self,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+        operation: impl FnOnce() -> T,
+    ) -> RosterGuard<T> {
+        let Ok(roster) = self.roster.try_read() else {
+            return RosterGuard::RosterChanging;
+        };
+        if self.generation_ended_under(&roster, identity, generation) == Some(true) {
+            RosterGuard::Ran(operation())
+        } else {
+            RosterGuard::NotSo
+        }
+    }
+
+    /// [`Self::member_generation_ended`], with the roster's read side held
+    /// by the caller.
+    fn generation_ended_under(
+        &self,
+        roster: &RosterAuthority,
+        identity: &AgentIdentity,
+        generation: crate::ids::Generation,
+    ) -> Option<bool> {
+        if roster
+            .get_by_identity(identity)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            return Some(false);
+        }
+        let wanted = generation.get();
+        self.read_published_machine_state(crate::ControlScope::List, |state| {
+            let key = mob_dsl::AgentIdentity::from_domain(identity);
+            let retained = state
+                .identity_runtime_generations
+                .get(&key)
+                .map(|generation| generation.0);
+            let highwater = state
+                .identity_generation_highwater
+                .get(&key)
+                .map(|generation| generation.0);
+            let last = retained.max(highwater)?;
+            if state.identity_to_runtime.contains_key(&key) {
+                // The generation is written in the same step as the
+                // binding, so the retained one is the bound one.
+                match wanted.cmp(&retained?) {
+                    std::cmp::Ordering::Equal => Some(false),
+                    std::cmp::Ordering::Less => Some(true),
+                    std::cmp::Ordering::Greater => None,
+                }
+            } else if wanted <= last {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .ok()?
+    }
+
+    /// Hold the roster's write side until the returned value is dropped, as
+    /// a roster change in progress does: a row uses it to show what a
+    /// reader of [`Self::while_member_generation`] gets meanwhile. Exposed
+    /// only by test builds.
+    #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub async fn hold_roster_write_for_test(&self) -> Box<dyn std::any::Any + Send> {
+        Box::new(Arc::clone(&self.roster).write_owned().await)
     }
 
     /// Snapshot of the current roster.
@@ -27591,4 +28036,54 @@ async fn run_member_status_read_test_gate(identity: &AgentIdentity) {
         let _ = entered_tx.send(());
         let _ = release_rx.await;
     }
+}
+
+/// What a guard of the roster answered
+/// ([`MobHandle::while_member_generation`],
+/// [`MobHandle::while_member_generation_known_ended`]).
+///
+/// Three answers. "Not so" is a fact, read under the roster's read side.
+/// "The roster is being changed" is the absence of one: the read side could
+/// not be taken at that moment, nothing was read, and the same call can be
+/// made again. A caller that tells its own caller "this holds no longer"
+/// for the first must not say it for the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum RosterGuard<T> {
+    /// What the guard asks for held under the roster's read side, and the
+    /// operation ran once inside it: its result.
+    Ran(T),
+    /// The roster's read side was taken, and what the guard asks for does
+    /// not hold. The operation did not run.
+    NotSo,
+    /// The roster's read side could not be taken at this moment: a roster
+    /// change, of any member, is in progress. Nothing was read and the
+    /// operation did not run.
+    RosterChanging,
+}
+
+/// What a mob knows of the end of one placement of a member
+/// ([`MobHandle::member_generation_ended`]).
+///
+/// Four answers. Three are read from the mob's record under the roster's
+/// read side. "The roster is being changed" is the absence of a reading:
+/// the read side could not be taken at that moment, and the same call can
+/// be made again. It is never "cannot tell", which is what the record
+/// decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum MemberGenerationEnd {
+    /// The mob knows that the placement was once held and has ended.
+    Ended,
+    /// The placement stands.
+    Stands,
+    /// The mob read its record, and the record does not say: an identity
+    /// it never placed, a generation above every one it placed, a
+    /// principal that may not read the machine's state.
+    CannotTell,
+    /// The roster's read side could not be taken at this moment: a roster
+    /// change, of any member, is in progress. Nothing was read.
+    RosterChanging,
 }

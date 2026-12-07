@@ -1559,6 +1559,43 @@ class AgentMemoryForgetResult:
 
 
 @dataclass(frozen=True)
+class AgentMemoryPurgeResult:
+    """Result of purging the content of a tombstoned memory record.
+
+    ``purged`` is false when nothing was purged: the id is unknown, is a
+    record of another scope, or was purged before. ``purged_ids`` names
+    every record whose content was blanked: the record and the earlier
+    versions it replaced.
+    """
+    memory_id: str
+    purged: bool
+    purged_ids: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AgentMemoryPurgeResult:
+        if not isinstance(data, dict):
+            raise ValueError("agent_memory_purge_result must be an object")
+        memory_id = _require_non_empty_string(
+            data, "memory_id", "agent_memory_purge_result"
+        )
+        purged = data.get("purged")
+        if not isinstance(purged, bool):
+            raise ValueError("agent_memory_purge_result.purged must be a boolean")
+        purged_ids = data.get("purged_ids", [])
+        if not isinstance(purged_ids, list) or not all(
+            isinstance(item, str) for item in purged_ids
+        ):
+            raise ValueError(
+                "agent_memory_purge_result.purged_ids must be an array of strings"
+            )
+        return cls(
+            memory_id=memory_id,
+            purged=purged,
+            purged_ids=tuple(purged_ids),
+        )
+
+
+@dataclass(frozen=True)
 class AgentMemoryUpdateResult:
     """Result of meta/agent_memory/update: the superseding record's id."""
     memory_id: str
@@ -4430,6 +4467,56 @@ def supports_hosted_mobs(capabilities: CapabilitiesResult | list[str] | tuple[st
         else capabilities
     )
     return HOSTED_MOBS in features
+
+
+WORK_ORDERS_V1 = "work_orders.v1"
+
+
+def supports_work_orders(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway serves work orders for the mob to this caller
+    (``meta/workgraph/orders/*``): its ``feature_capabilities`` name
+    ``"work_orders.v1"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    The gateway lists the name where the mob has a WorkGraph, the launch
+    bound the host's part of work orders, and the caller may read its
+    orders. Check it before using the order calls of a handle: they send
+    their request either way, and a gateway without work orders answers
+    method not found.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return WORK_ORDERS_V1 in features
+
+
+WORK_ORDERS_LAUNCH_DECLARATION_V1 = "work_orders.launch_declaration.v1"
+
+
+def supports_work_order_launch_declaration(
+    capabilities: CapabilitiesResult | list[str] | tuple[str, ...],
+) -> bool:
+    """Whether the launch carries the exchange declaration that is applied:
+    the gateway's ``feature_capabilities`` name
+    ``"work_orders.launch_declaration.v1"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    The name says where the applied declaration came from: the launch's
+    options, and it stands. It is listed no more once another declaration
+    is applied at run time. It pins no member: every load of a mob begins
+    with no declared member pinned, and a member takes a new offer only
+    after a ``workgraph_exchanges_apply`` in that load (the same revision
+    again is such an apply). Listed to a caller that may read the
+    exchange.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return WORK_ORDERS_LAUNCH_DECLARATION_V1 in features
 
 
 # The states a hosted mob is listed with. The lifecycle of a loaded mob:

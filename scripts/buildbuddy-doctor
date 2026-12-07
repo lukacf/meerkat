@@ -679,8 +679,12 @@ if grep -Fq '//crates/xtask:machine_verify_all_tlc_test' scripts/buildbuddy-baze
   grep -Fq '//crates/xtask:machine_verify_audits_al_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_am_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_an_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ao_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_ap_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_aq_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_as_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_at_tlc_test' scripts/buildbuddy-bazel-poc &&
+  grep -Fq '//crates/xtask:machine_verify_audits_au_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_av_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_ax_tlc_test' scripts/buildbuddy-bazel-poc &&
   grep -Fq '//crates/xtask:machine_verify_audits_ay_tlc_test' scripts/buildbuddy-bazel-poc &&
@@ -728,8 +732,12 @@ if grep -Fq '//crates/xtask:machine_verify_all_tlc_test' scripts/buildbuddy-baze
   grep -Fq 'name = "machine_verify_audits_al_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_am_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_an_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ao_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_ap_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_aq_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_as_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_at_tlc_test"' crates/xtask/BUILD.bazel &&
+  grep -Fq 'name = "machine_verify_audits_au_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_av_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_ax_tlc_test"' crates/xtask/BUILD.bazel &&
   grep -Fq 'name = "machine_verify_audits_ay_tlc_test"' crates/xtask/BUILD.bazel &&
@@ -743,6 +751,7 @@ if grep -Fq '//crates/xtask:machine_verify_all_tlc_test' scripts/buildbuddy-baze
   grep -Fq 'machine-verify --all --skip-cargo-tests' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
   grep -Fq -- '--skip-tlc-composition meerkat_mob_seam' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
   grep -Fq -- '--skip-tlc-composition adaptive_mob_bundle' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
+  grep -Fq -- '--skip-tlc-composition work_order_item_bundle' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
   grep -Fq 'running bounded adaptive_mob_bundle layer_terminal_feedback TLC witness' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
   grep -Fq 'witness-layer_terminal_feedback.cfg' crates/xtask/tests/machine_verify_all_tlc_test.sh &&
   grep -Fq 'machine-verify-witness' crates/xtask/tests/machine_verify_all_tlc_test.sh &&

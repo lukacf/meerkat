@@ -237,7 +237,7 @@ fn session_document_declares_its_ci_samples_on_bound_unsigned_fields() {
     schema
         .validate()
         .expect("the shipped declarations are valid");
-    let declared: [(&str, &str, &[u64]); 7] = [
+    let declared: [(&str, &str, &[u64]); 8] = [
         ("ClassifyDurableTail", "dangling_tool_use_count", &[0]),
         ("ClassifyDurableTail", "orphan_tool_result_count", &[0]),
         ("RecoverSessionInstructionState", "target_generation", &[2]),
@@ -249,6 +249,10 @@ fn session_document_declares_its_ci_samples_on_bound_unsigned_fields() {
             &[0, 1],
         ),
         ("SetSessionInstruction", "body_bytes", &[1]),
+        // The CI sweep samples a recovery of two guidance records, which a
+        // CI map of one key cannot hold, so it does not explore the
+        // product-guidance region; the region's own audit does.
+        ("RecoverSessionGuidance", "records", &[2]),
     ];
     for (variant, field_name, samples) in declared {
         assert_eq!(

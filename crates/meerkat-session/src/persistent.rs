@@ -633,6 +633,35 @@ enum CommittedSessionMetadata {
 }
 
 impl CommittedSessionMetadata {
+    fn inherited_visibility(
+        &self,
+        expected: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        use meerkat_core::InheritedVisibilityEvidence;
+        let owner = match self {
+            Self::Document(document) => document.session_id(),
+            Self::Snapshot(snapshot) => snapshot.session().id(),
+            Self::Head { session_id, .. } => session_id,
+        };
+        if owner != expected {
+            return Err(SessionError::Agent(AgentError::InternalError(format!(
+                "tool visibility read for {expected} returned a different session"
+            ))));
+        }
+        match self {
+            Self::Document(document) => document.inherited_visibility(),
+            Self::Snapshot(snapshot) => {
+                InheritedVisibilityEvidence::from_committed_session(snapshot.session())
+            }
+            Self::Head { metadata, .. } => InheritedVisibilityEvidence::from_metadata_map(metadata),
+        }
+        .map_err(|error| {
+            SessionError::Unsupported(format!(
+                "inherited visibility for session {expected}: {error}"
+            ))
+        })
+    }
+
     fn try_into_view(
         self,
     ) -> Result<meerkat_core::PersistedSessionMetadataView, serde_json::Error> {
@@ -5593,6 +5622,15 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
     ) -> Option<LiveSessionActorWitness> {
         self.inner.live_session_actor_witness(id).await
+    }
+
+    /// Read an original standalone allocation from its current live actor.
+    /// A recovered session does not acquire a new allocation by registration.
+    pub async fn standalone_mint_actor_witness(
+        &self,
+        id: &SessionId,
+    ) -> Option<LiveSessionActorWitness> {
+        self.inner.standalone_mint_actor_witness(id).await
     }
 
     /// Side-effect-free bridge eligibility preflight for one live member.
@@ -13601,10 +13639,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         error: &SessionError,
     ) -> bool {
         Self::callback_pending_terminal(error).is_some()
-            || matches!(
-                error,
-                SessionError::Agent(meerkat_core::error::AgentError::TerminalFailure { .. })
-            )
+            || Self::has_machine_terminal_primary(error)
     }
 
     async fn validate_runtime_terminal_failure_witness(
@@ -13692,6 +13727,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok((result, witness))
     }
 
+    fn has_machine_terminal_primary(error: &SessionError) -> bool {
+        matches!(error.primary_error(), SessionError::Agent(agent)
+            if matches!(agent.primary_error(), AgentError::TerminalFailure { .. }))
+    }
+
     fn terminal_surface_error(
         error: SessionError,
         witness: &meerkat_core::TurnErrorMetadata,
@@ -13700,7 +13740,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .outcome
             .unwrap_or(meerkat_core::TurnTerminalOutcome::Failed);
         match error {
-            error @ SessionError::Agent(AgentError::TerminalFailure { .. }) => error,
+            error if Self::has_machine_terminal_primary(&error) => error,
             error => SessionError::Agent(AgentError::TerminalFailure {
                 outcome,
                 cause_kind: witness.kind,
@@ -18576,6 +18616,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             actor_witness_slot,
         } = admission;
         self.reject_runtime_backed_eager_create_session(&req)?;
+        let requested_origin = crate::ephemeral::ActorMintOrigin::from_request(&req);
+        let actor_origin = match actor_seed_authority {
+            ActorSessionSeedAuthority::FreshGenerationZero => requested_origin,
+            ActorSessionSeedAuthority::DurableCommitted => requested_origin.durable_resume(),
+        };
 
         // #1813: a session is hosted by exactly one runtime owner on a realm.
         // Take the hosting claim for a session whose id is already known
@@ -19182,10 +19227,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await;
         let callback_session_id = resume_session_id.clone();
         let (result, _actor_witness) = match meerkat_runtime::stack_relief::box_in_own_frame(|| {
-            self.inner.create_session_with_admission_and_witness(
+            self.inner.create_session_with_origin(
                 req,
                 reserved_create_admission,
                 actor_witness_slot,
+                actor_origin,
             )
         })
         .await
@@ -22208,6 +22254,31 @@ impl<B: SessionAgentBuilder + 'static> meerkat_core::service::SessionServiceInst
     }
 }
 
+/// A session's guidance state is read from its committed document, as its
+/// operator-instruction state is: no boundary is taken, nothing is settled
+/// and a dormant session is not woken. What a build observed and no run has
+/// committed yet is not in it.
+#[async_trait]
+impl<B: SessionAgentBuilder + 'static> meerkat_core::service::SessionServiceGuidanceExt
+    for PersistentSessionService<B>
+{
+    async fn read_session_guidance(
+        &self,
+        id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        let session = self
+            .load_committed_session_tolerating_tail(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        Ok(meerkat_core::service::SessionGuidanceRead::of_session(
+            &session,
+        )?)
+    }
+}
+
 #[async_trait]
 impl<B: SessionAgentBuilder + 'static> SessionServiceControlExt for PersistentSessionService<B> {
     async fn append_system_context(
@@ -24606,6 +24677,18 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         };
         meerkat_core::PredecessorToolRestrictions::from_committed_session(&session)
             .map_err(unavailable)
+    }
+
+    /// Read only this session's inherited visibility for a rebuild of the same
+    /// session. The broader predecessor handoff remains required for respawn.
+    pub async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        self.load_committed_session_metadata(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?
+            .inherited_visibility(id)
     }
 
     /// Load the authoritative durable session metadata view.
@@ -45361,6 +45444,32 @@ mod tests {
         resume_request(with_resumed_run_cursor(tail, run_id))
     }
 
+    #[test]
+    fn machine_terminal_primary_survives_diagnostic_wrappers_at_the_session_boundary() {
+        use meerkat_core::{TurnTerminalCauseKind, TurnTerminalOutcome};
+
+        let primary = AgentError::TerminalFailure {
+            outcome: TurnTerminalOutcome::Failed,
+            cause_kind: TurnTerminalCauseKind::RetryExhausted,
+            message: "last attempt failed".into(),
+        };
+        let witness = meerkat_core::TurnErrorMetadata::from_agent_error(&primary).unwrap();
+        let marker = meerkat_core::ToolDispatchSettlementFailure {
+            admission_source: meerkat_core::ToolDispatchAdmissionSource::ConfiguredGate,
+            effect_kind: meerkat_core::LiveBridgeEffectKind::ToolDispatch,
+            physical_outcome: meerkat_core::LiveBridgeEffectOutcome::Unknown,
+            failure_kind: meerkat_core::ToolDispatchTerminalErrorKind::ExecutionFailed,
+        };
+        let error = SessionError::Agent(primary.with_settlement_failures(vec![marker.clone()]));
+        let display = error.to_string();
+        type Service = PersistentSessionService<DummyBuilder>;
+        assert!(Service::has_machine_terminal_primary(&error));
+        assert!(!Service::runtime_turn_failure_replays_inputs(&error));
+        let projected = Service::terminal_surface_error(error, &witness);
+        assert_eq!(projected.to_string(), display);
+        assert!(projected.settlement_failures().eq([&marker]));
+    }
+
     /// A resumed dispatch reaches only an actor seeded from the run's
     /// provisional tail: an actor whose checkpointer holds no receipt for the
     /// run is refused before the session task runs anything, as an ordinary
@@ -57509,6 +57618,104 @@ mod tests {
             matches!(read_error, SessionError::NotFound { ref id } if *id == legacy_id),
             "store-only read must reject with NotFound: {read_error:?}"
         );
+    }
+
+    /// Read a recorded ceiling from the same dormant session, not a launch
+    /// contract for a successor. Both carriers persist a real runtime boundary.
+    async fn assert_committed_rebuild_visibility(head_canonical: bool) {
+        use meerkat_core::{InheritedVisibilityEvidence, SessionToolVisibilityState, ToolFilter};
+
+        let directory = tempfile::tempdir().expect("visibility fixture directory");
+        let db = directory.path().join("runtime.sqlite3");
+        let open_service = || {
+            let runtime = if head_canonical {
+                meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&db)
+            } else {
+                meerkat_runtime::SqliteRuntimeStore::new_whole_blob(&db)
+            }
+            .expect("open the selected SQLite runtime store");
+            let store: Arc<dyn SessionStore> = if head_canonical {
+                Arc::new(
+                    meerkat_store::SqliteSessionStore::open(&db).expect("co-located session store"),
+                )
+            } else {
+                Arc::new(MemoryStore::new())
+            };
+            PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                store,
+                Arc::new(runtime),
+                memory_blob_store(),
+            )
+        };
+        let writer = open_service();
+        let mut committed = Vec::new();
+        let state = SessionToolVisibilityState {
+            inherited_base_filter: ToolFilter::Allow(["kept".to_owned()].into_iter().collect()),
+            filter_witnesses: [(
+                meerkat_core::ToolName::from("kept"),
+                expected_tool_dispatch_witness("kept"),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        // A stored predecessor-format document can record visibility without
+        // a launch policy. The second document has neither fact.
+        for recorded in [true, false] {
+            let mut document =
+                serde_json::to_value(recoverable_store_row()).expect("session document");
+            if recorded {
+                document["metadata"][meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY] =
+                    serde_json::to_value(&state).expect("visibility record");
+            }
+            let session: Session =
+                serde_json::from_value(document).expect("restore session document");
+            let id = session.id().clone();
+            assert!(matches!(writer.inherited_visibility_for_rebuild(&id).await,
+                Err(SessionError::NotFound { id: absent }) if absent == id));
+            if head_canonical {
+                writer
+                    .persist_detached_head_canonical_session(session, "visibility fixture")
+                    .await
+            } else {
+                writer.save_normalized_session(session).await
+            }
+            .expect("commit the fixture document");
+            committed.push((id, recorded));
+        }
+        drop(writer);
+        // Reopen the runtime database with a new service. In WholeBlob mode
+        // the component store is fresh too; it cannot supply the writer's rows.
+        let reader = open_service();
+        for (id, recorded) in committed {
+            let seen = reader.inherited_visibility_for_rebuild(&id).await;
+            if recorded {
+                let InheritedVisibilityEvidence::Ceiling(ceiling) =
+                    seen.expect("committed visibility")
+                else {
+                    panic!("a witnessed allow-list is not unrestricted");
+                };
+                assert_eq!(ceiling.filter(), &state.inherited_base_filter);
+                assert_eq!(ceiling.witnesses(), &state.filter_witnesses);
+            } else {
+                assert!(
+                    matches!(seen, Err(SessionError::Unsupported(_))),
+                    "{seen:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn same_session_rebuild_reads_committed_visibility_whole_blob() {
+        assert_committed_rebuild_visibility(false).await;
+    }
+
+    #[tokio::test]
+    async fn same_session_rebuild_reads_committed_visibility_head_canonical() {
+        assert_committed_rebuild_visibility(true).await;
     }
 
     #[tokio::test]

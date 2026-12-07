@@ -8,6 +8,7 @@
 
 import type { ConsoleAgentAffordances, ConsoleExperience } from "../types";
 import { agentDisplayTitle } from "../../../packages/console-core/src/agent-title";
+import { parseToolOverrides, type StoredToolOverrides } from "./agent-tools";
 
 /** The JSON-RPC code of every refusal of the family. */
 export const IDENTITY_REFUSED_CODE = -32058;
@@ -191,6 +192,11 @@ export interface AgentRecord extends AgentSummary {
   context?: unknown;
   labels: Record<string, string>;
   peers: string[];
+  /** The agent's own tool choices as the record holds them
+   * (`tool_overrides`), read by the tools model: absent, readable, or
+   * there and unreadable. Nothing is changed over a value the console
+   * could not read. */
+  toolOverrides: StoredToolOverrides;
 }
 
 function provenanceOf(value: unknown): AgentProvenance | undefined {
@@ -258,6 +264,7 @@ export function parseAgentRecord(value: unknown): AgentRecord | null {
     ...(raw.context !== undefined && raw.context !== null ? { context: raw.context } : {}),
     labels,
     peers: textsOf(raw.peers),
+    toolOverrides: parseToolOverrides(raw.tool_overrides),
   };
 }
 
@@ -502,7 +509,7 @@ export function planWords(plan: ChangePlan): { tone: NoticeTone; label: string; 
     case "notify":
       return { tone: "ok", label: "Allowed", line: "The host's rules allow this change." };
     case "require_approval":
-      return { tone: "warn", label: "Needs a decision", line: "A person must decide this change before it is made." };
+      return { tone: "warn", label: "Needs approval", line: "A person must approve this change before it is made." };
     default:
       return null;
   }
@@ -576,8 +583,10 @@ export const EMPTY_NEW_AGENT_DRAFT: NewAgentDraft = {
 };
 
 /** The create request of one agent, without its `request_id`. A member the
- * form left empty, or at its default, is left out. */
-export function createAgentsRequest(draft: NewAgentDraft): Raw {
+ * form left empty, or at its default, is left out. `toolOverrides` is the
+ * new agent's tool choices as the tools model wrote them
+ * (`toolsCreateOf`), where the form made any: the agent's `tool_overrides`. */
+export function createAgentsRequest(draft: NewAgentDraft, toolOverrides?: Raw): Raw {
   const displayName = draft.displayName.trim();
   return {
     agents: [{
@@ -589,6 +598,7 @@ export function createAgentsRequest(draft: NewAgentDraft): Raw {
       ...(draft.peers.length ? { peers: [...draft.peers] } : {}),
       ...(draft.addressability && draft.addressability !== "addressable" ? { addressability: draft.addressability } : {}),
       ...(draft.runtimeMode ? { runtime_mode_override: draft.runtimeMode } : {}),
+      ...(toolOverrides ? { tool_overrides: toolOverrides } : {}),
     }],
   };
 }
@@ -994,9 +1004,9 @@ export function outcomeWords(change: IdentityChangeKind, outcome: IdentityOutcom
   if (outcome.outcome === "pending_decision") {
     return {
       tone: "warn",
-      title: "A person must decide this change",
+      title: "This change is waiting for approval",
       lines: [
-        "Nothing has changed yet. The request waits for a decision, and you cannot approve your own request.",
+        "Nothing has changed yet. The request is waiting for approval, and you cannot approve your own request.",
       ],
     };
   }
@@ -1075,7 +1085,7 @@ const REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
   privileged_field: "This change sets something you may not set. Leave it out.",
   grant_revoked: "You are no longer allowed to make this change. It was not made.",
   reserved_key: "This label key is reserved by the host. Use another key.",
-  authority_field_needs_approval: "This label is one that only a person's decision sets. Leave it out.",
+  authority_field_needs_approval: "This label is one that is set only with a person's approval. Leave it out.",
   authority_field_invalid: "This label, or its value, is not one the host allows.",
   text_too_large: "This text is too long. Shorten it; text is never cut.",
   consequences_unavailable: "The host could not say what this change would lead to. Try again later.",
@@ -1109,11 +1119,11 @@ const REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
   not_constructed: "The host has not started setting this agent up.",
   construction_required: "The host must finish setting this agent up first.",
   activation_pending: "This agent is being started, and nothing can replace that now.",
-  approval_unavailable: "This change needs a person's decision, and this team has nobody who can be asked. Nothing was made.",
-  decision_open: "A decision about this agent is already open. Wait for its outcome.",
+  approval_unavailable: "This host's rules need a person to approve this change, or to be told of it, and that could not be arranged. Nothing was made.",
+  decision_open: "A request about this agent is already waiting for approval. Wait for its outcome.",
   subject_widened: "The change is no longer what was approved. Ask again.",
-  decision_closed: "The decision has ended. Ask again if the change is still wanted.",
-  decision_not_found: "There is no open request to act on. It may have been decided or withdrawn already.",
+  decision_closed: "The request is no longer waiting for approval. Ask again if the change is still wanted.",
+  decision_not_found: "There is no open request to act on. It may have been approved, declined or withdrawn already.",
   evidence_required: "The decision was not recorded as a person's own. Decide it again from the console.",
   subject_changed: "What was shown is not what the decision is about. Open the decision again.",
   presentation_incomplete: "The decision was not shown in full. Open the decision again.",
@@ -1185,6 +1195,77 @@ export function refusalDetail(refusal: IdentityRefusal): string | null {
   return refusal.detail || null;
 }
 
+/**
+ * The console's sentence, for the Labels field of an edit, for a change of
+ * labels that only a person's decision makes: the refusal names one label
+ * by its key, and no field. The label it names is one the agent would
+ * carry AFTER the save, which is not always one the save set: where one of
+ * two such labels is taken off, it names the one that stays; where a
+ * second is added beside one whose name comes first, it names that first
+ * one. So the sentence is one, whatever the save did: it says that the
+ * agent would carry the named label, and gives no advice (it never says
+ * to leave a label out, which would be wrong where the person took one
+ * off or changed a value). The key is said as the gateway gave it.
+ * Null for a refusal that names no label, that names a field, or of another
+ * kind: the kind's own sentence then stands.
+ */
+export function labelNeedsDecisionWords(refusal: IdentityRefusal): string | null {
+  if (refusal.kind !== "authority_field_needs_approval" || refusal.field) return null;
+  const key = refusal.data.key;
+  if (typeof key !== "string" || !key.trim()) return null;
+  return `This save changes labels that are set only with a person's approval: after it the agent would carry "${key}". Nothing was changed.`;
+}
+
+/**
+ * Whether a refusal is the one the operation read answers for a change
+ * that a person approved and the gateway then refused when it carried it
+ * out: the decision is closed, in that state. Nothing of the change was
+ * made. The team may have changed between the ask and the decision, so
+ * that what was asked no longer holds.
+ */
+export function refusedWhenCarriedOut(refusal: IdentityRefusal): boolean {
+  return refusal.kind === "decision_closed" && refusal.data.state === "execution_refused";
+}
+
+/** What became of a request that waited for a decision and ended without
+ * its change, in words. */
+export interface EndedRequestWords {
+  /** The console's name for how it ended, for the notice's mark. */
+  state: "refused_when_carried_out" | "rejected" | "expired" | "withdrawn";
+  tone: NoticeTone;
+  /** Whether the notice interrupts: only where something went wrong after
+   * the change was approved. */
+  alert: boolean;
+  title: string;
+  line: string;
+}
+
+/**
+ * What the operation's read says of a request whose decision ended without
+ * the change, by the state the decision closed in: it was approved and then
+ * refused when it was carried out, the person who decides it rejected it,
+ * nobody decided it before its deadline, or it was withdrawn. Nothing of
+ * the change was made in any of them. Null for a closed decision in a state
+ * this console has no words for, and for every other refusal: the notice
+ * then says only that the request waits no longer.
+ */
+export function endedRequestWords(refusal: IdentityRefusal): EndedRequestWords | null {
+  if (refusal.kind !== "decision_closed") return null;
+  if (refusedWhenCarriedOut(refusal)) {
+    return { state: "refused_when_carried_out", tone: "crit", alert: true, title: "This change was approved, and then refused when it was carried out", line: "Nothing was changed." };
+  }
+  switch (refusal.data.state) {
+    case "rejected":
+      return { state: "rejected", tone: "warn", alert: false, title: "This change was declined", line: "Nothing was changed." };
+    case "expired":
+      return { state: "expired", tone: "warn", alert: false, title: "Nobody approved or declined this change before its deadline", line: "Nothing was changed. Ask again if the change is still wanted." };
+    case "withdrawn":
+      return { state: "withdrawn", tone: "neutral", alert: false, title: "The request is withdrawn", line: "Nothing changed." };
+    default:
+      return null;
+  }
+}
+
 export interface VerdictWords {
   label: string;
   tone: NoticeTone;
@@ -1201,7 +1282,7 @@ export function verdictWords(entry: DirectoryVerdict): VerdictWords {
     case "allowed":
       return { label: "Allowed", tone: "ok", detail: [], pickable: true };
     case "needs_decision":
-      return { label: "Needs a decision", tone: "warn", detail: entry.lines, pickable: true };
+      return { label: "Needs approval", tone: "warn", detail: entry.lines, pickable: true };
     case "not_allowed":
       return { label: "Not allowed", tone: "neutral", detail: entry.reason ? [entry.reason] : [], pickable: false };
     default:
@@ -1213,8 +1294,8 @@ export function verdictWords(entry: DirectoryVerdict): VerdictWords {
 
 const CONSENT_WORDS: Readonly<Record<string, string>> = {
   allowed: "Allowed by the host's rules",
-  decided: "Decided by a person",
-  imported: "Decided outside this team and carried in by its host",
+  decided: "Approved by a person",
+  imported: "Approved outside this team and carried in by its host",
 };
 
 /** The consent a record's change committed under, in words; a form this

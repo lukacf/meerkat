@@ -762,9 +762,18 @@ pub use wire::{
     WireWorkExecutionLifecyclePhase,
     WireWorkGraphFlowExecutionBinding,
     WireWorkGraphFlowWorkRef,
+    WireWorkOrderRefusal,
     WireWorkOrigin,
+    WireWorkRegisterRefusal,
     WorkEventsResult,
     WorkItemsResult,
+    WorkOrderErrorData,
+    WorkOrderIdParams,
+    WorkOrderRefusalNotOnWire,
+    WorkOrdersResult,
+    WorkRegisterErrorData,
+    WorkRegisterReadParams,
+    WorkRegisterRefusalNotOnWire,
 };
 pub use wire::{
     CONSENT_NOTICE_NOTIFICATION, ConsentNoticeKind, ConsentNoticeParams, ConsentPresentationParams,
@@ -795,3 +804,8 @@ pub use wire::{
 };
 // The no-action record read: its request, its result and the record.
 pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
+// Product guidance: the session read and its record.
+pub use wire::{
+    GuidanceStatusNotOnWire, SessionGuidanceStatusParams, SessionGuidanceStatusResult,
+    WireGuidanceReason, WireGuidanceRoad, WireGuidanceStatus, WireSessionGuidance,
+};

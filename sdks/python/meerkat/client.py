@@ -52,6 +52,7 @@ from . import _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
 from .events import RealtimeMessageOrigin, Usage, _parse_usage
+from .guidance import SessionGuidanceStatus, parse_session_guidance_status
 from .instructions import (
     InstructionTarget,
     MobInstructionStatus,
@@ -392,7 +393,15 @@ from .types import (
     WorkGraphSnapshotFilter,
     WorkItem,
     WorkItemFilter,
+    WorkOrderFilter,
+    WorkOrderIdParams,
+    WorkOrderRead,
+    WorkOrdersResult,
+    WorkRegisterReadback,
+    WorkRegisterReadParams,
 )
+from .work_orders import parse_work_order, parse_work_orders_result
+from .work_register import parse_work_register_readback
 
 _logger = logging.getLogger(__name__)
 
@@ -2515,6 +2524,17 @@ class MeerkatClient:
             raw, "Invalid session/instruction_status response"
         )
 
+    async def session_guidance_status(self, session_id: str) -> SessionGuidanceStatus:
+        """Read where a session stands with each guidance the product gives
+        it (see :mod:`meerkat.guidance`), from its committed document, without
+        materializing the session."""
+        raw = await self._request(
+            "session/guidance_status", {"session_id": session_id}
+        )
+        return parse_session_guidance_status(
+            raw, "Invalid session/guidance_status response"
+        )
+
     async def set_mob_instruction(
         self,
         mob_id: str,
@@ -3629,6 +3649,87 @@ class MeerkatClient:
         """
         raw = await self._request("workgraph/waits", _wire_params(params or {}))
         return WorkWaitStatusPage.from_wire(raw)
+
+    async def get_workgraph_order(self, order_id: str) -> WorkOrderRead:
+        """Read one work order, as the party the host bound may have it.
+
+        The RPC serves order reads only, each made for the party the HOST
+        bound on the server's WorkGraph service; no request names the party.
+        It is served where a host binds one (a gateway's own authenticated
+        door, a mob host for its members): a plain ``rkat-rpc`` binds none
+        and refuses ``actor_required``. An order the party is no party of is
+        refused ``order_not_found``, exactly as one that does not exist
+        (an operator the host marked reads any one order by its id).
+        :func:`meerkat.work_order_refusal` reads the typed refusal from the
+        raised :class:`MeerkatError`.
+
+        The order's ``state`` and ``kind`` and each party's ``kind`` are
+        closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). A decision carries the key and digest of its
+        input only where the reader made that input.
+        """
+        params = WorkOrderIdParams(order_id=order_id)
+        raw = await self._request("workgraph/orders/get", _wire_params(params))
+        return parse_work_order(raw)
+
+    async def list_workgraph_orders(
+        self,
+        filter: WorkOrderFilter | None = None,
+    ) -> WorkOrdersResult:
+        """List one page of the bound party's work orders that ``filter``
+        selects, newest first.
+
+        Only orders the party the host bound is a party of are ever listed,
+        whatever the filter names; ``mine`` narrows them to the part it plays
+        (``acceptor``, ``offerer`` or ``holder``). ``next_cursor`` is set
+        while orders remain after the page: pass it back as the filter's
+        ``cursor``. Served where a host binds a party, as
+        :meth:`get_workgraph_order`: a plain ``rkat-rpc`` refuses
+        ``actor_required``. Each order is read as that method reads it.
+        """
+        raw = await self._request("workgraph/orders/list", _wire_params(filter or {}))
+        return parse_work_orders_result(raw)
+
+    async def read_workgraph_register(
+        self,
+        *,
+        responsibility_id: str | None = None,
+        work_id: str | None = None,
+    ) -> WorkRegisterReadback:
+        """Read one responsibility of the responsibility register, as the
+        party the host bound takes part in it.
+
+        Name the responsibility by its id or by the work item it stands
+        for: exactly one of ``responsibility_id`` and ``work_id``
+        (``ValueError`` otherwise, and nothing is sent). The readback is the
+        whole of what stands: the responsibility with its parties, the role
+        the reader has (``reader_role``), what was delegated, every
+        operative ruling with its exceptions, every superseded ruling with
+        the one that replaced it, and the proposals.
+
+        The RPC serves this one register method, made for the party the
+        HOST bound on the server; no request names the party. It is served
+        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
+        ``actor_required``. A responsibility the party takes no part in is
+        refused ``responsibility_not_found``, exactly as one that does not
+        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
+        from the raised :class:`MeerkatError`. The register is unstable: its
+        names and shapes may change in any release.
+
+        The roles, the states, a ruling's verdict and each party's ``kind``
+        are closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). The source of a decision grant is kept as
+        the server sent it.
+        """
+        if (responsibility_id is None) == (work_id is None):
+            raise ValueError(
+                "exactly one of responsibility_id or work_id must be provided"
+            )
+        params = WorkRegisterReadParams(
+            responsibility_id=responsibility_id, work_id=work_id
+        )
+        raw = await self._request("workgraph/register/read", _wire_params(params))
+        return parse_work_register_readback(raw)
 
     async def mcp_add(
         self,

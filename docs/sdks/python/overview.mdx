@@ -177,6 +177,39 @@ inspect the graph and its goal/attention projections:
 - `await client.list_workgraph_event_records(...)`
 - `await client.get_workgraph_goal_status(...)`
 - `await client.list_workgraph_attention(...)`
+- `await client.get_workgraph_order(order_id)`
+- `await client.list_workgraph_orders(filter=None)`
+- `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+
+The two work order methods read the orders of the party the host bound on the
+server's WorkGraph service, each as a `WorkOrderRead`. They return orders
+where a host binds a party (a gateway's own authenticated door, a mob host);
+a plain `rkat-rpc` binds none and refuses both `actor_required`. Offering,
+accepting, declining, withdrawing and closing an order are not RPC methods.
+An order's `state` and `kind`, a party's `kind` and a refusal's `code` are
+closed: a value the SDK does not know fails the read (`INVALID_RESPONSE`).
+`work_order_refusal(error)` reads the typed refusal of a refused call from the
+raised `MeerkatError`. The kind of an order ledger entry is tolerant:
+`parse_work_order_event_kind` reads a kind the SDK does not know as
+`{"unknown": <the kind>}`. An order's `carried` (whether the other side of
+an exchange has an offer yet: `carried`, `not_yet`, `not_known`; `None`
+where nothing was asked) is tolerant too: a value the SDK does not know
+reads as `not_known`, never as a failure.
+
+`read_workgraph_register` reads one responsibility of the
+[responsibility register](/reference/workgraph-reference#responsibility-register)
+as a `WorkRegisterReadback`, for the party the host bound on the server: the
+responsibility with its parties, the reader's role, what was delegated, the
+operative and the superseded rulings, and the proposals. Name it by exactly
+one of `responsibility_id` and `work_id` (`ValueError` otherwise). A plain
+`rkat-rpc` binds no party and refuses `actor_required`; a responsibility the
+party takes no part in is refused `responsibility_not_found`, as one that
+does not exist. No register input is an RPC method. The roles, the states, a
+ruling's `verdict`, a party's `kind` and a refusal's `code` are closed: a
+value the SDK does not know fails the read (`INVALID_RESPONSE`).
+`work_register_refusal(error)` reads the typed refusal of a refused call. The
+source of a decision grant is kept as the server sent it. The register is
+unstable: its names and shapes may change in any release.
 
 ### Jobs, approvals, artifacts, and projected event replay
 

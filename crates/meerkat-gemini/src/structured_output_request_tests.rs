@@ -158,6 +158,80 @@ fn function_names(body: &Value) -> Vec<String> {
 }
 
 #[test]
+fn extraction_preserves_schema_like_literals_and_property_names() {
+    let client = GeminiClient::new("test-key".to_string());
+    let literal = json!({"label": "quote", "type": "object", "properties": {}});
+    let properties = json!({
+        "properties": {"const": literal, "enum": [literal], "default": literal, "examples": [literal]}
+    });
+    let schema = OutputSchema::new(json!({
+        "type": "object", "properties": properties, "required": ["properties"]
+    }))
+    .unwrap()
+    .with_compat(meerkat_core::schema::SchemaCompat::Strict);
+    let compiled = client.compile_schema(&schema).unwrap();
+    assert!(compiled.warnings.is_empty());
+    assert_eq!(compiled.schema["properties"], properties);
+    let body = client
+        .build_request_body(&extraction_request(run_transcripts().extraction, &schema))
+        .unwrap();
+    assert_eq!(
+        body["generationConfig"]["responseJsonSchema"],
+        compiled.schema
+    );
+}
+
+#[test]
+fn non_strict_output_preserves_additional_properties_for_validation() {
+    let application = json!({
+        "type": "object", "required": [],
+        "properties": {
+            "entry": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+            "open": {"type": "object", "properties": {}, "required": [], "additionalProperties": true},
+            "closed": {"type": "object", "properties": {}, "required": [], "additionalProperties": false},
+            "counts": {
+                "type": "object", "properties": {}, "required": [],
+                "additionalProperties": {"type": "integer"}
+            }
+        }
+    });
+    let schema = OutputSchema::new(application.clone()).unwrap();
+    let client = GeminiClient::new("test-key".to_string());
+    let compiled = client.compile_schema(&schema).unwrap();
+    assert!(compiled.warnings.is_empty());
+    assert_eq!(compiled.schema, application);
+    let body = client
+        .build_request_body(&extraction_request(run_transcripts().extraction, &schema))
+        .unwrap();
+    assert_eq!(
+        body["generationConfig"]["responseJsonSchema"],
+        compiled.schema
+    );
+}
+
+#[test]
+fn schema_warning_points_to_the_unsupported_keyword_not_its_literal_data() {
+    let client = GeminiClient::new("test-key".to_string());
+    let schema = OutputSchema::new(json!({
+        "type": "object", "properties": {
+            "evidence/~": {"type": "string", "x/~limit": 3, "examples": [{"source": "quote"}]}
+        }
+    }))
+    .unwrap();
+    let compiled = client.compile_schema(&schema).unwrap();
+    assert_eq!(compiled.warnings.len(), 1);
+    let path = &compiled.warnings[0].path;
+    assert_eq!(path, "/properties/evidence~1~0/x~1~0limit");
+    assert_eq!(compiled.schema.pointer(path), Some(&json!(3)));
+    let strict = schema.with_compat(meerkat_core::schema::SchemaCompat::Strict);
+    assert!(matches!(
+        client.compile_schema(&strict),
+        Err(meerkat_core::schema::SchemaError::UnsupportedFeatures { warnings, .. })
+            if warnings == compiled.warnings
+    ));
+}
+
+#[test]
 fn generate_content_main_and_extraction_requests() {
     let client = GeminiClient::new("test-key".to_string());
     let schema = review_schema();

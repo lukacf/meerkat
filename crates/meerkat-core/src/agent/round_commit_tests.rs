@@ -780,10 +780,14 @@ async fn a_run_resumed_after_its_second_commit_asks_the_model_next() {
     .await;
     let (tx, mut rx) = mpsc::channel(1024);
     let result = agent
-        .resume_run(cursor.clone(), receipt, Some(tx), None, Vec::new())
+        .resume_run_counted(cursor.clone(), receipt, Some(tx), None, Vec::new())
         .await
         .expect("the resumed run completes");
-    assert_eq!(result.text, "done");
+    assert_eq!(
+        result.model_request_count, None,
+        "transport entry before the crash has no durable witness"
+    );
+    assert_eq!(result.result.text, "done");
     assert!(tools.dispatched().is_empty(), "no tool runs again");
     assert_eq!(client.calls(), 1);
     let request = &client.requests()[0];
@@ -2125,7 +2129,7 @@ async fn resume_refuses_a_foreign_receipt_or_other_inputs() {
     )
     .await;
     let error = agent
-        .resume_run(
+        .resume_run_counted(
             cursor,
             receipt(&tail, &RunId::new(), 1),
             None,
@@ -2134,7 +2138,15 @@ async fn resume_refuses_a_foreign_receipt_or_other_inputs() {
         )
         .await
         .expect_err("another run's receipt is refused");
-    assert!(error.to_string().contains("checkpoint receipt"), "{error}");
+    assert!(
+        error.error.to_string().contains("checkpoint receipt"),
+        "{error}"
+    );
+    assert_eq!(
+        error.model_request_count, None,
+        "pre-crash sends remain unknown even on a preflight error"
+    );
+    assert!(error.model_requests.is_empty(), "no post-restart send");
 
     assert_eq!(client.calls(), 0);
     assert!(tools.dispatched().is_empty());
@@ -2262,4 +2274,80 @@ fn the_dedupe_key_tells_a_reused_call_id_apart() {
         context.tool_call_dedupe_key(view(&first_args)).is_none(),
         "a call dispatched between rounds carries no key"
     );
+}
+
+/// A resumed run is given no product guidance: the session its build
+/// continues is owed the text, the resumed run's requests carry no block of
+/// it and the engine is not asked, and the guidance stays owed until the
+/// session's next fresh content run, which gives it.
+#[tokio::test]
+async fn a_resumed_run_is_given_no_owed_guidance() {
+    use crate::agent::guidance_run_start_tests::{
+        AWAITING_RUN_START, GuidanceEngine, guidance, guidance_blocks, owe_guidance, status,
+    };
+
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("call-1", "probe", "{}")]),
+        Step::Hang,
+    ]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    run_until_stopped(agent.run("start".into()), &client.hung).await;
+    let (mut tail, receipt) = checkpointer.tail();
+    let cursor = cursor_of(&tail).expect("the second commit wrote a cursor");
+
+    // The build that continues the session after the restart matches the
+    // guidance: the session is owed it.
+    owe_guidance(&mut tail);
+    let engine = GuidanceEngine::new(true);
+    let client = ScriptedClient::new(vec![Step::Answer("done"), Step::Answer("next")]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent: TestAgent = AgentBuilder::new()
+        .resume_session(tail)
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
+        ))
+        .with_checkpointer(RecordingCheckpointer::new())
+        .with_skill_engine(engine.runtime())
+        .with_product_guidance(vec![guidance()], meerkat_core::GuidanceBuildRoad::Open)
+        .build_standalone(Arc::clone(&client), Arc::clone(&tools), Arc::new(NoopStore))
+        .await;
+    let result = agent
+        .resume_run(cursor, receipt, None, None, Vec::new())
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(result.text, "done");
+    assert!(
+        guidance_blocks(&client.requests()[0])
+            .iter()
+            .all(|count| *count == 0),
+        "the resumed run's request carries no guidance block"
+    );
+    assert!(
+        guidance_blocks(agent.session().messages())
+            .iter()
+            .all(|count| *count == 0),
+        "the resumed run adds no guidance block to the transcript"
+    );
+    assert_eq!(engine.asked(), 0, "the resumed run resolves nothing");
+    assert_eq!(status(agent.session()), Some(AWAITING_RUN_START));
+
+    agent.run("a content run".into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks(agent.session().messages())
+            .into_iter()
+            .sum::<usize>(),
+        1,
+        "the next fresh content run gives it"
+    );
+    assert_eq!(engine.asked(), 1);
 }

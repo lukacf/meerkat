@@ -1141,6 +1141,12 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix) -> TokenStream {
     match update {
         UpdateDef::Assign { field, value } => {
             let val = gen_expr(value, prefix);
+            // Reading another state field must leave its value in the state.
+            let val = if matches!(value, ExprDef::Field(_)) {
+                quote! { ::core::clone::Clone::clone(&(#val)) }
+            } else {
+                val
+            };
             match prefix {
                 FieldPrefix::AuthorityState => quote! { self.state.#field = #val; },
                 FieldPrefix::DirectSelf => quote! { self.#field = #val; },
@@ -1278,31 +1284,28 @@ fn gen_helper(helper: &HelperDef) -> TokenStream {
         })
         .collect();
 
-    if helper.params.is_empty() {
-        quote! {
+    if params.is_empty() {
+        return quote! {
             fn #name(&self) -> #return_ty {
                 #body
             }
-        }
-    } else if helper
+        };
+    }
+
+    // A `String` parameter stays `&String`: `chain.contains(entry)` needs it.
+    let string_param = helper
         .params
         .iter()
         .any(|p| matches!(p.ty, crate::ast::TypeDef::String))
-    {
-        // A `String` parameter stays `&String`: helper bodies compare it with
-        // owned strings (`chain.contains(entry)` needs `&String`), so it
-        // cannot become `&str`. Allowed as on the generated input methods.
-        quote! {
-            #[allow(clippy::ptr_arg)]
-            fn #name(#(#params),*) -> #return_ty {
-                #body
-            }
-        }
-    } else {
-        quote! {
-            fn #name(#(#params),*) -> #return_ty {
-                #body
-            }
+        .then(|| quote! { #[allow(clippy::ptr_arg)] });
+    let wide_signature = (params.len() > 7).then(|| {
+        quote! { #[allow(clippy::too_many_arguments, reason = "one parameter per declared DSL operand")] }
+    });
+    quote! {
+        #string_param
+        #wide_signature
+        fn #name(#(#params),*) -> #return_ty {
+            #body
         }
     }
 }

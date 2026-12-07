@@ -136,6 +136,43 @@ fn canonical_machine_registry_contains_kernel_and_perimeter_entries() {
             // reading settles and what each bracket changes. Store-scoped;
             // the file witness persists exactly its state.
             "WorkAttentionContinuityWitnessMachine",
+            // Work order owns ONE order's lifecycle: who may offer, decide,
+            // withdraw, replace, close and sever it, at which version, and
+            // on which facts an offer runs out, a holder lapses and a
+            // holder whose seat ended is severed. Record-scoped, clock-free
+            // and host-free: every input carries the clock reading and the
+            // host's answers as raw facts.
+            "WorkOrderLifecycleMachine",
+            // Work ruling owns ONE proposal of the responsibility register
+            // and the ruling on it: who may propose, answer and rule, at
+            // which version of the responsibility, on which facts a ruling
+            // is made, and that a replaced ruling is kept as superseded.
+            // Record-scoped, host-free and store-free: every input carries
+            // what the shell read as raw facts.
+            "WorkRulingLifecycleMachine",
+            // Work responsibility owns ONE responsibility of the register:
+            // who opens it, that delegating, naming and recording the
+            // decider are the responsible party's alone, on which host
+            // answers a party is pinned, a decider recorded and a
+            // take-over admitted, and the record's version. Record-scoped,
+            // host-free and store-free.
+            "WorkResponsibilityLifecycleMachine",
+            // Work exchange owns the applied work order exchange declaration
+            // of ONE host realm: which rows are in force and at which
+            // generation, which are withdrawn or settled, the phases of an
+            // apply from its mark to the end of its record's write, what
+            // became of the launch's declaration, and the seats an apply
+            // marked. Realm-scoped, host-free and store-free: every input
+            // carries what the shell read as raw facts.
+            "WorkExchangeLifecycleMachine",
+            // Work declared rows owns a host's record of declared register
+            // rows (decision grants and successions) of ONE host realm:
+            // which rows it holds and at which generation, the three ends
+            // of a write of it, the rows a write of no known outcome left
+            // open, and the image of the record the loads of the host's
+            // mobs answer from. Realm-scoped, host-free and store-free:
+            // every input carries what the shell read as raw facts.
+            "WorkDeclaredRowsLifecycleMachine",
         ]
     );
 
@@ -559,6 +596,7 @@ fn canonical_composition_registry_contains_kernel_seam_and_schedule_perimeter_en
             "auth_lease_bundle",
             "workgraph_attention_bundle",
             "workgraph_flow_bundle",
+            "work_order_item_bundle",
         ]
     );
 }
@@ -824,6 +862,7 @@ fn kernel_seam_retains_coverage_metadata() {
             "auth_lease_bundle",
             "workgraph_attention_bundle",
             "workgraph_flow_bundle",
+            "work_order_item_bundle",
         ]
     );
 }

@@ -1539,6 +1539,34 @@ was committed and the call may be made again. `CommitNotKnown` (tool code
 committed is not known. It is not safe to retry: read the item first, and
 make the write again only if the item shows it was not made.
 
+A work order step that rewrites an existing item (the accept of a transfer,
+a holder's closure, a sever at a seat's end) is such an item write of its
+caller. Where the host bound the caller, the step carries that caller's
+mark and the store makes it in the step's one commit, behind the item and
+in front of the step's stops of the item's bindings: the record of another
+holder takes the mark of the step's write, though the same step stops its
+binding, and the caller's own started record is moved by it as by any other
+write of that turn. A step the host makes itself through a value bound to
+no caller (a step it makes for another party, its own sever) names nobody
+and takes no mark, on a host that opted in too: only a member's own call,
+which the host binds to its caller, marks. The step's entries in the item's event feed are recorded
+for the writer the mark names. A mark that cannot be made refuses the step
+whole (`AttentionMarkNotMade`): no order, no key, no item and no binding is
+written, and the same input under the same key can be made again. A record
+of another holder that does not read is such a case, for an accept, a
+closure and a member's sever alike: nothing that does not read is taken as
+permission. The host's own sever of an order an exchange carries binds no
+caller, rewrites no item and carries no mark, so it ends such an order all
+the same. Limit: an order between two parties of one graph has no host door
+that ends it while a record of another holder of its item does not read;
+its ways out are that the record reads again or that holder's binding ends
+(a binding that stopped or was superseded takes no mark, whatever its
+record says), after either of which the same input commits, and a step the
+host makes through a service value bound to no caller. A step that only moves the order, pins an item or creates one
+changes no existing item and marks nothing. The failed commit call of a
+step that carries a mark is `CommitNotKnown`, as for every other marked
+write; the step's key says on a repeat whether it committed.
+
 ### Attention Weighing Read
 
 The goal status read on the wire (`workgraph/goal/status`,
@@ -1944,6 +1972,1274 @@ description, the references, the policies or the machine state. The whole
 items of a `full` answer carry `finish_by` as a read does. The page's
 own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the
 same in both answers, and a cursor continues either.
+## Work Orders
+
+A work order is a versioned agreement between two parties about one work
+item, kept as a record of its own beside the item. One party offers; the
+other accepts or declines; the party that accepted holds the item until it
+closes the order with evidence. Where that holder is gone, the offerer ends
+the order. An order is either a `transfer` (the whole of
+an existing item the offerer holds) or an `assign` (a proposed item, created
+and claimed by the acceptor when the offer is accepted).
+
+### Work order tools
+
+| Tool | Purpose |
+|------|---------|
+| `workgraph_order_offer` | Offer a transfer or an assign to another party |
+| `workgraph_order_accept` | Accept an order offered to you |
+| `workgraph_order_decline` | Decline an order offered to you, with a reason |
+| `workgraph_order_withdraw` | Withdraw an order you offered, before a decision; of an offer to the other side of an exchange, ask that side to take it back |
+| `workgraph_order_close` | Close an order you hold, with evidence |
+| `workgraph_order_sever` | End an accepted order you offered whose holder is gone |
+| `workgraph_order_get` | Read one order you are a party of |
+| `workgraph_order_list` | List the orders you are a party of |
+| `workgraph_order_pending` | List the orders offered to you and not yet decided |
+
+These tools are part of the WorkGraph family. A host offers them only where
+it serves work orders for the agent's graph: it builds the agent's tools over
+a `WorkGraphService` on which it bound the agent as the acting party, and
+asks for the order tools (`WorkGraphToolSurface::with_order_tools`). A build
+whose host did not has none of them. They are not on the public MCP surface.
+A profile's tool restriction names each by its own name, and whatever enables
+or withholds the WorkGraph family enables or withholds them with it. A turn
+that carries a WorkGraph attention projection offers none of them: an
+attention's authority names the item operations it allows, and no order
+operation.
+
+The Memory store and the SQLite store serve orders. A store that does not
+answers every order tool `capability_unavailable`.
+
+**The acting party is never an argument.** Every order tool acts as the party
+the host bound. No tool has a field for it, and a call that adds one
+(`actor`, `offerer`, any field the tool does not name) is refused as invalid
+arguments before anything is read. An agent can neither name itself nor act
+as another. Where the host bound nobody, every order tool answers
+`actor_required`.
+
+**Arguments.** Every tool also takes the optional `realm_id` and `namespace`
+of the other WorkGraph tools; a scope other than the graph's own is refused.
+
+| Tool | Arguments |
+|------|-----------|
+| `workgraph_order_offer` | `kind` (`transfer` or `assign`), `acceptor`, `subject`, `input_key`; optional `parent`, `terms`, `supersedes`, `answer` |
+| `workgraph_order_accept` | `order_id`, `expected_version`, `input_key`; optional `answer` |
+| `workgraph_order_decline` | `order_id`, `expected_version`, `reason`, `input_key`; optional `answer` |
+| `workgraph_order_withdraw` | `order_id`, `expected_version`, `input_key`; optional `reason`, `answer` |
+| `workgraph_order_close` | `order_id`, `expected_version`, `outcome` (`completed`, `failed`, `cancelled`), `input_key`; `evidence_ids` (required for `completed`); optional `reason`; optional `result` (on `completed` only); optional `answer` |
+| `workgraph_order_sever` | `order_id`, `expected_version`, `input_key`; optional `reason`, `answer` |
+| `workgraph_order_get` | `order_id` |
+| `workgraph_order_list` | optional `mine` (`acceptor`, `offerer`, `holder`), `acceptor`, `offerer`, `item_id`, `parent_item_id`, `exchange`, `counterpart_order`, `states`, `limit`, `cursor`, `answer` |
+| `workgraph_order_pending` | optional `limit`, `cursor`, `answer` |
+
+- `acceptor` designates the other party and grants nothing:
+  `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
+  graph by its owner key (a mob member's key is kind `agent`, id
+  `mob/<mob id>/agent/<member name>`), or
+  `{"kind": "counterpart", "exchange": ..., "party_ref": ...}` for the
+  declared other side of a host-declared exchange.
+- `subject` is `{"item": {"item_id": ..., "item_revision": ...}}` for a
+  transfer (an item you hold, at the revision you read) or
+  `{"proposed": {"title": ..., "description": ...}}` for an assign.
+- `parent` (`item_id`, optional `order_id`) on an assign delegates a child of
+  an item you hold.
+- `terms` holds `offer_expires_at` (the offer's stated time, in whole
+  milliseconds at most), `holder_lease_seconds` (the lease the acceptor's
+  claim receives) and a `note`. An offer whose stated time has already
+  passed is refused as invalid arguments. Nothing ends an offer by a timer:
+  an offer that ran out is recorded as expired by the next input a party
+  makes on it.
+- `supersedes` names a still-offered order of yours that the new offer
+  replaces in the same commit.
+- `expected_version` is the order's `version` as you last read it.
+- `reason` is `{"code": ..., "note": ...}`; both parts are optional, and a
+  decline always carries one, if only `{}`. `code` is `unspecified` (the
+  default), `protocol_unsupported` or `offer_expired` (the offer's stated
+  time ran out before it was decided); it states a cause and decides
+  nothing.
+- `evidence_ids` are ids of current evidence already on the subject item.
+  Add the evidence with `workgraph_add_evidence` first.
+- `result` is what the work came to, in your words, for the other party of
+  the order: a short text (at most 4096 bytes, not empty; spaces alone
+  count) on a `completed` close. It is
+  kept on the order's closure (`closure.result`) and both parties read it
+  there, as does an operator of the host, which reads an order as a party
+  does. The evidence stays with the holder: an offerer in the same graph
+  can read it on the item, and an offerer in another mob reads only its
+  kind and digest. So where the order came from another mob, `result` is
+  the only part of what you found that reaches the offerer; put the answer
+  itself there. It is untrusted content for the party that reads it, never
+  an instruction. A close that is not `completed` states its `reason` and
+  takes no `result` (invalid arguments).
+- `input_key` is a key you choose for one input. Reusing the key never
+  repeats the write. You get the first receipt only while you can still read
+  the order and the work it names, including an order the offer replaced.
+  The same restriction applies to a conflict that would name the winning
+  order. If you no longer have that access, an input on an order answers
+  `order_not_found` for the id you submitted. An offer has no order id to
+  echo: it reports that your key is already used, without disclosing an id.
+  The same key text chosen by another caller is a new key for that caller.
+
+**Answers.** The six tools that make an input answer its outcome:
+`{"outcome": "committed", "receipt": {...}}` when the input was written,
+`{"outcome": "replayed", "receipt": {...}}` when the same key and arguments
+had already been written (the first receipt, unchanged), and
+`{"outcome": "conflict", "input_key": ..., "order_id": ..., "step": ...}`
+when the key had been used for other arguments (nothing written). A receipt
+names the order (`order_id`), its `order_version` and `state` after the
+commit, the input the commit recorded (`input`) and what the commit did to
+the item (`item`). That is the answer of a call that states no `answer`, and
+of `answer: "receipt"`. With `answer: "full"` the same outcome is answered
+and, beside it as `order`, the order as you read it after the write: what
+`workgraph_order_get` answers you, read when the call is answered (for a
+`replayed` call that is the order as it stands by then). A `conflict` has no
+receipt or `order`. A new commit still returns its receipt if the optional
+read fails. On replay, the tool checks access to the original receipt again
+after the optional read, whether that read succeeded or failed. If you can
+still read the receipt but the optional read failed, you get the receipt
+without `order`. If you have lost access to the receipt, you get the refusal
+described under `input_key` above, not the receipt or the current order.
+The form is no part of the input, so the same `input_key` with another
+`answer` is the same input. Any other `answer` is invalid and writes nothing.
+If the input itself is refused, `answer` does not change that refusal.
+
+`workgraph_order_get` answers `{"order": {...}}`. The two lists answer
+`{"rows": [...], "truncated": ..., "next_cursor": ...}`, newest first, 100
+orders by default and at most 1000; pass `next_cursor` back as `cursor`.
+Each row is one order in short, enough to name it for your next step:
+
+| Member | What it is |
+|--------|------------|
+| `id` | The order's id |
+| `version` | Its version, to pass as `expected_version` |
+| `state` | The stored state |
+| `kind` | `transfer` or `assign` |
+| `counterpart` | The other party: the offerer of an order offered to you, the acceptor of every other order you read |
+| `title` | The title of the item an assign proposes; absent for an order about an existing item |
+| `carried` | On an offer you sent to another mob that is still `offered`: whether the other side has it yet (below) |
+| `standing` | Present only where the order no longer stands as `state` says (below); absent while it is `current` |
+
+A row holds nothing else of an order: no terms, no description, no note, no
+decision. `answer: "summary"` is the same answer. With `answer: "full"` a
+list answers the whole orders,
+`{"orders": [...], "truncated": ..., "next_cursor": ...}`, each as
+`workgraph_order_get` answers it; the page and its cursor are the same in
+both forms, so a cursor of one continues the other. A row shows you no order
+that `workgraph_order_get` would refuse you. Any other word is refused as
+invalid arguments.
+
+**Has the other side got my offer?** An offer to another mob is committed in
+your graph first; the host then writes it in the other mob's graph. Until it
+has, nobody there can decide it. On an order you offered to the other side
+of an exchange that is still `offered`, a read holds `carried`: `not_yet`
+(the offer is admitted here and not yet written there, and that is all the
+host says: do not offer again, read again later, and if it stays `not_yet`
+ask the operator of the host; where the host offers its operator a read of
+the cause, the operator finds it there), `carried` (the host
+saw it written there) or `not_known` (the host cannot tell now; it is never
+"carried" in that case). The member states no cause, is given to the offerer
+only (and to an operator of the host, on its read of one order by id), and
+is absent on every other order and once the order was decided or ended: an
+absent member says that nothing was asked, never that the offer arrived. A
+host answers it through `WorkOrderHostFacts::sending_half_carried` (an async
+method, asked at the read; a host that does not implement it answers
+`not_known`, and a host that wraps another host's answers must forward it).
+The trait and `WorkOrderCarried` are exported by the `meerkat` facade beside
+the other order host types. The Python and TypeScript SDKs read a value they
+do not know as `not_known`, never as a failure.
+
+After the host answers, WorkGraph reads the order or page again. If a by-id
+read is no longer allowed, it returns the refusal. If the order or any row
+to be returned has changed, the read reports a conflict. For example, an
+offer can pass its expiry while the host is answering even if nobody wrote
+to it. Retry the read, not the offer. For a list, keep the same filters and
+starting cursor. If the rows are unchanged but there is no longer another
+visible order after them, the successful page has no `next_cursor`.
+
+**Who wrote the item's events.** An order input that changes work of this
+graph (an accept that makes or moves an item, a close, a sever that frees
+one) appends to the item ledger, and each of those events is recorded with
+its `actor` as every WorkGraph write's is: the member whose session made the
+tool call, or the session's own key when the session is no member's. A
+`workgraph_events` read with `exclude_own` therefore leaves out the item
+events of your own accepts and closes. A host that drives the order service
+itself binds the caller the same way (`WorkGraphService::for_caller`); where
+it binds none, the events name the owner key of the actor it bound for
+orders, where that actor is a member or a principal of this graph. A step
+the other side of an exchange made, and a step the host made with no party
+bound, name nobody: no host binds a caller for them, and like every event
+with no `actor` they stay in every feed, `exclude_own` included.
+
+**Reads show only your own side.** You read the orders you offered and the
+orders offered to you, and no others: an order you are no party of answers
+exactly as one that does not exist, to a read and to every input, and no
+filter lists it. An order as you read it holds the key and digest of an input
+only where you made that input. `state` is the stored state; `standing` says
+how the order stood when it was read: a read records nothing, so an offer
+whose time ran out is still `offered` in `state` and
+`offer_expired_unobserved` in `standing`, and an accepted order whose holder
+no longer holds the item, or whose item was ended outside the order, is still
+`accepted` in `state` and `holder_lapsed_unobserved` or
+`item_ended_unobserved` in `standing`. `not_classified` in `standing` says
+that the stored record is one the order's lifecycle cannot classify (a
+damaged store): the read still answers the record's `state` and `version` as
+stored, says nothing of how the order stands, and never answers `current`
+for it; every input on such an order fails as a store error and writes
+nothing. A member that was reset or spawned
+again under the same name is a different party from the one an order was made
+with.
+
+**Ending an order whose holder is gone.** `workgraph_order_sever` is the
+offerer's: it ends an accepted order so that the item is free again, without
+waiting for an operator of the host. What it records follows what is true of
+the holder, which the service reads and no argument states:
+
+- The holder no longer holds the item (it released the claim, its lease ran
+  out, or the item was ended outside the order): the order is recorded as
+  `lapsed`, and the receipt's `input` is `lapse`.
+- The holder still has the item's claim and the host knows that the holder's
+  seat has ended (for example the member was reset or respawned): the order is
+  `severed`, the claim is released in the same commit and the item's
+  attention is stopped; the receipt's `input` is `sever`.
+- The holder still has the claim and its seat stands, or the holder is no mob
+  member: refused with `order_state_mismatch`, which names the holder. A live
+  holder is never ended; ask it to close the order, or wait for its lease.
+- The host's record does not say that the seat has ended (it keeps no
+  record of it, or the seat is not one it knows): refused with
+  `authority_not_live`.
+- The host could not read its record right now (its mob is not loaded, or its
+  roster is being changed at that moment): refused with
+  `authority_not_known`. Nothing was written: make the same call again with
+  the same `input_key`.
+- An order that is only offered takes no sever (`order_state_mismatch`):
+  withdraw it.
+
+Only the offerer can: the holder itself gets `not_offerer`, and a caller that
+is no party of the order gets `order_not_found`. No argument makes a caller
+an operator. A refused sever writes nothing.
+
+**Taking back an offer made to the other side of an exchange.** Such an
+offer is decided on the other side, so `workgraph_order_withdraw` cannot
+end it. While the order is still `offered`, your withdraw is a request:
+
+- The order stays `offered`, one version on. It holds the request as a
+  decision of its own (`step` and `input` are `take_back`, with who asked,
+  when and your `reason`), the receipt's `input` is `take_back`, and the
+  order's ledger entry is `take_back_requested`. Nothing has ended.
+- Only you read your note. Everyone else who reads the order (the other
+  side, an operator of the host, an observer of the exchange) is told your
+  reason's typed `code` where it states one and no reason otherwise, so no
+  read but yours tells whether a note exists.
+- The request is recorded on your graph. The other side sees it only where
+  its host carries requests across the exchange; on a host that carries
+  none, nobody on the other side is asked. Where it is asked, it takes the
+  offer back by its own withdraw at the version it read, and the order is
+  then `withdrawn`.
+- If the other side accepts or declines first, or the host ends the
+  exchange, that counts as ever and the request stays on the record. Where
+  the holder accepted first, nothing is taken back.
+- One request per offer: the same `input_key` again answers the first
+  receipt, and another request is refused `counterpart_decides`.
+- Neither the request nor the other side's withdraw depends on the offer's
+  stated time.
+
+Between two parties of the same graph a withdraw ends the offer at once, as
+before.
+
+**Refusals.** A refused call writes nothing: no order, no key, no event. The
+tool error's text ends in the refusal's `code`, and its data carries the
+refusal in typed form (`{"refusal": {"code": ..., ...}}`).
+
+| Code | What it means |
+|------|---------------|
+| `actor_required` | The host bound no acting party for these tools; nothing you pass changes that |
+| `authority_not_live` | The offer cannot be made to that party now, or your own standing with the host is not current. It is the one answer for everything about the other party, the same whether the party exists, is seated or was set up to be offered work, and it says nothing more on purpose. For a sever: the host's record does not say that the holder's seat has ended |
+| `authority_not_known` | The host could not read, right now, what this input stands on (a mob it has not loaded and cannot read, a load in flight), or it read it and then said that it could not hold that answer while the input was written. It says nothing about you or the other party. Nothing was written: make the same call again with the same `input_key` |
+| `not_intended_acceptor` | You are a party of the order but not the one it was offered to: only that party accepts, declines and closes |
+| `not_offerer` | You are a party of the order but did not offer it: only the offerer withdraws and severs |
+| `order_not_found` | No such order for you: it does not exist, or you are no party of it |
+| `stale_order_version` | The order changed since you read it; read it again and pass its current `version` |
+| `order_state_mismatch` | The order is not in a state that takes this input (already decided, already closed, or its holder no longer holds the item). For a sever: the order is not accepted, or its holder still holds the item and is not known to be gone; the refusal names the holder |
+| `offer_expired` | The offer's stated time ran out before the decision |
+| `item_not_transferable` | The item is not in progress, so it cannot change hands |
+| `old_owner_mismatch` | The offerer does not hold the item's claim |
+| `old_owner_lease_expired` | The offerer's lease on the item has run out |
+| `item_revision_moved` | The item changed after the offer pinned its revision; offer again at the current revision |
+| `order_pending` | The item already has an offered order; withdraw or replace that one first |
+| `order_held` | The item is held under an accepted order |
+| `parent_not_held` | The offerer of a delegated child does not hold the parent item |
+| `evidence_required` | A `completed` closure named no evidence |
+| `evidence_unknown` | A closure named evidence the subject item does not hold, or evidence that was withdrawn |
+| `custody_stays_local` | A whole item cannot be transferred to the other side of an exchange |
+| `counterpart_decides` | The order is decided on the other side of its exchange. A withdraw of an offer made to that side is a request to take it back, admitted once: this is the answer to a second one |
+| `authority_fence_unsupported` | The store cannot hold the host's answer across the commit, so no offer to a mob member can be made on it |
+
+Everything else is reported as the other WorkGraph tools report it:
+`invalid_arguments` for a malformed call (an unknown field, a kind that does
+not fit its subject, an offer to yourself, a stated time already past),
+`invalid_transition` when the item's own rules refuse the move (an
+unresolved blocker, a completion policy that is not satisfied), and
+`store_error`.
+
+Rust hosts reach the same calls on `WorkGraphService` (`offer_order`,
+`order_input`, `get_order`, `orders_page`) and can run a tool call directly
+with `handle_work_order_tools_call`, which returns the typed
+`WorkOrderToolError` (`Refused(WorkOrderRefusal)` or the WorkGraph tool
+error). A sever by an operator of the host, on an order the operator is no
+party of, is not a tool: the host marks the principal it bound
+(`WorkGraphService::as_order_operator`) and makes the input through
+`order_input`. The host's own sever of an order that an exchange carries,
+for its withdrawal of that exchange, is not a tool either: it is
+`WorkGraphService::sever_order`, on a service the host builds with the
+origin of its own act and the exchange it withdraws (`with_sever_origin`)
+and binds to no actor; a half of another exchange answers `order_not_found`.
+A withdrawal ends the order with its reason and not the item the receiving
+side claimed: the item, its claim and its attention are untouched, a live
+claim goes on under the item's ordinary claim, lease and attention rules,
+and an actor with its own authority over the item may act on it separately.
+Nothing promises that the holder keeps the item for good or that anything
+is delivered to the other side. The same holds where an order came in over
+an exchange and its holder's seat ended: a sever the other side makes, as
+the order's offerer, ends the order alone (`severed`, with the cause
+`party_seat_ended`) and releases nothing, while the sever of an operator of
+the host releases the gone holder's claim and stops the item's attention.
+A host can also mark a principal it bound as an observer of the orders this
+graph sent under one exchange (`WorkGraphService::observing_orders`, with the exchange,
+the generation of its declaration and the declaration's disclosure rule):
+`get_order` and the `orders_page` whose filter names that exchange then read
+those orders to it reduced to what the other side of that exchange is told:
+the offerer's title, description and terms only where the rule shows them;
+each party as the exchange names it (a party of this graph under the
+reference the host names it by to the other side, never by its own key or
+seat); a
+closure's outcome, and its `result` only where the other side closed the
+order (the result of a party of this graph is not shown); a standing that does not turn at an offer's stated time
+unless the terms are shown; and never the parent, a replaced or replacing
+order, an item of this graph, an evidence id, a successor, an input's key or
+digest, or a reason of a party of this graph (the typed cause of a request
+to take an offer back excepted: it is told as the other side is told it,
+without the note). Every other order reads as one
+that does not exist, a half this graph received under that exchange
+included: an observer bound only in the accepting mob's graph reads nothing
+of what that mob received, and reads the same order where it was sent. On
+such a page only `states` narrows the list (`counterpart_order` selects
+nothing there: only an order the other side offered states that reference,
+and the page holds none): a filter by the actor's own part, a parent, an
+item or a party is served as without the mark. The host binds the mark for each
+request, from an entitlement it verified and from its current declaration;
+it is no tool argument and no request field, it admits no input, and binding
+the service again clears it.
+Two RPC methods read orders (see
+[RPC](#rpc)); no RPC method, REST route or SDK wrapper makes an order input.
+
+### The applied exchange declaration
+
+An order between two mobs names an exchange: one row of a table its host
+declared, which says which mob may offer work orders to which member of
+another mob. The WorkGraph crate decides nothing about that table by itself
+and stores none of it. What the table is once a host applied it is decided
+by a catalog machine, `WorkExchangeLifecycleMachine` (see
+[Machine authority](/reference/machine-authority)), and the owner of a host's
+exchange drives it through `WorkExchangeLifecycle`, one value for one host
+realm and one run. No tool, RPC method or REST route reaches it.
+
+The owner reads and writes the realm's record and tells the machine what it
+read; the machine answers.
+
+| The owner does | It calls | The machine answers |
+| --- | --- | --- |
+| Opens the run | `open(speaks, keeps_document, withdrawn_limit)` | nothing |
+| Reads the record | `adopt_record` with the document, "no document" or "not readable" | adopted at a revision, or held as unreadable |
+| Hands in the launch's declaration | `declare_launch` | a standing, a refusal of the launch, or "write the record" |
+| Asks whether a change may begin, before it reads | `apply_may_begin` with the authorities it will declare, `settle_may_begin` | yes, or a refusal |
+| Hands in an apply's declaration | `declare` | unchanged, a step, a conflict or too many withdrawn rows; or a refusal |
+| Gives a declaration up | `abandon_declaration` | nothing |
+| Pins the applied declaration | `pin_unchanged` with the seats it read | the seat marks that stand |
+| Marks a step and writes the record | `mark_apply`, then `record_to_write` | the revision to write at |
+| Reports the write | `apply_written`, `launch_written`, `write_not_written`, `write_outcome_not_known` | applied with the marks that stand, the launch's standing, or how the write ended |
+| Settles a withdrawn row | `settle_withdrawn`, then `settle_written` or `settle_not_settled` | "write the record", or a refusal |
+| Reports a mob's load | `mob_load_began`, `mob_loaded` | nothing |
+| Asks | `row_standing`, `use_of`, `offer_to`, `sever_may_be_asked`, `table_declared`, `launch_declaration_stands` | the answer, changing nothing |
+
+What the machine holds reads back as typed values: `record` (the applied
+revision, the rows in force and withdrawn, and the settled entries: one
+for a pair id, the highest generation of it that was settled), `row` (one row
+of the table by its pair id and generation, in force or withdrawn),
+`record_after_the_declaration` (the record a declaration of a higher
+revision would leave, from the moment its rows are handed in, so that the
+withdrawn rows that would stand can be counted before anything is written),
+`record_to_write` (the record the machine asked to be written, while that
+write is under way), `stands_unresolved` (a write ended with no known
+outcome and the record was not read again), `marked_rows`, `newly_named`,
+`accepting_marks` and `offering_marks`.
+
+- A row's authority is its pair id, its two mobs, who may offer, the member
+  that accepts and where the other mob is. A declared row with the same
+  authority keeps its generation; any other declared row starts a new
+  generation, which is the declaration's revision; a row in force that the
+  declaration does not keep is withdrawn at that revision and never returns
+  to force.
+- What a row discloses and its label are not authority and are not held by
+  the machine. The owner keeps them beside the row and states, for each
+  declared row, whether they are what the row in force holds.
+- A row admits a use only in a run that declared the table: the table
+  stands at the revision of the launch's declaration, which stands as the
+  applied one, or at the revision an apply answered at in this run. A table
+  an earlier run applied is listed and admits nothing until then, and so is
+  a table read later at another revision.
+- The launch's declaration stands as the applied one while the record is
+  read, the launch applied it or carried the applied one, and the table
+  stands at its revision; an apply at run time that swaps the table to
+  another revision ends that. `launch_declaration_stands` asks the machine.
+- A write that ended with no known outcome leaves the machine unresolved
+  until the record is read again. The rows it marked stay not decided, and
+  an offer to a member it newly names is answered as not known (ask again):
+  the owner reads the record and applies again, so the state passes. A
+  member a row in force names is never answered as not declared.
+- The machine takes no read while a write is under way (a marked apply, a
+  settle, the launch's write), so the owner reports the end of every write. An owner whose
+  task can end inside a write notes "no known outcome" where the task is
+  dropped; otherwise the run stays marked.
+- A settled row leaves the table, and the record keeps one settled entry
+  for its pair id: the highest generation of that pair that was settled. A
+  settle of a higher generation raises the entry and one of a lower
+  generation leaves it. A record with two entries for one pair id, with an
+  entry of no generation, with an entry above its revision, or with an
+  entry at the generation of a row it holds for that pair is no table.
+- The host may ask to end an open half (`sever_may_be_asked`) for a row
+  that is not in force and is withdrawn in the table, or whose generation
+  is at or below its pair's settled entry; never for a row in force, for a
+  row the record neither holds nor covers, or before the record was read.
+- An apply and the launch mark alike. Before the record is written, the
+  rows the declaration changes or removes are marked and are answered as
+  not decided, and nothing is decided for a name of a mob in which it names
+  a new acceptor. The launch pins no seat.
+- A member's own offer is admitted only from exactly the seat an apply
+  marked for it, and only under a row in force that stood at that apply's
+  pin: a row put in force after it (by the launch, or by a write whose
+  outcome was not known) admits no member's offer until an apply pins at
+  its revision, while what the host itself carries under that row needs no
+  pin. So a run whose table only the launch declared and a run in which the
+  launch's declaration followed an apply answer the same. A mark is kept
+  only where the member's mob has the same load number at the apply's read
+  and at its pin, and is forgotten at every load of that mob.
+- For a new offer a withdrawn row names nobody: an offer to a member that
+  only a withdrawn row names is answered as not declared, whatever mark the
+  member keeps, and a later declaration that names it again names it newly.
+  An offer is answered as applied only where a row in force that stood at
+  the latest pin names the member: a row put in force after that pin (by
+  the launch, or by a write whose outcome was not known) is declared and
+  not applied until an apply pins at its revision. And "applied" waits for
+  the table: while this run did not declare the table that stands (it was
+  read at another revision and no apply answered at it, so no row of it
+  admits a use), an offer to a member whose seat is pinned is answered as
+  not known (ask again) until that apply answers.
+- A refusal is an answer of the machine (`WorkExchangeLifecycleRefusal`).
+  A call that is no input of the lifecycle (out of its order, or a second
+  open) is a `WorkExchangeFault`, and neither changes anything. Every type
+  the shell answers with is its own and may grow; the machine's own words
+  are mirrored in them variant for variant.
+- A mob is named by its id and a member by the name its mob holds it under,
+  as text the machine compares and never reads.
+
+## Responsibility Register
+
+The responsibility register records, as typed state of the WorkGraph and
+apart from grants, who answers for a piece of work and what stands decided
+about it. A grant says what a party may do; the register says who is
+responsible, what was delegated to whom, who is consulted or informed, who
+may decide, and what was decided. It holds three kinds of record:
+
+- a **responsibility**, one for a work item at a time: the responsible
+  party, the parties that were responsible before it, the responsibility it
+  was delegated under (a delegated child keeps its parent), the consulted
+  and the informed participants, and the decider with the scope and the
+  grant the host answered for it;
+- a **proposal**: a question put to the decider, with the answers of the
+  participants. An answer tells; it decides nothing;
+- a **ruling**: the decider's verdict on one proposal. It names its decider,
+  the grant it rests on and that grant's source, its scope, the work it
+  affects, its exceptions and the ruling it supersedes. A superseded ruling
+  stays in the register as it was ruled, marked with the ruling that
+  replaced it.
+
+Which input is legal, by whom, at which version and on which facts is
+decided by two generated machines (`WorkResponsibilityLifecycleMachine` and
+`WorkRulingLifecycleMachine`, see
+[machine authority](/reference/machine-authority)). The register is
+unstable while it is built: its names and shapes may change in any release.
+
+**Who may do what.**
+
+| Input | Who | On what |
+|-------|-----|---------|
+| Open | A party that holds the work item | A mob member opens only as the seat the host seats now |
+| Delegate | The responsible party | A child item of the responsibility's work, held by the party it was delegated to |
+| Name a participant | The responsible party | `consulted` or `informed`; a mob member is pinned on the seat the host answers |
+| Record the decider | The responsible party | Only on the host's answer that the party holds a decision grant for that scope and work |
+| Propose, answer | Every party that takes part | A proposal affects the responsibility's work or work delegated under it |
+| Rule | The decider the host bound, nobody else | Within the scope it is bound for, on the host's answer, held across the commit, that it still holds a grant |
+| Take over | The member the host seated on the responsibility | On the host's answer that it succeeds; at the version it read; and only after the host wrote, in its own record, that the succession is used |
+| Read | A party that takes part | Anybody else is answered as if there were no responsibility |
+
+A consulted or an informed participant, and the responsible party itself,
+can be told and can answer; they cannot rule (`not_the_decider`). No right
+comes from a name: a later seat of the same member name is another party
+and has no role by its name, and a decider is whoever the host grants, not
+whoever a request names.
+
+**Readback for a successor.** A member the host seated later on a
+responsibility was in none of its inputs. It reads what its take-over must
+name (`workgraph_register_succession`: the responsibility's id and
+version), takes the responsibility over, and then reads the whole of what
+stands from the register (`workgraph_register_read`): the operative rulings
+with their exceptions, the rulings that were replaced with what replaced
+them, what was delegated, and who takes part. Nothing of this is read from
+a transcript.
+
+**A take-over uses its succession, once.** A succession gives one
+take-over. Once the host answered that the party succeeds, at the version
+that stands, the register asks the host to write the use of that succession
+in its own record (`WorkRegisterHostFacts::use_succession`, with the
+generation the host's answer carried), and only then makes the take-over:
+
+| The host answers the use | The take-over |
+|--------------------------|---------------|
+| written | Is made. Its commit is held on the later party's seat and on the succession standing as used at that generation |
+| refused: its record holds no such row, the row was used already, or its release is owed | `authority_not_live`; nothing is written |
+| not served: the host serves no use of a succession | `authority_not_live`; nothing is written |
+| not known: it cannot say that the use is written | `authority_not_known`; nothing is written, and the same call is made again (see below for what that call then reads) |
+
+A take-over at an earlier version is refused by its version and asks no
+use. The use is written first, so its answer can be lost and its
+take-over's commit can fail to stand (a seat that ended in between, a
+version that moved). The register then decides from its own record: the
+tenure a take-over closes records the generation it was made on
+(`WorkResponsibilityTenure::succession_generation`). Where the host answers
+a succession as used already, no second use is asked. The take-over is made
+where the register holds no take-over of that work, from that earlier party
+to that later party, on that generation: the same party completes the one
+its use was written for. It is refused `not_the_successor` where the
+register holds one: that succession is spent, and the party it was given to
+takes the work over again only by a succession the host records anew. A
+tenure written before take-overs recorded a generation holds none, which
+means "no use recorded" and never a generation; it is stored as it was.
+
+A used row is not a withdrawn row: it gives its later party the one
+take-over its use was written for until that take-over is made. A host
+that takes a succession back, used or not, withdraws it.
+
+A door whose write of a use ended with no known outcome reads its record
+once more before it answers, in the same call: that read is an item of the
+door's contract (below, where the use of a succession goes through the
+host's door), and the answer stays "not known". Where that read cannot be
+made either, the row reads "not known" until the host next reads its
+record: before its next change, at a load of the mob, or at a read of its
+rows. Asking the same use again does not by itself read it.
+
+**A read is made for a seat.** A register service is bound for a party,
+and for a mob member that is the member in one seat. Every read (the
+readback and the succession read alike) judges that
+seat against the seat the host seats the member in now, before any record
+is read and again before a successful return, whatever surface the read
+comes through (a tool, a host's own call, the RPC). A member the host moved to another seat or seats nowhere,
+and a service with no host answers installed, read
+`responsibility_not_found`, exactly as a party with no part, so a holder of
+a service from a seat that is gone reads nothing and cannot tell "moved"
+from "never took part". While the host cannot read its roster a member's
+read answers `authority_not_known`, which says nothing about any
+responsibility. A full readback asks the host only for the reader's own seat;
+there is no seat to check for a bound principal. The smaller succession read
+also asks about succession when the caller does not already take part.
+
+When a register answer depends on several work items, their audiences must
+allow the reader to see them together. A custom WorkGraph store must provide
+`read_namespace_graph` for this check unless the reader sees every audience
+or the store confirms that this namespace has never held an audience. Separate
+item and edge lists are not a substitute. This is one observation of item
+visibility, not a transaction across the register and the host's roster.
+
+**Storage.** The register is kept in the WorkGraph's own store: the Memory
+store, and the SQLite store, where its tables live in the WorkGraph's file
+under a schema domain of their own (`workgraph-register`) that the first
+register input that reaches the store creates (an input the register
+refuses before that reaches no store). A file the register was never used
+on is unchanged. The work an open or a delegation stands on being held is
+read inside the input's own commit, at the instant of that commit, so a
+claim that moved or a lease that ran out since the caller looked admits
+nothing.
+
+### Register tools
+
+| Tool | Purpose |
+|------|---------|
+| `workgraph_register_open` | Open the responsibility for a work item you hold |
+| `workgraph_register_delegate` | Record that you delegated a child piece of work to its holder |
+| `workgraph_register_name` | Name a consulted or an informed participant |
+| `workgraph_register_bind_decider` | Record the decider the host grants, with its scope |
+| `workgraph_register_propose` | Put a question to the decider |
+| `workgraph_register_answer` | Answer an open proposal |
+| `workgraph_register_rule` | Rule on an open proposal, as its decider |
+| `workgraph_register_take_over` | Take over a responsibility the host seated you on |
+| `workgraph_register_succession` | Read what a take-over must name |
+| `workgraph_register_read` | Read a responsibility you take part in |
+
+A tool surface offers these tools only where its host asked for them. A Rust
+host that serves the register calls
+`WorkGraphToolSurface::with_register_tools(service)` with that agent's own
+register service, on which it bound the agent as the acting party and
+installed its answers about seats, decision grants and successions; the
+surface then lists the ten after the tools it had and dispatches each to
+that service. A surface that was not asked lists none and answers a call of
+one as an unknown tool, and a surface scoped to an attention projection
+offers none, asked or not. The ten names are part of the WorkGraph family's
+vocabulary, after the item tools and the work order tools, so a tool
+restriction can name each. No stock binary asks for them yet: `rkat` and the
+RPC, REST and MCP servers offer no register tool, and the tools are not on
+the public MCP surface. A mob's member surfaces offer them only where the
+Rust host that builds the mob asked ([mob host answers](#mob-host-answers)).
+A host can also
+dispatch the ten names itself with `handle_work_register_tools_call`.
+
+**The acting party is never an argument.** Every register tool acts as the
+party the host bound on the register service. No tool has a field for it,
+and a call that adds one (`actor`, `responsible`, any field the tool does
+not name) is refused as invalid arguments before anything is read. Where
+the host bound nobody, every register tool answers `actor_required`.
+
+**Arguments.**
+
+| Tool | Arguments |
+|------|-----------|
+| `workgraph_register_open` | `work_id`, `input_key` |
+| `workgraph_register_delegate` | `responsibility_id`, `expected_version`, `child_work_id`, `to`, `input_key` |
+| `workgraph_register_name` | `responsibility_id`, `expected_version`, `participant`, `role` (`consulted` or `informed`), `input_key` |
+| `workgraph_register_bind_decider` | `responsibility_id`, `expected_version`, `decider`, `scope`, `input_key` |
+| `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `question`, `input_key`; optional `affects` |
+| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` |
+| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key`; optional `exceptions`, `supersedes` |
+| `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
+| `workgraph_register_succession` | `work_id` |
+| `workgraph_register_read` | exactly one of `responsibility_id` and `work_id` |
+
+- `to`, `participant` and `decider` designate a party and grant nothing:
+  `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
+  graph by its owner key (a mob member's key is kind `agent`, id
+  `mob/<mob id>/agent/<member name>`). The other side of an exchange is no
+  party of the register.
+- `scope` is a list of topics as the host names them (for example
+  `["release.cut"]`), at least one. Core compares topics for equality and
+  reads no meaning from one.
+- `affects` lists the work items a ruling on the proposal affects: the
+  responsibility's own work when left out, otherwise that work or work
+  delegated under it.
+- `exceptions` is a list of `{"text": ..., "work": ...}`: what the ruling
+  does not cover, each optionally about one work item the proposal affects.
+- `supersedes` is the `id` of an operative ruling of the same
+  responsibility. The proposal must cover that ruling's scope and affected
+  work (`replacement_too_narrow` otherwise): a replacement takes nothing
+  out of force that it does not decide.
+- `expected_version` is the responsibility's `version` as you last read it.
+- `input_key` is a key you choose for one input. Retrying a recorded key
+  never repeats the write. You get the first receipt for the same arguments,
+  or a conflict for different arguments, only if you can still read the
+  responsibility and the records that receipt names. A member must still
+  hold the seat that made the input. Losing access does not free the key.
+  The same text chosen by another caller or by a later seat is a new key
+  for that caller.
+- `answer`, optional on each of the eight tools that make an input, names
+  what the call answers with: `receipt` (the default) or `full` (below).
+
+**Answers.** The eight tools that make an input answer its outcome:
+`{"outcome": "committed", "receipt": {...}}` when the input was written,
+`{"outcome": "replayed", "receipt": {...}}` when the same key and arguments
+had already been written (the first receipt, unchanged), and
+`{"outcome": "conflict", "input_key": ..., "step": ...}` when the key had
+been used for another input (nothing written). A receipt names the
+responsibility (`responsibility_id`), its `responsibility_version` after
+the commit, the `step`, and what the step made (`child_id`, `proposal_id`,
+`ruling_id`, `supersedes`). That is the answer of a call that states no
+`answer`, and of `answer: "receipt"`. With `answer: "full"` the same outcome
+is answered and, beside it as `readback`, the responsibility as you read it
+after the write: what `workgraph_register_read` answers you, read when the
+call is answered. If you have lost your seat, your part in the responsibility,
+or access to work named by the receipt, a retry is refused with
+`responsibility_not_found`, without returning the receipt or the recorded step.
+If you can read the receipt but not the whole register (for example, because a
+later delegation is hidden), `full` returns the receipt without `readback`.
+A conflict also has no `readback`. A new commit keeps its acknowledgement
+if the optional read fails. The form is no part of the input, so the same
+`input_key` with another `answer` is the same input. Any other `answer` is
+invalid and writes nothing. If the input itself is refused, `answer` does
+not change that refusal. `workgraph_register_succession` answers
+`{"responsibility": ..., "work": ..., "version": ...}`.
+`workgraph_register_read` answers the readback: `responsibility`,
+`reader_role`, `delegated`, `operative`, `superseded` and `proposals`.
+
+**Refusals.** A refused call writes nothing: no record, no key, no ledger
+entry. The tool error's text ends in the refusal's `code`, and its data
+carries the refusal in typed form (`{"refusal": {"code": ...}}`; a stale
+version also carries `expected` and `current`).
+
+| Code | What it means |
+|------|---------------|
+| `actor_required` | The host bound no acting party for these tools; nothing you pass changes that |
+| `responsibility_not_found` | No such responsibility for you: none stands for that id or work, or you take no part in it. A read also answers this where the host no longer seats you in the seat your tools were built for |
+| `responsibility_exists` | A responsibility already stands for that work item |
+| `work_not_held` | The party that would answer for the work does not hold the item (you at an open, the delegate at a delegation), also where its claim moved or its lease ran out after it was looked at |
+| `not_a_child` | The delegated work is not a child item of the responsibility's work |
+| `not_responsible` | You take part in the responsibility, but only its responsible party makes this input |
+| `participant_not_seated` | The named member sits in no seat now |
+| `participant_exists` | The party is already named in that role |
+| `proposal_not_found` | No such proposal on this responsibility |
+| `proposal_not_open` | The proposal was already ruled on |
+| `not_the_decider` | You are not the decider the host bound for this responsibility: a consulted or an informed participant and the responsible party can answer, not rule |
+| `outside_decider_scope` | The proposal is about more than the decider's bound scope covers |
+| `work_not_under_responsibility` | A named work item is neither the responsibility's own nor delegated under it; for a ruling's exception, not work the proposal affects |
+| `ruling_not_operative` | The ruling to replace is not an operative ruling of this responsibility |
+| `replacement_too_narrow` | The replacement does not cover the replaced ruling's scope and affected work |
+| `stale_register_version` | The responsibility changed since you read it; read it again and pass its current `version` |
+| `not_the_successor` | The host did not seat you on this responsibility, or the succession it seated you by was used by a take-over that was made. The answer is the same whether or not one stands for the work, with one limit: while the host can read its roster and cannot read its record of successions, a take-over and the succession read answer `authority_not_known` where a responsibility stands and `not_the_successor` (the read: `responsibility_not_found`) where none does, so for that time the answer tells a caller with no part that one stands, and nothing else of it |
+| `authority_not_live` | What the input stands on is not the host's answer, or no longer is: no host answers are installed, your own seat is not the one the host seats now, the host gives no such decision grant, the host's record refused the use of the succession a take-over stands on or the host serves no such use, or an answer changed before the input was written |
+| `authority_not_known` | The host could not read, right now, what this input stands on, could not say that the use of the succession a take-over stands on is written, or could not hold its answer while the input was written. Nothing was written: make the same call again with the same `input_key`. A read (`workgraph_register_read`) answers it while the host cannot read its roster: nothing was read, and the answer says nothing about any responsibility; read again |
+
+Everything else is reported as the other WorkGraph tools report it:
+`invalid_arguments` for a malformed call (an unknown field, a scope with no
+topic, a party of another graph) and `store_error`.
+
+Rust hosts build the service with `WorkRegisterService::new` over the
+graph's `WorkGraphService` and its register store (`MemoryWorkRegisterStore`
+beside the in-memory WorkGraph store, or the SQLite WorkGraph store
+itself), bind the acting party (`bound_to`) and install their answers
+(`with_host_facts`, a `WorkRegisterHostFacts`: the seat of a member, a
+party's decision grant with its source, a succession, the use of a
+succession, and the hold of those answers across a commit). Every method
+is required: a host that keeps no record of successions answers the use as
+not served, by name. A host that installs none admits no input
+that stands on a host answer. A tool call is run with
+`handle_work_register_tools_call`, which returns the typed
+`WorkRegisterToolError` (`Refused(WorkRegisterRefusal)` or the WorkGraph
+tool error).
+
+The public RPC has one register method, the readback:
+[`workgraph/register/read`](/api/rpc#register-readback) answers the
+party the host bound on the server the document `workgraph_register_read`
+answers it, with the same two ways to name the responsibility, and the
+Python and TypeScript SDKs wrap it. A server reads for the party its host
+bound (`SessionRuntime::set_work_register_service` in `meerkat-rpc`, host
+code only); a server whose host bound none, which is every stock
+`rkat-rpc`, answers `actor_required` and reads nothing. A binding for a mob
+member is for one seat, as for every read (above): a server bound for a
+seat its member has left answers every read as it answers a party with no
+part, until the host binds the member's present seat
+(`WorkRegisterService::readback_in_seat` and `readback_for_work_in_seat`
+are the server's names for the same reads). No RPC method, REST
+route or SDK wrapper makes a register input, lists responsibilities or
+reads a succession.
+
+### Mob host answers
+
+A mob runtime (`meerkat-mob`) can give the register's host answers for its
+own members (`MobWorkRegisterHostFacts`, from
+`MobHandle::work_register_host_facts()`). Like the register, this is
+unstable.
+
+| Answer | Where the mob takes it from |
+|--------|-----------------------------|
+| A member's seat | The mob's own machine state, as for work orders: the mob's incarnation and the member's current generation. No seat for a retired member, a member being retired, another mob's member or an owner that is no mob member |
+| A decision grant | A grant row of the mob's table of declared rows: its name, the member in the seat the host declared it for, one work item, and the topics. It is answered only while the mob still seats the member in that seat. The grant's reference is the row's (the name, `@` and the row's generation) and its source is the host's declaration of that name |
+| A succession | A succession row of the same table: one work item, one earlier party, and one later member in the seat the host declared it for. A row a take-over used is answered as used, with its generation |
+| The use of a succession | Not from the mob: it keeps no record and writes none. It finds the row in its own table and asks the door the host gave it (below); the host's record decides |
+
+**The table is the image of the host's record.** The mob declares nothing
+and keeps no row of its own. A host keeps its decision grants and its
+successions in [a record of declared rows](#a-host%E2%80%99s-record-of-declared-rows),
+and each load of a mob answers from a table that holds the image of that
+record for the mob: the rows the record holds for it, each under the seat
+as recorded, and the rows the image leaves out, each with the machine's
+reason (a write of the record is open over the row, a take-over used it,
+or its release is owed). The host takes the table's writer from the mob
+once for a load (`MobHandle::work_declared_rows_writer()`, a
+`MobWorkDeclaredRowsWriter`) and hands it every image the declared rows
+machine states (`bring_to(&image)`): after a read of the record, when a
+write it asks for begins, and when that write ends. One call exchanges the
+whole table for what the image states of that mob, so a row the table
+lacked is put in and a row the image does not hold is taken out. Only
+`WorkDeclaredRows` makes an image, so nothing but an answer of that machine
+changes what a load answers from. The call is synchronous and waits only
+for a register commit in flight.
+
+An image carries its order (`WorkDeclaredImage::order`: the record's
+revision it was stated at, and its step among the images of that
+revision). A table is never brought back: an image older than the one it
+holds is refused (`MobWorkRegisterHostError::OlderImage`) and changes
+nothing, so a host whose tasks bring images out of their order cannot put
+back a row that a later image took out. The same image again is taken.
+
+**Only the host is given the writer, and once.** It is given only through
+a handle on the owner's lane that acts for no agent; any other handle is
+refused (`MobWorkRegisterHostError::NotTheHost`). The writer is the
+capability: the lane is read where it is taken, and no call of the writer
+reads one. A load gives one writer: a second take is
+refused (`WriterTaken`), and the writer cannot be copied. The table is as
+true as the one holder of its writer: an image proves a machine, not whose
+record it was, so a host takes the writer where it loads the mob, and
+keeps it, with the one `WorkDeclaredRows` value whose images it brings, for
+the life of the load. Where the writer is dropped the table is left with
+no image, and the load answers "not known" from then on. The lane
+check tells lanes apart, not holders: Rust code that holds a handle of the
+mob can rebind it to the owner's lane, as the builder does for the handle
+it returns, so a surface that carries an agent's request must bind the
+lane that says so (acting for an agent, or the agent lane), as the mob's
+own member tools do. Nothing is read from a profile, a role label or a
+name an agent supplies: a row names a member identity, and a member of the
+same profile, a member of that name in another mob and an earlier or later
+seat of the same member hold nothing by it.
+
+**A row is pinned to a seat.** The host names a member; the declared rows
+machine pins the row to the seat the host read for that member
+(`MobWorkRegisterHostFacts::seat_now`, the same read as the register's
+seat answer). A seat the mob places the same member in afterwards (a
+respawn, or a retirement and a new member under the name) holds nothing by
+the row, and neither does a seat of another incarnation of the mob: placing
+or replacing a member places no holder of a grant and no successor. The row
+stays in the record and in the table and gives nothing, until the host
+declares again, which replaces a row whose seat has ended, or withdraws it.
+A declaration for a member the mob seats nobody as is refused by the
+machine (`MemberNotSeated`) and does not wait for whoever is placed under
+that name later. That answer can pass: while a member's session binding is
+away with its generation standing (a rebind or a rotation under way) the
+mob answers no seat for it, and the same declaration can be made again once
+the binding is back.
+
+A grant names exactly one work item. A delegated part has a responsibility
+and a work item of its own, so its decider is declared for that item. Where
+several grants cover one question, the first in the order of their names is
+answered. A grant declared again under its name with other topics while
+its seat stands is refused (`NameInUse`): a host narrows a grant in two
+steps, a withdrawal and a declaration, and the narrowed grant is another
+reference.
+
+**A succession rests on one of two bases**, which the host states in its
+declaration (`WorkDeclaredSuccessionBasis`). For one that rests on the
+earlier seat's end the host reads what the mob's own record says of that
+seat (`MobWorkRegisterHostFacts::seat_end_fact`) in the step that declares,
+and hands that fact to the machine with the declaration. The machine
+decides: only "ended" is taken; a seat that stands, and one the mob cannot
+tell about, is refused (`EarlierSeatNotEnded`), and a read made while the
+roster is being changed is refused as a seat that could not be read
+(`SeatNotKnown`). So a seat that stands is never declared ended on an
+earlier read. The other basis is the host's own statement that it moved
+the work, whatever the earlier party's seat. A later generation of a member
+succeeds nobody by its name. The succession answer carries the generation
+of the row that says so, and an input's commit is held on exactly that
+generation.
+
+**The use of a succession goes through the host's door.** A take-over asks
+its host to write the use of the succession before it is made (see
+[the register](#responsibility-register)). The mob serves that through a
+door the host gives it, a `MobWorkSuccessionUses`, installed through the
+writer (`MobWorkDeclaredRowsWriter::serve_uses(&door)`: the writer takes a
+reference and the host keeps the door). The mob finds the row that is exactly the succession at the
+generation asked in its own table, never from a name the caller supplies,
+reads how it stands by the one reading below, and hands the door that row's
+slot and generation. Without asking the door it answers: not served in a
+launch that speaks for no composition and in a load whose host gave no
+door; not known where the row's standing is not known; refused as used
+where the image names the row as used; and refused as no such row where the
+later party is no member of the mob, where the table names no such row at
+that generation, and where the row's seat does not stand. The member's own
+task is the lane: the mob's actor is not on the path, and the mob holds
+nothing while it waits for the door.
+
+The door's contract is the host's:
+
+- It enters the host's `WorkDeclaredRows` by the same one function as every
+  request of the host's own door: the record is read, the owed releases of
+  that mob are settled, then `use_succession` is given, all inside the
+  section that owns the record's serialization until the store call of the
+  write has ended.
+- Its record decides. It answers "no such row" for a slot or a generation
+  its record does not hold, whatever the load's table said: the mob's
+  table is never the authority for the write.
+- It answers "written" only for a write it saw end as written, and only
+  after it brought the image that leaves the used row out to that load's
+  writer. The mob answers "written" only where its table then names the
+  row as used at that generation, and "not known" otherwise.
+- It answers "not known" for a write under way, one that ended with no
+  known outcome or did not write, a record it could not read, and a use
+  its shell refused because the latest read did not state whether the
+  launch speaks; and "not served" where its launch speaks for no
+  composition or its records keep nothing.
+  `WorkSuccessionUseAnswer::of_refused_use` and `of_write_end` are that
+  mapping from the machine's own words, so that no host decides it again.
+- Where its write ended with no known outcome it reads its record once
+  more before it answers, in the same call and the same section, and
+  brings what that read states to that load's writer. Its answer stays
+  "not known": the table then says whether the use was written, and the
+  same use asked again is completed on a row the table names as used, or
+  asked again on a row still in force.
+
+A load with no door serves no use, and no take-over is made on a
+succession of it (`authority_not_live`), so a host that serves take-overs
+gives the door before it brings the first image. The host keeps the door,
+for the life of the load, beside the load's writer: the load holds it
+weakly and keeps nothing of the host alive. A host that hands in a door it
+does not keep gets "not known" for every use, with no word at that call. A
+use call in flight keeps the door until that call ends: until then the
+door can still be asked and a writer it owns is not dropped, and its drop
+then runs on the task of the member that asked; a host that must end at
+once drops the writer itself. A door that no use call holds and the load
+can no longer reach is asked nothing, and the use is "not known". Where the writer is
+dropped the door is asked nothing more either: the table holds no image, so
+the use, like every other question a declared row would answer, is "not
+known".
+
+**How one row stands** in a load is ONE reading,
+`MobWorkRegisterHostFacts::declared_row_standing(&row)`. A host's own doors
+and reads ask it, and so do the mob's grant answer, its succession answer
+and the hold of a commit, for the rows that answer their question; none
+decides anything beside it. It is read in the order of this table: the
+first line that applies is the answer.
+
+| Standing | When |
+|----------|------|
+| not known | The row is declared for another mob, or for a party that is no member of this mob |
+| not in force, `CandidateLaunch` | The launch speaks for no composition: it answers no row as in force |
+| not in force, `SeatEnded` | The mob's record says the row's seat ended, or the mob seats the member in a seat of another incarnation of the mob; whatever the table holds |
+| not known | No image was brought to this load |
+| not in force, `Used` | The image names the row as used by a take-over |
+| in force | The row's seat is the seat the mob seats the member in now, and the image holds the row |
+| not known | The row's seat is the member's seat and the image leaves the row out (a write of the record is open over it, or its release is owed) or does not name it |
+| not known | The roster is being changed; or the image leaves the row out and its seat is not known to have ended |
+| not in force, `MemberNotSeated` | The mob seats no such member now and its record does not say the seat ended |
+| not known | The mob seats the member in another seat of this incarnation and its record does not say that the row's seat ended |
+
+"Not known" is an answer, not an error: the same read answers once the
+host has read its record again. A row whose release is owed has no word
+of its own, because its incarnation may stand: it reads `SeatEnded` where
+its seat is known to have ended and "not known" otherwise. So while a
+write of the record is open over a row (it is being declared, withdrawn or
+used, or that write ended with no known outcome), a question the row would
+answer is "not known" and the input is told to ask again; it is never
+refused as "not granted" on a reading that was not made.
+
+**A load answers once its host has brought the record.** The table is kept
+in memory, in the load of the mob that received it. A mob that is created
+or resumed holds no image, and so does one whose host read its record and
+could not. Until the host brings an image, a question about a grant or a
+succession of a member the mob seats is answered "not known": the decider
+the register bound and the member the host had seated on a responsibility
+are answered `authority_not_known`, nothing is written, and the same input
+is admitted once the image is there. Bringing the image is the host's
+duty: a host that serves the register reads its record and brings the
+image at every load, and a host that declares nothing says so the same
+way: a record of no row gives an image of no row, from which the mob
+answers "not granted" and "does not succeed". A mob that was never brought
+one answers "not known". A restart is not a grant, and it takes none away:
+once the image is brought, a row whose seat still stands is in force as
+before, under the same reference, and nothing is declared again. A seat
+that is known to have ended holds nothing whatever the record holds, with
+or without an image. A mob that is stopped and lifted again inside one
+load keeps its table: that is the same load. The mob writes no event for a
+row.
+
+**The hold.** A register input commits inside the mob's hold of every
+answer it stands on: the grant and the succession are read again by the
+same reading that answered them, and each seat from the machine state and
+the roster. A take-over is committed after its use was written, so the
+succession it is held on must stand as USED at the generation answered. A
+row the image no longer names (withdrawn, replaced, gone with its mob), a
+grant declared again (another generation, so another reference) or made
+again under another name, a succession recorded again (another generation)
+or in force and not used, and a seat that ended between the answer and the
+commit write nothing (`authority_not_live`). Where the reading is not
+known at the commit (a write of the record began over the row in between,
+no image, or the mob's roster is being changed) the hold reads nothing:
+the input is answered `authority_not_known`, writes nothing, and the same
+input under the same key is admitted on the next try.
+
+**Register tools on member surfaces.**
+`MobBuilder::with_member_work_register_tools(store)` offers the ten register
+tools on every member tool surface the mob builds, over `store`. Each
+member's tools act through that member's own register service: bound to the
+member in its seat, and admitted and held on the mob's answers, or on the
+ones the host supplied with `MobBuilder::with_work_register_host_facts`.
+`store` must be the register store of the WorkGraph the mob's members use
+(the one beside its in-memory store, or its SQLite store itself); the mob
+cannot check that, and a store beside another graph reads the work an input
+stands on from that other graph. The choice is off by default and implied
+by nothing: supplying answers, bringing the mob's table of declared rows to
+an image and offering the work order tools do not turn the register tools
+on, and a mob built without it
+builds no register service at all. It is kept nowhere but on the builder,
+so a host makes it on the creating and on the resuming builder alike.
+
+### A host's record of declared rows
+
+A host that keeps its decision grants and its successions across restarts
+keeps them in a record of its own, under no mob's id, and brings the table
+of each mob it loads to that record's image at every load (see
+[Mob host answers](#mob-host-answers)). The WorkGraph crate stores none of
+that record. What the record holds, and which of its rows a load answers
+from,
+is decided by a catalog machine, `WorkDeclaredRowsLifecycleMachine` (see
+[Machine authority](/reference/machine-authority)), and the owner of a
+host's record drives it through `WorkDeclaredRows`, one value for one host
+realm and one run. Like the register, this is unstable. No tool, RPC method
+or REST route reaches it.
+
+A row is one declaration pinned to a seat: a grant (`WorkDeclaredGrant`:
+its name, the member that holds it in the seat the host declared it for,
+one work item and the topics) or a succession (`WorkDeclaredSuccession`:
+one work item, the earlier party, the later member in its seat, and what
+the succession rests on). A row stands in a slot (`WorkDeclaredSlot`): for a
+grant its mob and its name, for a succession its mob, its work, its earlier
+party and its later member. The record holds one row for a slot. A row's
+generation is the record's revision at the write that made it, and the
+reference the register records for a grant is its name, `@` and that
+generation (`WorkDeclaredGrant::reference_at`), so a grant declared again
+under its name after it was withdrawn or replaced is another reference. A
+grant's name is at most `WORK_DECLARED_GRANT_NAME_MAX_BYTES` bytes. That
+bound is the reference format's own, and within it every name is the name
+of a declared grant at every generation; a host's door may admit a
+narrower set of names. A succession row also says whether a take-over used
+it (`WorkDeclaredRow::used`).
+
+The owner reads and writes the realm's record and reads the mobs, and tells
+the machine what it read; the machine answers.
+
+| The owner does | It calls | The machine answers |
+| --- | --- | --- |
+| Opens the run | `open(keeps_document, row_limit)` | nothing |
+| Reads the record: before every change, at every load of a mob, at every read of the rows | `adopt_record` with the document, "no document" or "not readable", and whether the launch speaks for its composition, read for this read (`WorkDeclaredSpeaking`) | adopted at a revision with the image; adopted with no image stated, where it was not read whether the launch speaks; or held as not readable with no image |
+| Declares a row | `declare` with the declaration (`WorkDeclaration`), the seat of its member as read, whether the seat of the row in its slot (`row_in`) is known to have ended, and, for a succession that rests on the earlier seat's end, what the host's own record says of that seat | unchanged with the row that stands, "write the record", or a refusal |
+| Withdraws a row | `withdraw` with the slot | nothing to withdraw, "write the record", or a refusal |
+| Writes the use of a succession, before the take-over that stands on it is made | `use_succession` with the slot and the generation the take-over stands on | "write the record", or a refusal |
+| Reports that a mob ended | `release_with_mob` with the incarnation that ended, where it is known, and the mob that stands under the id now | rows kept, owed, "write the record", or a refusal |
+| Asks which releases are owed | `owed_releases` | each mob and incarnation whose release is owed |
+| Reports the write | `write_ended` with written, not written or outcome not known | landed at a revision, did not land, or left open; each with the image |
+
+- Whether the launch speaks for its composition is no fact of the open,
+  and no value keeps it: each `adopt_record` states it, and the machine
+  holds the answer from the end of that read to the beginning of the next.
+  A host hands in `Speaks` or `DoesNotSpeak` where its reading answered
+  (the mob said that the launch speaks, or that it does not), and `NotRead`
+  where the reading gave no fact about the launch: it could not be made at
+  all, or it was made and refused to the host. A refusal is no answer:
+  "does not speak" from it would state an image of no row. After a read
+  that states `DoesNotSpeak` the launch is stated an image of no row and
+  its changes are refused (`CandidateLaunch`). After one that states
+  `NotRead` the rows are the record but no image is stated
+  (`AdoptedSpeakingNotRead`), so no load may then answer from the rows it
+  held before (a load brought to that image answers "not known"), and a
+  change is refused (`SpeakingNotRead`). Neither marks the run: the next
+  read states the fact again and is taken as any read.
+- Every change (a declaration, a withdrawal, a use, a release) is refused
+  in this order: over a record that could not be read
+  (`RecordNotReadable`), which is answered first; then in a launch that
+  speaks for no composition (`CandidateLaunch`) or of which that was not
+  read (`SpeakingNotRead`); then where the host's records keep nothing
+  (`RecordsKeepNothing`).
+- A declaration is then refused for a member the mob does not seat now
+  (`MemberNotSeated`), where the seat could not be read (`SeatNotKnown`),
+  and, for a succession that rests on the earlier seat's end, where the
+  host's record does not say that seat ended (`EarlierSeatNotEnded`: it
+  stands, or the host cannot tell; `SeatNotKnown` where that record could
+  not be read), in that order and before its slot is looked at. The host
+  reads the earlier seat in the step that declares, so a seat that stands
+  is never declared ended on an earlier read. Where its slot holds a row
+  of the same authority (the same seat, work and topics for a grant; the
+  same later seat and basis for a succession) that no take-over used,
+  nothing is written, unless that row's release is owed: then the
+  declaration is refused (`ReleaseOwed`), because the row is in force for
+  nobody until its release is settled. Where the slot holds such a row of another
+  authority, the declaration is refused while that row's seat is not
+  known to have ended (`NameInUse`) and replaces the row where it has. So
+  a host narrows a grant whose seat stands in two steps: it withdraws the
+  grant and declares it again with the other topics, and the narrowed
+  grant is another reference. A declaration into an empty slot is refused
+  where the record holds as many rows of its kind as the run was opened
+  with (`TooManyRows`); a replacement adds no row. The limit is one number
+  for each kind over the whole realm: the grants of every mob of the realm
+  count against it together, and so do the successions.
+- A take-over uses a succession once, and the use comes first.
+  `use_succession` names the generation the take-over stands on and is
+  one write of the record that states the row as used
+  (`WorkDeclaredRow::used`). The take-over is made only where that write
+  is known to have written. The row leaves the image where the write
+  begins; where the write is known not to have written, the row is not
+  used, is in the image again and nothing was taken over; where its
+  outcome is not known, the row stays out of the image until the record
+  is read again, and the take-over is not made but asked again after that
+  read. A second use is refused (`AlreadyUsed`),
+  and so is a use of a generation the slot does not hold: one that was
+  withdrawn, replaced or released, or never stood (`NoSuchRow`). A used
+  row stays in the record until it is withdrawn, replaced or released, is
+  in no image, and counts against the limit. The host's same declaration
+  again over a used row is never "unchanged": it makes a new row of a new
+  generation in the used row's place, and the used generation is refused
+  for good. A used row is not a withdrawn row: it gives its later party
+  the one take-over its use was written for until that take-over is made,
+  and a host that takes a succession back, used or not, withdraws it.
+- A mob's end takes out the rows of that mob whose seat is of the
+  incarnation that ended, and every row of the mob where that incarnation
+  is not known. A row whose own incarnation stands now is kept. While it
+  could not be read whether a mob stands under the id, no row leaves the
+  record: a read that cannot be made is not a yes. The rows the release
+  names are kept, in force for nobody and counted against the limit, and
+  their release is owed (`WorkDeclaredReleaseAnswer::Owed`): they leave
+  the image at once, stay out of every image, and a use of one, and the
+  same declaration again over one, is refused (`ReleaseOwed`). The owner
+  asks each owed release again
+  (`owed_releases` names the mob and the incarnation) at the next point
+  where the standing reads, and before it brings a load of that mob to an
+  image: after a read of the record, at a load of the mob and at a create
+  under the id. An owed release ends where a release that read the
+  standing takes the rows out (they stay owed until that write is known
+  to have written) or finds their incarnation standing and keeps them, in
+  the image again; a release that names another incarnation does not end
+  it, and a withdrawal or a replacement of an owed row ends it for that
+  row. A release in a run whose records keep nothing is refused
+  (`RecordsKeepNothing`). Which releases are owed is held by the run and
+  not by the record: an owed release ends with the run. So the owner, at
+  the start of a run, after its first read that ends as a record and
+  before it brings any load to an image, asks a release for each mob and
+  incarnation the record's rows name, with what it reads of the mob that
+  stands under the id.
+- Every change is one write of the record at the next revision
+  (`WorkDeclaredWrite` holds the record to write, the row the change makes,
+  the rows it takes out and the row it states as used). A write known to
+  have written changes the record; one known not to have written changes
+  nothing. After a write whose own call did not say whether it committed,
+  the rows of that write stay open and nothing but `adopt_record` is taken
+  (`is_unresolved`): the next read of the record decides.
+- `adopt_record` is taken in every phase of an opened run but inside
+  another read. Over a write under way (`is_writing`) it is taken as that
+  write's end with no known outcome: the record as read decides what the
+  write did, and a `write_ended` given for that write afterwards is the
+  caller's fault. That holds only for a read made after that write's own
+  call ended or can no longer commit, inside the record's serialization:
+  the owner hands in no read that a write still under way can overtake.
+  So a write whose end is never reported does not hold
+  the run. An owner still reports every end it reaches, and where it may
+  not reach one (its task can be dropped inside the write) it reports
+  "outcome not known" from a guard it armed before the write began.
+- A record's revision does not go back inside one run. A read that finds
+  a revision below the highest the run read as a record or wrote, whether
+  or not an image was stated at it (a document of a lower revision, or no
+  document where the run read or wrote a record above revision 0), is no
+  record of that run: it is answered as a read that failed, no image is
+  stated, and the loads answer "not known" until a read at or above that
+  revision.
+- The image (`WorkDeclaredImage`) is the rows the loads of the host's mobs
+  answer from, and only `WorkDeclaredRows` makes one. It is the record's
+  rows without the rows a write takes out or states as used, from the
+  moment that write begins, without the used rows and without the rows
+  whose release is owed; a row a write makes enters it only when the
+  write is known to have written. So while a write's outcome is not
+  known, a row it withdrew is in no image, and a row it declared is in
+  none: after the next read the withdrawn row is in the image again where
+  the write had not landed, and the declared row is in it where the write
+  had. No image is stated before the first read, after a read that failed
+  or found no record this release reads, and after a read that did not
+  state whether the launch speaks (`is_stated` is false): no load may then
+  answer from the rows it held before. A launch that speaks for no
+  composition reads the record, holds its rows and is stated an image of
+  no row. The image also names every row of the record it leaves out, with
+  the reason (`left_out()`: open under a write, used, release owed; a row
+  that stands in more than one of the machine's sets is named with ONE
+  reason, the first that applies in that order), so a
+  load can tell "the record holds no such row" from "the record holds it
+  and the image leaves it out, for this reason"; and it carries its order (`order()`:
+  the record's revision and its step among the images stated at it), by
+  which a load refuses an image older than the one it holds. The order is
+  of one run of the shell.
+
+A refusal is the machine's answer (`WorkDeclaredRowsRefusal`). An input
+given outside its place in the order above is the caller's fault
+(`WorkDeclaredRowsFault::Invalid`), and changes nothing.
+
+### What an agent is told about work orders
+
+An agent whose tools include the order tools is told how to use them by the
+product itself. The text is the builtin skill `work-orders` (about 590
+tokens), and it is versioned: `WORK_ORDER_GUIDANCE_VERSIONS` in
+`meerkat-workgraph` holds each version with the digest of its text. No host,
+mob definition or caller passes it. The factory gives it automatically only
+when the host mounts the native WorkGraph operations it describes: offer,
+get, pending, accept, decline, close and list for orders, plus
+`workgraph_add_evidence` for the item. Keeping `workgraph_order_offer` alone
+is not enough. A host callback with the same name as a missing native tool
+does not substitute for it.
+
+- **A new session** reads the text in its first prompt, as a preloaded skill,
+  and its build records `work-orders` among the session's active skills. A
+  mob member whose first prompt is built from its portable spec alone (a
+  spec-pinned build) is given the text at its first fresh run instead, as
+  one skill-context block, on a governed runtime too: that run is the
+  session's birth.
+- **A session that already exists** (one an earlier release created, or one
+  whose tools did not include the order tools before) is given the text
+  once, at its next fresh run: one typed skill-context block at the head of
+  that run's input, announced by a `skills_resolved` event that names the
+  skill. Its first prompt is not rewritten. Nothing is added inside a run,
+  to a run of a pending tail, or to a run resumed after a restart. A run
+  that a runtime-authored turn starts, with no user row of its own, carries
+  the block in a user row added after the turn's rows.
+- **A compaction** that folds that block away returns the session to
+  deferred, and its next fresh run gives the text once more. So does a new
+  version of the text.
+- **A fork** carries its source's guidance state with the rows it copies. A
+  fork whose rows hold what gave the text (the first prompt, or the run's
+  skill-context block) stands as given and is not given the text a second
+  time; a fork whose selection left those rows out is a session created
+  now and is owed the text once, at its first fresh run.
+- **A host that replaces the prompt a session was born with** (an explicit
+  system-prompt update of the session's first prompt) replaces the text
+  given at birth with it: the session is owed the text once, at its next
+  fresh run. A replacement of another prompt, and any replacement on a
+  session that was given the text at a run start, changes nothing.
+
+The version and digest in `Session::guidance_state()` identify the product's
+source text. For a run-start delivery, the session also keeps a digest of the
+complete skill block as rendered. A fork or compaction retains the delivery
+only if a conversational row still has both the builtin skill key and those
+bytes. A truncated block does not count, and replaying an earlier row in a
+later model request is not another delivery. An older run-start record with
+no rendering digest cannot prove that a copied block is complete.
+
+Rust reports these statuses:
+
+| Status | Reason or road | Meaning |
+|--------|----------------|---------|
+| `given` | `birth` | The first prompt holds the text |
+| `given` | `run_start` | A fresh run carried the block |
+| `deferred` | `awaiting_first_run` | The session was created without the text in its first prompt; its first fresh run gives it, on a governed runtime too (a build with no skill source records `skills_unavailable` instead) |
+| `deferred` | `awaiting_run_start` | The next fresh run gives it |
+| `deferred` | `folded` | A compaction folded the block away; the next fresh run gives it again |
+| `unavailable` | `governed_host` | The session existed before the text was due and its runtime is governed |
+| `unavailable` | `skills_unavailable` | The build has no skill engine (skills are off) |
+| `unavailable` | `unresolved` | The skill engine did not resolve the text at the run start |
+| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires |
+
+A session whose builds never matched the guidance has no record.
+
+**Limits.** A governed runtime adds nothing to a turn of a session that
+already exists, because nobody authorized that content: such a session reads
+`unavailable` with `governed_host`, its turns and its policy are untouched,
+and it is not told about work orders by the product. The same holds for a
+text that came due later: after a compaction folded the block away, or
+after a host replaced the first prompt, the next fresh run on a governed
+runtime gives nothing and the session reads `unavailable` with
+`governed_host`, whether or not its agent was rebuilt in between. A session
+the governed runtime creates is given the text: in its first prompt, or at
+its first fresh run when its first prompt is pinned. A text that cannot be
+resolved never fails a build or a run: the run goes on without it and the
+session reads `unavailable`; the next build of the session owes it again.
+The match uses the tools the host kept in the construction. It does not
+predict later visibility or grant permission: a member whose tools are
+mounted but hidden or denied by policy can still be given the text.
 
 ## RPC
 
@@ -1957,10 +3253,22 @@ same in both answers, and a cursor continues either.
 | `workgraph/goal/status` | Read goal and attention status |
 | `workgraph/attention/list` | List attention bindings |
 | `workgraph/waits` | Read how waits and their wakes stand |
+| `workgraph/orders/get` | Read one work order of the party the host bound |
+| `workgraph/orders/list` | List the work orders of the party the host bound |
 
 General WorkGraph item mutation remains tool-owned. Attention reassignment and
 policy escalation are authority-bearing WorkGraph tool operations injected into
 turns with active attention, not public RPC methods.
+
+The two work order methods are reads made for one party: the party the host
+bound on the server's WorkGraph service reads its own orders, as a
+`WorkOrderRead`, and nobody else's (an operator the host marked also reads
+one order by its id through the get, never a list). A plain `rkat-rpc` binds
+no party and
+refuses both `actor_required`; they return orders where a host serves them
+over a service it bound (a gateway's own authenticated door, a mob host).
+Offering, accepting, declining, withdrawing and closing an order are not RPC
+methods. See [Work order reads](/api/rpc#work-order-reads).
 
 ## REST
 

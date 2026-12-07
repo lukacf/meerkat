@@ -245,6 +245,110 @@ pub fn workgraph_admission_sidecar_path(state_dir: &Path) -> PathBuf {
 /// forwards without admission, exactly as before the guard existed.
 pub type WorkGraphAdmissionSlot = Arc<std::sync::RwLock<Option<Arc<WorkGraphAdmission>>>>;
 
+/// Whether the mob `mob` holds its member `member` as private to a person
+/// (its roster labels name a private owner): the one read of that fact for
+/// WorkGraph work, work orders included. `Ok(false)` for a name the mob
+/// holds no member under.
+///
+/// # Errors
+/// The mob could not answer for the member.
+pub(crate) async fn member_private_to_a_person(
+    mob: &meerkat_mob::MobHandle,
+    member: &str,
+) -> Result<bool, meerkat_mob::MobError> {
+    let read = mob
+        .get_member(&meerkat_mob::AgentIdentity::from(member))
+        .await?;
+    // Test only: a row's mark fails the read here, once the roster was
+    // read and before what it holds is looked at, so it fails for a name
+    // no member holds as for a member's.
+    #[cfg(test)]
+    {
+        let fails = READ_FAILS_IN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(format!("{:?}", mob.incarnation()), member.to_string()));
+        if fails {
+            return Err(meerkat_mob::MobError::ActorCommandChannelClosed);
+        }
+    }
+    let Some(entry) = read else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    {
+        let marked = READ_AS_PRIVATE_IN_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(mob.mob_id().as_str().to_string(), member.to_string()));
+        if marked {
+            return Ok(true);
+        }
+    }
+    Ok(crate::access::private_owner(&entry.labels).is_some())
+}
+
+/// Test only: the members a row has [`member_private_to_a_person`] answer
+/// for as private to a person, each by its mob's id and its name there.
+#[cfg(test)]
+static READ_AS_PRIVATE_IN_TESTS: std::sync::Mutex<BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Test only: from now on (`private`), or no longer, the one read answers
+/// that the mob `mob` holds its member `member` as private to a person,
+/// for as long as the mob holds a member under the name. For rows of a
+/// member that comes to be private to a person in the seat it holds: no
+/// row makes a seated member so by a real path. The mark is the process's
+/// and names the mob by its id, so a row marks members of its own mobs
+/// only.
+#[cfg(test)]
+pub(crate) fn read_a_member_as_private_in_tests(
+    mob: &meerkat_mob::MobId,
+    member: &str,
+    private: bool,
+) {
+    let mut marked = READ_AS_PRIVATE_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (mob.as_str().to_string(), member.to_string());
+    if private {
+        marked.insert(key);
+    } else {
+        marked.remove(&key);
+    }
+}
+
+/// Test only: the names a row has [`member_private_to_a_person`] fail
+/// for, each by its mob's incarnation and the name there.
+#[cfg(test)]
+static READ_FAILS_IN_TESTS: std::sync::Mutex<BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Test only: from now on (`fails`), or no longer, the one read fails for
+/// the name `member` in the mob `mob`, with the error of a mob that could
+/// not run it, whether or not the mob holds a member under the name. The
+/// mob's roster is read all the same, and the mark is looked at before
+/// what was read is. For rows of a read that could not be made: no row
+/// makes a loaded mob fail it by a real path. The mark is the process's
+/// and names the mob by its incarnation, so a row marks names in the mobs
+/// it made itself only.
+#[cfg(test)]
+pub(crate) fn fail_the_read_of_a_member_in_tests(
+    mob: &meerkat_mob::MobHandle,
+    member: &str,
+    fails: bool,
+) {
+    let mut marked = READ_FAILS_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (format!("{:?}", mob.incarnation()), member.to_string());
+    if fails {
+        marked.insert(key);
+    } else {
+        marked.remove(&key);
+    }
+}
+
 /// Why an admission was refused (or could not be decided).
 #[derive(Debug)]
 pub(crate) enum WorkGraphAdmissionError {
@@ -649,15 +753,13 @@ impl WorkGraphAdmission {
         else {
             return Ok(());
         };
-        let entry = self
-            .mob_handle
-            .get_member(&meerkat_mob::AgentIdentity::from(member.as_str()))
+        let private = member_private_to_a_person(&self.mob_handle, &member)
             .await
             .map_err(|error| WorkGraphAdmissionError::MemberUnreadable {
                 member: member.clone(),
                 detail: error.to_string(),
             })?;
-        if entry.is_some_and(|entry| crate::access::private_owner(&entry.labels).is_some()) {
+        if private {
             return Err(WorkGraphAdmissionError::PrivateMember { member });
         }
         Ok(())

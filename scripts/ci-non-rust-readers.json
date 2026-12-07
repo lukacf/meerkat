@@ -1659,6 +1659,16 @@
         ]
       }
     ],
+    "crates/meerkat-workgraph/skills/work-orders/SKILL.md": [
+      {
+        "package": "meerkat-workgraph",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/meerkat-workgraph/src/guidance.rs"
+        ]
+      }
+    ],
     "crates/meerkat-workgraph/skills/workgraph-workflow/SKILL.md": [
       {
         "package": "meerkat-workgraph",
@@ -2247,6 +2257,19 @@
           "meta/crates/meerkat-meta/tests/sdk_parity.rs"
         ]
       },
+      {
+        "package": "meerkat-meta",
+        "target": "test:sdk_productization",
+        "scope": "target",
+        "tests": [
+          "phase_g_req_g_001_req_g_002_sdk_productization_contracts"
+        ],
+        "sources": [
+          "meta/crates/meerkat-meta/tests/sdk_productization.rs"
+        ]
+      }
+    ],
+    "meta/sdk/typescript/": [
       {
         "package": "meerkat-meta",
         "target": "test:sdk_productization",
@@ -3048,11 +3071,6 @@
       "source": "crates/meerkat/src/host_confinement.rs",
       "literal": "lower_workspace(workspace_root)",
       "why": "Lowers the configured workspace confinement for the host's runtime workspace; reads nothing in the checkout."
-    },
-    {
-      "source": "crates/xtask/src/protocol_codegen.rs",
-      "literal": "write_protocol_files(emitted)",
-      "why": "Writes the generated protocol files; the drift check that reads them is listed under their paths."
     },
     {
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",

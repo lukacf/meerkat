@@ -957,9 +957,7 @@ impl RpcMobSessionService {
         if let Some(session) = build.resume_session.as_ref() {
             return session.id().clone();
         }
-        let session_id = SessionId::new();
-        build.mint_session_with_id(session_id.clone());
-        session_id
+        build.mint_fresh_session()
     }
 
     fn record_actor_witness(&self, actor_witness: meerkat::LiveSessionActorWitness) {
@@ -2342,6 +2340,13 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         .await
     }
 
+    async fn inherited_visibility_for_rebuild(
+        &self,
+        id: &SessionId,
+    ) -> Result<meerkat_core::InheritedVisibilityEvidence, SessionError> {
+        self.service.inherited_visibility_for_rebuild(id).await
+    }
+
     async fn fork_persisted_session(
         &self,
         source_session_id: &SessionId,
@@ -2465,6 +2470,14 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         session_id: &SessionId,
     ) -> meerkat_core::fork_notice::ForkSeedSourceTools {
         self.service.fork_source_tools(session_id).await
+    }
+
+    async fn standalone_tool_caller_actor(
+        &self,
+        id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
+        meerkat_mob::MobSessionService::standalone_tool_caller_actor(self.service.as_ref(), id)
+            .await
     }
 
     async fn tool_catalog_view(
@@ -2707,6 +2720,20 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         <PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_instructions(
             &self.service,
             session_ids,
+        )
+        .await
+    }
+
+    async fn read_member_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::service::SessionGuidanceRead,
+        meerkat_core::service::SessionGuidanceReadError,
+    > {
+        <PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::read_member_guidance(
+            &self.service,
+            session_id,
         )
         .await
     }
@@ -3518,6 +3545,10 @@ pub struct SessionRuntime {
     /// The host's registered `https` redirect base for MCP logins, from host
     /// configuration (`rkat-rpc --mcp-oauth-redirect-base`).
     mcp_registered_redirect_base: StdRwLock<Option<meerkat::McpRegisteredRedirectBase>>,
+    /// The responsibility register service the host bound for this
+    /// server's caller (`set_work_register_service`); none unless a host
+    /// bound one.
+    work_register_service: StdRwLock<Option<meerkat::WorkRegisterService>>,
     /// Wire-admitted MCP login attempts this runtime started and has not
     /// seen reach a terminal disposition, keyed by their state. Shutdown
     /// retires what is left through the flow owner.
@@ -4758,6 +4789,7 @@ impl SessionRuntime {
             mcp_attachment_identity_key_custody: None,
             connector_client_auth_profiles: StdRwLock::new(Vec::new()),
             mcp_registered_redirect_base: StdRwLock::new(None),
+            work_register_service: StdRwLock::new(None),
             mcp_wire_attempts: Arc::new(StdMutex::new(BTreeMap::new())),
             mcp_attempt_admission: Arc::new(RwLock::new(false)),
             mcp_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -4987,6 +5019,7 @@ impl SessionRuntime {
             mcp_attachment_identity_key_custody: None,
             connector_client_auth_profiles: StdRwLock::new(Vec::new()),
             mcp_registered_redirect_base: StdRwLock::new(None),
+            work_register_service: StdRwLock::new(None),
             mcp_wire_attempts: Arc::new(StdMutex::new(BTreeMap::new())),
             mcp_attempt_admission: Arc::new(RwLock::new(false)),
             mcp_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -6603,6 +6636,41 @@ impl SessionRuntime {
 
     pub fn mcp_registered_redirect_base(&self) -> Option<meerkat::McpRegisteredRedirectBase> {
         self.mcp_registered_redirect_base
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Bind the responsibility register this server reads from, or unbind
+    /// it with `None`: the register service the HOST built over its
+    /// register store, with its own answers, bound to the party this
+    /// server's caller is (`WorkRegisterService::bound_to`).
+    ///
+    /// Host code only: no request reaches this, and no request field names
+    /// a party. The binding is the server's, not a connection's: every
+    /// request this server answers reads as that party, so a host binds a
+    /// service only on a server whose every caller is that one party.
+    /// A binding for a mob member is for the seat the service is bound in
+    /// and does not outlive it: each read judges that seat against the
+    /// seat the host answers now, and once the host has moved the member
+    /// or seats it nowhere the server reads as a party with no part until
+    /// the host binds the member's present seat. Nothing is bound unless a
+    /// host calls this, and a server with none answers
+    /// `workgraph/register/read` with the typed refusal `actor_required`
+    /// and reads nothing.
+    pub fn set_work_register_service(&self, service: Option<meerkat::WorkRegisterService>) {
+        *self
+            .work_register_service
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = service;
+    }
+
+    /// The responsibility register service the host bound
+    /// ([`Self::set_work_register_service`]), if it bound one. Read by the
+    /// `workgraph/register/read` handler only: the bound service also makes
+    /// inputs, so it is handed to nobody else.
+    pub(crate) fn work_register_service(&self) -> Option<meerkat::WorkRegisterService> {
+        self.work_register_service
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -12632,7 +12700,10 @@ impl SessionRuntime {
             resources.llm_client_override = resources
                 .llm_client_override
                 .or_else(|| self.default_llm_client());
+            // This is the new session allocated for this materialization, not
+            // a stored session. Supplying its preassigned id does not resume it.
             resources.resume_session = Some(session.clone());
+            resources.resume_session_intent = meerkat_core::SessionBuildIntent::Mint;
             resources.runtime_build_mode =
                 meerkat_core::RuntimeBuildMode::SessionOwned(prepared.bindings_clone());
             let snapshot = self.realm_context_snapshot();
@@ -15321,6 +15392,30 @@ impl SessionRuntime {
             .map_err(session_error_to_rpc)
     }
 
+    /// Read where a session stands with each guidance the product gives it
+    /// (`session/guidance_status`), from its committed document, without
+    /// materializing it. A staged session has no document yet and reads
+    /// nothing.
+    pub async fn read_session_guidance(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::service::SessionGuidanceRead, RpcError> {
+        use meerkat_core::service::SessionServiceGuidanceExt as _;
+        if self.staged_sessions.contains(session_id).await {
+            return Err(RpcError {
+                code: error::SESSION_BUSY,
+                message: format!(
+                    "session {session_id} is not materialized; its guidance status is available once it is"
+                ),
+                data: None,
+            });
+        }
+        self.service
+            .read_session_guidance(session_id)
+            .await
+            .map_err(session_guidance_read_error_to_rpc)
+    }
+
     async fn refuse_staged_operator_instructions(
         &self,
         session_id: &SessionId,
@@ -17669,6 +17764,35 @@ impl RuntimeExecutorUnready {
             Self::ColdAttach(error) => session_error_to_rpc(*error),
             Self::Rpc(error) => error,
         }
+    }
+}
+
+/// Map a refused guidance read to its RPC error: a session that cannot be
+/// found or read maps as every session error does; a service that keeps no
+/// durable session document answers as disabled persistence does; a stored
+/// state that does not parse is the server's fault and is never read as an
+/// empty one; a refusal a later release adds before this door names it is
+/// the server's fault too.
+pub(crate) fn session_guidance_read_error_to_rpc(
+    failure: meerkat_core::service::SessionGuidanceReadError,
+) -> RpcError {
+    use meerkat_core::service::SessionGuidanceReadError;
+    match failure {
+        SessionGuidanceReadError::Session(session) => session_error_to_rpc(session),
+        SessionGuidanceReadError::DurabilityUnavailable => {
+            session_error_to_rpc(SessionError::PersistenceDisabled)
+        }
+        SessionGuidanceReadError::Malformed(malformed) => RpcError {
+            code: error::INTERNAL_ERROR,
+            message: malformed.to_string(),
+            data: None,
+        },
+        // Whatever a later release adds until this door names it.
+        unnamed => RpcError {
+            code: error::INTERNAL_ERROR,
+            message: unnamed.to_string(),
+            data: None,
+        },
     }
 }
 
@@ -29773,12 +29897,13 @@ mod tests {
 
     /// A live model change is refused, before any client for its target is
     /// built, where the target cannot carry the operator-instruction entry
-    /// rows the session wrote itself where they stand. The session's entry
-    /// stands after its first turn's rows: a model that lowers System rows
-    /// only in the leading prefix cannot carry it, nor can the ChatGPT
-    /// backend, whose wire takes one leading System row. Each refusal is
-    /// typed, builds no client for the target (a build resolves the
-    /// target's credential and publishes its lease), and changes nothing.
+    /// rows the session wrote itself. The session's entry stands after its
+    /// first turn's rows: the ChatGPT backend, whose wire takes one leading
+    /// System row, cannot carry it. The refusal is typed, builds no client
+    /// for the target (a build resolves the target's credential and
+    /// publishes its lease), and changes nothing. A model that lowers
+    /// System rows only in the leading prefix carries it: the session's
+    /// request places the entry there, so that change is accepted.
     #[tokio::test]
     async fn a_swap_is_refused_before_its_client_is_built_where_the_target_cannot_carry_own_entries()
      {
@@ -29816,10 +29941,7 @@ mod tests {
             model: Some("custom-prefix-model".to_string()),
             ..Default::default()
         };
-        for (target, overrides) in [
-            ("a leading-prefix-only model", prefix_only),
-            ("the ChatGPT backend", swap_onto("chatgpt")),
-        ] {
+        for (target, overrides) in [("the ChatGPT backend", swap_onto("chatgpt"))] {
             let error = runtime
                 .hot_swap_llm_client(&session_id, &overrides)
                 .await
@@ -29844,6 +29966,20 @@ mod tests {
                 "a refused swap onto {target} changes nothing"
             );
         }
+
+        runtime
+            .hot_swap_llm_client(&session_id, &prefix_only)
+            .await
+            .expect("a leading-prefix-only model carries the session's own entry");
+        assert_eq!(
+            runtime
+                .current_materialized_llm_identity(&session_id)
+                .await
+                .unwrap()
+                .model,
+            "custom-prefix-model",
+            "the accepted swap is the session's model now"
+        );
     }
 
     #[tokio::test]
@@ -56587,6 +56723,13 @@ mod governed_host_original_tests {
         let stores = Stores::new();
         let governed = governed(&temp, &stores, Arc::new(AtomicBool::new(false))).await;
         let session = host_makes_live(&governed, None).await;
+        let fresh = governed
+            .runtime
+            .service
+            .standalone_mint_actor_witness(&session)
+            .await
+            .expect("no-turn creation allocated this standalone session");
+        assert_eq!(fresh.session_id(), &session);
         let governed = restarted_cold(&temp, &stores, governed, &session).await;
         let mut delivering = deliver(&governed, &session).await;
         let pass = delivering.blocked().await;
@@ -56637,6 +56780,23 @@ mod governed_host_original_tests {
         // The host's own recovery; its executor attachment commit is the
         // only wake this owner has.
         host_makes_live(&governed, Some(session.clone())).await;
+        assert!(
+            governed
+                .runtime
+                .service
+                .live_session_actor_witness(&session)
+                .await
+                .is_some()
+        );
+        assert!(
+            governed
+                .runtime
+                .service
+                .standalone_mint_actor_witness(&session)
+                .await
+                .is_none(),
+            "recovering the same id made an actor live, not a second standalone mint"
+        );
         let status = delivering.settled().await;
         admitted_once_with_its_binding(&governed, &delivering, &session, status).await;
         assert_eq!(

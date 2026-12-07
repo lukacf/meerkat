@@ -5064,7 +5064,7 @@ async fn a_call_refused_at_its_second_attempt_leaves_the_earlier_apply_to_its_ow
     check(
         &mut failed,
         "the carrier's next ask: the earlier declaration gets its own answer",
-        asked.and_then(|ended| ended.err()),
+        asked.and_then(Result::err),
         older,
     );
     check(

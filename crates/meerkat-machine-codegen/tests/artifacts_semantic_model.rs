@@ -22,6 +22,10 @@ use meerkat_machine_schema::{NamedTypeBinding, RustTypeAtom};
 /// Set MEERKAT_EXCLUSIVITY_TLC=1 to execute these generated controls with
 /// `tlc` (or MEERKAT_TLC_BIN). Missing TLC or the wrong failure is an error.
 /// MEERKAT_EXCLUSIVITY_TLC_ARTIFACTS optionally retains the exact inputs/logs.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Optional developer TLC fixture runner; this integration test is never shipped"
+)]
 fn record_exclusivity_control(
     name: &str,
     schema: &meerkat_machine_schema::MachineSchema,

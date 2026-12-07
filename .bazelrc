@@ -3,6 +3,12 @@
 # temporary directories (see tools/bazel/test_launcher.sh).
 test --run_under=//tools/bazel:test_launcher
 
+# The clippy aspect of every lint lane reads the repository's clippy.toml, as
+# Cargo's clippy does: it holds the disallowed methods (every API that starts
+# a process). rules_rust's own default is a file without any setting, under
+# which those lints never fired here.
+build --@rules_rust//rust/settings:clippy.toml=//:clippy_config
+
 build:buildbuddy --bes_results_url=https://app.buildbuddy.io/invocation/
 build:buildbuddy --bes_backend=grpcs://remote.buildbuddy.io
 build:buildbuddy --remote_cache=grpcs://remote.buildbuddy.io

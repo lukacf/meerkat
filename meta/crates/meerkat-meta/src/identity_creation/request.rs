@@ -866,8 +866,8 @@ impl UpdatedSpec {
 
     /// The change classes the update touches. A change of the identity's
     /// tools is none of them: an update that names tool overrides and
-    /// nothing else touches no class ([`Self::tools_targets`] says whether
-    /// an update changes tools).
+    /// nothing else touches no class (the crate's `tools_targets` says
+    /// whether an update changes tools).
     pub fn change_classes(&self) -> BTreeSet<ChangeClass> {
         let Self {
             identity: _,

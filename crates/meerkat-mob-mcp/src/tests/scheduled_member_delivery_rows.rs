@@ -1110,13 +1110,12 @@ async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchiv
     assert_eq!(hosted.svc.start_turn_call_count(), before);
 
     // The unarchive commits (the entry is owed its seat) and then seats the
-    // identity on its archived session. That seat reads the session's
-    // retained metadata, for which this fixture's session service has no
-    // authority: the unarchive answers the seat's refusal and the identity
-    // stays owed its seat, as after any seat that fails (the mob's next
-    // start seats it). The row pins the probe of an unarchived entry that
-    // is not seated yet; the probe at the row's start is ready too, and
-    // nothing in the row reads whether that identity's seat is done.
+    // identity on its archived session before it answers. That seat reads
+    // the session's retained metadata, which this fixture's session service
+    // serves from its durable map: the identity is seated again when the
+    // unarchive has answered. The probe of an entry still owed its seat is
+    // another row's
+    // (`an_unseated_identity_entry_is_not_a_missing_target_and_its_prompt_is_deferred`).
     let unarchived = settled_change(&handle, "desk-1", || {
         handle.unarchive_identity(
             meerkat_mob::IdentityArchiveChange::new(
@@ -1128,18 +1127,18 @@ async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchiv
         )
     })
     .await;
+    assert!(
+        unarchived.is_ok(),
+        "the host unarchives the identity: {unarchived:?}"
+    );
     let read = entry_read(&handle, "desk-1");
     assert!(
         matches!(
             &read,
             meerkat_mob::IdentityEntryRead::Entry(view)
-                if view.standing
-                    == meerkat_mob::EntryStanding::Unseated(
-                        meerkat_mob::UnseatedEntryCause::SeatOwed
-                    )
+                if matches!(view.standing, meerkat_mob::EntryStanding::Seated(_))
         ),
-        "the identity is unarchived and owed its seat (the unarchive answered \
-         {unarchived:?}): {read:?}"
+        "the identity is unarchived and seated again: {read:?}"
     );
     let later = due_prompt(&hosted.mob_id, "desk-1");
     let after_unarchive = probe(&hosted.host, &later).await;

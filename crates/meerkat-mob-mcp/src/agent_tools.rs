@@ -435,6 +435,14 @@ enum ToolCaller {
 enum ToolCallerLookupError {
     #[error("the session owner or current member seat could not be verified")]
     Unverified,
+    /// The session's build names no member, or its stored metadata names
+    /// none, and a complete read of the hosted rosters seats it nowhere. Its
+    /// service attests no standalone actor of it (a session a host resumed,
+    /// or one minted under a supplied id), so no council is convened from
+    /// it. No identity row is its own, so a child it spawns is capped by
+    /// what it sees.
+    #[error("the session names no member and no hosted mob seats it")]
+    NoMember,
     #[error("the retained session metadata could not be read: {0}")]
     Metadata(SessionError),
     #[error("the hosted member lookup failed: {0}")]
@@ -1281,15 +1289,15 @@ impl AgentMobToolSurface {
         use meerkat_core::service::{MobToolSnapshotContext, SessionBuildIntent};
 
         let session = &self.owner_bridge_session_id;
-        let (built_member, may_read_mint) = match &self.snapshot_context {
+        let (built_member, may_read_mint, built_under_this_id) = match &self.snapshot_context {
             MobToolSnapshotContext::ParentOwned(authority) => {
                 let (built_session, intent, binding) = authority.session_member_binding();
                 if built_session != session {
                     return Err(ToolCallerLookupError::Unverified);
                 }
-                (binding, matches!(intent, SessionBuildIntent::Mint))
+                (binding, matches!(intent, SessionBuildIntent::Mint), true)
             }
-            _ => (None, true),
+            _ => (None, true, false),
         };
         let service = self.state.session_service();
         let retained = match service.load_retained_session_metadata(session).await {
@@ -1301,18 +1309,46 @@ impl AgentMobToolSurface {
             MemberLookupBinding::Unavailable,
             MemberLookupBinding::Member,
         );
-        if !matches!(owner, MemberLookupBinding::Unavailable) || !may_read_mint {
-            return self.verify_tool_caller(owner).await;
+        // What says the session is no member's: the factory built it under
+        // this id and named no member (a build that resumes a session takes
+        // the member its stored metadata names), or its stored metadata is
+        // read here and names none. An id on a surface that nothing built,
+        // with nothing stored under it, is neither.
+        let known_as_no_member = matches!(owner, MemberLookupBinding::Unavailable)
+            && (built_under_this_id
+                || retained
+                    .as_ref()
+                    .is_some_and(|view| view.session_metadata.is_some()));
+        let mint = if matches!(owner, MemberLookupBinding::Unavailable) && may_read_mint {
+            service.standalone_tool_caller_actor(session).await
+        } else {
+            None
+        };
+        let owner = match mint.as_ref() {
+            Some(actor) => MemberLookupBinding::Standalone(actor),
+            None if known_as_no_member => MemberLookupBinding::NoMemberNamed,
+            None => owner,
+        };
+        // Where a complete read of the hosted rosters seats the session
+        // nowhere and nothing names a member, that fact decides: the session
+        // is no member's, or nothing is known of it.
+        match self.seated_tool_caller(owner).await? {
+            Some(caller) => Ok(caller),
+            None if known_as_no_member => Err(ToolCallerLookupError::NoMember),
+            None => Err(ToolCallerLookupError::Unverified),
         }
-        let mint = service.standalone_tool_caller_actor(session).await;
-        self.verify_tool_caller(mint.as_ref().map_or(owner, MemberLookupBinding::Standalone))
-            .await
     }
 
-    async fn verify_tool_caller(
+    /// The member seat or the attested standalone actor `owner` names, read
+    /// again on the hosted rosters. `None` only where that read is complete,
+    /// seats the session nowhere, and `owner` names no member: nothing hosted
+    /// here holds the session, which alone says nothing of whose it is. A
+    /// member `owner` names whose seat is not found is unverified, never
+    /// `None`.
+    async fn seated_tool_caller(
         &self,
         owner: crate::MemberLookupBinding<'_>,
-    ) -> Result<ToolCaller, ToolCallerLookupError> {
+    ) -> Result<Option<ToolCaller>, ToolCallerLookupError> {
         let session = &self.owner_bridge_session_id;
         let matches = self
             .state
@@ -1331,7 +1367,10 @@ impl AgentMobToolSurface {
                 == Some(actor)
             && actor.is_current_standalone_mint()
         {
-            return Ok(ToolCaller::Standalone);
+            return Ok(Some(ToolCaller::Standalone));
+        }
+        if matches.is_empty() && !matches!(owner, crate::MemberLookupBinding::Member(_)) {
+            return Ok(None);
         }
         let [seat] = <[_; 1]>::try_from(matches).map_err(|_| ToolCallerLookupError::Unverified)?;
         if let crate::MemberLookupBinding::Member(binding) = owner
@@ -1357,7 +1396,11 @@ impl AgentMobToolSurface {
             })
             .map(|entry| entry.role.clone())
             .ok_or(ToolCallerLookupError::Unverified)?;
-        Ok(ToolCaller::Member(ToolCallerMember { handle, seat, role }))
+        Ok(Some(ToolCaller::Member(ToolCallerMember {
+            handle,
+            seat,
+            role,
+        })))
     }
 
     /// The member this surface's session is bound to in the mob `handle`
@@ -1582,13 +1625,18 @@ impl AgentMobToolSurface {
     /// A tool choice is the one identity's: the ceiling of a child it
     /// spawns is what its profile gives, also where the row handed a tool
     /// back and the member still runs on its earlier build. None for a
-    /// session that is no mob member's, and for a member whose identity
-    /// has no row in the identity store.
+    /// session that is no mob member's (a standalone actor its service
+    /// attests, or a session whose build or stored metadata names no member
+    /// and that no hosted mob seats, such as a standalone session a host
+    /// resumed), and for a member whose identity has no row in the identity
+    /// store.
     ///
     /// Refused, typed (`spawn_tool_ceiling_not_known`), when the session's
-    /// seat, its mob, its row or its profile cannot be read: what a row
-    /// could give beyond the profile is then not known, and a child is not
-    /// given the session's whole visible set in its place. The cause is
+    /// seat, its mob, its row or its profile cannot be read, and when
+    /// nothing says whose a session is that no roster seats (an id on a
+    /// surface no factory build made, with nothing stored under it): what a
+    /// row could give beyond the profile is then not known, and a child is
+    /// not given the session's whole visible set in its place. The cause is
     /// logged whole and the caller is answered a fixed text.
     async fn tool_names_beyond_own_profile(
         &self,
@@ -1607,10 +1655,17 @@ impl AgentMobToolSurface {
                 serde_json::json!({ "kind": "spawn_tool_ceiling_not_known" }),
             )
         };
-        let caller = self
-            .tool_caller()
-            .await
-            .map_err(|error| not_known(&error))?;
+        let caller = match self.tool_caller().await {
+            Ok(caller) => caller,
+            // The session is no member's: no identity row is its own, as
+            // for the standalone actor below. This read asks only what a
+            // row could add; who may convene a council is asked elsewhere,
+            // and is not answered by this.
+            Err(ToolCallerLookupError::NoMember) => {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(error) => return Err(not_known(&error)),
+        };
         let ToolCaller::Member(ToolCallerMember { handle, seat, .. }) = caller else {
             // No identity row belongs to a verified standalone actor. The
             // parent's actual tool scope and the requested overlays still cap the child.
@@ -9197,6 +9252,14 @@ mod tests {
         runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
         registry: Arc<TestCommsRegistry>,
         injector: Arc<TestInjector>,
+        /// A real session service, with the directory its factory stores
+        /// under, whose attestation of a standalone session this double
+        /// forwards as a decorator of a session service does
+        /// ([`Self::attested_standalone_session`]).
+        standalone_host: std::sync::OnceLock<(
+            tempfile::TempDir,
+            meerkat_session::EphemeralSessionService<meerkat::FactoryAgentBuilder>,
+        )>,
     }
 
     impl RealCommsSessionSvc {
@@ -9219,7 +9282,55 @@ mod tests {
                 runtime_adapter,
                 registry: Arc::new(TestCommsRegistry::default()),
                 injector: Arc::new(TestInjector),
+                standalone_host: std::sync::OnceLock::new(),
             }
+        }
+
+        /// A plain top-level session no hosted roster names, which this
+        /// service attests: a real session service creates it fresh, so its
+        /// live actor holds that service's standalone mint, and this double
+        /// answers `standalone_tool_caller_actor` from that service. An id
+        /// alone is no such evidence: a child spawned under its caller's
+        /// own tools (a delegate's default) is refused when the caller is
+        /// neither a member's session nor attested, since its tool ceiling
+        /// is then not known.
+        async fn attested_standalone_session(&self) -> SessionId {
+            use meerkat_core::service::SessionService as _;
+            let (_, host) = self.standalone_host.get_or_init(|| {
+                let root = tempfile::tempdir().expect("standalone host dir");
+                let factory =
+                    meerkat::AgentFactory::new(root.path().join("sessions")).builtins(false);
+                let mut builder =
+                    meerkat::FactoryAgentBuilder::new(factory, meerkat_core::Config::default());
+                builder.default_llm_client = Some(Arc::new(
+                    meerkat_client::TestClient::for_provider(meerkat_core::Provider::Anthropic),
+                ));
+                (
+                    root,
+                    meerkat_session::EphemeralSessionService::new(builder, 4),
+                )
+            });
+            let session = host
+                .create_session(meerkat_core::service::CreateSessionRequest {
+                    injected_context: Vec::new(),
+                    model: "claude-sonnet-4-5".to_string(),
+                    prompt: ContentInput::Text(String::new()),
+                    system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                    max_tokens: None,
+                    event_tx: None,
+                    initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                    deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+                    build: None,
+                    labels: None,
+                })
+                .await
+                .expect("the standalone host creates a fresh session")
+                .session_id;
+            assert!(
+                host.standalone_mint_actor_witness(&session).await.is_some(),
+                "the standalone host attests the session it created fresh"
+            );
+            session
         }
 
         async fn real_comms(&self, session_id: &SessionId) -> Option<Arc<TestCommsRuntime>> {
@@ -9717,6 +9828,16 @@ mod tests {
                 .cloned())
         }
 
+        /// Forwarded to the real session service this double keeps for its
+        /// standalone sessions, when a row made one; no witness otherwise.
+        async fn standalone_tool_caller_actor(
+            &self,
+            session_id: &SessionId,
+        ) -> Option<meerkat_session::LiveSessionActorWitness> {
+            let (_, host) = self.standalone_host.get()?;
+            host.standalone_mint_actor_witness(session_id).await
+        }
+
         fn supports_persistent_sessions(&self) -> bool {
             self.reports_persistent_sessions.load(Ordering::Relaxed)
         }
@@ -9885,6 +10006,36 @@ mod tests {
         tools: Vec<Arc<ToolDef>>,
         initial_filter: Option<meerkat_core::ToolFilter>,
     ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_build(
+            session,
+            tools,
+            initial_filter,
+            meerkat_core::SessionBuildIntent::Mint,
+        )
+        .await
+    }
+
+    /// The snapshot context of a factory build of `session` that names no
+    /// member: one that mints under the id it was handed, or one that
+    /// resumes it (`intent`).
+    async fn parent_snapshot_context_for_build(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+        initial_filter: Option<meerkat_core::ToolFilter>,
+        intent: meerkat_core::SessionBuildIntent,
+    ) -> MobToolSnapshotContext {
+        parent_snapshot_context_for_member_build(session, tools, initial_filter, intent, None).await
+    }
+
+    /// The snapshot context of a factory build of `session`, which names
+    /// the member `member` where one is given.
+    async fn parent_snapshot_context_for_member_build(
+        session: &SessionId,
+        tools: Vec<Arc<ToolDef>>,
+        initial_filter: Option<meerkat_core::ToolFilter>,
+        intent: meerkat_core::SessionBuildIntent,
+        member: Option<meerkat_core::MobMemberBinding>,
+    ) -> MobToolSnapshotContext {
         let captured = Arc::new(std::sync::Mutex::new(None));
         let mob_factory = Arc::new(CaptureSnapshotMobFactory {
             captured: Arc::clone(&captured),
@@ -9900,8 +10051,18 @@ mod tests {
         build.override_mob = meerkat_core::ToolCategoryOverride::Enable;
         build.mob_tool_authority_context = Some(create_only_authority());
         build.mob_tools = Some(mob_factory);
+        build.mob_member_binding = member;
         build.resume_session = Some(meerkat_core::Session::with_id(session.clone()));
-        build.resume_session_intent = meerkat_core::SessionBuildIntent::Mint;
+        build.resume_session_intent = intent;
+        // A carrier of an id alone holds no durable metadata, and the
+        // factory admits such a carrier only where a machine created the
+        // session's runtime first.
+        let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = machine
+            .prepare_bindings(session.clone())
+            .await
+            .expect("runtime bindings for the parent session");
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
         build.tool_dispatcher_override = Some(Arc::new(TestVisibilityToolDispatcher {
             tools: Arc::from(tools),
         }));
@@ -9918,7 +10079,9 @@ mod tests {
             .expect("snapshot capture lock")
             .take()
             .expect("mob factory should capture snapshot context");
-        let _agent = Box::leak(Box::new(agent));
+        // The context's authority belongs to this agent, and the agent's
+        // runtime to this machine: both outlive the row.
+        let _kept = Box::leak(Box::new((agent, machine)));
         context
     }
 
@@ -10995,15 +11158,25 @@ mod tests {
             role: "reviewer".into(),
             member: "one".into(),
         };
-        for hint in [
-            MemberLookupBinding::Unavailable,
-            MemberLookupBinding::Member(&member),
-        ] {
-            assert!(matches!(
-                surface.verify_tool_caller(hint).await,
-                Err(ToolCallerLookupError::Unverified)
-            ));
-        }
+        // An empty read of the rosters is no caller: for a session nothing
+        // names a member of it is no answer, and for a member it is a seat
+        // that was not found.
+        assert!(matches!(
+            surface
+                .seated_tool_caller(MemberLookupBinding::Unavailable)
+                .await,
+            Ok(None)
+        ));
+        assert!(matches!(
+            surface
+                .seated_tool_caller(MemberLookupBinding::Member(&member))
+                .await,
+            Err(ToolCallerLookupError::Unverified)
+        ));
+        assert!(matches!(
+            surface.tool_caller().await,
+            Err(ToolCallerLookupError::Unverified)
+        ));
         let error = surface.tool_names_beyond_own_profile().await.unwrap_err();
         assert!(ceiling_not_known(&error), "{error:?}");
         // A missing session on a public constructor supplied no fact about
@@ -12210,7 +12383,7 @@ mod tests {
         let parent_name = "parent/lead/l-grant".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session_id = SessionId::new();
+        let session_id = service.attested_standalone_session().await;
         let snapshot_context = parent_snapshot_context_for_tools(
             &session_id,
             vec![Arc::new(ToolDef {
@@ -15819,7 +15992,7 @@ mod tests {
         let parent_name = "parent/lead/l-1".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session_id = SessionId::new();
+        let session_id = service.attested_standalone_session().await;
         let snapshot_context = parent_snapshot_context_for_tools(
             &session_id,
             vec![Arc::new(ToolDef {
@@ -17274,6 +17447,154 @@ mod tests {
         ]
     }
 
+    /// Row: a session that is no member's spawns under its own visible
+    /// tools where its service attests no standalone actor of it: a session
+    /// a host resumed, and one minted under an id it was handed. The
+    /// factory built each under its id and named no member, and a complete
+    /// read of the hosted rosters seats it nowhere, so no identity row is
+    /// its own: the inherited tooling and a profile's are answered, and the
+    /// inherited one is the session's whole visible set. Such a session
+    /// still convenes no council: that admission asks for the standalone
+    /// actor itself.
+    #[tokio::test]
+    async fn a_resumed_or_handed_id_session_that_is_no_members_spawns_under_its_own_tools() {
+        for intent in [
+            meerkat_core::SessionBuildIntent::Resume,
+            meerkat_core::SessionBuildIntent::Mint,
+        ] {
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(crate::LocalSessionService::new());
+            let state = Arc::new(
+                MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("construct runtime authority"),
+            );
+            let session = SessionId::new();
+            let context =
+                parent_snapshot_context_for_build(&session, tooling_test_tools(), None, intent)
+                    .await;
+            let surface = AgentMobToolSurface::new_with_effective_authority(
+                state,
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            );
+            assert!(
+                matches!(
+                    surface.tool_caller().await,
+                    Err(ToolCallerLookupError::NoMember)
+                ),
+                "{intent:?}"
+            );
+            assert!(
+                surface
+                    .tool_names_beyond_own_profile()
+                    .await
+                    .expect("no identity row is the session's own")
+                    .is_empty(),
+                "{intent:?}"
+            );
+            let [inherit, profile] = toolings_under_the_parents_ceiling();
+            let names = inherited_allow_names(
+                surface
+                    .resolve_spawn_tooling(&inherit)
+                    .await
+                    .expect("the inherited tooling is answered"),
+            );
+            assert_eq!(
+                inherited_names_the_factory_mounted(&names),
+                [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+                "{intent:?}"
+            );
+            assert_eq!(
+                names.len(),
+                12,
+                "{intent:?}: the session's whole visible set"
+            );
+            surface
+                .resolve_spawn_tooling(&profile)
+                .await
+                .expect("a profile's tooling is answered");
+
+            let raw = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+            let call = ToolCallView {
+                id: "c",
+                name: "council",
+                args: &raw,
+            };
+            assert_eq!(
+                surface
+                    .ensure_council_source_restriction_admits(call, &[])
+                    .await
+                    .unwrap_err()
+                    .to_error_payload(),
+                ToolError::access_denied("council").to_error_payload(),
+                "{intent:?}"
+            );
+        }
+    }
+
+    /// Row: a build that names a member is never read as a session that is
+    /// no member's. Its build names a member of a mob this host does not
+    /// seat it in, so its seat is not verified: the ceiling is refused, for
+    /// a resumed build and a minted one alike.
+    #[tokio::test]
+    async fn a_build_that_names_a_member_with_no_seat_here_is_refused_its_ceiling() {
+        for intent in [
+            meerkat_core::SessionBuildIntent::Resume,
+            meerkat_core::SessionBuildIntent::Mint,
+        ] {
+            let service: Arc<dyn meerkat_mob::MobSessionService> =
+                Arc::new(crate::LocalSessionService::new());
+            let state = Arc::new(
+                MobMcpState::new(service, meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("construct runtime authority"),
+            );
+            let session = SessionId::new();
+            let context = parent_snapshot_context_for_member_build(
+                &session,
+                tooling_test_tools(),
+                None,
+                intent,
+                Some(meerkat_core::MobMemberBinding {
+                    mob_id: "elsewhere".into(),
+                    role: "worker".into(),
+                    member: "one".into(),
+                }),
+            )
+            .await;
+            let surface = AgentMobToolSurface::new_with_effective_authority(
+                state,
+                None,
+                Arc::new(std::sync::RwLock::new(create_only_authority())),
+                "claude-sonnet-4-5".to_string(),
+                session,
+                None,
+                None,
+                None,
+                context,
+            );
+            assert!(
+                matches!(
+                    surface.tool_caller().await,
+                    Err(ToolCallerLookupError::Unverified)
+                ),
+                "{intent:?}"
+            );
+            for tooling in toolings_under_the_parents_ceiling() {
+                let refused = surface
+                    .resolve_spawn_tooling(&tooling)
+                    .await
+                    .expect_err("a member whose seat is not verified is refused");
+                assert!(ceiling_not_known(&refused), "{intent:?}: {refused:?}");
+            }
+        }
+    }
+
     /// Row: a spawn's tool ceiling is refused, not guessed, when the
     /// spawning session's seat cannot be read. The host's mob state cannot
     /// be read at all (its store root could not be set up), so whether the
@@ -17890,6 +18211,9 @@ mod tests {
 
     /// A helper `delegate` seats for a session no hosted roster names records
     /// that session's seat: a bare session, nothing of the call's arguments.
+    /// The session is one its service attests as a standalone caller: the
+    /// helper is built under its caller's own tools, and that ceiling is
+    /// known only for a member's session and for an attested one.
     #[tokio::test]
     async fn a_helper_delegate_seats_for_a_bare_session_records_the_session() {
         use meerkat_mob::{MemberSeatKind, SeatRecorder};
@@ -17898,8 +18222,8 @@ mod tests {
             MobMcpState::new(service.clone(), meerkat_mob::MobControlPrincipal::Owner)
                 .expect("construct runtime authority"),
         );
-        let seat =
-            delegated_helper_seat(&service, &state, SessionId::new(), "helper-of-session").await;
+        let session = service.attested_standalone_session().await;
+        let seat = delegated_helper_seat(&service, &state, session, "helper-of-session").await;
         assert_eq!(seat.kind(), MemberSeatKind::Session);
         assert_eq!(seat.recorded(), None);
         assert_eq!(seat.sealed_by(), None);
@@ -18393,7 +18717,7 @@ mod tests {
         let parent_name = "parent/caller/marked-helper".to_string();
         let parent_comms = delegate_service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session = SessionId::new();
+        let session = delegate_service.attested_standalone_session().await;
         let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
         let delegate_surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&delegating),

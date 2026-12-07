@@ -39,8 +39,12 @@ fn named(identity: &str, memory_id: &str) -> Value {
     json!({ "realm": REALM, "identity": identity, "memory_id": memory_id })
 }
 
+/// The answer of a forget that retired the record `memory_id`. The store
+/// keeps record ids, so the answer names the record the revision belongs
+/// to: these rows seed each record once and never revise it, so that is
+/// the same id.
 fn deleted(memory_id: &str) -> Value {
-    json!({ "memory_id": memory_id, "deleted": true })
+    json!({ "memory_id": memory_id, "record_id": memory_id, "deleted": true })
 }
 
 /// The access configurations a Console that can identify a person runs

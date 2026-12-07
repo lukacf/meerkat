@@ -96,7 +96,21 @@ async fn the_host_retires_a_set_aside_record_under_the_name_it_was_set_aside_fro
             named(identity, "mem-aside-live"),
         )
     };
-    let deleted = |deleted: bool| json!({ "memory_id": "mem-aside-live", "deleted": deleted });
+    // The store keeps record ids, so a forget that retires the record names
+    // the record the revision belongs to: the note is seeded once and never
+    // revised, so that is the same id. A forget that retires nothing names
+    // none.
+    let deleted = |deleted: bool| {
+        if deleted {
+            json!({
+                "memory_id": "mem-aside-live",
+                "record_id": "mem-aside-live",
+                "deleted": true,
+            })
+        } else {
+            json!({ "memory_id": "mem-aside-live", "deleted": false })
+        }
+    };
 
     let others = forget(REGISTERED).await;
     assert_eq!(others["result"], deleted(false), "{others:#?}");

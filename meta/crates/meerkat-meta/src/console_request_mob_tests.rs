@@ -3241,6 +3241,10 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
     (
+        "meta/identity/tools",
+        "the_consoles_methods_of_the_family_tell_two_mobs_apart",
+    ),
+    (
         "meta/identity/unarchive",
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),

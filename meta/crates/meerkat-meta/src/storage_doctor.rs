@@ -4912,7 +4912,7 @@ mod tests {
     fn write_census_runtime_store(path: &Path) -> [String; 8] {
         use meerkat_core::session_store::PreparedHeadCanonicalMutation;
         use meerkat_store::sqlite_store::{
-            apply_prepared_head_canonical_mutation_in_txn,
+            HeadCanonicalMutationApplyOutcome, apply_prepared_head_canonical_mutation_in_txn,
             retain_runtime_boundary_head_metadata_in_txn,
         };
 
@@ -4945,7 +4945,11 @@ mod tests {
         let tx = conn.transaction().unwrap();
         for session in [&head, &before, &shadowed, &boundary] {
             let root = PreparedHeadCanonicalMutation::prepare_root(session).unwrap();
-            apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap();
+            assert_eq!(
+                apply_prepared_head_canonical_mutation_in_txn(&tx, &root).unwrap(),
+                HeadCanonicalMutationApplyOutcome::Applied,
+                "a root of a new session is installed"
+            );
             if session.id() == boundary.id() {
                 let head = root.successor_head();
                 retain_runtime_boundary_head_metadata_in_txn(&tx, head).unwrap();

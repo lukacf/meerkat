@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.21] - 2026-12-07
+
 ### Breaking
 
 - **Rust callers matching `AgentError` (behavior change):** When the last provider attempt completed normally without usable output, `Agent::run` now returns `AgentError::EmptyProviderResponse` instead of a bare `AgentError::TerminalFailure`. Match `error.primary_error()` to keep matching the machine terminal and its `retry_exhausted` cause. A truncated stream, overload, or refusal keeps its previous variant. The display and wire classifications do not change.
@@ -52,7 +54,7 @@ them.
 
 - **Rust hosts serving standalone councils:** A `MobSessionService` decorator that previously relied on the session ID should forward `MobSessionService::standalone_tool_caller_actor` to its inner service. The provided default supplies no witness: existing implementations compile, but cannot attest a standalone caller by default. To allocate an ID before creating a fresh session, use `SessionBuildOptions::mint_fresh_session()`. `mint_session_with_id(id)` and a standalone session restored after a process restart do not establish that evidence. This changes admission to a new council, not participation in an already admitted council.
 
-- **Rust hosts driving mob store restoration:** `MobStoreRestoreLifecycleMachine` schema version 8 records the latest begin number. `MobStoreRestoreLifecycleMachineState` (in `meerkat_machine_schema::catalog::dsl::mob_store_restore_lifecycle`, also re-exported by `meerkat_mob::machines::mob_store_restore_lifecycle`) and the kernel's `generated::mob_store_restore_lifecycle::State` gain the public field `begin`. Supply `begin` on `MobStoreRestoreLifecycleInput::Census` (formerly a unit variant), `Declare`, `Register`, `RequestLoad`, `RequestRetry`, `ReleaseHeld` and `RequestCreate`, and on the corresponding kernel `Input` payloads. Exhaustive matches must handle `MobStoreRestoreRefusal::BeginNotAhead`. The kernel's `TransitionId` gains eleven variants: `CensusDormantBeginNotAhead`, `RegisterDormantBeginNotAhead`, `RegisterManagedHostHandleBeginNotAhead`, `RegisterManagedHostHandleOverEndedBeginNotAhead`, `DeclareDormantBeginNotAhead`, `RequestLoadDormantBeginNotAhead`, `RequestLoadDormantDemandBeginNotAhead`, `RequestRetryQuarantinedBeginNotAhead`, `ReleaseHeldManagedBeginNotAhead`, `RequestCreateDormantBeginNotAhead` and `RequestCreateDormantLaunchBeginNotAhead`.
+- **Rust hosts driving mob store restoration:** `MobStoreRestoreLifecycleMachine` schema version 8 records the latest begin number. `MobStoreRestoreLifecycleMachineState` (in `meerkat_machine_schema::catalog::dsl::mob_store_restore_lifecycle`, also re-exported by `meerkat_mob::machines::mob_store_restore_lifecycle`) and the kernel's `generated::mob_store_restore_lifecycle::State` gain the public field `begin`. Supply `begin` on `MobStoreRestoreLifecycleInput::Census` (formerly a unit variant), `Declare`, `Register`, `RequestLoad`, `RequestRetry`, `ReleaseHeld` and `RequestCreate`, and on the corresponding kernel `Input` payloads. Exhaustive matches must handle `MobStoreRestoreRefusal::BeginNotAhead`. The kernel's `TransitionId` gains eleven variants: `CensusDormantBeginNotAhead`, `RegisterDormantBeginNotAhead`, `RegisterManagedHostHandleBeginNotAhead`, `RegisterManagedHostHandleOverEndedBeginNotAhead`, `DeclareDormantBeginNotAhead`, `RequestLoadDormantBeginNotAhead`, `RequestLoadDormantDemandBeginNotAhead`, `RequestRetryQuarantinedBeginNotAhead`, `ReleaseHeldManagedBeginNotAhead`, `RequestCreateDormantBeginNotAhead` and `RequestCreateDormantLaunchBeginNotAhead`. Each of the eleven is declared next to the transition of the same input and state, between variants 0.9.20 published, so in `generated::mob_store_restore_lifecycle` the implicit discriminant of every published variant after `CensusDormant` moves up (`TransitionId::*`): by one from `CensusQuarantined` to `RegisterDormant`, rising to eleven from `RequestCreateDormantLaunchHoldsAMob` to `ReadStopCreating`. Code that casts one of these values to an integer, or keeps such a number, reads another one; matching by name and the serialized names are unchanged.
 
 ### Added
 
@@ -57387,7 +57389,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.20...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.21...HEAD
+[0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/lukacf/meerkat/compare/v0.9.17...v0.9.18

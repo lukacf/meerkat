@@ -2060,6 +2060,11 @@ enum MemberLookupBinding<'a> {
     ReadSessionMetadata,
     Member(&'a meerkat_core::MobMemberBinding),
     Standalone(&'a meerkat_session::LiveSessionActorWitness),
+    /// The session's build named no member, or its metadata as its service
+    /// retains it names none: no mob that is not loaded is one a binding of
+    /// the session names, so none is loaded for it. A seat a dormant mob
+    /// reserves for the session still refuses the lookup.
+    NoMemberNamed,
     Unavailable,
 }
 
@@ -9112,6 +9117,7 @@ impl MobMcpState {
             MemberLookupBinding::Member(member) => Some(MobId::from(member.mob_id.as_str())),
             MemberLookupBinding::Standalone(actor)
                 if actor.session_id() == session_id && actor.is_current_standalone_mint() => None,
+            MemberLookupBinding::NoMemberNamed => None,
             MemberLookupBinding::Standalone(_) | MemberLookupBinding::Unavailable => {
                 return Err(MobError::ProvenanceUnavailable { mob_id: None });
             }
@@ -39546,19 +39552,25 @@ mod tests {
         );
     }
 
-    /// The outcome of a `council` an agent convenes over `shown-worker` of
-    /// a mob with no member tool audience that `state` hosts, as the
-    /// tool's answer text. No participant of it can be seated here.
-    async fn council_outcome_over_a_shown_worker(
+    /// What a `council` an agent convenes over `shown-worker` of a mob with
+    /// no member tool audience that `state` hosts is answered. No
+    /// participant of it can be seated here. The convener is `kept-peer`, a
+    /// seated member of that mob: a council is convened from a member's
+    /// seat or by a session its service attests, never from an id alone.
+    async fn convene_over_a_shown_worker(
         svc: &Arc<MockSessionSvc>,
         state: &Arc<MobMcpState>,
         mob_id: &str,
-    ) -> String {
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
         let source = seat_a_worker_whose_archive_fails(svc, state, mob_id, false).await;
         state.declare_mob_set_restored();
+        let convener = source
+            .resolve_bridge_session_id(&AgentIdentity::from("kept-peer"))
+            .await
+            .expect("the convener's session");
         let surface = destroy_surface(
             state,
-            SessionId::new(),
+            convener,
             managing_authority(source.mob_id(), source.live_incarnation()),
         );
         let args = json!({
@@ -39580,30 +39592,47 @@ mod tests {
         tokio::time::timeout(Duration::from_mins(1), call)
             .await
             .expect("the council answers within a minute")
-            .expect("a council that seats nobody answers its outcome")
-            .result
-            .text_content()
     }
 
-    /// A `council` whose temporary mob the host cannot create because of
-    /// a mob the call does not name answers an outcome that says why, and
-    /// not which mob that is.
+    /// A `council` convened on a host that holds a mob it could not restore
+    /// is refused before anything is created: the convener's seat is read
+    /// off every hosted roster, and one of them cannot be read. The
+    /// refusal says that the seat could not be looked up, and not which
+    /// mob that is. (What a council's own seating failure says of a
+    /// temporary mob that could not be created for that cause is the row
+    /// `the_detail_of_a_temporary_mob_that_could_not_be_created_is_cut_for_one_cause_only`.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_council_that_seats_nobody_names_no_mob_the_call_did_not_name() {
         let svc = Arc::new(MockSessionSvc::new());
         let root = tempfile::tempdir().expect("tempdir");
         let (state, unnamed) = state_that_holds_a_mob_no_call_names(&svc, root.path()).await;
-        let outcome =
-            council_outcome_over_a_shown_worker(&svc, &state, "council-source-unnamed").await;
+        let refusal = convene_over_a_shown_worker(&svc, &state, "council-source-unnamed")
+            .await
+            .expect_err("a council whose convener's seat cannot be looked up is refused");
         assert!(
-            outcome.contains("participant_seating_failed")
-                && outcome.contains("temporary mob creation failed")
-                && outcome.contains("the creator of this mob cannot be recorded"),
-            "the outcome says why nobody was seated: {outcome}"
+            matches!(refusal, ToolError::ExecutionFailed { .. })
+                && refusal
+                    .to_string()
+                    .contains("the session's seat could not be looked up"),
+            "the refusal says why the council was not convened: {refusal:?}"
         );
+        for (form, text) in tool_error_surfaces(&refusal) {
+            assert!(
+                !text.contains(unnamed.as_str()),
+                "{form} carries the id of a mob the call did not name: {text}"
+            );
+        }
+        let council_mobs: Vec<MobId> = state
+            .mob_list()
+            .await
+            .expect("the host lists the mobs it manages")
+            .into_iter()
+            .map(|(mob_id, _)| mob_id)
+            .filter(meerkat_mob::temporary_council::is_temporary_council_mob_id)
+            .collect();
         assert!(
-            !outcome.contains(unnamed.as_str()),
-            "the outcome carries the id of a mob the call did not name: {outcome}"
+            council_mobs.is_empty(),
+            "a refused council creates no mob of its own: {council_mobs:?}"
         );
     }
 
@@ -39616,7 +39645,11 @@ mod tests {
             MobMcpState::new(svc.clone(), MobControlPrincipal::Owner)
                 .expect("construct runtime authority"),
         );
-        let outcome = council_outcome_over_a_shown_worker(&svc, &state, "council-source").await;
+        let outcome = convene_over_a_shown_worker(&svc, &state, "council-source")
+            .await
+            .expect("a council that seats nobody answers its outcome")
+            .result
+            .text_content();
         assert!(
             outcome.contains("participant_seating_failed")
                 && outcome.contains(
@@ -58023,6 +58056,63 @@ mod tests {
                 Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == other)
             );
             assert_eq!(inventory(&lazy).await.dormant, vec![other.clone()]);
+        }
+
+        /// A tool caller's lookup that knows the session names no member
+        /// loads no mob for it and still reads every mob that is not loaded:
+        /// a session none of them seats is answered no seat, and a session
+        /// one of them seats is refused. Without that fact the lookup is
+        /// refused while any mob is not loaded.
+        #[tokio::test]
+        async fn a_lookup_that_names_no_member_reads_past_dormant_mobs_but_not_past_their_seats() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("temporary mob root");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["dormant-seating", "dormant-other"],
+            )
+            .await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let lazy = lazy_state(&svc, root.path());
+            let activated = count_activations(&lazy);
+            let outside = SessionId::new();
+
+            assert!(matches!(
+                lazy.session_member_matches_with_binding(
+                    &outside,
+                    MemberLookupBinding::Unavailable
+                )
+                .await,
+                Err(MobError::ProvenanceUnavailable { mob_id: None })
+            ));
+            assert!(
+                lazy.session_member_matches_with_binding(
+                    &outside,
+                    MemberLookupBinding::NoMemberNamed
+                )
+                .await
+                .expect("a complete lookup over the dormant mobs")
+                .is_empty()
+            );
+            let (seating, _, seated) = &staffed[0];
+            assert!(matches!(
+                lazy.session_member_matches_with_binding(seated, MemberLookupBinding::NoMemberNamed)
+                    .await,
+                Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == seating
+            ));
+            let after = inventory(&lazy).await;
+            assert!(after.managed.is_empty());
+            assert_eq!(
+                sorted(after.dormant),
+                sorted(staffed.iter().map(|(mob, _, _)| mob.clone()).collect())
+            );
+            assert!(
+                activated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
         }
 
         /// A lookup of the mob a session is a member of loads that mob: the

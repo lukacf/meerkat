@@ -32,8 +32,16 @@ async fn forget(fixture: &ScopedMemoryFixture, identity: &str, memory_id: &str) 
         .await
 }
 
+/// The answer of a forget for the record `memory_id`. The store keeps
+/// record ids, so a forget that retired the record names the record the
+/// revision belongs to: these rows seed each record once and never revise
+/// it, so that is the same id. A forget that retired nothing names none.
 fn deleted(memory_id: &str, deleted: bool) -> Value {
-    json!({ "memory_id": memory_id, "deleted": deleted })
+    if deleted {
+        json!({ "memory_id": memory_id, "record_id": memory_id, "deleted": true })
+    } else {
+        json!({ "memory_id": memory_id, "deleted": false })
+    }
 }
 
 /// The host is the operator. An active note of a member private to a

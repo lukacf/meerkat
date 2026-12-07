@@ -113,7 +113,7 @@ In `.github/workflows/release.yml`, `build_binaries_windows_cross` runs on
 That action uses cargo-xwin with clang-cl, lld-link, and the Windows SDK to
 cross-compile the four surface binaries and package their ZIP archives. It
 adds an 8 GiB swap file when total swap is below 8 GiB and runs one Cargo job
-per 5 GiB of the runner's memory (`--jobs`; three on the 16 GB hosted runner,
+per 7 GiB of the runner's memory (`--jobs`; two on the 16 GB hosted runner,
 never more than one per CPU); it does not inject the per-package optimization
 pins shown below.
 The subsequent `verify_windows_binaries` job runs on `windows-2025-vs2026`,

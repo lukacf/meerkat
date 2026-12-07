@@ -788,10 +788,51 @@ while (agentFactoryConsumerDependencyStack.length) {
   agentFactoryConsumerDependencyStack.push(...localNormalDependencyPackages(pkg));
 }
 
+// A test links one copy of every crate. The tests of a package that links
+// the agent factory variants reach its local dev-dependencies too, and what
+// those build on: a dev-dependency left on its public label would bring the
+// public meerkat-core with it, next to the variant the test already links
+// (meerkat-mob's tests and meerkat-store-conformance: "multiple different
+// versions of crate `meerkat_core`"). Such a dev-dependency gets a variant
+// when it builds on a crate that has one.
+const agentFactoryTestDevDependencyKeys = new Set();
+{
+  const variantBaseKeys = new Set([
+    ...agentFactoryGraphKeys,
+    ...agentFactoryConsumerDependencyKeys,
+  ]);
+  const buildsOnVariant = (pkg, seen = new Set()) => {
+    const key = packageKey(pkg);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return localNormalDependencyPackages(pkg).some((dep) =>
+      variantBaseKeys.has(packageKey(dep)) || buildsOnVariant(dep, seen)
+    );
+  };
+  const stack = [];
+  for (const pkg of localPackages.values()) {
+    if (!agentFactoryTestConsumerKeys.has(packageKey(pkg))) continue;
+    for (const dep of pkg.dependencies) {
+      if (dep.source !== null || dep.kind !== "dev") continue;
+      const local = byName.get(dep.name);
+      if (local) stack.push(local);
+    }
+  }
+  while (stack.length) {
+    const pkg = stack.pop();
+    const key = packageKey(pkg);
+    if (agentFactoryTestDevDependencyKeys.has(key)) continue;
+    if (!buildsOnVariant(pkg)) continue;
+    agentFactoryTestDevDependencyKeys.add(key);
+    stack.push(...localNormalDependencyPackages(pkg));
+  }
+}
+
 const agentFactoryVariantKeys = new Set([
   ...agentFactoryGraphKeys,
   ...agentFactoryConsumerDependencyKeys,
   ...agentFactoryDevTestConsumerKeys,
+  ...agentFactoryTestDevDependencyKeys,
 ]);
 
 function shouldGenerateAgentFactoryVariantForKey(key) {
@@ -854,6 +895,7 @@ const agentFactoryFacadeVariantAliasVisibility = listExpr(
     ...agentFactoryConsumerKeys,
     ...agentFactoryConsumerDependencyKeys,
     ...agentFactoryTestConsumerKeys,
+    ...agentFactoryTestDevDependencyKeys,
   ])]
     .filter((key) => key !== ".")
     .map((key) => `//${packageDirForKey(key)}:__pkg__`)

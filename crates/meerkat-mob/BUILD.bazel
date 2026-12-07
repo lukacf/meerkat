@@ -308,7 +308,6 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_with_runtime_test_support",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
@@ -326,6 +325,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
         normal = True,
@@ -403,7 +403,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -420,6 +419,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -501,7 +501,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -518,6 +517,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -599,7 +599,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -616,6 +615,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -699,7 +699,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -716,6 +715,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -794,7 +794,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -811,6 +810,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -892,7 +892,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -909,6 +908,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -991,7 +991,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1008,6 +1007,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1092,7 +1092,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1109,6 +1108,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1190,7 +1190,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1207,6 +1206,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1287,7 +1287,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1304,6 +1303,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1387,7 +1387,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1404,6 +1403,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1482,7 +1482,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1499,6 +1498,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1577,7 +1577,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1594,6 +1593,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1675,7 +1675,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1692,6 +1691,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1770,7 +1770,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1787,6 +1786,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1865,7 +1865,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1882,6 +1881,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -1963,7 +1963,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -1980,6 +1979,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2061,7 +2061,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2078,6 +2077,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2157,7 +2157,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2174,6 +2173,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2252,7 +2252,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2269,6 +2268,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2350,7 +2350,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2367,6 +2366,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2450,7 +2450,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2467,6 +2466,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2545,7 +2545,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2562,6 +2561,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2643,7 +2643,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2660,6 +2659,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2743,7 +2743,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2760,6 +2759,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2841,7 +2841,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2858,6 +2857,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -2941,7 +2941,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -2958,6 +2957,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3039,7 +3039,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3056,6 +3055,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3136,7 +3136,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3153,6 +3152,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3234,7 +3234,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3251,6 +3250,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3329,7 +3329,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3346,6 +3345,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3424,7 +3424,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3441,6 +3440,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3522,7 +3522,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3539,6 +3538,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3617,7 +3617,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3634,6 +3633,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3712,7 +3712,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3729,6 +3728,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3810,7 +3810,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3827,6 +3826,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -3905,7 +3905,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -3922,6 +3921,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4002,7 +4002,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4019,6 +4018,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4097,7 +4097,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4114,6 +4113,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4197,7 +4197,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4214,6 +4213,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4292,7 +4292,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4309,6 +4308,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4387,7 +4387,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4404,6 +4403,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4482,7 +4482,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4499,6 +4498,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4577,7 +4577,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4594,6 +4593,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4674,7 +4674,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4691,6 +4690,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4769,7 +4769,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4786,6 +4785,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4868,7 +4868,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4885,6 +4884,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -4966,7 +4966,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -4983,6 +4982,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5061,7 +5061,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5078,6 +5077,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5156,7 +5156,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5173,6 +5172,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5253,7 +5253,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5270,6 +5269,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5351,7 +5351,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5368,6 +5367,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5449,7 +5449,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5466,6 +5465,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5545,7 +5545,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5562,6 +5561,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5646,7 +5646,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5663,6 +5662,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5741,7 +5741,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5758,6 +5757,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5841,7 +5841,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5858,6 +5857,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -5938,7 +5938,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -5955,6 +5954,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6033,7 +6033,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6050,6 +6049,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6128,7 +6128,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6145,6 +6144,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6225,7 +6225,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6242,6 +6241,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6322,7 +6322,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6339,6 +6338,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6417,7 +6417,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6434,6 +6433,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6514,7 +6514,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6531,6 +6530,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6609,7 +6609,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6626,6 +6625,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6706,7 +6706,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6723,6 +6722,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6806,7 +6806,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6823,6 +6822,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",
@@ -6900,7 +6900,6 @@ rust_test(
     ),
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
-        "//crates/meerkat-store-conformance:meerkat_store_conformance",
         "//crates/meerkat:meerkat_atif_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_agent_factory_build",
         "//crates/meerkat:meerkat_authorization_contracts_agent_factory_build",
@@ -6917,6 +6916,7 @@ rust_test(
         "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
         "//crates/meerkat:meerkat_sqlite_agent_factory_build",
         "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_store_conformance_agent_factory_build",
         "//crates/meerkat:meerkat_with_runtime_test_support",
     ] + all_crate_deps(
         package_name = "crates/meerkat-mob",

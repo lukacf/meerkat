@@ -73,6 +73,37 @@ rust_library(
     ),
 )
 
+rust_library(
+    name = "meerkat_store_conformance_agent_factory_build",
+    aliases = aliases(package_name = "crates/meerkat-store-conformance"),
+    crate_name = "meerkat_store_conformance",
+    crate_root = "src/lib.rs",
+    crate_features = [],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+    ],
+    srcs = glob(["src/**/*.rs"]),
+    visibility = [
+        "//crates/meerkat:__pkg__",
+    ],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-store-conformance",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-store-conformance",
+        proc_macro = True,
+    ),
+    deps = [
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-store-conformance",
+        normal = True,
+    ),
+)
+
 rust_test(
     name = "meerkat_store_conformance_unit_test",
     aliases = aliases(

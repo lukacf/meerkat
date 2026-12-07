@@ -17,8 +17,11 @@ permissions:
 jobs:
   build_windows_cross:
     name: Cross-compile Windows binaries on Linux
-    runs-on: ubuntu-24.04
-    # Same build as release.yml's build_binaries_windows_cross; see its measured durations.
+    # Same build and same runner selection as release.yml's
+    # build_binaries_windows_cross (the repository variable
+    # MEERKAT_RELEASE_BUILD_RUNNER, or the hosted ubuntu-24.04 runner while it
+    # is unset); see its measured durations.
+    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 150
     outputs:
       version: ${{ steps.version.outputs.version }}

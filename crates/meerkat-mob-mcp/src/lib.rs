@@ -2060,6 +2060,11 @@ enum MemberLookupBinding<'a> {
     ReadSessionMetadata,
     Member(&'a meerkat_core::MobMemberBinding),
     Standalone(&'a meerkat_session::LiveSessionActorWitness),
+    /// The session's build named no member, or its metadata as its service
+    /// retains it names none: no mob that is not loaded is one a binding of
+    /// the session names, so none is loaded for it. A seat a dormant mob
+    /// reserves for the session still refuses the lookup.
+    NoMemberNamed,
     Unavailable,
 }
 
@@ -9112,6 +9117,7 @@ impl MobMcpState {
             MemberLookupBinding::Member(member) => Some(MobId::from(member.mob_id.as_str())),
             MemberLookupBinding::Standalone(actor)
                 if actor.session_id() == session_id && actor.is_current_standalone_mint() => None,
+            MemberLookupBinding::NoMemberNamed => None,
             MemberLookupBinding::Standalone(_) | MemberLookupBinding::Unavailable => {
                 return Err(MobError::ProvenanceUnavailable { mob_id: None });
             }
@@ -58050,6 +58056,63 @@ mod tests {
                 Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == other)
             );
             assert_eq!(inventory(&lazy).await.dormant, vec![other.clone()]);
+        }
+
+        /// A tool caller's lookup that knows the session names no member
+        /// loads no mob for it and still reads every mob that is not loaded:
+        /// a session none of them seats is answered no seat, and a session
+        /// one of them seats is refused. Without that fact the lookup is
+        /// refused while any mob is not loaded.
+        #[tokio::test]
+        async fn a_lookup_that_names_no_member_reads_past_dormant_mobs_but_not_past_their_seats() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("temporary mob root");
+            let staffed = staffed_mobs_of_an_earlier_process(
+                &svc,
+                root.path(),
+                &["dormant-seating", "dormant-other"],
+            )
+            .await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let lazy = lazy_state(&svc, root.path());
+            let activated = count_activations(&lazy);
+            let outside = SessionId::new();
+
+            assert!(matches!(
+                lazy.session_member_matches_with_binding(
+                    &outside,
+                    MemberLookupBinding::Unavailable
+                )
+                .await,
+                Err(MobError::ProvenanceUnavailable { mob_id: None })
+            ));
+            assert!(
+                lazy.session_member_matches_with_binding(
+                    &outside,
+                    MemberLookupBinding::NoMemberNamed
+                )
+                .await
+                .expect("a complete lookup over the dormant mobs")
+                .is_empty()
+            );
+            let (seating, _, seated) = &staffed[0];
+            assert!(matches!(
+                lazy.session_member_matches_with_binding(seated, MemberLookupBinding::NoMemberNamed)
+                    .await,
+                Err(MobError::ProvenanceUnavailable { mob_id: Some(mob) }) if &mob == seating
+            ));
+            let after = inventory(&lazy).await;
+            assert!(after.managed.is_empty());
+            assert_eq!(
+                sorted(after.dormant),
+                sorted(staffed.iter().map(|(mob, _, _)| mob.clone()).collect())
+            );
+            assert!(
+                activated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
         }
 
         /// A lookup of the mob a session is a member of loads that mob: the

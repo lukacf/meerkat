@@ -926,6 +926,22 @@ if proc.returncode != 0 or problems:
 else:
     ok("executor pool ensure grants Secret Manager access per secret, drops the project-wide grant, and derives the template")
 
+# The executor registers its CPU capacity in cores. Under SYS_MILLICPU the
+# executor multiplies the value by 1000 itself, so a millicore count there
+# registered 1000 times the machine and no CPU estimate ever held a task back.
+# Run the startup script's own capacity lines on a machine of 64 CPUs.
+capacity = [line for line in script.splitlines() if line.startswith('cpus="$(')]
+passed = re.findall(r'-e "(SYS_[A-Z_]*CPU[A-Z_]*)=([^"]*)"', script)
+if len(capacity) != 1 or passed != [("SYS_CPU", "${cpus}")]:
+    fail(f"the executor must pass its core count as SYS_CPU and no other CPU capacity: {capacity} {passed}")
+else:
+    cores = subprocess.run(["bash", "-c", f"set -euo pipefail\nnproc() {{ echo 64; }}\n{capacity[0]}\nprintf '%s' \"${{cpus}}\"\n"],
+                           capture_output=True, text=True)
+    if cores.returncode != 0 or cores.stdout != "64":
+        fail(f"the executor's CPU capacity on 64 CPUs is {cores.stdout!r}, not 64 cores: {cores.stderr[-200:]}")
+    else:
+        ok("the executor registers its CPU capacity in cores under SYS_CPU")
+
 def template_body(script_text, account=EXECUTOR_SA, network="default", tags=None,
                   image="projects/debian-cloud/global/images/family/debian-12", extra_metadata=None):
     items = [{"key": "startup-script", "value": script_text}] + (extra_metadata or [])

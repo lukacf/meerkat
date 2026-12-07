@@ -5878,7 +5878,7 @@ async fn the_exchange_read_under_a_view_built_without_the_member_tells_nothing_o
 /// whole and in fixed words, are not the same in the scene `scene` of the
 /// list `list`.
 fn not_the_same(scene: &str, list: &str, read: &Value, of_nobody: &Value) -> Vec<String> {
-    if read.to_string() == of_nobody.to_string() {
+    if read == of_nobody {
         return Vec::new();
     }
     differing(read, of_nobody)

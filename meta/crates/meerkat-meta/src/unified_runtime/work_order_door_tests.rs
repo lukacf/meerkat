@@ -11521,6 +11521,8 @@ fn an_apply_marks_the_seat_the_mob_itself_answers_for_a_named_member_and_for_eve
 
 /// What changes between the host's answer about an exchange and the hold
 /// of the commit that stands on that answer.
+// One value per row; the mob handle is held as it is handed out.
+#[allow(clippy::large_enum_variant)]
 enum SinceTheAnswer {
     /// The offering mob, which the answer read loaded, is unloaded.
     Unloaded,

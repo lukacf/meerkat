@@ -86,10 +86,13 @@ runs:
         path: ${{ runner.temp }}/xwin-cache
         key: xwin-sdk-${{ runner.os }}-cargo-xwin-${{ inputs.cargo-xwin-version }}
 
-    # The largest generated crates peak above 13 GB of resident rustc memory
-    # at four parallel jobs (measured 2026-09-18). Linux overcommits, but a
-    # 16 GB hosted runner still needs somewhere to page; swap turns an
-    # OOM kill into a slower tail.
+    # At four parallel jobs the largest generated crates peaked above 13 GB of
+    # resident rustc memory (measured 2026-09-18), and on 2026-12-07 the 16 GB
+    # hosted runner was lost twice in the build step below, 41 and 65 minutes
+    # in, the first time with the four heaviest crates in flight together.
+    # That step now runs fewer jobs on such a runner (see its comment). Linux
+    # overcommits, but a 16 GB hosted runner still needs somewhere to page;
+    # swap turns an OOM kill into a slower tail.
     - name: Ensure swap
       shell: bash
       run: |
@@ -113,8 +116,25 @@ runs:
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
       run: |
         set -euo pipefail
+        # One Cargo job per 5 GiB of the machine's memory, at most one per
+        # CPU and at least one: three on the 4-vCPU, 16 GB hosted runner.
+        # Cargo's default there is four, which let the four heaviest crates
+        # (meerkat-runtime, meerkat-mob, the meerkat facade and
+        # meerkat-machine-kernels) compile together. A machine with 5 GiB or
+        # more per CPU keeps one job per CPU.
+        mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+        cpus="$(nproc)"
+        jobs=$(( mem_kib / (5 * 1024 * 1024) ))
+        if (( jobs < 1 )); then
+          jobs=1
+        fi
+        if (( jobs > cpus )); then
+          jobs="${cpus}"
+        fi
+        echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
         # Package names (for cargo build -p); binary names differ via [[bin]].
         cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+          --jobs "${jobs}" \
           -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 
     - name: Save Windows SDK cache

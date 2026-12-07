@@ -63,6 +63,7 @@ impl IdentityRuntime {
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[allow(clippy::panic)]
 mod tests {
     use super::*;
     use crate::identity_first::agent_memory::{AgentMemoryRecallRequest, AgentMemoryRecord};

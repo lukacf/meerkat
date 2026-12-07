@@ -20359,6 +20359,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod memory_operator_contract {
     //! The Console contract for retiring and purging shared memory. Only setup and
     //! readback use the store directly; every operation under test is an HTTP RPC.

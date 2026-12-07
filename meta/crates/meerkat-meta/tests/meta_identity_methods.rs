@@ -12486,6 +12486,8 @@ impl LoopbackModel {
 
     /// The names of the tools the request that asked the turn `tag` offered
     /// its model, sorted; none when the model was sent no request of it.
+    /// No row of this file reads it at present.
+    #[allow(dead_code)]
     fn offered(&self, tag: &str) -> Vec<String> {
         let mut names: Vec<String> = self
             .requests()
@@ -13098,7 +13100,8 @@ impl MemberCallScene {
     /// family (a side chat), and what its call came to. The message is sent
     /// to the member as the host sends one to a member by its id; the row
     /// then waits, within a bound, until the model was sent the call's
-    /// answer.
+    /// answer. No row of this file makes such a turn at present.
+    #[allow(dead_code)]
     fn called_by_message(&mut self, member: &str, tag: &str) -> CallOutcome {
         self.gateway.ok(
             "meta/send_message",
@@ -13121,7 +13124,9 @@ impl MemberCallScene {
     /// One marked turn of a fork of `source`, and what its call came to:
     /// the host forks `source` into the helper `fork`, built on the profile
     /// `profile` its call names, with the marked turn as its task, and the
-    /// answer comes when the fork's run ended.
+    /// answer comes when the fork's run ended. No row of this file makes
+    /// such a turn at present.
+    #[allow(dead_code)]
     fn called_by_a_fork(
         &mut self,
         source: &str,
@@ -13168,7 +13173,10 @@ impl MemberCallScene {
 
     /// A side chat `side` of `source`, forked on the Console as a person
     /// forks one. A fork that is answered while the source's last run is
-    /// still ending is asked again, within a bound.
+    /// still ending is asked again, within a bound. No row of this file
+    /// forks one at present; this is the only caller of the Console request
+    /// above.
+    #[allow(dead_code)]
     fn side_chat_of(&mut self, source: &str, side: &str) {
         let params = json!({"source_member_id": source, "agent_identity": side});
         let mut forked = Value::Null;

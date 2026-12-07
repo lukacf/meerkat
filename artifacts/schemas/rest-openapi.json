@@ -31823,7 +31823,7 @@
   },
   "info": {
     "title": "Meerkat REST API",
-    "version": "0.9.20"
+    "version": "0.9.21"
   },
   "openapi": "3.1.0",
   "paths": {

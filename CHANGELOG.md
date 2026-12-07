@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.21] - 2026-12-07
+
 ### Breaking
 
 - **Rust callers matching `AgentError` (behavior change):** When the last provider attempt completed normally without usable output, `Agent::run` now returns `AgentError::EmptyProviderResponse` instead of a bare `AgentError::TerminalFailure`. Match `error.primary_error()` to keep matching the machine terminal and its `retry_exhausted` cause. A truncated stream, overload, or refusal keeps its previous variant. The display and wire classifications do not change.
@@ -57387,7 +57389,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.20...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.21...HEAD
+[0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/lukacf/meerkat/compare/v0.9.17...v0.9.18

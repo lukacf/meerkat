@@ -778,18 +778,18 @@ jobs:
       # The generated adaptive composition is large enough that Java's
       # container-selected ~3.5 GiB heap OOMs during semantic processing.
       JAVA_TOOL_OPTIONS: -Xmx8g
-      # The per-run TLC cap of this job's sweep (the checker's default is
-      # 900 s). The longest run, SessionDocumentMachine's ci.cfg
-      # (156,393,703 states generated over 38,712 distinct ones), finished
-      # in 846 s on one kind of hosted runner (2026-11-16) and was killed at
-      # 900 s, 78 percent through, on a slower kind (2026-11-14 and
-      # 2026-11-16: about 1180 s projected), so the machine had no complete
-      # bounded check on those nights. 1800 s is 1.5 times the slower kind's
-      # need. A run that reaches the cap still fails as TLC INCOMPLETE,
-      # never as a pass. The cap holds for every run of the sweep: with one
-      # run at the cap the job takes about 61 of its 90 minutes (setup and
-      # the xtask build 10, the other runs 21), so the checker reports it;
-      # with a second run at the cap the job's limit can come first.
+      # The per-run TLC cap of this job's sweep (xtask's default is 900 s).
+      # Standalone machines now use exclusivity-ci.cfg companions, replacing
+      # the original runs while retaining their invariants and bounds.
+      # SessionDocument generates 153,421,921 states over 38,712 distinct
+      # states; it completed in 914 s with 4 workers/8 GiB on the development
+      # host (2026-12-07). The 29 companion runs summed to 2889 s there;
+      # this is not a second sweep. Compositions and witnesses are unchanged.
+      # The earlier uninstrumented profile took 846 s on one hosted runner
+      # and projected about 1180 s on a slower one after hitting 900 s, so
+      # retain the existing 1800 s cap and the job's setup/build headroom.
+      # A capped run still fails as TLC INCOMPLETE, never as a pass. Multiple
+      # capped runs can exhaust the overall job budget before the checker.
       TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout

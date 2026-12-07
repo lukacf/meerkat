@@ -939,6 +939,20 @@ fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix) -> TokenStream {
     }
 }
 
+/// Whether two maps hold the same keys, compared in place. A map walks its
+/// keys in order, so the two walks are equal exactly when the key sets are.
+/// Collecting each side into a set first copied every key of both maps for
+/// one comparison; an invariant that says a row is whole compares the keys of
+/// eight maps, and every transition of a debug build checks it.
+fn gen_key_sets_equal(left: &ExprDef, right: &ExprDef, prefix: FieldPrefix) -> Option<TokenStream> {
+    let (ExprDef::MapKeys(left), ExprDef::MapKeys(right)) = (left, right) else {
+        return None;
+    };
+    let left = gen_receiver(left, prefix);
+    let right = gen_receiver(right, prefix);
+    Some(quote! { (#left.keys().eq(#right.keys())) })
+}
+
 /// Generate Rust expression from an ExprDef.
 pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
     match expr {
@@ -1015,11 +1029,17 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { (#(#parts)||*) }
         }
         ExprDef::Eq(l, r) => {
+            if let Some(equal) = gen_key_sets_equal(l, r, prefix) {
+                return equal;
+            }
             let left = gen_expr(l, prefix);
             let right = gen_expr(r, prefix);
             quote! { (#left == #right) }
         }
         ExprDef::Neq(l, r) => {
+            if let Some(equal) = gen_key_sets_equal(l, r, prefix) {
+                return quote! { (!#equal) };
+            }
             let left = gen_expr(l, prefix);
             let right = gen_expr(r, prefix);
             quote! { (#left != #right) }
@@ -1055,8 +1075,13 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { (#left - #right) }
         }
         ExprDef::Contains { collection, value } => {
-            let coll = gen_receiver(collection, prefix);
             let val = gen_expr(value, prefix);
+            // A key set holds a value exactly when its map holds the key.
+            if let ExprDef::MapKeys(map) = collection.as_ref() {
+                let map = gen_receiver(map, prefix);
+                return quote! { #map.contains_key(&#val) };
+            }
+            let coll = gen_receiver(collection, prefix);
             quote! { #coll.contains(&#val) }
         }
         ExprDef::MapContainsKey { map, key } => {
@@ -1065,7 +1090,11 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { #m.contains_key(&#k) }
         }
         ExprDef::Len(inner) => {
-            let e = gen_receiver(inner, prefix);
+            // A key set is as long as its map.
+            let e = match inner.as_ref() {
+                ExprDef::MapKeys(map) => gen_receiver(map, prefix),
+                other => gen_receiver(other, prefix),
+            };
             quote! { #e.len() as u64 }
         }
         ExprDef::Count { collection, value } => {

@@ -69,6 +69,58 @@ check "a lone clippy-driver argument is unchanged" \
   -u CARGO_PRIMARY_PACKAGE CLIPPY_ARGS="$no_deps" \
   "$WRAPPER" /toolchain/bin/clippy-driver
 
+# The library test target of meerkat-meta is linted with rustc's dependency
+# graph (see the wrapper's header): without it the compiler's 32-bit task
+# index runs out. Nothing else gains the argument.
+deps_dir="$TEST_ROOT/target/debug/deps"
+graph_dir="$TEST_ROOT/target/debug/incremental"
+check "meerkat-meta's library test target is linted with the dependency graph" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps_dir -C incremental=$graph_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps_dir"
+if [[ -d "$graph_dir" ]]; then
+  printf 'PASS %s\n' "the dependency graph directory exists before the compiler starts"
+else
+  printf 'FAIL %s\n' "the dependency graph directory was not created" >&2
+  failures=$((failures + 1))
+fi
+check "the same target with --out-dir=PATH gets the same directory" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir=$deps_dir -C incremental=$graph_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test "--out-dir=$deps_dir"
+check "meerkat-meta's library target keeps the lane's setting" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --out-dir $deps_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --out-dir "$deps_dir"
+check "another crate's library test target keeps the lane's setting" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_core src/lib.rs --test --out-dir $deps_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_core src/lib.rs --test --out-dir "$deps_dir"
+check "an integration test target of meerkat-meta keeps the lane's setting" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meta_identity_methods tests/meta_identity_methods.rs --test --out-dir $deps_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meta_identity_methods tests/meta_identity_methods.rs --test --out-dir "$deps_dir"
+check "an incremental argument Cargo passed is not doubled" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps_dir -C incremental=/cargo/own" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps_dir" -C incremental=/cargo/own
+check "the joined form of Cargo's incremental argument is not doubled either" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps_dir -Cincremental=/cargo/own" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps_dir" -Cincremental=/cargo/own
+check "meerkat-meta's test target as a dependency under --no-deps compiles as rustc, unchanged" \
+  "rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps_dir" \
+  -u CARGO_PRIMARY_PACKAGE CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps_dir"
+check "plain rustc on the same target (no Clippy) is unchanged" \
+  "rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps_dir" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps_dir"
+check "without an output directory nothing is added" \
+  "/toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test" \
+  CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$no_deps" \
+  "$WRAPPER" /toolchain/bin/clippy-driver rustc --crate-name meerkat_meta src/lib.rs --test
+
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} ci-clippy-sccache-wrapper contract failures" >&2
   exit 1

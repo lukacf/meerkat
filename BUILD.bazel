@@ -1218,6 +1218,7 @@ test_suite(
         "//crates/meerkat-mob:job_end_wakes_member_rows_test",
         "//crates/meerkat-mob:kickoff_spawn_teardown_quiesce_test",
         "//crates/meerkat-mob:long_run_conformance_test",
+        "//crates/meerkat-mob:meerkat_mob_failed_cleanup_unit_test",
         "//crates/meerkat-mob:meerkat_mob_unit_test",
         "//crates/meerkat-mob:member_build_sections_test",
         "//crates/meerkat-mob:member_revival_rebinding_test",

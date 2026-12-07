@@ -1805,6 +1805,13 @@ const LARGE_TEST_TIMEOUT = "eternal";
 // time, their store fence gaps and dispatch waits at the host store
 // contract's floors, so with the rest of the facade's unit tests run
 // single-threaded they would leave the unit target too little of its 900 s.
+// meerkat-mob's failed-cleanup rows need a process of their own for another
+// reason: they find the spawn they hold back in a registry of the whole
+// process (SPAWN_PROVISIONED_COMPLETIONS_HELD), which holds the sessions of
+// every earlier test of the binary too. nextest gives each test a process;
+// after the other unit tests, in one process, the cancelled-respawn row took
+// an earlier test's session for its own and failed ("a Stop whose pending
+// spawn cleanup did not settle does not answer Ok", 2026-12-07).
 // `filter` is the libtest filter both targets pass: the module's path.
 const UNIT_TEST_MODULE_TARGETS = new Map([
   [
@@ -1813,6 +1820,15 @@ const UNIT_TEST_MODULE_TARGETS = new Map([
       {
         name: "meerkat_host_store_fence_unit_test",
         filter: "service_factory::host_store_fence_tests::",
+      },
+    ],
+  ],
+  [
+    "meerkat-mob",
+    [
+      {
+        name: "meerkat_mob_failed_cleanup_unit_test",
+        filter: "runtime::tests::member_wake_rows::socket_listener_rows::failed_cleanup_rows::",
       },
     ],
   ],
@@ -3052,6 +3068,14 @@ for (const pkg of localPackages.values()) {
       packageFastTests.push(`:${unitName}`);
       for (const spec of moduleTargets) {
         needsShellTestLoad = true;
+        // A module target runs the unit binary from a shell script, not as a
+        // rust_test, so it names the manifest directory itself, as rules_rust
+        // does in a rust_test's run environment: rows that read their
+        // crate's sources look them up under CARGO_MANIFEST_DIR.
+        const moduleEnv = [
+          ...unitEnv,
+          `        "CARGO_MANIFEST_DIR": ${q(relative(root, dir).replaceAll("\\", "/"))},`,
+        ];
         const moduleAttrs = [
           `    name = ${q(spec.name)},`,
           `    srcs = ${listExpr([UNIT_TEST_MODULE_RUNNER])},`,
@@ -3060,7 +3084,7 @@ for (const pkg of localPackages.values()) {
           `    size = ${q(unitSize)},`,
           `    timeout = ${q(unitTimeout)},`,
           `    data = ${listExpr([`:${unitName}`, ...[...new Set(unitData)].sort()])},`,
-          `    env = {\n${unitEnv.join("\n")}\n    },`,
+          `    env = {\n${moduleEnv.join("\n")}\n    },`,
         ];
         rules.push(`sh_test(\n${moduleAttrs.join("\n")}\n)`);
         fastTestLabels.push(`//${relative(root, dir)}:${spec.name}`);

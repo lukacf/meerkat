@@ -2,6 +2,8 @@ load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
 
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 load("//tools/bazel:workspace_lints.bzl", "WORKSPACE_LINT_RUSTC_FLAGS")
 
 
@@ -285,6 +287,10 @@ rust_test(
         "unit",
     ],
     size = "large",
+    args = [
+        "--skip",
+        "runtime::tests::member_wake_rows::socket_listener_rows::failed_cleanup_rows::",
+    ],
     timeout = "eternal",
     data = [
         "//crates/meerkat-machine-schema:cargo_manifest",
@@ -332,6 +338,39 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+sh_test(
+    name = "meerkat_mob_failed_cleanup_unit_test",
+    srcs = [
+        "//tools/bazel:run_rust_test_module.sh",
+    ],
+    args = [
+        "$(rootpath :meerkat_mob_unit_test)",
+        "runtime::tests::member_wake_rows::socket_listener_rows::failed_cleanup_rows::",
+    ],
+    tags = [
+        "fast",
+        "unit",
+    ],
+    size = "large",
+    timeout = "eternal",
+    data = [
+        ":meerkat_mob_unit_test",
+        "//crates/meerkat-machine-schema:cargo_manifest",
+        "//crates/meerkat-machine-schema:package_runfiles",
+        "//crates/meerkat-mob:cargo_manifest",
+        "//crates/meerkat-rpc:cargo_manifest",
+        "//crates/meerkat-rpc:package_runfiles",
+        "//crates/meerkat-runtime:cargo_manifest",
+        "//crates/meerkat-runtime:package_runfiles",
+        ":package_runfiles",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "CARGO_MANIFEST_DIR": "crates/meerkat-mob",
+    },
 )
 
 rust_test(
@@ -7022,6 +7061,7 @@ test_suite(
         ":job_end_wakes_member_rows_test",
         ":kickoff_spawn_teardown_quiesce_test",
         ":long_run_conformance_test",
+        ":meerkat_mob_failed_cleanup_unit_test",
         ":meerkat_mob_unit_test",
         ":member_build_sections_test",
         ":member_revival_rebinding_test",

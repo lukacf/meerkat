@@ -910,6 +910,35 @@ fn gen_transition_body(def: &MachineDef, t: &TransitionDef) -> TokenStream {
     quote! { #(#stmts)* }
 }
 
+/// The receiver of a collection read (`contains`, `get`, `len`, the keys, a
+/// quantifier's domain). A read needs its collection by reference only. A
+/// binding lowers to a clone wherever its value is used, and a clone of the
+/// receiver copied the whole map or set at every read: inside a helper's
+/// quantifier that is once per element, so a guard over a table of n rows
+/// cost n squared copies of row text for each input.
+fn gen_receiver(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+    match expr {
+        ExprDef::Binding(name) => quote! { #name },
+        other => gen_expr(other, prefix),
+    }
+}
+
+/// The iterator a quantifier ranges over. The keys of a map are walked in
+/// place, in the order the collected key set would have: collecting them
+/// first copied every key for each evaluation of the quantifier.
+fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+    match over {
+        ExprDef::MapKeys(map) => {
+            let map = gen_receiver(map, prefix);
+            quote! { #map.keys() }
+        }
+        other => {
+            let collection = gen_receiver(other, prefix);
+            quote! { #collection.iter() }
+        }
+    }
+}
+
 /// Generate Rust expression from an ExprDef.
 pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
     match expr {
@@ -941,7 +970,7 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { #enum_name::#variant }
         }
         ExprDef::FieldAccess { base, field } => {
-            let base = gen_expr(base, prefix);
+            let base = gen_receiver(base, prefix);
             quote! { #base.#field.clone() }
         }
         ExprDef::EnumVariantIs {
@@ -1026,36 +1055,36 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             quote! { (#left - #right) }
         }
         ExprDef::Contains { collection, value } => {
-            let coll = gen_expr(collection, prefix);
+            let coll = gen_receiver(collection, prefix);
             let val = gen_expr(value, prefix);
             quote! { #coll.contains(&#val) }
         }
         ExprDef::MapContainsKey { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.contains_key(&#k) }
         }
         ExprDef::Len(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.len() as u64 }
         }
         ExprDef::Count { collection, value } => {
-            let collection = gen_expr(collection, prefix);
+            let collection = gen_receiver(collection, prefix);
             let value = gen_expr(value, prefix);
             quote! { #collection.iter().filter(|candidate| *candidate == &#value).count() as u64 }
         }
         ExprDef::MapGet { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k) }
         }
         ExprDef::MapGetCopied { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k).copied() }
         }
         ExprDef::MapGetCloned { map, key } => {
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! { #m.get(&#k).cloned() }
         }
@@ -1067,7 +1096,7 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
                 ExprDef::Field(name) => name.to_string(),
                 _ => "map".to_string(),
             };
-            let m = gen_expr(map, prefix);
+            let m = gen_receiver(map, prefix);
             let k = gen_expr(key, prefix);
             quote! {
                 match #m.get(&#k).cloned() {
@@ -1079,15 +1108,15 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             }
         }
         ExprDef::MapKeys(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.keys().cloned().collect::<std::collections::BTreeSet<_>>() }
         }
         ExprDef::IsSome(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.is_some() }
         }
         ExprDef::IsNone(inner) => {
-            let e = gen_expr(inner, prefix);
+            let e = gen_receiver(inner, prefix);
             quote! { #e.is_none() }
         }
         ExprDef::ForAll {
@@ -1095,24 +1124,26 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
             over,
             body,
         } => {
-            let over_e = gen_expr(over, prefix);
+            let domain = gen_quantifier_domain(over, prefix);
             let body_e = gen_expr(body, prefix);
-            quote! { #over_e.iter().all(|#binding| #body_e) }
+            quote! { #domain.all(|#binding| #body_e) }
         }
         ExprDef::Exists {
             binding,
             over,
             body,
         } => {
-            let over_e = gen_expr(over, prefix);
+            let domain = gen_quantifier_domain(over, prefix);
             let body_e = gen_expr(body, prefix);
-            quote! { #over_e.iter().any(|#binding| #body_e) }
+            quote! { #domain.any(|#binding| #body_e) }
         }
         ExprDef::Call { helper, args } => {
+            // A helper takes every parameter by reference, so a binding is
+            // lent as it stands; any other argument is a value to lend.
             let arg_exprs: Vec<_> = args
                 .iter()
                 .map(|a| {
-                    let e = gen_expr(a, prefix);
+                    let e = gen_receiver(a, prefix);
                     quote! { &#e }
                 })
                 .collect();

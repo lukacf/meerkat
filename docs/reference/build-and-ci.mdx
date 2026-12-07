@@ -399,7 +399,21 @@ no test and no CI self-test.
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
 dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
-(4 vCPU).
+(4 vCPU), with one exception the repository owner can switch on.
+
+The hosted account runs 40 jobs at a time, so a whole-workspace push (about
+228 jobs) takes three to four and a half hours there. On a push or a
+dispatch, the heavy Cargo lanes (Clippy, the unit lanes of a push, the closure
+tests and check, the feature checks, rustdoc, the integration suites, the
+governed JSONL lane and the TLC audits) run on the runner the repository
+variable `MEERKAT_CI_PUSH_RUNNER` names: one JSON value, a label string or a
+list of labels such as `["self-hosted","meerkat-gcp"]`. While the variable is
+unset they run on `ubuntu-24.04` like every other lane. A pull request never
+reads the variable, so code from a fork never reaches a runner it names; the
+lanes self-test binds the two forms of the line that reads it. The push's
+attestation records the variable's value as `cargo_lane_runner` when one is
+set (its `validation_backend` stays `github-hosted-cargo`, the name of the
+Cargo lanes' backend).
 
 Only a release candidate runs its lanes, and starts Meta CI
 (`.github/workflows/meta-ci.yml`). A change is a candidate when it changes one

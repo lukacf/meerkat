@@ -33,8 +33,9 @@ that exact-main run ran every lane the job repeats (the generated-contract
 ratchets, which main CI runs only when its plan selects them, and the SDK
 suites); any other tag, and every eligible manual dispatch that selects it,
 still validates with Cargo. Windows binaries are cross-compiled
-and packaged on hosted Ubuntu, then verified on Windows; credentialed registry
-publishing stays GitHub-hosted.
+and packaged on Linux (hosted Ubuntu, or the
+[release build runner](#release-build-runner) while one is set), then verified
+on Windows; credentialed registry publishing stays GitHub-hosted.
 
 ## Versioning and Compatibility
 
@@ -290,11 +291,10 @@ run.
   candidate commit and runs the BuildBuddy lane's arm64 binaries on runners of
   their own, with full checkouts and no Windows job;
   `windows-cross-validate.yml` runs the check on the Windows binaries on
-  `windows-2025-vs2026` (its Linux build job runs on `ubuntu-24.04`, or,
-  while the repository variable `MEERKAT_RELEASE_BUILD_RUNNER` is set, on the
-  runner it names: one JSON value, a label or a list of labels; the workflow
-  attests nothing, starts on no pull request, and `release.yml` does not
-  read the variable); and a prebuild dispatch (`make release-prebuild`) is
+  `windows-2025-vs2026` (its Linux build job takes its runner as
+  `release.yml`'s Windows build does, from the
+  [release build runner](#release-build-runner) variable; the workflow
+  attests nothing and starts on no pull request); and a prebuild dispatch (`make release-prebuild`) is
   the only one that runs `release.yml`'s own verify jobs, with their sparse
   checkouts of the release tree. Only a hosted run proves the Windows, macOS
   and Linux aarch64 legs.
@@ -378,7 +378,10 @@ no commit: the release version is bound by the attested subject name. The
 GitHub-hosted runner is the job that attested; on a BuildBuddy release the
 Linux (x86_64 and arm64) and macOS (arm64 and Intel) binaries are compiled by
 BuildBuddy remote execution, so BuildBuddy's executors and cache are part of
-what the pins trust. Anyone
+what the pins trust. The Windows binaries are compiled by
+`build_binaries_windows_cross` and attested by `attest_windows_binaries` on a
+GitHub-hosted runner, so a [release build runner](#release-build-runner),
+while one is set, is part of it too. Anyone
 able to run this repository's release workflow can produce attested
 archives, and a package whose own files were replaced after it was built
 pins whatever digests it then carries.
@@ -459,6 +462,46 @@ pins whatever digests it then carries.
    (`attach_semver_baseline`, add-only: a baseline already attached stays).
    No job waits for either; if it fails, the next measurement rebuilds the
    baseline from the tag instead.
+
+### Release build runner
+
+`build_binaries_windows_cross` spends nearly all of its time compiling: the
+cargo-xwin build of the four Windows binaries took 72 to 81 minutes on the
+hosted 4-vCPU, 16 GB `ubuntu-24.04` runner in the v0.9.4 to v0.9.6 prebuilds
+and 91 minutes in v0.9.20's. The repository variable
+`MEERKAT_RELEASE_BUILD_RUNNER` names another Linux x86_64 runner for that
+job: one JSON value, a label string or a list of labels such as
+`["self-hosted","meerkat-gcp"]`. While it is unset the job runs on
+`ubuntu-24.04`. No other release job reads the variable.
+`windows-cross-validate.yml` reads it for its build job, so a push of a
+`ci/windows-cross-*` branch proves the Windows lane on that runner without a
+tag. Neither workflow starts on a pull request, so code from a fork never
+reaches a runner the variable names.
+
+A Windows archive is attested on a GitHub-hosted runner whichever runner
+built it. The [SDK digest stamp](#sdk-bootstrap) accepts no other
+attestation, and it runs after the crates have published, when a published
+archive can no longer be replaced:
+
+- `build_binaries_windows_cross` holds no OIDC or attestation scope and
+  attests nothing, on either runner.
+- `attest_windows_binaries` attests its archives and their source stamps on
+  `ubuntu-24.04`, whatever the variable says, once `verify_windows_binaries`
+  has run the binaries. It downloads the build job's artifact and attests
+  it, and runs none of it. The job that runs the binaries holds no such
+  scope either.
+- `build_binaries_gate` requires that job. While the variable is set it also
+  requires, for every Windows archive and source stamp of the run, an
+  attestation by `release.yml` at the run's commit that was made on a
+  GitHub-hosted runner (`gh attestation verify --deny-self-hosted-runners`),
+  whichever job was meant to make it. Without one the gate fails and the
+  trailing publisher adds no archive.
+
+What the variable changes is what the pins trust: the Windows binaries are
+then compiled on that runner. A runner that outlives a job keeps what earlier
+jobs left on it (toolchains, packages, files), which is what the release
+jobs' cache rules keep away from the hosted build jobs. Name only a runner
+that is trusted with the Windows binaries.
 
 ### Pre-tag prebuild
 
@@ -698,8 +741,9 @@ build Intel macOS on BuildBuddy for macOS 13.0, which the inspection refuses,
 so the BuildBuddy job refuses such a tag before it builds: recover its assets
 on the GitHub-hosted backend (`RELEASE_BACKEND=github-hosted VERSION=vX.Y.Z
 make release-assets`).
-Windows packaging and every
-credentialed registry publish still run on GitHub-hosted runners, and the exact-main GitHub Actions CI requirement remains
+Windows packaging runs on the hosted Ubuntu runner or on the
+[release build runner](#release-build-runner), every
+credentialed registry publish still runs on GitHub-hosted runners, and the exact-main GitHub Actions CI requirement remains
 in force. This release
 backend selection is separate from per-push CI, which is Cargo-only on
 GitHub-hosted runners; the full BuildBuddy graph runs nightly and on the tag
@@ -732,7 +776,9 @@ Keep tokens in CI secrets or a local secret store. Do not commit registry
 tokens, private BuildBuddy endpoints, or enterprise infrastructure names.
 
 The release workflow's own `GITHUB_TOKEN` is read-only by default: only the
-build jobs may mint OIDC tokens and write build attestations, only the
+build jobs may mint OIDC tokens and write build attestations
+(for the Windows archives `attest_windows_binaries` does, in the build job's
+place: see [Release build runner](#release-build-runner)), only the
 release publishers may write the GitHub release, and neither the build nor
 the publisher checkouts persist the token. The full-graph validation passes
 `buildbuddy.yml` only the `MEERKAT_GCP_BUILDBUDDY_API_KEY` secret, and no

@@ -949,7 +949,11 @@ validates with Cargo. It still builds
 and publishes the platform-specific release artifacts from the attested
 source. The critical Linux and macOS arm64 archives publish first; Windows
 binaries are cross-compiled and packaged with cargo-xwin (clang-cl, lld-link,
-the Windows SDK) on a hosted Ubuntu runner, then executed for verification on
+the Windows SDK) on a hosted Ubuntu runner (or on the
+[release build runner](/guides/cd-and-distribution#release-build-runner)
+while the repository variable `MEERKAT_RELEASE_BUILD_RUNNER` names one; their
+attestation is made on a hosted runner either way), then
+executed for verification on
 a windows-2025-vs2026 runner, and Intel macOS binaries are cross-compiled on
 Apple silicon (on the owner's BuildBuddy backend by its Apple-silicon
 executors, then run and inspected on a hosted Apple silicon runner; on the

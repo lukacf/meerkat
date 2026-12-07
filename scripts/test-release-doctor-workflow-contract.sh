@@ -48,7 +48,8 @@ TRAILING_FAIL="FAIL The trailing Intel macOS and Windows lanes must not gate the
 WINDOWS_PASS="PASS Release workflow cross-compiles Windows binaries on Linux, verifies them on the pinned windows-2025-vs2026 runner, and gates on both"
 WINDOWS_FAIL="FAIL Release workflow should cross-compile Windows binaries on Linux (build_binaries_windows_cross using build-windows-cross from the workflow-ref tooling checkout), verify them on the pinned windows-2025-vs2026 runner (verify_windows_binaries), keep the artifact name meerkat-x86_64-pc-windows-msvc-windows-latest, and gate on both jobs"
 WEB_TOOLS_PASS="PASS The Web SDK release build checks every download's sha256 and wasm-pack installs nothing: wasm-bindgen (Cargo.lock's version) and wasm-opt are pinned"
-TOKEN_PASS="PASS Release workflow token is read-only except for the jobs that attest or publish, which never persist it in a checkout; no workflow passes every secret to a reusable workflow"
+TOKEN_PASS="PASS Release workflow token is read-only except for the jobs that attest or publish, which never persist it in a checkout; the Windows archives are attested on a GitHub-hosted runner whichever runner built them; no workflow passes every secret to a reusable workflow"
+TOKEN_FAIL="FAIL Release workflow grants write or OIDC scopes beyond the jobs that need them, can publish a Windows archive without an attestation made on a GitHub-hosted runner, or a workflow passes every secret to a reusable workflow"
 CACHES_PASS="PASS GitHub Actions caches in release.yml jobs, the local actions they call and, on a tag, the reusable workflows they call are never saved on a dispatch and never cache ~/.cargo/bin; token jobs restore none, no release job or semver readiness run restores a cache on any event, OIDC or attesting jobs restore none that a dispatch-like run of any workflow saves, and no dispatch-like run saves the Bazel repository cache (reusable workflows never run on a dispatch); a workflow that produces what a tag trusts or checks out a ref its inputs choose saves no cache on a dispatch-like run; only push and schedule runs set CI's sccache client to write its bucket (a client-side setting), and CI installs a sha256-pinned sccache release without sccache-action, which would export the Actions cache token to its run steps"
 CACHES_FAIL="FAIL A release cache can be saved on a dispatch, cache ~/.cargo/bin, reach a token, OIDC or attesting job, or be restored by a release job, or a workflow a tag trusts saves a cache on a dispatch-like run, or a run other than a push or schedule sets CI's sccache client to write, or CI installs sccache through sccache-action or without a pinned sha256"
 
@@ -592,10 +593,10 @@ elif name == "registrations-full-gate-native-unrequired":
     # publish the arm64 archives the critical publisher held back.
     replace_once(
         "    needs: [build_binaries, build_binaries_buildbuddy, build_binaries_windows_cross, "
-        "verify_windows_binaries, verify_critical_native_binaries, build_binaries_macos_x86_cross, "
+        "verify_windows_binaries, attest_windows_binaries, verify_critical_native_binaries, build_binaries_macos_x86_cross, "
         "build_binaries_buildbuddy_macos_x86, verify_macos_x86_binaries, release_prebuild]\n",
         "    needs: [build_binaries, build_binaries_buildbuddy, build_binaries_windows_cross, "
-        "verify_windows_binaries, build_binaries_macos_x86_cross, "
+        "verify_windows_binaries, attest_windows_binaries, build_binaries_macos_x86_cross, "
         "build_binaries_buildbuddy_macos_x86, verify_macos_x86_binaries, release_prebuild]\n",
     )
     replace_once(
@@ -855,6 +856,73 @@ elif name == "reusable-on-dispatch":
 elif name == "windows-verify-moving-image":
     # The verify job back on the label whose image GitHub moves.
     replace_once("    runs-on: windows-2025-vs2026\n", "    runs-on: windows-latest\n")
+elif name == "windows-build-default-runner":
+    # The build job on another runner while MEERKAT_RELEASE_BUILD_RUNNER is
+    # unset: the default must stay the hosted ubuntu-24.04 runner.
+    replace_once(
+        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n",
+        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-latest\"') }}\n",
+    )
+elif name == "windows-build-attests":
+    # The build job with the scopes to attest its own archives again: on the
+    # runner a repository variable names it would hold them there.
+    replace_once(
+        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n"
+        "    permissions:\n      contents: read\n    timeout-minutes: 150\n",
+        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n"
+        "    permissions:\n      contents: read\n      id-token: write\n"
+        "      attestations: write\n    timeout-minutes: 150\n",
+    )
+elif name == "windows-verify-attests":
+    # The job that runs the binaries given the scopes to attest them.
+    replace_once(
+        "    runs-on: windows-2025-vs2026\n    timeout-minutes: 20\n",
+        "    runs-on: windows-2025-vs2026\n    permissions:\n      contents: read\n      id-token: write\n"
+        "      attestations: write\n    timeout-minutes: 20\n",
+    )
+elif name == "windows-attest-variable-runner":
+    # The attesting job on the runner the variable names.
+    replace_once(
+        "    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      id-token: write\n"
+        "      attestations: write\n    timeout-minutes: 10\n",
+        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n"
+        "    permissions:\n      contents: read\n      id-token: write\n"
+        "      attestations: write\n    timeout-minutes: 10\n",
+    )
+elif name == "windows-attest-before-verify":
+    # The attesting job no longer waiting for the binaries to run.
+    replace_once(
+        "    needs: [build_binaries_windows_cross, verify_windows_binaries]\n    if: >-\n      always() &&\n"
+        "      needs.build_binaries_windows_cross.result == 'success' &&\n"
+        "      needs.verify_windows_binaries.result == 'success'\n",
+        "    needs: [build_binaries_windows_cross]\n    if: >-\n      always() &&\n"
+        "      needs.build_binaries_windows_cross.result == 'success'\n",
+    )
+elif name == "windows-attest-runs-archives":
+    # The attesting job running a command on what the build job produced.
+    job = text.index("  attest_windows_binaries:\n")
+    needle = "      - name: Attest build provenance\n"
+    at = text.index(needle, job)
+    text = text[:at] + "      - name: List the archives\n        run: ls -l dist\n\n" + text[at:]
+elif name == "windows-attest-ungated":
+    # The binary build gate passing whatever the attesting job concluded.
+    replace_once('          [[ "${windows_attest_result}" == "success" ]] || exit 1\n', "")
+elif name == "windows-guard-accepts-self-hosted":
+    # The gate's own attestation check without the runner requirement.
+    replace_once("              --deny-self-hosted-runners \\\n", "")
+elif name == "windows-guard-off":
+    # The gate's attestation check never running while the variable is set.
+    condition = (
+        "        if: ${{ vars.MEERKAT_RELEASE_BUILD_RUNNER != '' && "
+        "needs.build_binaries_windows_cross.result == 'success' }}\n"
+    )
+    if text.count(condition) != 2:
+        raise SystemExit(f"fixture `{name}` expects the gate's two guarded steps, found {text.count(condition)}")
+    text = text.replace(
+        condition,
+        "        if: ${{ vars.MEERKAT_RELEASE_BUILD_RUNNER == '' && "
+        "needs.build_binaries_windows_cross.result == 'success' }}\n",
+    )
 elif name == "both-defects":
     replace_once(
         MEASUREMENT_STEP_IF,
@@ -1363,7 +1431,7 @@ expect_fail_named prebuild-reuse-no-wait "${TEST_ROOT}/prebuild-reuse-no-wait.ym
   "must wait for the prebuild run's \`Release binary build gate\`" prebuild
 mutate prebuild-gate-waits-trailing "${TEST_ROOT}/prebuild-gate-waits-trailing.yml"
 expect_fail_named prebuild-gate-waits-trailing "${TEST_ROOT}/prebuild-gate-waits-trailing.yml" \
-  "job \`release_prebuild_gate\` waits for \`build_binaries_buildbuddy_macos_x86\`, \`build_binaries_gate\`" trailing-platforms
+  "job \`release_prebuild_gate\` waits for \`attest_windows_binaries\`, \`build_binaries_buildbuddy_macos_x86\`, \`build_binaries_gate\`" trailing-platforms
 mutate prebuild-critical-full-gate "${TEST_ROOT}/prebuild-critical-full-gate.yml"
 expect_fail_named prebuild-critical-full-gate "${TEST_ROOT}/prebuild-critical-full-gate.yml" \
   "expected \`Release critical binary build gate\`" prebuild
@@ -1394,7 +1462,7 @@ expect_fail_named semver-baseline-after-release "${TEST_ROOT}/semver-baseline-af
 
 mutate trailing-gates-critical "${TEST_ROOT}/trailing-gates-critical.yml"
 expect_fail_named trailing-gates-critical "${TEST_ROOT}/trailing-gates-critical.yml" \
-  "waits for \`build_binaries_buildbuddy_macos_x86\`, \`build_binaries_gate\`, \`build_binaries_macos_x86_cross\`" trailing-platforms
+  "waits for \`attest_windows_binaries\`, \`build_binaries_buildbuddy_macos_x86\`, \`build_binaries_gate\`, \`build_binaries_macos_x86_cross\`" trailing-platforms
 mutate trailing-overwrites "${TEST_ROOT}/trailing-overwrites.yml"
 expect_fail_named trailing-overwrites "${TEST_ROOT}/trailing-overwrites.yml" \
   "release uploads are add-only" trailing-platforms
@@ -1417,6 +1485,37 @@ expect_fail_named secrets-inherit "${TEST_ROOT}/secrets-inherit.yml" \
 mutate_tree nightly-secrets-inherit "${TEST_ROOT}/nightly-secrets-inherit"
 expect_tree_fail_named nightly-secrets-inherit "${TEST_ROOT}/nightly-secrets-inherit" \
   "nightly.yml job \`gcp-buildbuddy\` passes every repository secret to a reusable workflow" token-permissions
+
+# A repository variable chooses the Windows build job's runner, so that job
+# holds no OIDC or attestation scope. A job on a GitHub-hosted runner, which
+# runs none of the archives, attests them after the binaries ran; the job
+# that runs the binaries holds no write scope either; the binary build gate
+# requires the attesting job and, while the variable is set, itself requires
+# an attestation made on a GitHub-hosted runner.
+mutate windows-build-attests "${TEST_ROOT}/windows-build-attests.yml"
+expect_fail_named windows-build-attests "${TEST_ROOT}/windows-build-attests.yml" \
+  "job \`build_binaries_windows_cross\` is granted \`attestations: write\`" token-permissions
+mutate windows-verify-attests "${TEST_ROOT}/windows-verify-attests.yml"
+expect_fail_named windows-verify-attests "${TEST_ROOT}/windows-verify-attests.yml" \
+  "job \`verify_windows_binaries\` is granted \`attestations: write\`" token-permissions
+mutate windows-attest-variable-runner "${TEST_ROOT}/windows-attest-variable-runner.yml"
+expect_fail_named windows-attest-variable-runner "${TEST_ROOT}/windows-attest-variable-runner.yml" \
+  "it must name a GitHub-hosted runner label literally" token-permissions
+mutate windows-attest-before-verify "${TEST_ROOT}/windows-attest-before-verify.yml"
+expect_fail_named windows-attest-before-verify "${TEST_ROOT}/windows-attest-before-verify.yml" \
+  "job \`attest_windows_binaries\` does not need \`verify_windows_binaries\`" token-permissions
+mutate windows-attest-runs-archives "${TEST_ROOT}/windows-attest-runs-archives.yml"
+expect_fail_named windows-attest-runs-archives "${TEST_ROOT}/windows-attest-runs-archives.yml" \
+  "job \`attest_windows_binaries\` step \`List the archives\` runs a command" token-permissions
+mutate windows-attest-ungated "${TEST_ROOT}/windows-attest-ungated.yml"
+expect_fail_named windows-attest-ungated "${TEST_ROOT}/windows-attest-ungated.yml" \
+  "where \`attest_windows_binaries\` concluded failure" token-permissions
+mutate windows-guard-accepts-self-hosted "${TEST_ROOT}/windows-guard-accepts-self-hosted.yml"
+expect_fail_named windows-guard-accepts-self-hosted "${TEST_ROOT}/windows-guard-accepts-self-hosted.yml" \
+  "has 0 steps that require a GitHub-hosted attestation of the Windows archives" token-permissions
+mutate windows-guard-off "${TEST_ROOT}/windows-guard-off.yml"
+expect_fail_named windows-guard-off "${TEST_ROOT}/windows-guard-off.yml" \
+  "step \`Require a GitHub-hosted attestation of every Windows archive\` is skipped on" token-permissions
 
 mutate web-sdk-pack-mode-dropped "${TEST_ROOT}/web-sdk-pack-mode-dropped.yml"
 expect_fail_named web-sdk-pack-mode-dropped "${TEST_ROOT}/web-sdk-pack-mode-dropped.yml" \
@@ -1717,6 +1816,20 @@ run_doctor "${TEST_ROOT}/doctor-windows.yml" "${TEST_ROOT}/doctor-windows.log"
 if ! grep -Fxq "$WINDOWS_FAIL" "${TEST_ROOT}/doctor-windows.log"; then
   fail "doctor does not report \`${WINDOWS_FAIL}\` for a workflow that verifies the Windows binaries on windows-latest" \
     "$(cat "${TEST_ROOT}/doctor-windows.log")"
+fi
+
+mutate windows-build-default-runner "${TEST_ROOT}/doctor-windows-runner.yml"
+run_doctor "${TEST_ROOT}/doctor-windows-runner.yml" "${TEST_ROOT}/doctor-windows-runner.log"
+if ! grep -Fxq "$WINDOWS_FAIL" "${TEST_ROOT}/doctor-windows-runner.log"; then
+  fail "doctor does not report \`${WINDOWS_FAIL}\` for a workflow whose Windows build does not default to the hosted ubuntu-24.04 runner" \
+    "$(cat "${TEST_ROOT}/doctor-windows-runner.log")"
+fi
+
+mutate windows-guard-accepts-self-hosted "${TEST_ROOT}/doctor-windows-guard.yml"
+run_doctor "${TEST_ROOT}/doctor-windows-guard.yml" "${TEST_ROOT}/doctor-windows-guard.log"
+if ! grep -Fq "$TOKEN_FAIL" "${TEST_ROOT}/doctor-windows-guard.log"; then
+  fail "doctor does not report \`${TOKEN_FAIL}\` for a workflow whose gate accepts a Windows archive attested on a self-hosted runner" \
+    "$(cat "${TEST_ROOT}/doctor-windows-guard.log")"
 fi
 
 mutate cache-xwin-dispatch-save "${TEST_ROOT}/doctor-caches.yml"

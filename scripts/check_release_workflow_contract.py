@@ -2417,6 +2417,16 @@ BINARY_BUILD_JOBS = (
     "build_binaries_macos_x86_cross",
     "build_binaries_buildbuddy_macos_x86",
 )
+# The Windows build job takes its runner from the repository variable
+# RELEASE_BUILD_RUNNER_VARIABLE, which can name a runner GitHub does not
+# host. It holds no write scope and attests nothing: WINDOWS_ATTEST_JOB
+# attests its archives on a GitHub-hosted runner
+# (_windows_attestation_problems).
+WINDOWS_BUILD_JOB = "build_binaries_windows_cross"
+WINDOWS_VERIFY_JOB = "verify_windows_binaries"
+WINDOWS_ATTEST_JOB = "attest_windows_binaries"
+WINDOWS_ARTIFACT = "meerkat-x86_64-pc-windows-msvc-windows-latest"
+RELEASE_BUILD_RUNNER_VARIABLE = "MEERKAT_RELEASE_BUILD_RUNNER"
 CRITICAL_PUBLISH_JOB = "publish_critical_release_assets"
 WEB_SDK_BUILD_JOB = "build_web_sdk_package"
 WEB_SDK_PUBLISH_JOB = "publish_web_sdk"
@@ -2837,6 +2847,7 @@ def check_prebuild(text: str) -> list[str]:
 PREBUILD_BUILD_JOBS = (
     *BINARY_BUILD_JOBS,
     "verify_windows_binaries",
+    WINDOWS_ATTEST_JOB,
     "verify_macos_x86_binaries",
     WEB_SDK_BUILD_JOB,
     "build_binaries_critical_gate",
@@ -3166,6 +3177,7 @@ TRAILING_TARGETS = ("x86_64-apple-darwin", "x86_64-pc-windows-msvc")
 TRAILING_BUILD_JOBS = (
     "build_binaries_windows_cross",
     "verify_windows_binaries",
+    WINDOWS_ATTEST_JOB,
     "build_binaries_macos_x86_cross",
     "build_binaries_buildbuddy_macos_x86",
     "verify_macos_x86_binaries",
@@ -3329,12 +3341,196 @@ def check_trailing_platforms(text: str) -> list[str]:
             violations.append(f"job `{job}` updates Homebrew before the trailing publisher `{ASSET_PUBLISH_JOB}`")
     return violations
 
-# Jobs allowed each elevated token scope (everything else is read-only).
+# Jobs allowed each elevated token scope (everything else is read-only). The
+# jobs that attest release artifacts are every build job but the Windows
+# one, whose archives WINDOWS_ATTEST_JOB attests in its place.
+ATTESTING_JOBS = {*BINARY_BUILD_JOBS, WINDOWS_ATTEST_JOB, WEB_SDK_BUILD_JOB} - {WINDOWS_BUILD_JOB}
 WRITE_SCOPES_ALLOWED = {
     "contents": {"publish_critical_release_assets", "publish_github_release", "attach_semver_baseline"},
-    "id-token": {*BINARY_BUILD_JOBS, WEB_SDK_BUILD_JOB, "release_validate_buildbuddy_full"},
-    "attestations": {*BINARY_BUILD_JOBS, WEB_SDK_BUILD_JOB},
+    "id-token": {*ATTESTING_JOBS, "release_validate_buildbuddy_full"},
+    "attestations": ATTESTING_JOBS,
 }
+# A runner label GitHub hosts and whose image it does not move.
+GITHUB_HOSTED_LABEL = re.compile(r"ubuntu-\d\d\.\d\d(-arm)?|macos-\d+|windows-\d{4}(-vs\d{4})?")
+DENY_SELF_HOSTED = "--deny-self-hosted-runners"
+
+
+def _windows_attestation_problems(text: str) -> list[str]:
+    """A Windows archive is attested on a GitHub-hosted runner, by a job that
+    runs none of it, or it is not published.
+
+    The SDK digest stamp accepts an archive's attestation only from a
+    GitHub-hosted runner, after the crates have published, and a published
+    archive is never replaced. WINDOWS_BUILD_JOB takes its runner from
+    RELEASE_BUILD_RUNNER_VARIABLE, which can name a runner GitHub does not
+    host, so:
+
+    - it holds no write scope on any runner (WRITE_SCOPES_ALLOWED) and has
+      no attestation step;
+    - WINDOWS_ATTEST_JOB, which names a GitHub-hosted runner label literally,
+      attests its archives once WINDOWS_VERIFY_JOB has run them. It downloads
+      the build job's artifact and attests it, runs no command and checks
+      nothing out, so nothing the build produced runs where an OIDC token
+      can be requested (the job that runs the binaries holds no write scope
+      either);
+    - the binary build gate, all the trailing publisher waits for, requires
+      that job and, while the variable is set, itself requires an attestation
+      made on a GitHub-hosted runner for every Windows archive and source
+      stamp of the run (`gh attestation verify --deny-self-hosted-runners`),
+      whichever job was meant to make it.
+    """
+    names = _job_names(text)
+    for job in (WINDOWS_BUILD_JOB, WINDOWS_VERIFY_JOB, FULL_BUILD_GATE_JOB):
+        if job not in names:
+            return [f"job `{job}` is not defined in the workflow"]
+    if WINDOWS_ATTEST_JOB not in names:
+        return [
+            f"job `{WINDOWS_ATTEST_JOB}` is not defined: nothing attests the Windows archives on a "
+            "GitHub-hosted runner"
+        ]
+    violations: list[str] = []
+
+    # 1. The build job attests nothing.
+    if any(
+        "actions/attest-build-provenance" in step.fields.get("uses", "")
+        for step in job_steps(job_block(text, WINDOWS_BUILD_JOB))
+    ):
+        violations.append(
+            f"job `{WINDOWS_BUILD_JOB}` attests its archives itself; {RELEASE_BUILD_RUNNER_VARIABLE} can put it on "
+            f"a runner GitHub does not host, so `{WINDOWS_ATTEST_JOB}` attests them"
+        )
+
+    # 2. The attesting job: a GitHub-hosted runner, after the binaries ran,
+    #    and no command of its own.
+    attest_block = job_block(text, WINDOWS_ATTEST_JOB)
+    runner = parse_mapping(attest_block, 4).get("runs-on", "").strip()
+    if GITHUB_HOSTED_LABEL.fullmatch(runner) is None:
+        violations.append(
+            f"job `{WINDOWS_ATTEST_JOB}` runs on `{runner}`; it must name a GitHub-hosted runner label "
+            f"literally, whatever {RELEASE_BUILD_RUNNER_VARIABLE} says"
+        )
+    attest_needs = _job_needs(text, WINDOWS_ATTEST_JOB)
+    for job in (WINDOWS_BUILD_JOB, WINDOWS_VERIFY_JOB):
+        if job not in attest_needs:
+            violations.append(f"job `{WINDOWS_ATTEST_JOB}` does not need `{job}`")
+    built = {WINDOWS_BUILD_JOB: "success", WINDOWS_VERIFY_JOB: "success"}
+    for label, results, runs in (
+        ("the Windows build succeeded and its binaries ran", built, True),
+        ("the Windows verification failed", {**built, WINDOWS_VERIFY_JOB: "failure"}, False),
+        ("the Windows build failed", {WINDOWS_BUILD_JOB: "failure", WINDOWS_VERIFY_JOB: "skipped"}, False),
+        ("the Windows build was skipped", {WINDOWS_BUILD_JOB: "skipped", WINDOWS_VERIFY_JOB: "skipped"}, False),
+    ):
+        context = EventContext(
+            **{**TAG_PUSH.__dict__, "label": f"{TAG_PUSH.label} where {label}", "job_results": results}
+        )
+        if _job_runs(text, WINDOWS_ATTEST_JOB, context) != runs:
+            violations.append(f"job `{WINDOWS_ATTEST_JOB}` {'is skipped' if runs else 'runs'} on {context.label}")
+    steps = job_steps(attest_block)
+    downloads = [step for step in steps if "actions/download-artifact" in step.fields.get("uses", "")]
+    attests = [step for step in steps if "actions/attest-build-provenance" in step.fields.get("uses", "")]
+    for step in steps:
+        if "run" in step.fields:
+            violations.append(
+                f"job `{WINDOWS_ATTEST_JOB}` step `{step.name}` runs a command; the job only downloads "
+                "the Windows artifact and attests it"
+            )
+        elif step not in downloads and step not in attests:
+            violations.append(
+                f"job `{WINDOWS_ATTEST_JOB}` step `{step.name}` uses `{step.fields.get('uses', '')}`; the job "
+                "only downloads the Windows artifact and attests it"
+            )
+    if len(downloads) != 1 or downloads[0].nested("with").get("name") != WINDOWS_ARTIFACT:
+        violations.append(f"job `{WINDOWS_ATTEST_JOB}` must download the one artifact `{WINDOWS_ARTIFACT}`")
+    if len(attests) != 1 or (downloads and steps.index(attests[0]) < steps.index(downloads[0])):
+        violations.append(f"job `{WINDOWS_ATTEST_JOB}` must attest the artifact once, after downloading it")
+
+    # 3. The binary build gate requires the attesting job.
+    if WINDOWS_ATTEST_JOB not in _job_needs(text, FULL_BUILD_GATE_JOB):
+        violations.append(f"job `{FULL_BUILD_GATE_JOB}` does not wait for `{WINDOWS_ATTEST_JOB}`")
+    gate_steps = job_steps(job_block(text, FULL_BUILD_GATE_JOB))
+    backend_steps = [step for step in gate_steps if "bb_selected" in step.run]
+    if len(backend_steps) != 1:
+        violations.append(f"job `{FULL_BUILD_GATE_JOB}` has no single step that checks the selected backend")
+        return violations
+    hosted_tag = _release_backend_contexts()["github-hosted"][0]
+    lanes = {
+        "build_binaries": "success",
+        "build_binaries_buildbuddy": "skipped",
+        "verify_critical_native_binaries": "skipped",
+        WINDOWS_BUILD_JOB: "success",
+        WINDOWS_VERIFY_JOB: "success",
+        HOSTED_MACOS_X86_JOB: "success",
+        "build_binaries_buildbuddy_macos_x86": "skipped",
+        "verify_macos_x86_binaries": "skipped",
+        PREBUILD_LOOKUP_JOB: "success",
+    }
+    for result, accepted in (("success", True), ("skipped", False), ("failure", False), ("cancelled", False)):
+        run = EventContext(
+            **{
+                **hosted_tag.__dict__,
+                "label": f"{hosted_tag.label} where `{WINDOWS_ATTEST_JOB}` concluded {result}",
+                "job_results": {**lanes, WINDOWS_ATTEST_JOB: result},
+            }
+        )
+        status, output = _run_gate_script(backend_steps[0], run)
+        if (status == 0) != accepted:
+            violations.append(
+                f"step `{backend_steps[0].name}` {'refuses' if accepted else 'accepts'} {run.label}: "
+                + " | ".join(line for line in output.splitlines() if line.strip())[:300]
+            )
+
+    # 4. While the variable is set, the gate itself requires an attestation
+    #    made on a GitHub-hosted runner for the Windows archives of the run.
+    guards = [
+        step
+        for step in gate_steps
+        if "gh attestation verify" in step.run and DENY_SELF_HOSTED in step.run
+    ]
+    if len(guards) != 1:
+        violations.append(
+            f"job `{FULL_BUILD_GATE_JOB}` has {len(guards)} steps that require a GitHub-hosted attestation of the "
+            f"Windows archives (`gh attestation verify ... {DENY_SELF_HOSTED}`); expected one"
+        )
+        return violations
+    guard = guards[0]
+    for needle, what in (
+        ("--signer-workflow", "the release workflow as the signer"),
+        ("*.zip", "every Windows archive"),
+        ("*.zip.source-commit", "every source stamp"),
+    ):
+        if needle not in guard.run:
+            violations.append(f"step `{guard.name}` does not check {what} (`{needle}`)")
+    guard_downloads = [
+        step
+        for step in gate_steps[: gate_steps.index(guard)]
+        if "actions/download-artifact" in step.fields.get("uses", "")
+        and step.nested("with").get("name") == WINDOWS_ARTIFACT
+    ]
+    if len(guard_downloads) != 1:
+        violations.append(f"job `{FULL_BUILD_GATE_JOB}` must download `{WINDOWS_ARTIFACT}` once before `{guard.name}`")
+    named = {RELEASE_BUILD_RUNNER_VARIABLE: json.dumps(["self-hosted", "meerkat-gcp"])}
+    for label, variables, results, runs in (
+        ("the variable names a runner and the Windows build ran", named, built, True),
+        ("the variable is unset", {}, built, False),
+        (
+            "the variable names a runner and the Windows build was skipped",
+            named,
+            {WINDOWS_BUILD_JOB: "skipped", WINDOWS_VERIFY_JOB: "skipped"},
+            False,
+        ),
+    ):
+        context = EventContext(
+            **{
+                **hosted_tag.__dict__,
+                "label": f"{hosted_tag.label} where {label}",
+                "variables": {**hosted_tag.variables, **variables},
+                "job_results": {**lanes, **results},
+            }
+        )
+        for step in (*guard_downloads, guard):
+            if step_runs(step, context) != runs:
+                violations.append(f"step `{step.name}` {'is skipped' if runs else 'runs'} on {context.label}")
+    return violations
 
 
 def _permission_scopes(lines: list[str], indent: int) -> dict[str, str]:
@@ -3358,7 +3554,11 @@ def check_token_permissions(text: str) -> list[str]:
     The workflow default grants no write scope. Only the build jobs (and the
     full-graph caller, for buildbuddy.yml's OIDC) may mint OIDC tokens, only
     the build jobs may write attestations, and only the release publishers
-    may write repository contents. No checkout in a job granted a write
+    may write repository contents. One job attests in a build job's place:
+    the Windows build job takes its runner from a repository variable, so it
+    holds no write scope and its archives are attested by a job of its own
+    on a GitHub-hosted runner, which the binary build gate enforces
+    (_windows_attestation_problems). No checkout in a job granted a write
     scope persists the token. No job of any workflow in the repository
     passes every secret to a reusable workflow (`secrets: inherit`): a
     caller lists the secrets the called workflow reads.
@@ -3369,6 +3569,7 @@ def check_token_permissions(text: str) -> list[str]:
     for scope, level in sorted(top.items()):
         if level == "write":
             violations.append(f"the workflow default grants `{scope}: write` to every job")
+    violations.extend(_windows_attestation_problems(text))
     for job in _job_names(text):
         block = job_block(text, job)
         scopes = _permission_scopes(block, 4)
@@ -4099,7 +4300,8 @@ def check_release_caches(text: str) -> list[str]:
     release-semver-readiness.yml restores one on any of its triggers; and a job that
     mints OIDC tokens or attests
     artifacts
-    (`id-token` or `attestations: write`) restores only caches that no
+    (`id-token` or `attestations: write`), or whose artifacts another job
+    attests in its place (WINDOWS_BUILD_JOB), restores only caches that no
     workflow in the repository saves on a dispatch-like run (any trigger but
     push, pull_request, schedule and merge_group), through the same local
     action or an overlapping key. No workflow saves the Bazel repository
@@ -4120,11 +4322,13 @@ def check_release_caches(text: str) -> list[str]:
     names = _job_names(text)
     scopes = {job: _permission_scopes(job_block(text, job), 4) for job in names}
     token_jobs = set(TOKEN_JOBS) | {job for job in names if scopes[job].get("contents") == "write"}
+    # The jobs that attest, and the Windows build job, whose archives
+    # WINDOWS_ATTEST_JOB attests in its place.
     sensitive = {
         job
         for job in names
         if scopes[job].get("id-token") == "write" or scopes[job].get("attestations") == "write"
-    }
+    } | ({WINDOWS_BUILD_JOB} & set(names))
 
     def report(message: str) -> None:
         if message not in violations:
@@ -4529,6 +4733,7 @@ def check_buildbuddy_macos_x86(text: str) -> list[str]:
         common = {
             "build_binaries_windows_cross": "success",
             "verify_windows_binaries": "success",
+            WINDOWS_ATTEST_JOB: "success",
             PREBUILD_LOOKUP_JOB: "success",
         }
         # verify_critical_native_binaries runs the BuildBuddy lane's Linux

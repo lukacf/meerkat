@@ -71,7 +71,9 @@ on:
           - buildbuddy
 
 # Read-only by default. Only the jobs that need more get it: the build jobs
-# mint OIDC tokens to attest their archives (id-token, attestations: write),
+# mint OIDC tokens to attest their archives (id-token, attestations: write;
+# for the Windows archives attest_windows_binaries does, in the build job's
+# place),
 # the release publishers write the GitHub release (contents: write), the
 # verifiers read attestations, and the full-graph caller passes id-token on
 # to buildbuddy.yml. No checkout in a job with a write scope persists the
@@ -1568,11 +1570,22 @@ jobs:
     # Build and package, so the cap is 150 minutes. The cross-compiled build
     # still needs verification on a real Windows runner:
     # verify_windows_binaries runs the binaries there.
-    runs-on: ubuntu-24.04
+    #
+    # The repository variable MEERKAT_RELEASE_BUILD_RUNNER (one JSON value: a
+    # runner label or a list of labels) names another Linux x86_64 runner for
+    # this job; while it is unset the job runs on the hosted ubuntu-24.04
+    # runner (4 vCPUs, 16 GB, the measurements above). On a 30-vCPU, 117 GiB
+    # runner the build step took 52 minutes (windows-cross-validate.yml run
+    # 47913141209): four single crates in a chain (meerkat-mob,
+    # meerkat-mob-mcp, meerkat-rpc, rkat) took 51 of them, which more cores
+    # do not shorten. Because the variable can put this job on a runner
+    # GitHub does not host, it holds no write scope, unlike the other build
+    # jobs: it mints no OIDC token and attests nothing.
+    # attest_windows_binaries attests its archives on a GitHub-hosted runner,
+    # whichever runner built them.
+    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '"ubuntu-24.04"') }}
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     timeout-minutes: 150
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -1661,13 +1674,9 @@ jobs:
           fi
           echo "stamped ${stamped} archive(s) with ${RELEASE_TAG} ${tree}"
 
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          subject-path: dist/*
-
       # Same artifact name the native Windows job produced, so the publisher,
       # the asset recovery mode, and the release manifest see no change.
+      # attest_windows_binaries attests what this step uploads.
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -1774,6 +1783,43 @@ jobs:
             & python .release-tooling/scripts/check-release-binary-registrations --source-root release-tree (Join-Path extracted "$bin.exe")
             if ($LASTEXITCODE -ne 0) { throw "$bin.exe: the registration check exited $LASTEXITCODE" }
           }
+
+  # Attests the Windows archives and their source-commit stamps, as every
+  # other build job attests its own. build_binaries_windows_cross does not:
+  # MEERKAT_RELEASE_BUILD_RUNNER can put it on a runner GitHub does not host,
+  # and the SDK digest stamp accepts an archive's attestation only from a
+  # GitHub-hosted runner (scripts/release-stamp-sdk-binary-digests,
+  # --deny-self-hosted-runners). So that job holds no OIDC or attestation
+  # scope on any runner, and this one, on a GitHub-hosted runner whatever the
+  # variable says, holds them in a job that only downloads the artifact and
+  # attests it: nothing the build produced runs where a token for this
+  # workflow's identity can be requested. It runs once
+  # verify_windows_binaries has run the binaries, and build_binaries_gate
+  # requires it.
+  attest_windows_binaries:
+    name: Attest the Windows archives on a GitHub-hosted runner
+    needs: [build_binaries_windows_cross, verify_windows_binaries]
+    if: >-
+      always() &&
+      needs.build_binaries_windows_cross.result == 'success' &&
+      needs.verify_windows_binaries.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 10
+    steps:
+      - name: Download the Windows archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: meerkat-x86_64-pc-windows-msvc-windows-latest
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*
 
   # Intel macOS is a trailing platform: its archives may reach the release
   # after the critical Linux and macOS arm64 ones (publish_github_release
@@ -3180,8 +3226,15 @@ jobs:
        (github.event_name == 'workflow_dispatch' &&
         (github.event.inputs.publish_release_assets_only == 'true' ||
          github.event.inputs.prebuild_release_artifacts == 'true')))
-    needs: [build_binaries, build_binaries_buildbuddy, build_binaries_windows_cross, verify_windows_binaries, verify_critical_native_binaries, build_binaries_macos_x86_cross, build_binaries_buildbuddy_macos_x86, verify_macos_x86_binaries, release_prebuild]
+    needs: [build_binaries, build_binaries_buildbuddy, build_binaries_windows_cross, verify_windows_binaries, attest_windows_binaries, verify_critical_native_binaries, build_binaries_macos_x86_cross, build_binaries_buildbuddy_macos_x86, verify_macos_x86_binaries, release_prebuild]
     runs-on: ${{ fromJSON(vars.MEERKAT_CI_RUNNER || '"ubuntu-24.04"') }}
+    # The workflow's read-only default, and attestations: read for the
+    # Windows attestation check below.
+    permissions:
+      actions: read
+      attestations: read
+      checks: read
+      contents: read
     steps:
       - name: Check selected release binary backend
         shell: bash
@@ -3197,6 +3250,7 @@ jobs:
             for result in "${{ needs.build_binaries.result }}" "${{ needs.build_binaries_buildbuddy.result }}" \
                           "${{ needs.verify_critical_native_binaries.result }}" \
                           "${{ needs.build_binaries_windows_cross.result }}" "${{ needs.verify_windows_binaries.result }}" \
+                          "${{ needs.attest_windows_binaries.result }}" \
                           "${{ needs.build_binaries_macos_x86_cross.result }}" "${{ needs.build_binaries_buildbuddy_macos_x86.result }}" \
                           "${{ needs.verify_macos_x86_binaries.result }}"; do
               [[ "${result}" == "skipped" ]] || { echo "release_prebuild found run ${PREBUILD_RUN_ID}, but a build job ran (${result})" >&2; exit 1; }
@@ -3211,6 +3265,7 @@ jobs:
             for result in "${{ needs.build_binaries.result }}" "${{ needs.build_binaries_buildbuddy.result }}" \
                           "${{ needs.verify_critical_native_binaries.result }}" \
                           "${{ needs.build_binaries_windows_cross.result }}" "${{ needs.verify_windows_binaries.result }}" \
+                          "${{ needs.attest_windows_binaries.result }}" \
                           "${{ needs.build_binaries_macos_x86_cross.result }}" "${{ needs.build_binaries_buildbuddy_macos_x86.result }}" \
                           "${{ needs.verify_macos_x86_binaries.result }}"; do
               [[ "${result}" == "skipped" ]] || { echo "assets_run_id set, but a build job ran (${result})" >&2; exit 1; }
@@ -3223,18 +3278,21 @@ jobs:
           buildbuddy_result="${{ needs.build_binaries_buildbuddy.result }}"
           windows_cross_result="${{ needs.build_binaries_windows_cross.result }}"
           windows_verify_result="${{ needs.verify_windows_binaries.result }}"
+          windows_attest_result="${{ needs.attest_windows_binaries.result }}"
           macos_x86_result="${{ needs.build_binaries_macos_x86_cross.result }}"
           macos_x86_buildbuddy_result="${{ needs.build_binaries_buildbuddy_macos_x86.result }}"
           macos_x86_verify_result="${{ needs.verify_macos_x86_binaries.result }}"
           native_result="${{ needs.verify_critical_native_binaries.result }}"
 
           # The trailing platforms build in their own jobs whichever lane
-          # builds the critical ones: Windows is cross-compiled on Linux and
-          # verified on a Windows runner; Intel macOS is built by the selected
-          # backend's lane below.
+          # builds the critical ones: Windows is cross-compiled on Linux,
+          # verified on a Windows runner and then attested on a GitHub-hosted
+          # runner; Intel macOS is built by the selected backend's lane below.
           echo "Windows cross-compile (Linux, cargo-xwin): ${windows_cross_result}"
           echo "Windows binary verification (windows-2025-vs2026): ${windows_verify_result}"
           [[ "${windows_cross_result}" == "success" && "${windows_verify_result}" == "success" ]] || exit 1
+          echo "Windows archive attestation (GitHub-hosted runner): ${windows_attest_result}"
+          [[ "${windows_attest_result}" == "success" ]] || exit 1
 
           if [[ "${bb_selected}" == "true" ]]; then
             # Owner lane split: BuildBuddy builds the critical platforms and
@@ -3259,6 +3317,58 @@ jobs:
           [[ "${github_result}" == "success" && "${buildbuddy_result}" == "skipped" && "${native_result}" == "skipped" &&
              "${macos_x86_result}" == "success" && "${macos_x86_buildbuddy_result}" == "skipped" &&
              "${macos_x86_verify_result}" == "skipped" ]]
+
+      # MEERKAT_RELEASE_BUILD_RUNNER can put build_binaries_windows_cross on a
+      # runner GitHub does not host. The SDK digest stamp refuses an archive
+      # whose attestation was made on such a runner, and it runs after the
+      # crates have published, when a published archive can no longer be
+      # replaced. So while the variable is set this gate requires what the
+      # stamp will: for every Windows archive and source stamp of this run,
+      # an attestation by this workflow at this run's commit that was made on
+      # a GitHub-hosted runner, whichever job was meant to make it.
+      - name: Download the Windows archives
+        if: ${{ vars.MEERKAT_RELEASE_BUILD_RUNNER != '' && needs.build_binaries_windows_cross.result == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: meerkat-x86_64-pc-windows-msvc-windows-latest
+          path: windows-archives
+
+      - name: Require a GitHub-hosted attestation of every Windows archive
+        if: ${{ vars.MEERKAT_RELEASE_BUILD_RUNNER != '' && needs.build_binaries_windows_cross.result == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(windows-archives/*.zip windows-archives/*.zip.source-commit)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "no Windows archive under windows-archives/ to check" >&2
+            exit 1
+          fi
+          hosted_attestation() {
+            gh attestation verify "$1" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-digest "${GITHUB_SHA}" \
+              --deny-self-hosted-runners \
+              >/dev/null
+          }
+          for file in "${files[@]}"; do
+            # A transient API failure gets two more tries; a missing
+            # attestation, or one made on a self-hosted runner, fails each.
+            for attempt in 1 2 3; do
+              if hosted_attestation "${file}"; then
+                echo "attested by release.yml on a GitHub-hosted runner: $(basename "${file}")"
+                break
+              fi
+              if [[ "${attempt}" -eq 3 ]]; then
+                echo "$(basename "${file}") has no attestation by release.yml at ${GITHUB_SHA} that was made on a GitHub-hosted runner" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+          done
 
   publish_github_release:
     name: Publish GitHub release assets

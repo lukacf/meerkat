@@ -121,6 +121,27 @@ if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/n
     note "MEERKAT_CI_RUNNER repo variable is not set; release gates will use GitHub-hosted defaults"
   fi
 
+  # While this variable is set, release.yml compiles the Windows binaries on
+  # the runner it names (their attestation is made on a GitHub-hosted runner
+  # either way). Worth a line before a release: it changes which machine the
+  # Windows binaries come from. A 404 is the unset variable; any other
+  # failure is an account that cannot read it.
+  build_runner_state="$(
+    gh api --hostname github.com repos/lukacf/meerkat/actions/variables/MEERKAT_RELEASE_BUILD_RUNNER \
+      --jq 'if .name == "MEERKAT_RELEASE_BUILD_RUNNER" then "set " + .value elif .status == "404" then "unset" else "unreadable" end' 2>/dev/null || true
+  )"
+  case "${build_runner_state}" in
+    "set "*)
+      note "MEERKAT_RELEASE_BUILD_RUNNER repo variable is ${build_runner_state}: the Windows release binaries are compiled on that runner"
+      ;;
+    unset)
+      pass "MEERKAT_RELEASE_BUILD_RUNNER repo variable is not set; the Windows release binaries are compiled on the hosted ubuntu-24.04 runner"
+      ;;
+    *)
+      note "MEERKAT_RELEASE_BUILD_RUNNER repo variable is not readable with this account; if it is set, the Windows release binaries are compiled on the runner it names"
+      ;;
+  esac
+
   for secret_name in CARGO_REGISTRY_TOKEN PYPI_API_TOKEN NPM_TOKEN HOMEBREW_TAP_TOKEN; do
     if gh api --hostname github.com "repos/lukacf/meerkat/actions/secrets/${secret_name}" --jq '.name' >/dev/null 2>&1; then
       pass "GitHub Actions secret ${secret_name} exists"
@@ -195,12 +216,16 @@ fi
 # Windows release binaries are cross-compiled from Linux with cargo-xwin and
 # then verified on the pinned windows-2025-vs2026 runner; the binary gate
 # requires both of those jobs whichever lane builds Linux/macOS, and no
-# hosted matrix entry builds natively on windows-latest any more.
-if awk '
+# hosted matrix entry builds natively on windows-latest any more. The build
+# job's runner is the repository variable MEERKAT_RELEASE_BUILD_RUNNER and,
+# while that is unset, the hosted ubuntu-24.04 runner. Which runner attests
+# its archives is the token-permissions contract's to check, below.
+windows_cross_runner="    runs-on: \${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}"
+if awk -v runner="${windows_cross_runner}" '
     /^  build_binaries_windows_cross:/ { in_job = 1; next }
     in_job && /^  [[:alnum:]_-]+:/ { in_job = 0 }
     in_job && /uses: \.\/\.release-tooling\/\.github\/actions\/build-windows-cross/ { uses = 1 }
-    in_job && /runs-on: ubuntu-24.04/ { linux = 1 }
+    in_job && $0 == runner { linux = 1 }
     in_job && /name: meerkat-x86_64-pc-windows-msvc-windows-latest/ { artifact = 1 }
     END { exit (uses && linux && artifact) ? 0 : 1 }
   ' "${release_workflow}" &&
@@ -354,9 +379,9 @@ else
 fi
 
 if token_contract="$(workflow_contract token-permissions)"; then
-  pass "Release workflow token is read-only except for the jobs that attest or publish, which never persist it in a checkout; no workflow passes every secret to a reusable workflow"
+  pass "Release workflow token is read-only except for the jobs that attest or publish, which never persist it in a checkout; the Windows archives are attested on a GitHub-hosted runner whichever runner built them; no workflow passes every secret to a reusable workflow"
 else
-  bad "Release workflow grants write or OIDC scopes beyond the jobs that need them, or a workflow passes every secret to a reusable workflow (${token_contract//$'\n'/; })"
+  bad "Release workflow grants write or OIDC scopes beyond the jobs that need them, can publish a Windows archive without an attestation made on a GitHub-hosted runner, or a workflow passes every secret to a reusable workflow (${token_contract//$'\n'/; })"
 fi
 
 if web_tools_contract="$(workflow_contract web-sdk-tools)"; then

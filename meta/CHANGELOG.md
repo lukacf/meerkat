@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.21] - 2026-12-07
+
 ### Breaking
 
 - Behaviour-only (not measured by the gate): `meta/identity/create`,

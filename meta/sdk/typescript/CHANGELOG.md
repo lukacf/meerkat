@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.21
+
 A gateway with the next-run instruction change answers `applies_at_next_run`
 for models that accept system instructions only in the leading prefix.
 The SDK still accepts `applies_after_compaction` from an older gateway.

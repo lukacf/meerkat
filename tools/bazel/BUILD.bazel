@@ -1,8 +1,19 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
 exports_files(
     [
         "run_rust_test_module.sh",
         "workspace_lints.bzl",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# Every test starts under this launcher (.bazelrc `test --run_under`): it
+# gives the test the environment a Cargo test run gives it (absolute program
+# paths, sticky temporary directories; see test_launcher.sh).
+sh_binary(
+    name = "test_launcher",
+    srcs = ["test_launcher.sh"],
     visibility = ["//visibility:public"],
 )
 

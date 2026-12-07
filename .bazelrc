@@ -1,3 +1,8 @@
+# Every test starts under //tools/bazel:test_launcher, which gives it the
+# environment a Cargo test run gives it: absolute program paths, sticky
+# temporary directories (see tools/bazel/test_launcher.sh).
+test --run_under=//tools/bazel:test_launcher
+
 build:buildbuddy --bes_results_url=https://app.buildbuddy.io/invocation/
 build:buildbuddy --bes_backend=grpcs://remote.buildbuddy.io
 build:buildbuddy --remote_cache=grpcs://remote.buildbuddy.io

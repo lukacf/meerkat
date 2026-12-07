@@ -2592,6 +2592,28 @@ for (const path of [
       assert.fail(`${job}: the rest wave differs from the job in ${JSON.stringify(line)} / ${JSON.stringify(twin)}`);
     });
   }
+  // The push runner: a runs-on line that reads MEERKAT_CI_PUSH_RUNNER is one
+  // of two exact lines. A pull request evaluates either to ubuntu-24.04 or
+  // to the Meta unit runner, never to the push runner, so code from a fork
+  // never reaches a runner that variable names. The only other read is the
+  // record the attestation keeps of it.
+  const pushRunnerLines = new Set([
+    "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
+    "    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04') }}",
+  ]);
+  const pushRunnerReads = workflow
+    .split("\n")
+    .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
+  const pushRunnerJobs = pushRunnerReads.filter((line) => line.startsWith("    runs-on: "));
+  assert.equal(pushRunnerJobs.length, 16, "sixteen jobs choose the push runner");
+  for (const line of pushRunnerJobs) {
+    assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
+  }
+  assert.deepEqual(
+    pushRunnerReads.filter((line) => !line.startsWith("    runs-on: ")),
+    ["          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}"],
+    "the only other read of the push runner is the attestation's record of it",
+  );
   // The feature-check rows are compile-only, but a row whose objects are not
   // in sccache yet runs long: the rkat+6 matrix row took 41m23s cold on
   // dispatch 39211283488 and was cancelled at the old 45-minute cap on main
@@ -4512,11 +4534,20 @@ for (const path of [
     "      matrix: ${{ fromJSON(needs.changes.outputs.closure_test_matrix) }}\n",
   );
   assert.ok(wrongRestMatrix.some((error) => error.includes("job closure-tests-rest: its matrix is not")), "the rest wave runs the rest matrix");
+  const runsOn =
+    "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}\n";
   const otherRunner = mutated(
-    "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ubuntu-24.04\n",
+    `    if: \${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n${runsOn}`,
     "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ubuntu-22.04\n",
   );
   assert.ok(otherRunner.some((error) => error.includes("job closure-tests: it does not run on ubuntu-24.04")), "the job's runner is bound");
+  // The line is bound whole: one that reads the push runner on a pull
+  // request too would send a fork's code to it.
+  const everyEvent = mutated(
+    `    if: \${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n${runsOn}`,
+    "    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_first_count != '0' }}\n    runs-on: ${{ fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') }}\n",
+  );
+  assert.ok(everyEvent.some((error) => error.includes("job closure-tests: it does not run on ubuntu-24.04")), "a runner line that a pull request reads is refused");
   const rewired = mutated(
     "          TESTS: ${{ matrix.tests }}\n          PROFILE: ${{ matrix.profile }}\n",
     "          TESTS: ${{ matrix.packages }}\n          PROFILE: ${{ matrix.profile }}\n",

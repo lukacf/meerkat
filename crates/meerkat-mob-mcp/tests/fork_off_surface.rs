@@ -1055,14 +1055,7 @@ async fn a_council_never_seats_a_member_of_a_mob_recreated_under_its_source_id()
         .state
         .set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
     let mob_id = fixture.source_mob_id();
-    let convener = bind_surface(
-        &fixture.state,
-        SessionId::new(),
-        convener_authority(
-            mob_id.as_str(),
-            live_incarnation(&fixture.state, mob_id.as_str()).await,
-        ),
-    );
+    let convener = standalone_convener(&fixture, mob_id.as_str()).await;
 
     let council = dispatch(
         &convener.surface,
@@ -3434,8 +3427,21 @@ async fn an_owner_hook_lets_a_plain_session_convener_run_the_council_detached() 
         .state
         .set_detached_owner_host(Some(Arc::new(AbsentOwnerHost)));
     let mob_id = fixture.source_mob_id().to_string();
+    // The build allocates its own id, as a host does before it creates a
+    // fresh session, and the host's machine creates that session's runtime
+    // before the build: a carrier with no durable metadata is admitted
+    // only so.
     let mut build = meerkat_core::service::SessionBuildOptions::default();
     let id = build.mint_fresh_session();
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(
+        fixture
+            .runtime_adapter
+            .as_ref()
+            .expect("runtime-backed fixture")
+            .prepare_bindings(id.clone())
+            .await
+            .expect("prepare the host's session bindings"),
+    );
     let convener = convener_with_build(&fixture, &mob_id, Some(build)).await;
     assert_eq!(convener.session, id);
 

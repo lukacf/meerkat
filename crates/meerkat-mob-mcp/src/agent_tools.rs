@@ -9197,6 +9197,14 @@ mod tests {
         runtime_adapter: Option<Arc<meerkat_runtime::MeerkatMachine>>,
         registry: Arc<TestCommsRegistry>,
         injector: Arc<TestInjector>,
+        /// A real session service, with the directory its factory stores
+        /// under, whose attestation of a standalone session this double
+        /// forwards as a decorator of a session service does
+        /// ([`Self::attested_standalone_session`]).
+        standalone_host: std::sync::OnceLock<(
+            tempfile::TempDir,
+            meerkat_session::EphemeralSessionService<meerkat::FactoryAgentBuilder>,
+        )>,
     }
 
     impl RealCommsSessionSvc {
@@ -9219,7 +9227,55 @@ mod tests {
                 runtime_adapter,
                 registry: Arc::new(TestCommsRegistry::default()),
                 injector: Arc::new(TestInjector),
+                standalone_host: std::sync::OnceLock::new(),
             }
+        }
+
+        /// A plain top-level session no hosted roster names, which this
+        /// service attests: a real session service creates it fresh, so its
+        /// live actor holds that service's standalone mint, and this double
+        /// answers `standalone_tool_caller_actor` from that service. An id
+        /// alone is no such evidence: a child spawned under its caller's
+        /// own tools (a delegate's default) is refused when the caller is
+        /// neither a member's session nor attested, since its tool ceiling
+        /// is then not known.
+        async fn attested_standalone_session(&self) -> SessionId {
+            use meerkat_core::service::SessionService as _;
+            let (_, host) = self.standalone_host.get_or_init(|| {
+                let root = tempfile::tempdir().expect("standalone host dir");
+                let factory =
+                    meerkat::AgentFactory::new(root.path().join("sessions")).builtins(false);
+                let mut builder =
+                    meerkat::FactoryAgentBuilder::new(factory, meerkat_core::Config::default());
+                builder.default_llm_client = Some(Arc::new(
+                    meerkat_client::TestClient::for_provider(meerkat_core::Provider::Anthropic),
+                ));
+                (
+                    root,
+                    meerkat_session::EphemeralSessionService::new(builder, 4),
+                )
+            });
+            let session = host
+                .create_session(meerkat_core::service::CreateSessionRequest {
+                    injected_context: Vec::new(),
+                    model: "claude-sonnet-4-5".to_string(),
+                    prompt: ContentInput::Text(String::new()),
+                    system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+                    max_tokens: None,
+                    event_tx: None,
+                    initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                    deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+                    build: None,
+                    labels: None,
+                })
+                .await
+                .expect("the standalone host creates a fresh session")
+                .session_id;
+            assert!(
+                host.standalone_mint_actor_witness(&session).await.is_some(),
+                "the standalone host attests the session it created fresh"
+            );
+            session
         }
 
         async fn real_comms(&self, session_id: &SessionId) -> Option<Arc<TestCommsRuntime>> {
@@ -9717,6 +9773,16 @@ mod tests {
                 .cloned())
         }
 
+        /// Forwarded to the real session service this double keeps for its
+        /// standalone sessions, when a row made one; no witness otherwise.
+        async fn standalone_tool_caller_actor(
+            &self,
+            session_id: &SessionId,
+        ) -> Option<meerkat_session::LiveSessionActorWitness> {
+            let (_, host) = self.standalone_host.get()?;
+            host.standalone_mint_actor_witness(session_id).await
+        }
+
         fn supports_persistent_sessions(&self) -> bool {
             self.reports_persistent_sessions.load(Ordering::Relaxed)
         }
@@ -9902,6 +9968,15 @@ mod tests {
         build.mob_tools = Some(mob_factory);
         build.resume_session = Some(meerkat_core::Session::with_id(session.clone()));
         build.resume_session_intent = meerkat_core::SessionBuildIntent::Mint;
+        // A build that mints under an id it was handed carries no durable
+        // metadata, and the factory admits such a carrier only where a
+        // machine created the session's runtime first.
+        let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+        let bindings = machine
+            .prepare_bindings(session.clone())
+            .await
+            .expect("runtime bindings for the parent session");
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
         build.tool_dispatcher_override = Some(Arc::new(TestVisibilityToolDispatcher {
             tools: Arc::from(tools),
         }));
@@ -9918,7 +9993,9 @@ mod tests {
             .expect("snapshot capture lock")
             .take()
             .expect("mob factory should capture snapshot context");
-        let _agent = Box::leak(Box::new(agent));
+        // The context's authority belongs to this agent, and the agent's
+        // runtime to this machine: both outlive the row.
+        let _kept = Box::leak(Box::new((agent, machine)));
         context
     }
 
@@ -12210,7 +12287,7 @@ mod tests {
         let parent_name = "parent/lead/l-grant".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session_id = SessionId::new();
+        let session_id = service.attested_standalone_session().await;
         let snapshot_context = parent_snapshot_context_for_tools(
             &session_id,
             vec![Arc::new(ToolDef {
@@ -15819,7 +15896,7 @@ mod tests {
         let parent_name = "parent/lead/l-1".to_string();
         let parent_comms = service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session_id = SessionId::new();
+        let session_id = service.attested_standalone_session().await;
         let snapshot_context = parent_snapshot_context_for_tools(
             &session_id,
             vec![Arc::new(ToolDef {
@@ -17890,6 +17967,9 @@ mod tests {
 
     /// A helper `delegate` seats for a session no hosted roster names records
     /// that session's seat: a bare session, nothing of the call's arguments.
+    /// The session is one its service attests as a standalone caller: the
+    /// helper is built under its caller's own tools, and that ceiling is
+    /// known only for a member's session and for an attested one.
     #[tokio::test]
     async fn a_helper_delegate_seats_for_a_bare_session_records_the_session() {
         use meerkat_mob::{MemberSeatKind, SeatRecorder};
@@ -17898,8 +17978,8 @@ mod tests {
             MobMcpState::new(service.clone(), meerkat_mob::MobControlPrincipal::Owner)
                 .expect("construct runtime authority"),
         );
-        let seat =
-            delegated_helper_seat(&service, &state, SessionId::new(), "helper-of-session").await;
+        let session = service.attested_standalone_session().await;
+        let seat = delegated_helper_seat(&service, &state, session, "helper-of-session").await;
         assert_eq!(seat.kind(), MemberSeatKind::Session);
         assert_eq!(seat.recorded(), None);
         assert_eq!(seat.sealed_by(), None);
@@ -18393,7 +18473,7 @@ mod tests {
         let parent_name = "parent/caller/marked-helper".to_string();
         let parent_comms = delegate_service.register_external_comms(&parent_name).await;
         let parent_peer_id = parent_comms.peer_id().expect("parent peer id");
-        let session = SessionId::new();
+        let session = delegate_service.attested_standalone_session().await;
         let context = parent_snapshot_context_for_tools(&session, Vec::new()).await;
         let delegate_surface = AgentMobToolSurface::new_with_effective_authority(
             Arc::clone(&delegating),

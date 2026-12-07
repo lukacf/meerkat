@@ -317,7 +317,14 @@ jobs:
     name: test-python
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-24.04
+    # A push and a dispatch can run this job on the runner the repository
+    # variable MEERKAT_CI_PUSH_RUNNER names (a JSON label or label list),
+    # with ci.yml's own expression: the jobs that compile meerkat-meta are
+    # the long ones of a run. Unset, and on every pull request, the job
+    # runs on the pinned hosted image. The same line stands on every job
+    # of this workflow that compiles Rust on a push or a dispatch
+    # (meta/scripts/test_ci_workflow.py names them).
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # One gateway build took 57 minutes; the suite runs after it. On a push
     # or a dispatch the SDK productization row follows, and its test target
     # is a second build: a test target of meerkat-meta turns on its
@@ -996,7 +1003,7 @@ jobs:
     name: rust-examples
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold pull request round compiled Core's crates twice here, once for
     # the examples (dev) and once for the bins' tests (the test profile): PR
     # #2011's run was cut at 60 minutes in the second build. The limit stays
@@ -1231,7 +1238,7 @@ jobs:
     name: rust-features-check
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
     timeout-minutes: 90
@@ -1275,7 +1282,7 @@ jobs:
     name: rust-extension-state
     needs: changes
     if: needs.changes.outputs.extension_state == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
     timeout-minutes: 90
@@ -1683,7 +1690,7 @@ jobs:
     name: rust-voice
     needs: changes
     if: needs.changes.outputs.voice == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
     timeout-minutes: 90
@@ -2111,7 +2118,7 @@ jobs:
     name: console-backends
     needs: changes
     if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A build with compiler-cache misses took 52 to 59 minutes; packing and retaining the archive come after it.
     timeout-minutes: 90
     permissions:
@@ -2605,7 +2612,7 @@ jobs:
     name: console-fixtures
     needs: changes
     if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -2810,7 +2817,7 @@ jobs:
     name: flow-editor
     needs: changes
     if: needs.changes.outputs.flow_editor == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -2934,7 +2941,7 @@ jobs:
     name: warm-cache
     needs: changes
     if: github.event_name == 'push' && needs.changes.outputs.meta == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read

@@ -246,6 +246,20 @@ PINNED_RUNNER = re.compile(r"^(ubuntu-\d\d\.\d\d(-arm)?|macos-\d+|windows-\d{4}(
 # test_the_release_build_legs_run_on_pinned_runner_images reads.
 MATRIX_RUNS_ON = "${{ matrix.runs-on }}"
 RELEASE_BUILD_MATRIX = "${{ fromJSON(needs.resolve_release.outputs.build_matrix) }}"
+# The one other expression, ci.yml's own: on a push or a dispatch the job
+# runs on the runner the repository variable MEERKAT_CI_PUSH_RUNNER names,
+# and on a pull request, or with the variable unset, on the pinned hosted
+# image the expression itself names. The variable names a runner the
+# repository registered, not an image GitHub moves.
+PUSH_RUNNER_RUNS_ON = ("${{ github.event_name != 'pull_request' && "
+                       "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}")
+PUSH_RUNNER_FALLBACK = "ubuntu-24.04"
+# The jobs of meta-ci.yml that carry it: every job that compiles Rust on a
+# push or a dispatch. The jobs a pull request alone runs keep the hosted
+# image, since a pull request never reads the variable.
+PUSH_RUNNER_JOBS = ["console-backends", "console-fixtures", "flow-editor", "rust-examples",
+                    "rust-extension-state", "rust-features-check", "rust-voice", "test-python",
+                    "warm-cache"]
 
 
 def meta_workflow_files(root: Path) -> list[Path]:
@@ -285,6 +299,8 @@ def runner_problems(root: Path) -> tuple[list[str], list[str]]:
                                if isinstance(entry, dict) and "runs-on" in entry]
                 if not values:
                     problems.append(f"{where}: runs-on {value} names no matrix label this check can read")
+            elif value == PUSH_RUNNER_RUNS_ON:
+                values = [PUSH_RUNNER_FALLBACK]
             elif "${{" in value:
                 problems.append(f"{where}: runs-on {value} is an expression this check cannot read")
                 continue
@@ -599,6 +615,31 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertGreater(len(labels), 20)
 
+    def test_the_jobs_that_compile_rust_on_a_push_take_the_named_runner(self):
+        """The jobs of meta-ci.yml that compile Rust on a push or a dispatch
+        carry ci.yml's push-runner line, so one repository variable moves the
+        long jobs of both workflows to a runner the repository registered. No
+        other job of a Meta workflow carries it, a pull request never reads
+        the variable, and the line is the root CI's own, byte for byte."""
+        carrying = {}
+        for path in meta_workflow_files(ROOT):
+            for name, job in (load(path).get("jobs") or {}).items():
+                if isinstance(job, dict) and job.get("runs-on") == PUSH_RUNNER_RUNS_ON:
+                    carrying.setdefault(path.name, []).append(name)
+        self.assertEqual({name: sorted(jobs) for name, jobs in carrying.items()},
+                         {CI_WORKFLOW.name: PUSH_RUNNER_JOBS})
+        line = f"    runs-on: {PUSH_RUNNER_RUNS_ON}\n"
+        self.assertEqual(CI_WORKFLOW.read_text().count(line), len(PUSH_RUNNER_JOBS))
+        self.assertIn(line, ROOT_CI_WORKFLOW.read_text())
+        self.assertTrue(PUSH_RUNNER_RUNS_ON.startswith("${{ github.event_name != 'pull_request' && "))
+        self.assertTrue(PINNED_RUNNER.match(PUSH_RUNNER_FALLBACK))
+        # A job a pull request alone runs keeps the hosted image.
+        jobs = load(CI_WORKFLOW)["jobs"]
+        for name in ("rust-unit-build", "rust-unit", "rust-integration", "rust-conformance",
+                     "rust-extension-state-lib", "rust-voice-lib"):
+            self.assertEqual(jobs[name]["runs-on"], PUSH_RUNNER_FALLBACK, name)
+            self.assertIn("github.event_name == 'pull_request'", jobs[name]["if"], name)
+
     def test_the_release_build_legs_run_on_pinned_runner_images(self):
         """build_binaries takes runs-on from matrix data: the resolver's
         build_matrix, made of release-candidate.py BUILD_LEGS. A floating
@@ -665,6 +706,8 @@ class CiWorkflowTests(unittest.TestCase):
         template = "FROM rust:1.94-bookworm AS build\nFROM debian:bookworm-slim\n"
         clean = {
             ".github/workflows/ci.yml": workflow,
+            # The push-runner line is read as the pinned image it falls back to.
+            ".github/workflows/push-runner.yml": f"jobs:\n  a:\n    runs-on: {PUSH_RUNNER_RUNS_ON}\n    steps: []\n",
             "tools/bazel/platforms/BUILD.bazel": bazel,
             "installer/launchkit/templates_app/Dockerfile": template,
             "installer/tests/fixtures/history_v1/launchkit/templates_app/Dockerfile": template,
@@ -689,6 +732,9 @@ class CiWorkflowTests(unittest.TestCase):
                                         "jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: []\n"),
             "runs-on as a mapping": (".github/workflows/mapping.yml",
                                      "jobs:\n  a:\n    runs-on:\n      group: large\n    steps: []\n"),
+            "a runner expression of its own": (".github/workflows/own-runner.yml",
+                                               "jobs:\n  a:\n    runs-on: ${{ vars.ANY_RUNNER || 'ubuntu-24.04' }}\n"
+                                               "    steps: []\n"),
             "an unreadable container expression": (".github/workflows/expr.yml",
                                                    "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
                                                    "    container: ${{ inputs.image }}\n    steps: []\n"),

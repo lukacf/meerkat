@@ -1724,12 +1724,15 @@ fn composition_routes_must_all_fire() {
 fn companion_coverage_requires_checked_action_successors() {
     let schema = meerkat_machine_schema::catalog::dsl::dsl_grant_authority_machine();
     let wrappers = machine_exclusivity_transition_names(&schema).expect("companion names");
-    let output = wrappers
-        .values()
-        .map(|name| {
-            format!("<{name} line 1, col 1 to line 1, col 10 of module exclusivity>: 1:3\n")
-        })
-        .collect::<String>();
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for name in wrappers.values() {
+        writeln!(
+            &mut output,
+            "<{name} line 1, col 1 to line 1, col 10 of module exclusivity>: 1:3"
+        )
+        .expect("coverage line");
+    }
     let mut complete = parse_tlc_coverage(&output);
     credit_machine_exclusivity_coverage(&schema, &mut complete).expect("credit checked actions");
     ensure_machine_transition_coverage(&schema, &complete).expect("checked successors count");

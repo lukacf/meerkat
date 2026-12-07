@@ -2503,6 +2503,27 @@ mod tests {
                 .expect("a wake to a stored session that is not live is admitted"),
             crate::surface::WakePromptDelivery::admitted(ScheduleAdmissionOutcome::Accepted)
         );
+        // The delivery answers once the wake is admitted; its turn runs
+        // after, over the actor the admission rebuilt. This row states the
+        // standing of an archived session, not what an archive answers while
+        // that actor is still attaching, so it lets the turn end first.
+        let mut ran = false;
+        for _ in 0..600 {
+            ran = committed_history(&service, &session_id)
+                .await
+                .contains("Your wait on work item wi_1 ended")
+                && !service
+                    .read(&session_id)
+                    .await
+                    .expect("read the session")
+                    .state
+                    .is_active;
+            if ran {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ran, "the wake's turn ran and the session came to rest");
 
         assert_eq!(
             host.wake_session_standing(&SessionId::new())

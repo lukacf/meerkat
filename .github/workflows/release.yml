@@ -1562,17 +1562,13 @@ jobs:
     # lld-link, the Windows SDK). The native windows-latest build ran 190 to
     # 275 minutes on every release from v0.8.11 to v0.8.39 and lost its runner
     # at 162 minutes on v0.8.40, because Windows has no memory overcommit and
-    # the generated machine crates peak above 13 GB. On Linux at four jobs (the
-    # hosted ubuntu-24.04 runner: 4 vCPUs, 16 GB) the same build took 72 to 81
-    # minutes on the v0.9.4 to v0.9.6 prebuilds, and the v0.9.7 prebuild was
-    # cancelled at the former 90-minute cap during Build and package, so the
-    # cap is 150 minutes. The repository variable MEERKAT_RELEASE_BUILD_RUNNER
-    # (JSON: one runner label or a list of labels) names another Linux x86_64
-    # runner for this job and for build_web_sdk_package; while it is unset,
-    # both run on the hosted ubuntu-24.04 runner. The cross-compiled build
+    # the generated machine crates peak above 13 GB. On Linux at four jobs the
+    # same build took 72 to 81 minutes on the v0.9.4 to v0.9.6 prebuilds, and
+    # the v0.9.7 prebuild was cancelled at the former 90-minute cap during
+    # Build and package, so the cap is 150 minutes. The cross-compiled build
     # still needs verification on a real Windows runner:
     # verify_windows_binaries runs the binaries there.
-    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
@@ -2864,10 +2860,7 @@ jobs:
           github.event.inputs.alpha_crates_only != 'true') ||
          github.event.inputs.prebuild_release_artifacts == 'true'))) &&
       needs.release_prebuild.outputs.run_id == ''
-    # MEERKAT_RELEASE_BUILD_RUNNER (see build_binaries_windows_cross) names
-    # this job's runner; while it is unset, MEERKAT_CI_RUNNER does, as before,
-    # and with neither set the job runs on the hosted ubuntu-24.04 runner.
-    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || vars.MEERKAT_CI_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(vars.MEERKAT_CI_RUNNER || '"ubuntu-24.04"') }}
     permissions:
       contents: read
       id-token: write

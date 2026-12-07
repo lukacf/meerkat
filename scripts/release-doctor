@@ -195,15 +195,12 @@ fi
 # Windows release binaries are cross-compiled from Linux with cargo-xwin and
 # then verified on the pinned windows-2025-vs2026 runner; the binary gate
 # requires both of those jobs whichever lane builds Linux/macOS, and no
-# hosted matrix entry builds natively on windows-latest any more. The build
-# job's runner is the repository variable MEERKAT_RELEASE_BUILD_RUNNER and,
-# while that is unset, the hosted ubuntu-24.04 runner.
-windows_cross_runner="    runs-on: \${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}"
-if awk -v runner="${windows_cross_runner}" '
+# hosted matrix entry builds natively on windows-latest any more.
+if awk '
     /^  build_binaries_windows_cross:/ { in_job = 1; next }
     in_job && /^  [[:alnum:]_-]+:/ { in_job = 0 }
     in_job && /uses: \.\/\.release-tooling\/\.github\/actions\/build-windows-cross/ { uses = 1 }
-    in_job && $0 == runner { linux = 1 }
+    in_job && /runs-on: ubuntu-24.04/ { linux = 1 }
     in_job && /name: meerkat-x86_64-pc-windows-msvc-windows-latest/ { artifact = 1 }
     END { exit (uses && linux && artifact) ? 0 : 1 }
   ' "${release_workflow}" &&

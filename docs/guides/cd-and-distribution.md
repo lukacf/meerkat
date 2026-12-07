@@ -33,9 +33,8 @@ that exact-main run ran every lane the job repeats (the generated-contract
 ratchets, which main CI runs only when its plan selects them, and the SDK
 suites); any other tag, and every eligible manual dispatch that selects it,
 still validates with Cargo. Windows binaries are cross-compiled
-and packaged on Linux (hosted Ubuntu, or the
-[release build runner](#release-build-runner) when one is set), then verified
-on Windows; credentialed registry publishing stays GitHub-hosted.
+and packaged on hosted Ubuntu, then verified on Windows; credentialed registry
+publishing stays GitHub-hosted.
 
 ## Versioning and Compatibility
 
@@ -291,7 +290,11 @@ run.
   candidate commit and runs the BuildBuddy lane's arm64 binaries on runners of
   their own, with full checkouts and no Windows job;
   `windows-cross-validate.yml` runs the check on the Windows binaries on
-  `windows-2025-vs2026`; and a prebuild dispatch (`make release-prebuild`) is
+  `windows-2025-vs2026` (its Linux build job runs on `ubuntu-24.04`, or,
+  while the repository variable `MEERKAT_RELEASE_BUILD_RUNNER` is set, on the
+  runner it names: one JSON value, a label or a list of labels; the workflow
+  attests nothing, starts on no pull request, and `release.yml` does not
+  read the variable); and a prebuild dispatch (`make release-prebuild`) is
   the only one that runs `release.yml`'s own verify jobs, with their sparse
   checkouts of the release tree. Only a hosted run proves the Windows, macOS
   and Linux aarch64 legs.
@@ -456,23 +459,6 @@ pins whatever digests it then carries.
    (`attach_semver_baseline`, add-only: a baseline already attached stays).
    No job waits for either; if it fails, the next measurement rebuilds the
    baseline from the tag instead.
-
-### Release build runner
-
-Two jobs of `release.yml` spend most of their time compiling:
-`build_binaries_windows_cross` (the cargo-xwin build of the four Windows
-binaries, 72 to 81 minutes on the hosted 4-vCPU, 16 GB `ubuntu-24.04` runner)
-and `build_web_sdk_package`. The repository variable
-`MEERKAT_RELEASE_BUILD_RUNNER` names another Linux x86_64 runner for both: one
-JSON value, a label string or a list of labels such as
-`["self-hosted","meerkat-gcp"]`. While it is unset both run on `ubuntu-24.04`
-(`build_web_sdk_package` on the runner `MEERKAT_CI_RUNNER` names, when that is
-set). Every other release job keeps its runner.
-
-`windows-cross-validate.yml` selects its build job's runner with the same
-variable, so a push of a `ci/windows-cross-*` branch proves the Windows lane
-on that runner without a tag. Neither workflow starts on a pull request, so
-code from a fork never reaches a runner the variable names.
 
 ### Pre-tag prebuild
 
@@ -712,9 +698,8 @@ build Intel macOS on BuildBuddy for macOS 13.0, which the inspection refuses,
 so the BuildBuddy job refuses such a tag before it builds: recover its assets
 on the GitHub-hosted backend (`RELEASE_BACKEND=github-hosted VERSION=vX.Y.Z
 make release-assets`).
-Windows packaging runs on the hosted Ubuntu runner or on the
-[release build runner](#release-build-runner), every
-credentialed registry publish still runs on GitHub-hosted runners, and the exact-main GitHub Actions CI requirement remains
+Windows packaging and every
+credentialed registry publish still run on GitHub-hosted runners, and the exact-main GitHub Actions CI requirement remains
 in force. This release
 backend selection is separate from per-push CI, which is Cargo-only on
 GitHub-hosted runners; the full BuildBuddy graph runs nightly and on the tag

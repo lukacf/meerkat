@@ -855,13 +855,6 @@ elif name == "reusable-on-dispatch":
 elif name == "windows-verify-moving-image":
     # The verify job back on the label whose image GitHub moves.
     replace_once("    runs-on: windows-2025-vs2026\n", "    runs-on: windows-latest\n")
-elif name == "windows-build-default-runner":
-    # The build job on another runner while MEERKAT_RELEASE_BUILD_RUNNER is
-    # unset: the default must stay the hosted ubuntu-24.04 runner.
-    replace_once(
-        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-24.04\"') }}\n",
-        "    runs-on: ${{ fromJSON(vars.MEERKAT_RELEASE_BUILD_RUNNER || '\"ubuntu-latest\"') }}\n",
-    )
 elif name == "both-defects":
     replace_once(
         MEASUREMENT_STEP_IF,
@@ -1724,13 +1717,6 @@ run_doctor "${TEST_ROOT}/doctor-windows.yml" "${TEST_ROOT}/doctor-windows.log"
 if ! grep -Fxq "$WINDOWS_FAIL" "${TEST_ROOT}/doctor-windows.log"; then
   fail "doctor does not report \`${WINDOWS_FAIL}\` for a workflow that verifies the Windows binaries on windows-latest" \
     "$(cat "${TEST_ROOT}/doctor-windows.log")"
-fi
-
-mutate windows-build-default-runner "${TEST_ROOT}/doctor-windows-runner.yml"
-run_doctor "${TEST_ROOT}/doctor-windows-runner.yml" "${TEST_ROOT}/doctor-windows-runner.log"
-if ! grep -Fxq "$WINDOWS_FAIL" "${TEST_ROOT}/doctor-windows-runner.log"; then
-  fail "doctor does not report \`${WINDOWS_FAIL}\` for a workflow whose Windows build does not default to the hosted ubuntu-24.04 runner" \
-    "$(cat "${TEST_ROOT}/doctor-windows-runner.log")"
 fi
 
 mutate cache-xwin-dispatch-save "${TEST_ROOT}/doctor-caches.yml"

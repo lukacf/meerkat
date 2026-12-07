@@ -1505,6 +1505,27 @@ async fn workgraph_method_answer(
             }
             Ok(answer)
         }
+        _ => {
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                workgraph_write_answer(service, admission, surface, method, params, object)
+            })
+            .await
+        }
+    }
+}
+
+// A graph read must not carry the construction frames of the mutation arms.
+// The write still runs on the same task with the same admission and caller.
+async fn workgraph_write_answer(
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+    params: &Value,
+    object: Map<String, Value>,
+) -> Result<Value, JsonRpcError> {
+    let mob_id = &admission.mob_handle().definition().id;
+    match method {
         "meta/workgraph/create" => {
             // The released request and, beside it in the same params, the
             // targets the new item starts with.

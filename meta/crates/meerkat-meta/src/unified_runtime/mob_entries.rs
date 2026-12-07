@@ -1920,10 +1920,9 @@ impl MobEntries {
         // leaves the second: a mob that is being loaded is found in one of
         // the two, and a mob whose entry was put in meanwhile is found
         // loaded.
-        let building = locked(&self.building).contains_key(named);
-        let being_made = locked(&self.making).contains(named);
+        let waiting = self.waits_for_its_entry(named);
         let entry = locked(&self.entries).get(named).cloned();
-        // Asked again after the three reads. The table's close says that it
+        // Asked again after the lookups. The table's close says that it
         // is closing before it takes the entries out and clears the builds:
         // a read that began before the close and ended after it finds
         // nothing in all three, which is no reading of a mob that was
@@ -1934,7 +1933,7 @@ impl MobEntries {
         }
         match entry {
             Some(entry) if !entry.actor_closed() => TableRead::Loaded(entry),
-            _ if building || being_made => TableRead::BeingLoaded,
+            _ if waiting => TableRead::BeingLoaded,
             Some(_) => TableRead::NotRead,
             None => TableRead::NotLoaded,
         }

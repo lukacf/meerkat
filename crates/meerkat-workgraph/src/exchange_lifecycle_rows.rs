@@ -995,6 +995,98 @@ fn a_seat_whose_mob_was_loaded_again_or_has_no_load_number_is_not_pinned() {
 }
 
 #[test]
+fn a_restored_exchange_admits_at_its_limit_and_can_still_remove_above_it() {
+    const LIMIT: u64 = 256;
+    // Restore the same table a previous run could have written: the original
+    // pairs were removed at revision 2, which also installed to-ops. No
+    // replay of unrelated intermediate declarations is needed for this read.
+    let mut rows: Vec<_> = (1..LIMIT)
+        .map(|n| {
+            let mut old = to_ops();
+            old.pair = pair(&format!("retired-{n:03}"));
+            withdrawn(old, 1, 2)
+        })
+        .collect();
+    rows.push(in_force(to_ops(), 2));
+    let mut exchange = WorkExchangeLifecycle::new();
+    exchange.open(true, true, LIMIT).expect("open");
+    assert_eq!(
+        exchange.adopt_record(&WorkExchangeRecordRead::Document(WorkExchangeRecord::new(
+            2,
+            rows,
+            vec![],
+        ))),
+        Ok(Ok(WorkExchangeRecordAnswer::Adopted { revision: 2 }))
+    );
+
+    let commit = |exchange: &mut WorkExchangeLifecycle, revision| {
+        assert_eq!(exchange.mark_apply(), Ok(revision));
+        let written = exchange
+            .record_to_write()
+            .expect("read the mark")
+            .expect("record");
+        let answer = exchange
+            .apply_written(&WorkExchangeSeatsRead::default(), &BTreeMap::new())
+            .expect("commit");
+        assert_eq!(answer.outcome, WorkExchangeApplyOutcome::Applied);
+        assert_eq!(exchange.record().expect("committed record"), written);
+        written
+    };
+    let count_withdrawn = |record: &WorkExchangeRecord| {
+        record
+            .rows
+            .iter()
+            .filter(|row| matches!(row.standing, WorkExchangeTableStanding::Withdrawn { .. }))
+            .count()
+    };
+
+    // Replacing to-ops leaves exactly the limit of withdrawn rows.
+    assert_eq!(
+        exchange.declare(&declaration(3, vec![to_legal("lee")])),
+        Ok(Ok(WorkExchangeDeclarationVerdict::Step))
+    );
+    let at_limit = commit(&mut exchange, 3);
+    assert_eq!(count_withdrawn(&at_limit), 256);
+    assert_eq!(
+        exchange.row(&key("to-legal", 3)),
+        Ok(Some(in_force(to_legal("lee"), 3)))
+    );
+
+    // Replacing the one remaining row would leave 257. Refusal does not
+    // write or consume the proposed revision.
+    assert_eq!(
+        exchange.declare(&declaration(4, vec![to_ops()])),
+        Ok(Ok(WorkExchangeDeclarationVerdict::TooManyWithdrawn))
+    );
+    let proposed = exchange
+        .record_after_the_declaration()
+        .expect("read")
+        .expect("proposal");
+    assert_eq!(count_withdrawn(&proposed), 257);
+    assert_eq!(exchange.record_to_write(), Ok(None));
+    assert_eq!(
+        exchange.mark_apply(),
+        Err(WorkExchangeFault::Invalid(
+            WorkExchangeLifecycleInvalid::NotAStep
+        ))
+    );
+    assert_eq!(exchange.record_to_write(), Ok(None));
+    exchange.abandon_declaration().expect("abandon refusal");
+    assert_eq!(exchange.record(), Ok(at_limit));
+
+    // The same live state and revision can remove that row. No row remains
+    // in force, and the record really committed all 257 withdrawals.
+    assert_eq!(
+        exchange.declare(&declaration(4, vec![])),
+        Ok(Ok(WorkExchangeDeclarationVerdict::Step))
+    );
+    let removed = commit(&mut exchange, 4);
+    assert_eq!(removed.revision, 4);
+    assert_eq!(removed.rows.len(), 257);
+    assert_eq!(count_withdrawn(&removed), 257);
+}
+
+#[test]
 fn a_declaration_under_way_is_read_as_the_record_it_would_leave() {
     // Two withdrawn rows stand, and the run takes no new row over more
     // than two.

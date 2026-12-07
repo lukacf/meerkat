@@ -555,7 +555,7 @@ checks = {
     "refuses a differing installed config": "config-mismatch" in STARTUP,
     "signs a per-boot certificate for the tunnel and internal IP": "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:${internal_ip}" in STARTUP,
     "destroys the CA key": 'rm -f "${tls}/ca.key"' in STARTUP,
-    "checks readiness over TLS with the CA": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz"' in STARTUP,
+    "checks readiness over TLS with the CA, for the server type it runs": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz?server-type=buildbuddy-server"' in STARTUP,
     "reports the config hash and CA": "report config-sha256" in STARTUP and "report tls-ca" in STARTUP,
     "generates a per-boot JWT key": "BB_AUTH_JWT_KEY=" in STARTUP and "/dev/urandom" in STARTUP,
 }

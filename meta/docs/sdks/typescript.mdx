@@ -657,6 +657,17 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `directory({ query?, after? })` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
+| `launchPreview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+`launchPreview` previews the roster this launch was given over the mob as it
+is stored, so it takes no roster. Each agent's `change.kind` is `create`,
+`keep`, `change_role`, `refused` or `unknown`, and its `session.state` is
+`resumable`, `fresh`, `unrestorable` or `unknown_until_launch`; each comes
+with a `reason` from a closed vocabulary (`LAUNCH_CHANGE_REASONS`,
+`LAUNCH_SESSION_REASONS`) and a `detail` sentence. A candidate launch
+(`mob_composition`) answers it over a stopped mob, which stays stopped: that
+is how a host reads what an authoritative start of the same roster would do.
+See [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
 refused `owns_mobs` (a mob a member release recorded as kept does not

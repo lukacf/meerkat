@@ -145,6 +145,7 @@ mod declare;
 mod identity_family;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
+mod launch_preview;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod launch_preview_tests;
@@ -164,6 +165,10 @@ pub(crate) use declare::HostedIdentities;
 pub use instruction_append::{
     INSTRUCTIONS_NAMESPACE, RESERVED_INSTRUCTION_NAMESPACE_PREFIX,
     is_reserved_instruction_namespace,
+};
+pub use launch_preview::{
+    LaunchChange, LaunchChangeKind, LaunchChangeReason, LaunchPreview, LaunchPreviewEntry,
+    LaunchRole, LaunchSession, LaunchSessionReason, LaunchSessionState,
 };
 pub(crate) use records::host_pending_members_before_build;
 

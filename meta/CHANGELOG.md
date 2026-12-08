@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `meta/identity/launch_preview` previews what the next start of a mob
+  would do with each agent of the launch's roster, without starting
+  anything. For each agent it answers whether the start would create it,
+  keep it or change its role (or would refuse it, or cannot tell yet), and
+  whether its session looks resumable, fresh, unrestorable or unknown until
+  the start, each with a reason from a closed vocabulary and a sentence a
+  person can read. The decision is Core's own verdict for the agent's
+  declaration, read on a copy of the mob's state.
+  - A candidate launch (`mob_composition.authority = "candidate"`) answers
+    it over a mob that reads stopped, where the bootstrap status reports
+    every listed identity `mob_stopped`: this is how a host reads what an
+    authoritative start of the same roster would do before it starts one.
+    The mob is previewed as after its resume and stays stopped.
+  - It is a read. Nothing is declared, seated, moved or woken, no build is
+    composed, no first-boot row is carried out, and no store is written.
+    The bootstrap status is unchanged.
+  - It promises nothing about a later start, which decides again on the
+    state it finds, and it names the listed agents only: a stored agent the
+    roster no longer lists is not in the answer.
+  - It takes no parameter: the roster previewed is the launch's own, and a
+    request that carries a roster is refused (`-32602`).
+  - On the Console (`agent.view`, for the launch mob) a caller is answered
+    the agents the caller may view, decided as the list of the mob's agents
+    decides them, and nothing of any other agent. The revision of the
+    stored definition is answered to the stdio host and to an administrator
+    of the Console's access configuration only.
+  - The SDKs have the call as `identities.launch_preview()` (Python) and
+    `identities.launchPreview()` (TypeScript), with the vocabularies
+    `LAUNCH_CHANGE_KINDS`, `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES`
+    and `LAUNCH_SESSION_REASONS`. A Rust embedder calls
+    `IdentityRuntime::launch_preview`.
+  - See
+    [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+
 ### Fixed
 
 - Agent memory: a contextual recall reads words with letters outside

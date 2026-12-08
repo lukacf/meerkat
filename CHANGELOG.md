@@ -35,6 +35,32 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- `meerkat-store-conformance`: the host store chapter's
+  `an_acquire_dropped_part_way` row, after
+  `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
+  holder's exclusive acquire on its own handle is polled once and dropped,
+  as Core drops an acquire of its re-acquire at its timeout, and the holder
+  acquires again on that handle. The store says what the dropped call left:
+  a renew of the holder's token succeeds, or answers `FencedOut` naming a
+  token above it, which must renew as the current token does. With a lease
+  live again, the handle's next exclusive acquire must answer `Held` naming
+  that holder, never a grant, and the takeover after it a token above every
+  token the store named, with the holder's remaining lease. An acquire that
+  answers at its first poll is not dropped, and the row checks nothing more.
+  **The row can fail a store that passed the chapter before:** one whose
+  handle answers a later acquire from what it kept of a dropped one (the
+  grant the dropped call was given, a decision made on what it read, the
+  lease it read), one whose handle cannot acquire again after a dropped
+  acquire, and one that answers `FencedOut` naming a token it does not
+  renew. Run the chapter against your store before you upgrade. The row
+  calls `HostStoreFactory::lapse_fence_leases` once more, four times in the
+  chapter, so a factory that waits leases out runs one lease longer. Three
+  canary stores in the crate's tests fail the row, and two tests run the
+  reference store behind a handle whose acquire stops before the store
+  decides it, or between its grant and the handle's answer.
+
 ### Fixed
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the

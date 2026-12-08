@@ -570,7 +570,7 @@ run_lint lint-findings plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 \
 check "lint-findings: findings in the tree are exit 1" exit_is 1
 check "lint-findings: the finding is printed" has_line stdout ".github/workflows/build.yml:1:1: a finding [syntax-check]"
 check "lint-findings: the verdict says the check failed" has_line stderr \
-  "workflow-lint: the findings above fail the check (actionlint ${version}); one that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
+  "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
 
 run_lint lint-did-not-lint plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=3
 check "lint-did-not-lint: a linter that fails to lint is exit 2, not a finding" exit_is 2
@@ -713,7 +713,7 @@ done
 check "lint-blocked-event: and nowhere else (a comment, an input, a variable, a condition, a script, a nested \`on\`, a longer name)" \
   test "$(grep -c -F '[blocked-event]' "$case_dir/stdout")" = 10
 check "lint-blocked-event: the verdict says the check failed" has_line stderr \
-  "workflow-lint: the findings above fail the check (actionlint ${version}); one that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
+  "workflow-lint: the findings above fail the check (actionlint ${version}); a finding of the linter that is not a defect gets an ignore in .github/actionlint.yaml, with its reason"
 
 run_lint lint-blocked-event-files blocked-event "$STANDINS/pinned" -- .github/workflows/scalar.yml .github/workflows/elsewhere.yml
 check "lint-blocked-event-files: a named file started by the blocked event is exit 1" exit_is 1

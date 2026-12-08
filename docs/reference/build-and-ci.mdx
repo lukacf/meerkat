@@ -749,6 +749,15 @@ that is not a defect gets an ignore in that file, with its reason. Before it
 lints the tree, the same command has to fail on each fixture defect under
 `scripts/tests/fixtures/workflow-lint`.
 
+The target also fails a workflow whose `on:` names the `pull_request_target`
+event. In a public repository GitHub
+[blocks that event by default](https://docs.github.com/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+unless an Actions policy allows it, and this repository has none: such a
+workflow ends every run as a startup failure with no job and no stated
+reason. `pull_request` is the event to use. A pull request from a branch of
+this repository can be given a write token there; one from a fork gets a
+read-only token whatever the workflow asks for.
+
 `scripts/install-actionlint.sh` installs the one release the check runs,
 verified against a pinned sha256, on Linux and macOS; without that binary the
 target fails and says so. The lint does not read the steps inside a composite

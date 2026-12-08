@@ -817,12 +817,15 @@ and its CI must be green before a release tag (`require_ci_green`):
   actions they use, fails on an expression that names a context its key does
   not have (GitHub refuses such a file whole, so a scheduled or dispatch-only
   workflow would not start), an unknown key, a `needs` on a missing job, an
-  undeclared input of a local action or a reusable workflow, and a
+  undeclared input of a local action or a reusable workflow, a
   configuration variable `.github/actionlint.yaml` does not list (a pull
-  request that adds a `vars.` name to a workflow adds it to that list). The
-  same command must first fail on each fixture defect under
-  `scripts/tests/fixtures/workflow-lint`; it reads neither the steps inside
-  a composite action nor the `run:` scripts.
+  request that adds a `vars.` name to a workflow adds it to that list), and
+  a workflow whose `on:` names `pull_request_target` (GitHub blocks that
+  event by default in a public repository with no Actions policy that allows
+  it, so each run ends as a startup failure with no job; `pull_request` is
+  the event to use). The same command must first fail on each fixture defect
+  under `scripts/tests/fixtures/workflow-lint`; it reads neither the steps
+  inside a composite action nor the `run:` scripts.
 - `ci-lanes-selftest` (`make ci-lanes-selftest`) and
   `path-classifier-selftest` (`make path-classifier-selftest`) (always): the
   planner self-tests, each in a job of its own beside `fmt-governance`; like

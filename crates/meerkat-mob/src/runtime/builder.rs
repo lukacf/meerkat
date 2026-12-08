@@ -14113,16 +14113,17 @@ pub(super) const RESUME_AUTHORITY_VERDICTS: usize = 4;
 /// Why the failed provision of a member's durable session is to be retried,
 /// if it is: nothing was provisioned, and the cause clears on its own. The
 /// session's durable authority moved under the resume verdict the provision
-/// carried (the owner's typed transient verdict: a fresh verdict reads the
-/// session as it then stands), the session answered busy, or its store could
-/// not serve the build now
+/// carried (the owner's typed reason: a fresh verdict reads the session as
+/// it then stands), the session answered busy, or its store could not serve
+/// the build now
 /// ([`super::actor::SessionStoreFailureClass::Unavailable`], a transcript
 /// revision conflict with a concurrent writer included). Every other cause
 /// fails the member's restore, as before: a session another runtime owner
 /// hosts or whose hosting claim cannot be taken among them, which clear only
-/// when that owner lets go.
+/// when that owner lets go, and every other resume refusal.
 #[cfg(feature = "runtime-adapter")]
 fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRestoreCause> {
+    use crate::error::SessionResumeUnavailableReason;
     use meerkat_core::service::SessionError;
 
     fn session_error_clears(error: &SessionError) -> bool {
@@ -14140,13 +14141,9 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
     match error {
         MobError::SharedLifecycleFailure(inner) => retryable_durable_provision_failure(inner),
         MobError::SessionUnavailableForResume {
-            verdict: Some(verdict),
+            reason: SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization,
             ..
-        } if verdict.terminality
-            == super::session_service::ResumeVerdictTerminality::TransientRetryable =>
-        {
-            Some(RetryableRestoreCause::ResumeAuthorityMoved)
-        }
+        } => Some(RetryableRestoreCause::ResumeAuthorityMoved),
         MobError::SessionError(error) if session_error_clears(error) => {
             Some(RetryableRestoreCause::RestoreUnavailable)
         }
@@ -14159,23 +14156,23 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
 /// (the takeover of its exact attachment) still in flight past the caller's
 /// budget or not yet admitted, whose retry joins it, a session service
 /// that cannot serve the member now ([`session_error_is_retryable`]), or a
-/// resume verdict the session's owner issued as transient (its durable
-/// authority moved while the body was read: the next verdict reads it
+/// resume the session's owner refused because the session's durable
+/// authority moved while its body was read (the next verdict reads it
 /// again). Such a restore never breaks the member: it ends retryable, and
 /// the member stays Dormant with its boot obligation owed. Any other cause
-/// breaks only that member, with its typed reason.
+/// breaks only that member, with its typed reason: every other resume
+/// refusal is one, an archived session that cannot be revived yet included,
+/// although its owner issues that refusal as one that may change.
 pub(super) fn restore_error_is_retryable(error: &MobError) -> bool {
+    use crate::error::SessionResumeUnavailableReason;
+
     match error {
         MobError::LifecycleOperationPending { .. }
         | MobError::LifecycleOperationAdmissionPending { .. } => true,
         MobError::SharedLifecycleFailure(inner) => restore_error_is_retryable(inner),
         MobError::SessionError(error) => session_error_is_retryable(error),
-        MobError::SessionUnavailableForResume {
-            verdict: Some(verdict),
-            ..
-        } => {
-            verdict.terminality
-                == super::session_service::ResumeVerdictTerminality::TransientRetryable
+        MobError::SessionUnavailableForResume { reason, .. } => {
+            *reason == SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization
         }
         _ => false,
     }
@@ -15400,6 +15397,8 @@ async fn restore_resumed_member_body(
     let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
         && session_service.supports_persistent_sessions()
     {
+        use super::session_service::ResumeRejectionKind;
+
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
         // ABSENT session may trigger the replacement search, or the create
@@ -15476,9 +15475,13 @@ async fn restore_resumed_member_body(
                     }
                     break SeatedMemberRestoreOutcome::Provision(Box::new(provision));
                 }
+                // Only this refusal is read again. Every other one is recorded
+                // at its first verdict, an archived session that cannot be
+                // revived yet included, although its owner issues that
+                // refusal as one that may change too.
                 super::session_service::SessionResumeVerdict::Rejected(rejection)
-                    if rejection.terminality
-                        == super::session_service::ResumeVerdictTerminality::TransientRetryable =>
+                    if rejection.kind
+                        == ResumeRejectionKind::AuthorityChangedDuringMaterialization =>
                 {
                     if takes_another_verdict {
                         tracing::debug!(
@@ -15496,7 +15499,7 @@ async fn restore_resumed_member_body(
                     };
                 }
                 super::session_service::SessionResumeVerdict::Rejected(rejection)
-                    if rejection.kind != super::session_service::ResumeRejectionKind::Absent =>
+                    if rejection.kind != ResumeRejectionKind::Absent =>
                 {
                     let hold = rejection.durable_resume_hold();
                     break SeatedMemberRestoreOutcome::Refused(

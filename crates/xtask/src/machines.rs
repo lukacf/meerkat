@@ -576,7 +576,10 @@ fn run_tlc_lane(
                     || (exclusivity
                         && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
                             || (matches!(profile, VerifyProfile::Ci)
-                                && machine.schema.machine.as_str() == "MobMachine"))),
+                                && matches!(
+                                    machine.schema.machine.as_str(),
+                                    "MobMachine" | "WorkDeclaredRowsLifecycleMachine"
+                                )))),
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
@@ -744,6 +747,17 @@ fn run_tlc_lane(
                         coverage
                             .as_ref()
                             .context("Mob kickoff TLC counters missing")?,
+                    )?;
+                }
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "WorkDeclaredRowsLifecycleMachine"
+                {
+                    ensure_work_declared_release_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("declared-rows release TLC counters missing")?,
                     )?;
                 }
                 if exclusivity && let Some(coverage) = &mut coverage {
@@ -1003,6 +1017,28 @@ const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
     "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
     "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
 ];
+
+// Keep both release paths covered after the structural checker closes the
+// machine's last unresolved pair. A static proof is not reachability evidence.
+fn ensure_work_declared_release_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["ReleaseOwed", "ReleaseRows"] {
+        let wrapper = wrappers.get(action).with_context(|| {
+            format!("declared-rows release action {action} missing from catalog")
+        })?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("declared-rows release did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
 
 fn ensure_mob_kickoff_exclusivity_coverage(
     schema: &MachineSchema,

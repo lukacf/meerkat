@@ -864,15 +864,15 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 40
+            timeout_minutes: 70
             machines:
               - meerkat_machine
           - group: mob
-            timeout_minutes: 40
+            timeout_minutes: 50
             machines:
               - mob_machine
           - group: workgraph
-            timeout_minutes: 85
+            timeout_minutes: 100
             machines:
               - work_graph_lifecycle
           - group: session_document
@@ -931,6 +931,19 @@ jobs:
       # for the generic semantic and OOM controls; they run only in that group.
       # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
       # SessionDocument 709.41, remaining 25 machines 2012.59.
+      # Mob reserves 100 more local seconds for its sampled-profile sweep
+      # and kickoff controls, plus another 100 local seconds for member-removal
+      # coverage and eight TLC cases, within the 50-minute group budget.
+      # WorkGraph reserves 300 more local seconds for its 117-second claim
+      # witness and 166-second controls, within the 100-minute group budget.
+      # Meerkat reserves 100 additional local seconds for the context-deferral
+      # witness and its real reachability/invariant controls.
+      # The remaining group reserves another 10 local seconds for the
+      # DetachedJob delivery witness (initially 1.27 s) and controls (5.14 s).
+      # Its rounded 135-minute limit still exceeds 1.3x the slow projection.
+      # Meerkat reserves 400 more local seconds for its six-phase rotation
+      # witness and six controls, within the 70-minute group budget.
+      # Another 100 local seconds cover recovery cancellation and its six cases.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
@@ -992,6 +1005,22 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
         run: make machine-verify-exclusivity
+
+      - name: Live context deferral witness controls
+        if: ${{ matrix.group == 'meerkat' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib live_context_deferral_ --no-tests=fail --test-threads=1
+
+      - name: Detached delivery witness controls
+        if: ${{ matrix.group == 'remaining' }}
+        env:
+          JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
+        run: >-
+          ./scripts/repo-cargo nextest run -p xtask --features machine-authority
+          --lib detached_delivery_ --no-tests=fail --test-threads=1
 
   machine-verify-exclusivity-aggregate:
     name: Transition exclusivity TLC gate

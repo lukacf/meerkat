@@ -1608,6 +1608,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_experimental_execution_custody_is_exact`
 - `live_active_interaction_is_exactly_channel_bound`
 - `live_provider_turn_occupancy_has_exact_interaction`
+- `live_provider_turn_requires_started_conversation`
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`

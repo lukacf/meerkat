@@ -5765,7 +5765,7 @@ async fn every_verdict_of_a_stopped_mobs_preview_is_the_applys_answer_once_it_is
     let roster = || {
         let mut placed = worker_spec("placed");
         placed.placement = Some(dsl::HostId("preview-every-verdict-host".to_string()));
-        DeclaredRoster::partial([
+        DeclaredRoster::partial(vec![
             declared("kept"),
             declared("owed"),
             DeclaredEntry::new(placed),
@@ -6163,7 +6163,7 @@ async fn a_roster_preview_names_the_session_an_owed_seat_resumes() {
     mob.stop().await;
 
     let roster = || {
-        DeclaredRoster::partial([
+        DeclaredRoster::partial(vec![
             declared("revived"),
             declared_as("moved", "lead", crate::MobRuntimeMode::TurnDriven),
             declared_as("held-off", "lead", crate::MobRuntimeMode::TurnDriven),

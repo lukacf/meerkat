@@ -3198,6 +3198,39 @@ pub fn render_machine_semantic_model(
     compiler.render()
 }
 
+/// Canonical model and its exclusivity companion, sharing one name allocation.
+/// The original model is rendered once and still supplies every imported name
+/// that must be reserved before allocating proof operators.
+#[derive(Debug)]
+pub struct MachineVerificationArtifacts {
+    /// Original semantic model, including its canonical audit actions.
+    pub model: String,
+    /// Standalone transition-exclusivity companion.
+    pub exclusivity_model: String,
+    /// Bounded CI configuration for the companion.
+    pub exclusivity_ci_cfg: String,
+    /// Deep configuration for the companion.
+    pub exclusivity_deep_cfg: String,
+}
+
+/// Render related verification files together without re-rendering the original
+/// model for each companion file. Standalone renderers remain available.
+pub fn render_machine_verification_artifacts(
+    schema: &MachineSchema,
+) -> Result<MachineVerificationArtifacts, CompositionTlaError> {
+    let model = render_machine_semantic_model(schema)?;
+    let names = ExclusivityNames::new(schema, &model);
+    let exclusivity_model = MachineTlaCompiler::new(schema).render_exclusivity(&names)?;
+    let exclusivity_ci_cfg = render_exclusivity_cfg_with_names(schema, false, &names)?;
+    let exclusivity_deep_cfg = render_exclusivity_cfg_with_names(schema, true, &names)?;
+    Ok(MachineVerificationArtifacts {
+        model,
+        exclusivity_model,
+        exclusivity_ci_cfg,
+        exclusivity_deep_cfg,
+    })
+}
+
 /// Companion TLC model that checks competing guards without changing the audit model.
 pub fn render_machine_exclusivity_model(
     schema: &MachineSchema,
@@ -3206,7 +3239,8 @@ pub fn render_machine_exclusivity_model(
     if schema.tlc_model.is_some() {
         validate_machine_model(schema)?;
     }
-    MachineTlaCompiler::new(schema).render_exclusivity()
+    let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
+    MachineTlaCompiler::new(schema).render_exclusivity(&names)
 }
 
 /// The same state bounds and original invariants, plus transition exclusivity.
@@ -3217,13 +3251,21 @@ pub fn render_machine_exclusivity_cfg(
     deep: bool,
 ) -> Result<String, CompositionTlaError> {
     let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
+    render_exclusivity_cfg_with_names(schema, deep, &names)
+}
+
+fn render_exclusivity_cfg_with_names(
+    schema: &MachineSchema,
+    deep: bool,
+    names: &ExclusivityNames,
+) -> Result<String, CompositionTlaError> {
     let domain_samples: &[(&str, usize)] = if !deep && schema.machine.as_str() == "MobMachine" {
         &[("AgentIdentityValues", 1), ("AgentRuntimeIdValues", 1)]
     } else {
         &[]
     };
     let cfg = render_machine_cfg_with_domain_samples(schema, deep, domain_samples)?;
-    instrument_exclusivity_cfg(schema, &cfg, &names)
+    instrument_exclusivity_cfg(schema, &cfg, names)
 }
 
 fn instrument_exclusivity_cfg(
@@ -11707,9 +11749,7 @@ impl<'a> MachineTlaCompiler<'a> {
         Ok(())
     }
 
-    fn render_exclusivity(&self) -> Result<String, CompositionTlaError> {
-        let names =
-            &ExclusivityNames::new(self.schema, &render_machine_semantic_model(self.schema)?);
+    fn render_exclusivity(&self, names: &ExclusivityNames) -> Result<String, CompositionTlaError> {
         let mut out = String::new();
         pushln!(&mut out, "---- MODULE exclusivity ----");
         pushln!(&mut out, "EXTENDS model");

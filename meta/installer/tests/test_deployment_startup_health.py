@@ -15,6 +15,11 @@ from test_deployment import Guide, Implementation, Service, submit
 
 
 TOKEN = "private-health-fixture-token"
+# A Console check that passes ends when the Console answers well, so a wide
+# window costs a row nothing: it only has to outlast a slow host.
+CONSOLE_START_WINDOW = 30
+# For rows whose asserted outcome is the expiry of that window itself.
+EXPIRING_CONSOLE_START_WINDOW = 0.15
 
 
 class ConsoleFixture:
@@ -72,12 +77,15 @@ async def fixture(tmp_path, monkeypatch):
         "status": "available", "observed_at": "2026-10-03T08:00:00+00:00"}
     monkeypatch.setattr(module, "require_available_console_port", available)
     monkeypatch.setattr(deployment, "require_available_console_port", available)
-    monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", 0.15)
     monkeypatch.setattr(module, "CONSOLE_START_RETRY_INTERVAL", 0.01)
     monkeypatch.setattr(module, "console_health_headers", lambda destination: {"Authorization": "Bearer " + TOKEN})
     consoles, servers, supervisors = [], [], []
 
-    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0):
+    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0,
+                     console_start_timeout=CONSOLE_START_WINDOW):
+        # The window belongs to the supervisor created here, so it is set
+        # here: a row asks for the one its outcome needs.
+        monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", console_start_timeout)
         console = ConsoleFixture(responses, blocked=blocked, delay=console_delay)
         server = await asyncio.start_server(console.handle, "127.0.0.1", 0)
         consoles.append(console)
@@ -521,7 +529,8 @@ async def test_pre_bootstrap_eof_cannot_retain_previous_ready_health(fixture):
     (200, {"identities": [{}]}, "invalid_response"),
 ])
 async def test_never_ready_is_bounded_and_reports_only_safe_diagnostic(fixture, monkeypatch, status, payload, category):
-    supervisor, definition, console = await fixture([(status, payload)])
+    supervisor, definition, console = await fixture([(status, payload)],
+        console_start_timeout=EXPIRING_CONSOLE_START_WINDOW)
     import launchkit.deployment_worker as module
     original = module.update_receipt
     observed = []
@@ -568,7 +577,8 @@ async def test_private_authorization_failure_is_safe_and_never_sends(fixture, mo
 
 
 async def test_deadline_cancels_inflight_probe_and_reaps_owned_child(fixture):
-    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True,
+        console_start_timeout=EXPIRING_CONSOLE_START_WINDOW)
     with pytest.raises(RuntimeError, match="health check failed \\(timeout\\)"):
         await asyncio.wait_for(supervisor.start(definition), 3)
     receipt = assert_unready(supervisor)
@@ -610,8 +620,7 @@ async def test_successful_identity_response_parsed_after_deadline_never_publishe
     assert receipt["startup_console_health"]["category"] == "timeout"
 
 
-async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
+async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
     await asyncio.wait_for(console.admitted.wait(), 30)
@@ -622,8 +631,7 @@ async def test_stop_interrupts_inflight_probe_without_waiting_for_deadline(fixtu
     assert receipt["startup_console_health"]["status"] == "interrupted"
 
 
-async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
+async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True, child_lifetime=0.15)
     with pytest.raises(RuntimeError, match="child_exited"):
         await asyncio.wait_for(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")), 3)
@@ -631,8 +639,7 @@ async def test_child_exit_interrupts_inflight_probe_without_readiness(fixture, m
     assert len(console.requests) == 1 and receipt["startup_console_health"]["category"] == "child_exited"
 
 
-async def test_task_cancellation_reaps_child_and_does_not_publish_ready(fixture, monkeypatch):
-    monkeypatch.setattr("launchkit.deployment_worker.CONSOLE_START_TIMEOUT", 60)
+async def test_task_cancellation_reaps_child_and_does_not_publish_ready(fixture):
     supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("must not publish ready")))
     await asyncio.wait_for(console.admitted.wait(), 30)

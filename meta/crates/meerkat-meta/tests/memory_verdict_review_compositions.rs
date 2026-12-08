@@ -15,7 +15,7 @@
 //! - the library builder with a roster: a roster agent, and a Console side
 //!   chat forked from it (`meta/fork_member`);
 //! - the library builder without a roster: a spawned member, a Console side
-//!   chat forked from it, and a member the host seats private to a person.
+//!   chat forked from it, and a member the host declares private to a person.
 //!
 //! With the steward on, the tool lists `verdicts` and `keep` among its
 //! actions, takes their two arguments and says what they do. With it off the
@@ -700,7 +700,7 @@ fn a_gateway_without_a_memory_steward_offers_the_agents_of_its_mobs_the_released
 const AGENT: &str = "host-a";
 /// The Console side chat forked from [`AGENT`].
 const SIDE_CHAT: &str = "host-a-side";
-/// The member the host seats private to a person.
+/// The member the host declares private to a person.
 const PRIVATE_MEMBER: &str = "ledger";
 
 const TURN_OF_THE_AGENT: &str = "AGENT-TURN say what you know";
@@ -970,9 +970,9 @@ async fn stdio_rpc(
 /// again while the agent's last run is still ending.
 async fn fork_the_side_chat(runtime: &UnifiedRuntime) {
     let console = runtime.build_reference_app_router(decision_state());
-    let mut forked = Value::Null;
-    for _ in 0..100 {
-        forked = console_rpc(
+    let deadline = Instant::now() + TURN_BOUND;
+    let forked = loop {
+        let forked = console_rpc(
             &console,
             "meta/fork_member",
             json!({ "source_member_id": AGENT, "agent_identity": SIDE_CHAT }),
@@ -981,11 +981,11 @@ async fn fork_the_side_chat(runtime: &UnifiedRuntime) {
         let data = &forked["error"]["data"];
         let not_yet =
             data["cause"] == json!("running") || data["kind"] == json!("fork_source_unavailable");
-        if !not_yet {
-            break;
+        if !not_yet || Instant::now() >= deadline {
+            break forked;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     assert!(
         forked["error"].is_null(),
         "the side chat is forked: {forked:#}"
@@ -998,7 +998,7 @@ struct OfferedByABuilderLaunch {
     agent: OfferedMemoryTool,
     /// The Console side chat's, forked from that agent.
     side_chat: OfferedMemoryTool,
-    /// The member's the host seats private to a person, where the launch
+    /// The member's the host declares private to a person, where the launch
     /// has no roster.
     private_member: Option<OfferedMemoryTool>,
 }
@@ -1093,7 +1093,7 @@ async fn turn_of(runtime: &UnifiedRuntime, name: &str, text: &str) {
 /// One launch of the library builder without a roster on a state directory
 /// of its own, with the bundled agent memory stack and its steward when
 /// `steward` says so: a spawned member takes one turn, a Console side chat
-/// is forked from it and takes one, and a member the host seats private to
+/// is forked from it and takes one, and a member the host declares private to
 /// a person takes one.
 async fn offered_by_a_builder_launch_without_a_roster(steward: bool) -> OfferedByABuilderLaunch {
     let state = tempfile::tempdir().expect("state dir");
@@ -1126,7 +1126,7 @@ async fn offered_by_a_builder_launch_without_a_roster(steward: bool) -> OfferedB
     turn_of(&runtime, SIDE_CHAT, TURN_OF_THE_SIDE_CHAT).await;
     let side_chat = client.memory_tool_of_the_turn(TURN_OF_THE_SIDE_CHAT).await;
 
-    // A host may declare the label on a member it seats.
+    // A host may declare the label on a member it spawns.
     Box::pin(
         runtime.mob_handle().spawn_spec(
             SpawnMemberSpec::new("worker", meerkat_mob::AgentIdentity::from(PRIVATE_MEMBER))
@@ -1137,7 +1137,7 @@ async fn offered_by_a_builder_launch_without_a_roster(steward: bool) -> OfferedB
         ),
     )
     .await
-    .expect("seat a member private to a person");
+    .expect("spawn a member private to a person");
     turn_of(&runtime, PRIVATE_MEMBER, TURN_OF_THE_PRIVATE_MEMBER).await;
     let private_member = client
         .memory_tool_of_the_turn(TURN_OF_THE_PRIVATE_MEMBER)
@@ -1170,8 +1170,9 @@ async fn a_builder_launch_with_a_roster_offers_an_agent_the_two_actions_and_its_
 
 /// The library builder without a roster and the same stack with its steward
 /// enabled: the model of a spawned member is offered the two actions. A
-/// Console side chat forked from that member, and a member the host seats
-/// private to a person, are offered the tool the last release shipped.
+/// Console side chat forked from that member, and a member the host
+/// declares private to a person, are offered the tool the last release
+/// shipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_builder_launch_without_a_roster_offers_a_member_the_two_actions_and_a_side_chat_and_a_private_member_the_released_tool()
  {
@@ -1188,27 +1189,32 @@ async fn a_builder_launch_without_a_roster_offers_a_member_the_two_actions_and_a
         .assert_is_the_released_tool("a member private to a person");
 }
 
-/// The library builder with the same stack and no steward, with a roster
-/// and without one: every one of those agents is offered the `memory` tool
-/// the last release shipped, digest for digest.
+/// The library builder with a roster, the same stack and no steward: the
+/// roster agent and its Console side chat are both offered the `memory`
+/// tool the last release shipped, digest for digest.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_builder_launch_without_a_steward_offers_every_agent_the_released_memory_tool() {
-    let with_a_roster = offered_by_a_builder_launch_with_a_roster(false).await;
-    with_a_roster
-        .agent
-        .assert_is_the_released_tool("a roster agent");
-    with_a_roster
+async fn a_builder_launch_with_a_roster_and_no_steward_offers_the_released_memory_tool() {
+    let offered = offered_by_a_builder_launch_with_a_roster(false).await;
+    offered.agent.assert_is_the_released_tool("a roster agent");
+    offered
         .side_chat
         .assert_is_the_released_tool("a Console side chat of a roster agent");
+}
 
-    let without_a_roster = offered_by_a_builder_launch_without_a_roster(false).await;
-    without_a_roster
+/// The library builder without a roster, the same stack and no steward: the
+/// spawned member, its Console side chat and the member private to a person
+/// are each offered the `memory` tool the last release shipped, digest for
+/// digest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_builder_launch_without_a_roster_or_a_steward_offers_the_released_memory_tool() {
+    let offered = offered_by_a_builder_launch_without_a_roster(false).await;
+    offered
         .agent
         .assert_is_the_released_tool("a spawned member");
-    without_a_roster
+    offered
         .side_chat
         .assert_is_the_released_tool("a Console side chat of a spawned member");
-    without_a_roster
+    offered
         .private_member
         .expect("the private member took a turn")
         .assert_is_the_released_tool("a member private to a person");

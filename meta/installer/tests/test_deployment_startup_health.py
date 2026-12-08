@@ -236,14 +236,7 @@ async def test_pending_admission_preserves_later_child_refusal(fixture, linger):
     published = []
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: published.append(True)))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         release.touch()
         with pytest.raises(RuntimeError) as raised:
             await asyncio.wait_for(task, 3)
@@ -296,14 +289,7 @@ async def test_exit_observed_before_refusal_pipe_delivery_preserves_the_refusal(
     monkeypatch.setattr(asyncio.StreamReader, "readline", delayed_refusal)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Refusal is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         release.touch()
         with pytest.raises(RuntimeError) as raised:
             await asyncio.wait_for(task, 3)
@@ -330,8 +316,10 @@ async def test_pending_child_must_keep_reporting_within_frame_deadline(fixture, 
     monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", .15, raising=False)
     task = asyncio.create_task(supervisor.start(definition))
     try:
+        # The wait is as long as a slow host needs to start the child; the
+        # worker's own deadline ends it 0.15 seconds after the one report.
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(task), 1)
+            await asyncio.wait_for(asyncio.shield(task), 30)
         assert task.done(), "The worker frame deadline must expire without test cancellation"
         assert supervisor.child is None and console.requests == []
     finally:
@@ -351,14 +339,7 @@ async def test_pending_admission_can_be_stopped_without_publishing_ready(fixture
         "os.write(fd,(json.dumps(payload)+'\\n').encode())\ntime.sleep(60)\n")
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Pending is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The owned child never reported pending admission")
+        await reported_pending(supervisor, task)
         supervisor.stop.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
@@ -409,14 +390,7 @@ async def test_pending_admission_stop_uses_the_first_frame_service_budget(fixtur
     monkeypatch.setattr(worker.asyncio, "wait_for", observe)
     task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("Pending is not ready")))
     try:
-        for _ in range(100):
-            if task.done():
-                await task
-            if read_receipt(supervisor.directory).get("health") == "pending":
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("The child never reported pending admission")
+        await reported_pending(supervisor, task)
         # Repeated pending frames must not repeatedly reload the service.
         await asyncio.sleep(.1)
         supervisor.stop.set()

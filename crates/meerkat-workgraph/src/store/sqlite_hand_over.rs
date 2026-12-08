@@ -169,21 +169,27 @@ where
 }
 
 /// What this crate's own rows count on the thread that runs a store
-/// operation (`wait_read_probe`), taken to the thread that awaited it.
-/// Outside those rows nothing is counted and nothing is carried.
+/// operation (`wait_read_probe`, `item_read_probe`), taken to the thread
+/// that awaited it. Outside those rows nothing is counted and nothing is
+/// carried.
 mod counted_by_the_rows {
     pub(super) struct Counting;
 
     pub(super) struct Counted {
         #[cfg(test)]
         reads: (usize, usize),
+        #[cfg(test)]
+        item_rows: usize,
     }
 
     pub(super) fn begin() -> Counting {
         // A blocking thread is reused: what an earlier operation left
         // counted on it is not this operation's.
         #[cfg(test)]
-        let _ = super::super::wait_read_probe::take();
+        {
+            let _ = super::super::wait_read_probe::take();
+            let _ = super::super::item_read_probe::take();
+        }
         Counting
     }
 
@@ -192,6 +198,8 @@ mod counted_by_the_rows {
             Counted {
                 #[cfg(test)]
                 reads: super::super::wait_read_probe::take(),
+                #[cfg(test)]
+                item_rows: super::super::item_read_probe::take(),
             }
         }
     }
@@ -199,7 +207,10 @@ mod counted_by_the_rows {
     impl Counted {
         pub(super) fn carry_to_this_thread(self) {
             #[cfg(test)]
-            super::super::wait_read_probe::add(self.reads);
+            {
+                super::super::wait_read_probe::add(self.reads);
+                super::super::item_read_probe::add(self.item_rows);
+            }
         }
     }
 }

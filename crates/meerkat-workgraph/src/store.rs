@@ -5957,6 +5957,37 @@ pub(crate) mod wait_read_probe {
     }
 }
 
+/// How many item rows the SQLite store decoded, counted in this crate's own
+/// tests: the rows that pin what a write reads of its realm read the count.
+/// Outside those tests the call does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod item_read_probe {
+    #[cfg(test)]
+    thread_local! {
+        static ITEM_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An item row was decoded from its stored text.
+    #[inline]
+    pub(crate) fn item_row_decoded() {
+        #[cfg(test)]
+        ITEM_ROWS.with(|rows| rows.set(rows.get() + 1));
+    }
+
+    /// The count since the last call.
+    #[cfg(test)]
+    pub(crate) fn take() -> usize {
+        ITEM_ROWS.with(|rows| rows.replace(0))
+    }
+
+    /// Count on this thread what another thread counted: a store operation
+    /// that ran on a blocking thread is read by the row that awaited it.
+    #[cfg(test)]
+    pub(crate) fn add(item_rows: usize) {
+        ITEM_ROWS.with(|rows| rows.set(rows.get() + item_rows));
+    }
+}
+
 fn execution_binding_key(
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -11399,7 +11430,10 @@ pub(crate) fn select_item(
     conn.query_row(
         "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
         params![realm_id, namespace.as_str(), id.as_str()],
-        |row| row_json(row, 0),
+        |row| {
+            item_read_probe::item_row_decoded();
+            row_json(row, 0)
+        },
     )
     .optional()
     .map_err(|err| WorkGraphError::Store(err.to_string()))
@@ -11604,7 +11638,10 @@ pub(crate) fn list_sqlite_items(
     list_sqlite_item_rows(
         conn,
         filter,
-        |row| row_json::<WorkItem>(row, 0),
+        |row| {
+            item_read_probe::item_row_decoded();
+            row_json::<WorkItem>(row, 0)
+        },
         |item| item,
     )
 }
@@ -11639,6 +11676,7 @@ fn namespace_items_filter(realm_id: &str, namespace: &WorkNamespace) -> WorkItem
 /// item, as its own reader decodes it, and the targets beside it.
 #[cfg(not(target_arch = "wasm32"))]
 fn row_item_with_targets(row: &rusqlite::Row<'_>) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
+    item_read_probe::item_row_decoded();
     let json = row.get::<_, String>(0)?;
     let decode_error = |err: serde_json::Error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))

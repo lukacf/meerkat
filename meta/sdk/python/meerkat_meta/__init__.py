@@ -558,6 +558,9 @@ from .tool_content import (
 # The original requester a callback names.
 from .tool_requester import RequesterPrincipal, ToolCallRequester
 
+# One call of a host tool: its time limit, and its cut.
+from .host_tool_call import HostToolCall, HostToolCallCut
+
 __all__ = [
     # Builder + Runtime
     "Meta",
@@ -672,6 +675,9 @@ __all__ = [
     # The original requester a callback names
     "RequesterPrincipal",
     "ToolCallRequester",
+    # One call of a host tool: its time limit, and its cut
+    "HostToolCall",
+    "HostToolCallCut",
     # Data models
     "DiscoverySpec",
     "PreSpawnData",

@@ -4,6 +4,7 @@
 
 import { DetachedJobExecution } from "./jobs.js";
 import type { ToolCallRequester } from "./tool-requester.js";
+import type { HostToolCall } from "./host-tool-call.js";
 
 // -- DiscoverySpec --------------------------------------------------------
 
@@ -355,11 +356,15 @@ export function parseNativeRealm(raw: unknown): NativeRealm {
 /**
  * A callback tool handler. Its optional second argument is the original
  * requester of the run the call serves, when the run has one (see
- * {@link ToolCallRequester}); the runtime sets it, never the arguments.
+ * {@link ToolCallRequester}); the runtime sets it, never the arguments. Its
+ * optional third argument is the call itself (see {@link HostToolCall}):
+ * what the call has left of its time limit, and a signal that aborts when
+ * the gateway stops waiting for it.
  */
 export type ToolHandler = (
   args: Record<string, unknown>,
   requester?: ToolCallRequester,
+  call?: HostToolCall,
 ) => unknown | Promise<unknown>;
 
 /**

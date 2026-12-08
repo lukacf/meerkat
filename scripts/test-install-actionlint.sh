@@ -1,0 +1,661 @@
+#!/usr/bin/env bash
+# Contract test for the workflow lint's tool chain, run as written against
+# stand-in archives, a stub gh, curl and uname, and a stub actionlint. No
+# network, no real actionlint, and nothing is installed on the host.
+#
+# scripts/install-actionlint.sh (only its four pinned sha256 values are
+# swapped for the digests of the stand-in archives):
+# - takes the pinned release archive for the machine (Linux or macOS, x86_64
+#   or arm64) through the GitHub API with the job's token first, and from the
+#   anonymous release URL when there is no token or that fails; the token is
+#   unset before the unpacked binary runs;
+# - unpacks only the binary, into <dir>/bin (a directory named for the
+#   version under the user's cache directory by default), runs it once for
+#   its version, and prints its path last;
+# - refuses an archive whose sha256 does not match the pin: both digests are
+#   named, nothing is unpacked or run, the other route is not tried, and an
+#   earlier install stays as it was;
+# - refuses a binary that reports another version or does not run;
+# - fails when the download fails both ways, and on a machine with no pinned
+#   build without downloading anything;
+# - `--print-path` prints the binary's path and does nothing else.
+#
+# scripts/workflow-lint.sh (in a scratch repository, with a stub actionlint):
+# - refuses with exit 2, and says the files were not checked, when there is no
+#   binary, when the binary reports another version, when the configuration
+#   file is missing and when the linter itself does not lint;
+# - takes ACTIONLINT first, then the binary in the installer's directory,
+#   then PATH;
+# - gives the linter the configuration file, switches its shellcheck and
+#   pyflakes integrations off, and passes file arguments through;
+# - exits 1 on findings, and on a local action no workflow uses.
+#
+# The wiring:
+# - ci.yml's always-run Format + governance job installs the linter with the
+#   job's own token and then runs `make workflow-lint`, neither step with a
+#   condition or continue-on-error;
+# - `make workflow-lint` runs the fixture test and then the lint, and
+#   `make ci` and `make ci-smoke` depend on it;
+# - no workflow or action fetches actionlint another way.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHON="${PYTHON:-python3}"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/install-actionlint.XXXXXX")"
+trap '[[ -n "${KEEP_TEST_ROOT:-}" ]] || rm -rf "$TEST_ROOT"' EXIT
+INSTALLER="$REPO_ROOT/scripts/install-actionlint.sh"
+LINT="$REPO_ROOT/scripts/workflow-lint.sh"
+
+for script in "$INSTALLER" "$LINT"; do
+  if [[ ! -f "$script" ]]; then
+    echo "${script#"$REPO_ROOT"/} does not exist" >&2
+    exit 1
+  fi
+done
+version="$(sed -n 's/^ACTIONLINT_VERSION="\(.*\)"$/\1/p' "$INSTALLER")"
+if [[ -z "$version" ]]; then
+  echo "scripts/install-actionlint.sh no longer pins ACTIONLINT_VERSION on a line of its own" >&2
+  exit 1
+fi
+PINS=(ACTIONLINT_SHA256_LINUX_AMD64 ACTIONLINT_SHA256_LINUX_ARM64 ACTIONLINT_SHA256_DARWIN_AMD64 ACTIONLINT_SHA256_DARWIN_ARM64)
+for pin in "${PINS[@]}"; do
+  if ! grep -Eq "^${pin}=\"[0-9a-f]{64}\"\$" "$INSTALLER"; then
+    echo "scripts/install-actionlint.sh no longer pins ${pin} as a 64-digit sha256 on a line of its own" >&2
+    exit 1
+  fi
+done
+release_base="https://github.com/rhysd/actionlint/releases/download/v${version}"
+asset_of() { echo "actionlint_${version}_$1.tar.gz"; }
+
+# Stand-in release archives laid out like the real ones: the binary beside
+# the license, the readme, docs/ and man/. The stand-in binary records each
+# call and whether it saw a GH_TOKEN; asked for its version it prints
+# <reported version> (or exits <version status>); asked to lint it records
+# its arguments, prints STUB_ACTIONLINT_OUTPUT and exits STUB_ACTIONLINT_EXIT.
+make_standin() {
+  local label="$1" reported="$2" version_status="${3:-0}" path="$4"
+  cat > "$path" <<EOF
+#!/usr/bin/env bash
+echo "$label \$* token=\${GH_TOKEN:+set}" >> "\$ACTIONLINT_TEST_RAN"
+if [[ "\${1:-}" == "-version" ]]; then
+  if [[ "$version_status" != 0 ]]; then exit "$version_status"; fi
+  echo "$reported"
+  echo "installed by downloading from release page"
+  exit 0
+fi
+if [[ -n "\${STUB_ACTIONLINT_OUTPUT:-}" ]]; then echo "\$STUB_ACTIONLINT_OUTPUT"; fi
+exit "\${STUB_ACTIONLINT_EXIT:-0}"
+EOF
+  chmod +x "$path"
+}
+make_archive() {
+  local label="$1" reported="$2" version_status="${3:-0}" src="$TEST_ROOT/src-$1"
+  mkdir -p "$src/docs" "$src/man"
+  make_standin "$label" "$reported" "$version_status" "$src/actionlint"
+  echo "stand-in" > "$src/LICENSE.txt"
+  echo "stand-in" > "$src/README.md"
+  echo "stand-in" > "$src/docs/usage.md"
+  echo "stand-in" > "$src/man/actionlint.1"
+  tar -czf "$TEST_ROOT/$label.tar.gz" -C "$src" LICENSE.txt README.md docs man actionlint
+}
+digest_of() { sha256sum "$TEST_ROOT/$1.tar.gz" | cut -d' ' -f1; }
+make_archive linux-amd64 "$version"
+make_archive linux-arm64 "$version"
+make_archive darwin-amd64 "$version"
+make_archive darwin-arm64 "$version"
+make_archive tampered "$version"
+make_archive other-version "0.0.1"
+make_archive broken "$version" 3
+amd64_pin="$(digest_of linux-amd64)"
+tampered_sha="$(digest_of tampered)"
+
+# The installer as written, beside the helper it calls, with only its four
+# pins swapped: for the stand-ins' digests, or with another archive's digest
+# as the Linux x86_64 pin.
+make_scripts() {
+  local dir="$TEST_ROOT/scripts-$1" linux_amd64="$2"
+  mkdir -p "$dir"
+  cp "$REPO_ROOT/scripts/ci-release-asset-download" "$dir/ci-release-asset-download"
+  sed -e "s/^ACTIONLINT_SHA256_LINUX_AMD64=.*/ACTIONLINT_SHA256_LINUX_AMD64=\"${linux_amd64}\"/" \
+    -e "s/^ACTIONLINT_SHA256_LINUX_ARM64=.*/ACTIONLINT_SHA256_LINUX_ARM64=\"$(digest_of linux-arm64)\"/" \
+    -e "s/^ACTIONLINT_SHA256_DARWIN_AMD64=.*/ACTIONLINT_SHA256_DARWIN_AMD64=\"$(digest_of darwin-amd64)\"/" \
+    -e "s/^ACTIONLINT_SHA256_DARWIN_ARM64=.*/ACTIONLINT_SHA256_DARWIN_ARM64=\"$(digest_of darwin-arm64)\"/" \
+    "$INSTALLER" > "$dir/install-actionlint.sh"
+  local changed_lines
+  changed_lines="$(diff "$INSTALLER" "$dir/install-actionlint.sh" | grep -c '^>' || true)"
+  if [[ "$changed_lines" != 4 ]]; then
+    echo "the test copy of scripts/install-actionlint.sh differs in ${changed_lines} lines, not in its four pins" >&2
+    exit 1
+  fi
+}
+make_scripts standin "$amd64_pin"
+make_scripts other-version "$(digest_of other-version)"
+make_scripts broken "$(digest_of broken)"
+
+# The tools the scripts need, and no actionlint: the host's own must not be
+# found. A second set has shasum in place of sha256sum, as macOS does.
+TOOLS="$TEST_ROOT/tools"
+TOOLS_SHASUM="$TEST_ROOT/tools-shasum"
+mkdir -p "$TOOLS" "$TOOLS_SHASUM"
+for tool in bash env cat cut dirname mkdir rm rmdir sha256sum tar gzip mv cp chmod grep sed find sort tail; do
+  ln -s "$(command -v "$tool")" "$TOOLS/$tool"
+  if [[ "$tool" != sha256sum ]]; then ln -s "$(command -v "$tool")" "$TOOLS_SHASUM/$tool"; fi
+done
+REAL_SHASUM="$(command -v shasum)"
+cat > "$TOOLS_SHASUM/shasum" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "\$STUB_LOG_DIR/shasum.log"
+exec "$REAL_SHASUM" "\$@"
+EOF
+chmod +x "$TOOLS_SHASUM/shasum"
+
+# Stand-ins. Each records how it was called. gh and curl serve
+# STUB_<TOOL>_SERVE to their output path or fail the way an unreachable host
+# does; sleep returns at once.
+STUB_BIN="$TEST_ROOT/stub-bin"
+mkdir -p "$STUB_BIN"
+cat > "$STUB_BIN/uname" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  -s) echo "${STUB_UNAME_S:-Linux}" ;;
+  -m) echo "${STUB_UNAME_M:-x86_64}" ;;
+esac
+EOF
+cat > "$STUB_BIN/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$STUB_BIN/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s token=%s\n' "$*" "${GH_TOKEN:+set}" >> "$STUB_LOG_DIR/gh.log"
+out=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == "--output" ]]; then out="${args[i + 1]}"; fi
+done
+case "${STUB_GH_MODE:-fail}" in
+  serve) cp "$STUB_GH_SERVE" "$out" ;;
+  *)
+    echo "HTTP 504: Gateway Timeout (https://api.github.com/repos/rhysd/actionlint/releases/tags/${args[2]})" >&2
+    exit 1
+    ;;
+esac
+EOF
+cat > "$STUB_BIN/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == "-o" ]]; then out="${args[i + 1]}"; fi
+done
+printf '%s token=%s\n' "${args[${#args[@]} - 1]}" "${GH_TOKEN:+set}" >> "$STUB_LOG_DIR/curl.log"
+case "${STUB_CURL_MODE:-fail}" in
+  serve) cp "$STUB_CURL_SERVE" "$out" ;;
+  *)
+    echo "curl: (6) Could not resolve host: github.com" >&2
+    exit 6
+    ;;
+esac
+EOF
+chmod +x "$STUB_BIN"/*
+
+failures=0
+case_dir=""
+install_dir=""
+bin=""
+
+# run_install <label> [VAR=value...] [-- <installer argument>...]
+# runs the installer the way a workflow step runs it: the step's env plus a
+# home directory of the case's own. SCRIPTS names the copy (default: the
+# stand-in pins), CASE_TOOLS the tool set. Without --dir the directory is the
+# default one under that home.
+SCRIPTS=standin
+CASE_TOOLS="$TOOLS"
+run_install() {
+  local label="$1"
+  shift
+  case_dir="$TEST_ROOT/case-$label"
+  mkdir -p "$case_dir/home"
+  local assignments=() arguments=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    assignments+=("$1")
+    shift
+  done
+  if [[ $# -gt 0 ]]; then
+    shift
+    arguments=("$@")
+  fi
+  install_dir="$case_dir/home/.cache/meerkat/actionlint/${version}"
+  local index
+  for ((index = 0; index < ${#arguments[@]}; index++)); do
+    if [[ "${arguments[index]}" == "--dir" ]]; then install_dir="${arguments[index + 1]}"; fi
+  done
+  for assignment in "${assignments[@]}"; do
+    if [[ "$assignment" == XDG_CACHE_HOME=* ]]; then
+      install_dir="${assignment#XDG_CACHE_HOME=}/meerkat/actionlint/${version}"
+    fi
+  done
+  bin="$install_dir/bin/actionlint"
+  local rc=0
+  env -i PATH="$STUB_BIN:$CASE_TOOLS" HOME="$case_dir/home" \
+    STUB_LOG_DIR="$case_dir" ACTIONLINT_TEST_RAN="$case_dir/ran" "${assignments[@]}" \
+    bash --noprofile --norc "$TEST_ROOT/scripts-$SCRIPTS/install-actionlint.sh" "${arguments[@]}" \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" || rc=$?
+  echo "$rc" > "$case_dir/rc"
+}
+
+check() {
+  local label="$1"
+  shift
+  if "$@"; then
+    printf 'PASS %s\n' "$label"
+  else
+    printf 'FAIL %s\n' "$label" >&2
+    failures=$((failures + 1))
+    printf '  exit %s; stdout tail:\n' "$(cat "$case_dir/rc")" >&2
+    tail -n 5 "$case_dir/stdout" | sed 's/^/    /' >&2
+    printf '  stderr tail:\n' >&2
+    tail -n 5 "$case_dir/stderr" | sed 's/^/    /' >&2
+  fi
+}
+
+exit_is() { [[ "$(cat "$case_dir/rc")" == "$1" ]]; }
+has_line() { grep -Fxq -- "$2" "$case_dir/$1"; }
+last_line_is() { [[ "$(tail -n 1 "$case_dir/$1")" == "$2" ]]; }
+is_empty() { [[ ! -s "$case_dir/$1" ]]; }
+not_called() { [[ ! -e "$case_dir/$1.log" ]]; }
+log_is() { [[ "$(cat "$case_dir/$1.log" 2> /dev/null)" == "$2" ]]; }
+ran_is() { [[ "$(cat "$case_dir/ran" 2> /dev/null)" == "$1" ]]; }
+never_ran() { [[ ! -e "$case_dir/ran" ]]; }
+no_binary() { [[ ! -e "$bin" ]]; }
+only_the_binary() { [[ "$(cd "$install_dir" && find . -type f | LC_ALL=C sort)" == "./bin/actionlint" ]]; }
+no_staging() { [[ ! -e "$install_dir/staging" ]]; }
+nothing_created() { [[ ! -e "$install_dir" ]]; }
+asked_gh_for() {
+  log_is gh "release download v${version} --repo rhysd/actionlint --pattern $1 --output $install_dir/staging/$1 --clobber token=set"
+}
+asked_gh_three_times() { [[ "$(grep -c . "$case_dir/gh.log")" == 3 ]]; }
+asked_curl_for() { log_is curl "${release_base}/$1 token="; }
+errors_with() { has_line stderr "::error::install-actionlint: $1"; }
+installed() {
+  local label="$1" route="$2" standin="$3" platform="$4" pin="$5"
+  check "$label: the install succeeds" exit_is 0
+  check "$label: the binary is installed and executable" test -x "$bin"
+  check "$label: the verified binary ran once, for its version, without the token" ran_is "$standin -version token="
+  check "$label: it names the release, the digest and the route" has_line stdout \
+    "install-actionlint: actionlint ${version} (${platform}, sha256 ${pin}, release ${route}) installed"
+  check "$label: the last line is the binary's path" last_line_is stdout "$bin"
+  check "$label: only the binary is unpacked, and no archive is left" only_the_binary
+}
+no_install_reported() { ! grep -Eq '^install-actionlint: .* installed$' "$case_dir/stdout" && ! grep -Fxq -- "$bin" "$case_dir/stdout"; }
+not_installed() {
+  local label="$1"
+  check "$label: no binary is installed" no_binary
+  check "$label: no archive or unpacked file is left" no_staging
+  check "$label: no install and no path is reported" no_install_reported
+}
+
+amd64_asset="$(asset_of linux_amd64)"
+
+run_install api GH_TOKEN=job-token STUB_GH_MODE=serve STUB_GH_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+check "api: the archive comes through the API with the job token" asked_gh_for "$amd64_asset"
+check "api: the anonymous URL is not tried" not_called curl
+installed api api linux-amd64 linux_amd64 "$amd64_pin"
+
+run_install api-fails GH_TOKEN=job-token STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+check "api-fails: the API was tried three times first" asked_gh_three_times
+check "api-fails: then the anonymous release URL, without the token" asked_curl_for "$amd64_asset"
+installed api-fails url linux-amd64 linux_amd64 "$amd64_pin"
+
+run_install no-token STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz" \
+  -- --dir "$TEST_ROOT/case-no-token/custom dir"
+check "no-token: the API is not asked without a token" not_called gh
+check "no-token: the anonymous release URL is" asked_curl_for "$amd64_asset"
+check "no-token: nothing lands in the default directory" test ! -e "$TEST_ROOT/case-no-token/home/.cache"
+installed no-token url linux-amd64 linux_amd64 "$amd64_pin"
+
+run_install xdg XDG_CACHE_HOME="$TEST_ROOT/case-xdg/xdg cache" STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+check "xdg: the default directory is under XDG_CACHE_HOME" test -x "$TEST_ROOT/case-xdg/xdg cache/meerkat/actionlint/${version}/bin/actionlint"
+installed xdg url linux-amd64 linux_amd64 "$amd64_pin"
+
+run_install linux-arm64 STUB_UNAME_M=aarch64 STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-arm64.tar.gz"
+check "linux-arm64: the Linux arm64 archive is the one asked for" asked_curl_for "$(asset_of linux_arm64)"
+installed linux-arm64 url linux-arm64 linux_arm64 "$(digest_of linux-arm64)"
+
+CASE_TOOLS="$TOOLS_SHASUM"
+run_install darwin-arm64 STUB_UNAME_S=Darwin STUB_UNAME_M=arm64 STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/darwin-arm64.tar.gz"
+check "darwin-arm64: the macOS arm64 archive is the one asked for" asked_curl_for "$(asset_of darwin_arm64)"
+check "darwin-arm64: without sha256sum the digest comes from shasum -a 256" \
+  log_is shasum "-a 256 $install_dir/staging/$(asset_of darwin_arm64)"
+installed darwin-arm64 url darwin-arm64 darwin_arm64 "$(digest_of darwin-arm64)"
+CASE_TOOLS="$TOOLS"
+
+run_install darwin-amd64 STUB_UNAME_S=Darwin STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/darwin-amd64.tar.gz"
+check "darwin-amd64: the macOS x86_64 archive is the one asked for" asked_curl_for "$(asset_of darwin_amd64)"
+installed darwin-amd64 url darwin-amd64 darwin_amd64 "$(digest_of darwin-amd64)"
+
+run_install download-fails GH_TOKEN=job-token
+check "download-fails: the install fails" exit_is 1
+check "download-fails: the API was tried first" asked_gh_three_times
+check "download-fails: then the anonymous release URL" asked_curl_for "$amd64_asset"
+check "download-fails: the error names the cause" errors_with \
+  "actionlint ${version} was not downloaded (curl exit 6 for ${release_base}/${amd64_asset}); nothing was installed"
+check "download-fails: no binary ran" never_ran
+not_installed download-fails
+
+mismatch_error="sha256 mismatch for ${amd64_asset} (%s): pinned ${amd64_pin}, downloaded ${tampered_sha}; the archive was deleted and not unpacked"
+run_install mismatch STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/tampered.tar.gz"
+check "mismatch: the install fails" exit_is 1
+# shellcheck disable=SC2059  # the format is the message above
+check "mismatch: the error names both digests" errors_with "$(printf "$mismatch_error" url)"
+check "mismatch: the archive's binary never ran" never_ran
+not_installed mismatch
+
+run_install mismatch-api GH_TOKEN=job-token STUB_GH_MODE=serve STUB_GH_SERVE="$TEST_ROOT/tampered.tar.gz" \
+  STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+check "mismatch-api: the install fails" exit_is 1
+# shellcheck disable=SC2059  # the format is the message above
+check "mismatch-api: the error names both digests" errors_with "$(printf "$mismatch_error" api)"
+check "mismatch-api: the anonymous URL is not tried after a mismatch" not_called curl
+check "mismatch-api: the archive's binary never ran" never_ran
+not_installed mismatch-api
+
+# An earlier install: a failed install leaves it as it was, a good one
+# replaces it.
+seed_earlier_install() {
+  mkdir -p "$TEST_ROOT/case-$1/home/.cache/meerkat/actionlint/${version}/bin"
+  echo "an earlier install" > "$TEST_ROOT/case-$1/home/.cache/meerkat/actionlint/${version}/bin/actionlint"
+}
+seed_earlier_install keeps-earlier
+run_install keeps-earlier STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/tampered.tar.gz"
+check "keeps-earlier: the install fails" exit_is 1
+check "keeps-earlier: the earlier install is untouched" test "$(cat "$bin")" = "an earlier install"
+check "keeps-earlier: no archive or unpacked file is left" no_staging
+
+seed_earlier_install replaces-earlier
+run_install replaces-earlier STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+installed replaces-earlier url linux-amd64 linux_amd64 "$amd64_pin"
+
+SCRIPTS=other-version
+run_install other-version STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/other-version.tar.gz"
+check "other-version: the install fails" exit_is 1
+check "other-version: the error names both versions" errors_with \
+  "the binary in ${amd64_asset} reports version 0.0.1, not ${version}; it was not installed"
+not_installed other-version
+
+SCRIPTS=broken
+run_install broken STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/broken.tar.gz"
+check "broken: the install fails" exit_is 1
+check "broken: the error says the binary did not run" errors_with \
+  "the binary in ${amd64_asset} did not run (\`actionlint -version\` failed); it was not installed"
+not_installed broken
+SCRIPTS=standin
+
+run_install unknown-arch GH_TOKEN=job-token STUB_UNAME_M=riscv64 STUB_CURL_MODE=serve STUB_CURL_SERVE="$TEST_ROOT/linux-amd64.tar.gz"
+check "unknown-arch: the install fails" exit_is 1
+check "unknown-arch: the error names the machine and the pinned builds" errors_with \
+  "no pinned actionlint ${version} build for Linux/riscv64 (pinned: Linux and macOS, x86_64 and arm64)"
+check "unknown-arch: the API is not asked" not_called gh
+check "unknown-arch: the release URL is not asked" not_called curl
+check "unknown-arch: no binary ran" never_ran
+check "unknown-arch: nothing is created" nothing_created
+
+run_install unknown-os STUB_UNAME_S=FreeBSD STUB_UNAME_M=amd64
+check "unknown-os: the install fails" exit_is 1
+check "unknown-os: the error names the machine" errors_with \
+  "no pinned actionlint ${version} build for FreeBSD/amd64 (pinned: Linux and macOS, x86_64 and arm64)"
+check "unknown-os: the release URL is not asked" not_called curl
+
+run_install print-path GH_TOKEN=job-token -- --print-path
+check "print-path: it succeeds" exit_is 0
+check "print-path: it prints the default path and nothing else" test "$(cat "$case_dir/stdout")" = "$bin"
+check "print-path: nothing is fetched through the API" not_called gh
+check "print-path: nothing is fetched from the release URL" not_called curl
+check "print-path: nothing is created" nothing_created
+
+run_install print-path-dir -- --print-path --dir "$TEST_ROOT/case-print-path-dir/elsewhere"
+check "print-path-dir: it prints the path under the named directory" \
+  test "$(cat "$case_dir/stdout")" = "$TEST_ROOT/case-print-path-dir/elsewhere/bin/actionlint"
+check "print-path-dir: nothing is created" nothing_created
+
+run_install no-home HOME= -- --print-path
+check "no-home: without HOME and XDG_CACHE_HOME it fails" exit_is 2
+check "no-home: and asks for --dir" has_line stderr \
+  "install-actionlint: neither XDG_CACHE_HOME nor HOME is set; name the directory with --dir"
+
+run_install bad-argument -- --no-such-option
+check "bad-argument: an unknown argument fails" exit_is 2
+check "bad-argument: and is named" has_line stderr "install-actionlint: unknown argument: --no-such-option"
+check "bad-argument: nothing is fetched" not_called curl
+
+# --- scripts/workflow-lint.sh, as written, in a scratch repository --------
+
+# make_repo <label>: the two scripts beside a configuration file, one
+# workflow and the one local action it uses.
+make_repo() {
+  local repo="$TEST_ROOT/repo-$1"
+  mkdir -p "$repo/scripts" "$repo/.github/workflows" "$repo/.github/actions/used-more"
+  cp "$LINT" "$repo/scripts/workflow-lint.sh"
+  cp "$INSTALLER" "$repo/scripts/install-actionlint.sh"
+  printf 'config-variables: []\n' > "$repo/.github/actionlint.yaml"
+  cat > "$repo/.github/workflows/build.yml" <<'EOF'
+name: Build
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use the local action
+        uses: ./.github/actions/used-more # the one use site
+EOF
+  cat > "$repo/.github/actions/used-more/action.yml" <<'EOF'
+name: Used
+description: A local action a workflow uses.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: "true"
+EOF
+}
+
+STANDINS="$TEST_ROOT/standins"
+mkdir -p "$STANDINS/pinned" "$STANDINS/other"
+make_standin pinned "$version" 0 "$STANDINS/pinned/actionlint"
+make_standin other "9.9.9" 0 "$STANDINS/other/actionlint"
+OPTIONS="-no-color -shellcheck= -pyflakes= -config-file .github/actionlint.yaml"
+
+# run_lint <label> <repository label> <extra PATH entry or -> [VAR=value...] [-- <lint argument>...]
+# runs the lint from a directory outside the repository, with a home
+# directory of the case's own.
+run_lint() {
+  local label="$1" repo="$TEST_ROOT/repo-$2" extra_path="$3"
+  shift 3
+  case_dir="$TEST_ROOT/case-$label"
+  mkdir -p "$case_dir/home"
+  local assignments=() arguments=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    assignments+=("$1")
+    shift
+  done
+  if [[ $# -gt 0 ]]; then
+    shift
+    arguments=("$@")
+  fi
+  local path="$TOOLS"
+  if [[ "$extra_path" != - ]]; then path="$extra_path:$path"; fi
+  local rc=0
+  (
+    cd "$case_dir"
+    env -i PATH="$path" HOME="$case_dir/home" ACTIONLINT_TEST_RAN="$case_dir/ran" "${assignments[@]}" \
+      bash --noprofile --norc "$repo/scripts/workflow-lint.sh" "${arguments[@]}" \
+      > "$case_dir/stdout" 2> "$case_dir/stderr"
+  ) || rc=$?
+  echo "$rc" > "$case_dir/rc"
+}
+not_checked() { has_line stderr "workflow-lint: the workflow files were NOT checked"; }
+default_bin_of() { echo "$TEST_ROOT/case-$1/home/.cache/meerkat/actionlint/${version}/bin/actionlint"; }
+hint="scripts/install-actionlint.sh installs the pinned release; ACTIONLINT names another binary of that version"
+
+make_repo plain
+run_lint lint-no-binary plain -
+check "lint-no-binary: the lint refuses with exit 2" exit_is 2
+check "lint-no-binary: it says where it looked and how to install" has_line stderr \
+  "workflow-lint: actionlint ${version} is not installed (not at $(default_bin_of lint-no-binary), not on PATH). ${hint}"
+check "lint-no-binary: it says nothing was checked" not_checked
+check "lint-no-binary: it prints no verdict" is_empty stdout
+
+run_lint lint-other-version plain "$STANDINS/other"
+check "lint-other-version: the lint refuses with exit 2" exit_is 2
+check "lint-other-version: it names both versions" has_line stderr \
+  "workflow-lint: $STANDINS/other/actionlint is actionlint 9.9.9, not the pinned ${version}. ${hint}"
+check "lint-other-version: it says nothing was checked" not_checked
+check "lint-other-version: the binary was asked for its version only" ran_is "other -version token="
+
+run_lint lint-path plain "$STANDINS/pinned"
+check "lint-path: with the pinned binary on PATH the lint passes" exit_is 0
+check "lint-path: the linter gets the configuration file, with shellcheck and pyflakes off, and no file" \
+  ran_is "pinned -version token=
+pinned ${OPTIONS} token="
+check "lint-path: the verdict counts the workflows and the local actions" has_line stdout \
+  "workflow-lint: 1 workflow files and the 1 local actions they use pass actionlint ${version}"
+
+mkdir -p "$(dirname "$(default_bin_of lint-default-dir)")"
+cp "$STANDINS/pinned/actionlint" "$(default_bin_of lint-default-dir)"
+run_lint lint-default-dir plain "$STANDINS/other"
+check "lint-default-dir: the installer's directory is taken before PATH" exit_is 0
+check "lint-default-dir: the binary on PATH never ran" ran_is "pinned -version token=
+pinned ${OPTIONS} token="
+
+mkdir -p "$(dirname "$(default_bin_of lint-env-first)")"
+cp "$STANDINS/other/actionlint" "$(default_bin_of lint-env-first)"
+run_lint lint-env-first plain "$STANDINS/other" ACTIONLINT="$STANDINS/pinned/actionlint"
+check "lint-env-first: ACTIONLINT is taken before the installer's directory and PATH" exit_is 0
+check "lint-env-first: no other binary ran" ran_is "pinned -version token=
+pinned ${OPTIONS} token="
+
+run_lint lint-env-missing plain "$STANDINS/pinned" ACTIONLINT="$TEST_ROOT/no-such-binary"
+check "lint-env-missing: an ACTIONLINT that is no executable is refused" exit_is 2
+check "lint-env-missing: and named" has_line stderr "workflow-lint: ACTIONLINT=$TEST_ROOT/no-such-binary is not an executable"
+check "lint-env-missing: the binary on PATH is not used instead" never_ran
+
+run_lint lint-files plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 -- one.yml "two files.yml"
+check "lint-files: findings in named files are exit 1" exit_is 1
+check "lint-files: the files follow the same options" ran_is "pinned -version token=
+pinned ${OPTIONS} one.yml two files.yml token="
+check "lint-files: no verdict for the tree is printed" is_empty stdout
+
+run_lint lint-findings plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=1 \
+  STUB_ACTIONLINT_OUTPUT=".github/workflows/build.yml:1:1: a finding [syntax-check]"
+check "lint-findings: findings in the tree are exit 1" exit_is 1
+check "lint-findings: the finding is printed" has_line stdout ".github/workflows/build.yml:1:1: a finding [syntax-check]"
+check "lint-findings: the verdict says the check failed" has_line stderr \
+  "workflow-lint: the findings above fail the check (actionlint ${version}; .github/actionlint.yaml holds the ignores, each with its reason)"
+
+run_lint lint-did-not-lint plain "$STANDINS/pinned" STUB_ACTIONLINT_EXIT=3
+check "lint-did-not-lint: a linter that fails to lint is exit 2, not a finding" exit_is 2
+check "lint-did-not-lint: the exit status is named" has_line stderr \
+  "workflow-lint: $STANDINS/pinned/actionlint exited 3: it did not lint (a file or the configuration could not be read, or an option is unknown to it)"
+check "lint-did-not-lint: it says nothing was checked" not_checked
+
+make_repo no-config
+rm "$TEST_ROOT/repo-no-config/.github/actionlint.yaml"
+run_lint lint-no-config no-config "$STANDINS/pinned"
+check "lint-no-config: without the configuration file the lint refuses" exit_is 2
+check "lint-no-config: the file is named" has_line stderr "workflow-lint: .github/actionlint.yaml is missing"
+check "lint-no-config: the linter was not asked to lint" ran_is "pinned -version token="
+
+# A local action no workflow uses: `used` beside `used-more`, which the
+# workflow does use and whose name begins with the other's.
+make_repo unused-action
+mkdir -p "$TEST_ROOT/repo-unused-action/.github/actions/used"
+cp "$TEST_ROOT/repo-unused-action/.github/actions/used-more/action.yml" "$TEST_ROOT/repo-unused-action/.github/actions/used/action.yml"
+run_lint lint-unused-action unused-action "$STANDINS/pinned"
+check "lint-unused-action: a local action no workflow uses is exit 1" exit_is 1
+check "lint-unused-action: the action is named" has_line stdout \
+  ".github/actions/used/action.yml: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs"
+check "lint-unused-action: the action a workflow uses is not" test "$(grep -c 'no workflow under' "$case_dir/stdout")" = 1
+
+# --- The wiring: ci.yml's steps and the Makefile ----------------------------
+
+case_dir="$TEST_ROOT/wiring"
+mkdir -p "$case_dir"
+echo "-" > "$case_dir/rc"
+: > "$case_dir/stderr"
+"$PYTHON" - "$REPO_ROOT" > "$case_dir/stdout" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+import check_release_workflow_contract as contract
+
+JOB = "fmt-governance"
+INSTALL = "Install the pinned workflow linter"
+LINT = "Workflow files pass the linter"
+
+text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+block = contract.job_block(text, JOB)
+job = contract.parse_mapping(block, 4)
+for key in ("if", "continue-on-error"):
+    if key in job:
+        print(f"ci.yml: {JOB} has a job-level `{key}`, so the lint does not bind every run")
+steps = contract.job_steps(block)
+names = [step.name for step in steps]
+for name in (INSTALL, LINT):
+    if names.count(name) != 1:
+        print(f"ci.yml: {JOB} has {names.count(name)} `{name}` steps, not one")
+if names.count(INSTALL) == 1 and names.count(LINT) == 1:
+    install = steps[names.index(INSTALL)]
+    lint = steps[names.index(LINT)]
+    if install.run.strip() != "scripts/install-actionlint.sh":
+        print(f"ci.yml: `{INSTALL}` runs `{install.run.strip()}`, not `scripts/install-actionlint.sh`")
+    if install.env.get("GH_TOKEN", "") != "${{ github.token }}":
+        print(f"ci.yml: `{INSTALL}` does not pass the job's own token as GH_TOKEN")
+    if lint.run.strip() != "make workflow-lint":
+        print(f"ci.yml: `{LINT}` runs `{lint.run.strip()}`, not `make workflow-lint`")
+    if names.index(LINT) < names.index(INSTALL):
+        print(f"ci.yml: `{LINT}` runs before `{INSTALL}`")
+    for step in (install, lint):
+        for key in ("if", "continue-on-error"):
+            if key in step.fields:
+                print(f"ci.yml: `{step.name}` has `{key}`, so a failed lint could pass the job")
+
+makefile = (root / "Makefile").read_text(encoding="utf-8").splitlines()
+recipe = []
+for index, line in enumerate(makefile):
+    if re.match(r"^workflow-lint:\s*$", line):
+        for body in makefile[index + 1 :]:
+            if not body.startswith("\t"):
+                break
+            recipe.append(body.strip())
+        break
+else:
+    print("Makefile: no `workflow-lint` target")
+commands = [line for line in recipe if not line.startswith("@echo")]
+if recipe and commands != ["@scripts/test-workflow-lint.sh", "@scripts/workflow-lint.sh"]:
+    print(f"Makefile: workflow-lint runs {commands}, not the fixture test and then the lint")
+for target in ("ci", "ci-smoke"):
+    prerequisites = [word for line in makefile if line.startswith(f"{target}:") for word in line.split()[1:]]
+    if "workflow-lint" not in prerequisites:
+        print(f"Makefile: `{target}` does not depend on workflow-lint")
+
+for path in sorted((root / ".github").rglob("*")):
+    if path.suffix not in (".yml", ".yaml") or not path.is_file():
+        continue
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        if "download-actionlint" in line or "rhysd/actionlint" in line:
+            print(f"{path.relative_to(root)}:{number}: fetches actionlint another way than scripts/install-actionlint.sh")
+PY
+check "the Format + governance job installs the linter and runs make workflow-lint, which make ci runs too" is_empty stdout
+
+if ((failures > 0)); then
+  printf '%d install-actionlint check(s) failed\n' "$failures" >&2
+  exit 1
+fi
+printf 'install-actionlint: all checks passed\n'

@@ -413,6 +413,7 @@ ci-lanes-selftest:
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
 	@scripts/test-install-ripgrep.sh
+	@scripts/test-install-actionlint.sh
 
 # The reasoning effort execution receipt: one JSON document and its Markdown
 # rendering, from the leg results recorded in RESULTS (one `<leg>.json` per

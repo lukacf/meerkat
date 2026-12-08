@@ -307,7 +307,8 @@ mod tests {
     /// Arguments without a reserved key are not refused, in either form:
     /// the namespace inside a string value or inside a longer key is no
     /// reserved key, and neither is text of a string value that looks like
-    /// an object with one.
+    /// an object with one, nor a string that follows a comma inside an
+    /// array, also right after an object that closed there.
     #[test]
     fn arguments_without_a_reserved_key_are_not_refused() {
         for text in [
@@ -318,6 +319,9 @@ mod tests {
             r#"{"$serde_json::private:":1,"$serde_json::privat":2}"#,
             r#"{"note":"}{\"$serde_json::private::RawValue\":1,\\","list":["$serde_json::private::RawValue"]}"#,
             r#"[["$serde_json::private::RawValue","x"],{"a":["$serde_json::private::RawValue"]}]"#,
+            r#"["x","$serde_json::private::RawValue"]"#,
+            r#"{"list":["x","$serde_json::private::RawValue"],"b":1}"#,
+            r#"[{"a":1},"$serde_json::private::RawValue"]"#,
         ] {
             assert!(!json_text_uses_reserved_key(text), "{text}");
             assert_eq!(
@@ -332,7 +336,8 @@ mod tests {
 
     /// A reserved key is found in text wherever it is: first or later among
     /// the keys of its object, at any depth, inside an array, after a string
-    /// that holds quotes and braces, and under any name in the namespace.
+    /// that holds quotes and braces, after an array or an object that closed
+    /// in its object, and under any name in the namespace.
     #[test]
     fn a_reserved_key_in_json_text_is_refused_wherever_it_is() {
         for text in [
@@ -345,6 +350,8 @@ mod tests {
             r#"{"a":1,"$serde_json::private::Number":"1"}"#,
             r#"{"a":1,"$serde_json::private::RawValueAndMore":"{}"}"#,
             r#"{"a":1,"$serde_json::private::":0}"#,
+            r#"{"a":[1],"$serde_json::private::RawValue":1}"#,
+            r#"{"a":[[1],[2,3]],"b":{"c":[]},"$serde_json::private::RawValue":1}"#,
         ] {
             assert!(json_text_uses_reserved_key(text), "{text}");
         }

@@ -54094,6 +54094,16 @@ enum RuntimeParityProbeInput {
     Reset,
     StopRuntimeExecutor,
     Destroy,
+    SetModelRoutingBaseline,
+    RequestFiniteSwitchTurn,
+    RequestUntilChangedSwitchTurn,
+    AdmitModelRoutingAssistantTurn,
+    BeginImageOperation,
+    DenyImageOperationPlan,
+    ActivateImageOperationOverride,
+    ClassifyImageOperationTerminal,
+    CompleteImageOperation,
+    RestoreImageOperationOverride,
 }
 
 struct RuntimeParityFixture {
@@ -54158,14 +54168,56 @@ impl CoreExecutor for RuntimeParityNoopExecutor {
     }
 }
 
+/// What the Running fixture's executor does with a hard cancel of its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeParityRunInterrupt {
+    /// It exposes no interrupt handle: nothing can cancel the run, which
+    /// ends only when the fixture releases it.
+    Unreachable,
+    /// It acknowledges the cancel and keeps the run going, so the row shows
+    /// the machine right after the interrupt input.
+    Acknowledged,
+    /// It ends the run, as an executor that unwinds its turn does: a stop or
+    /// an unregister of the running session can then complete.
+    EndsRun,
+}
+
+/// The interrupt handle of [`RuntimeParityBlockingExecutor`].
+struct RuntimeParityInterruptHandle {
+    /// Present where a cancel ends the run: the notifier the blocked apply
+    /// waits on.
+    release: Option<Arc<Notify>>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutorInterruptHandle for RuntimeParityInterruptHandle {
+    async fn hard_cancel_run_if_current(
+        &self,
+        _expected_run_id: &RunId,
+        _reason: String,
+    ) -> Result<bool, CoreExecutorError> {
+        if let Some(release) = &self.release {
+            release.notify_one();
+        }
+        Ok(true)
+    }
+}
+
 struct RuntimeParityBlockingExecutor {
     apply_started: Arc<Notify>,
     allow_finish: Arc<Notify>,
     block_first_apply: bool,
+    interrupt: Option<Arc<RuntimeParityInterruptHandle>>,
 }
 
 #[async_trait::async_trait]
 impl CoreExecutor for RuntimeParityBlockingExecutor {
+    fn interrupt_handle(&self) -> Option<Arc<dyn CoreExecutorInterruptHandle>> {
+        self.interrupt
+            .clone()
+            .map(|handle| handle as Arc<dyn CoreExecutorInterruptHandle>)
+    }
+
     async fn apply(
         &mut self,
         run_id: RunId,
@@ -54384,6 +54436,36 @@ fn runtime_parity_probe_for_input_variant(
             Some(RuntimeParityProbeInput::StopRuntimeExecutor)
         }
         SchemaMeerkatMachineInputVariant::Destroy => Some(RuntimeParityProbeInput::Destroy),
+        SchemaMeerkatMachineInputVariant::SetModelRoutingBaseline => {
+            Some(RuntimeParityProbeInput::SetModelRoutingBaseline)
+        }
+        SchemaMeerkatMachineInputVariant::RequestFiniteSwitchTurn => {
+            Some(RuntimeParityProbeInput::RequestFiniteSwitchTurn)
+        }
+        SchemaMeerkatMachineInputVariant::RequestUntilChangedSwitchTurn => {
+            Some(RuntimeParityProbeInput::RequestUntilChangedSwitchTurn)
+        }
+        SchemaMeerkatMachineInputVariant::AdmitModelRoutingAssistantTurn => {
+            Some(RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn)
+        }
+        SchemaMeerkatMachineInputVariant::BeginImageOperation => {
+            Some(RuntimeParityProbeInput::BeginImageOperation)
+        }
+        SchemaMeerkatMachineInputVariant::DenyImageOperationPlan => {
+            Some(RuntimeParityProbeInput::DenyImageOperationPlan)
+        }
+        SchemaMeerkatMachineInputVariant::ActivateImageOperationOverride => {
+            Some(RuntimeParityProbeInput::ActivateImageOperationOverride)
+        }
+        SchemaMeerkatMachineInputVariant::ClassifyImageOperationTerminal => {
+            Some(RuntimeParityProbeInput::ClassifyImageOperationTerminal)
+        }
+        SchemaMeerkatMachineInputVariant::CompleteImageOperation => {
+            Some(RuntimeParityProbeInput::CompleteImageOperation)
+        }
+        SchemaMeerkatMachineInputVariant::RestoreImageOperationOverride => {
+            Some(RuntimeParityProbeInput::RestoreImageOperationOverride)
+        }
         _ => None,
     }
 }
@@ -55461,11 +55543,197 @@ fn runtime_modeled_probe_arguments(
         RuntimeParityProbeInput::StopRuntimeExecutor => {
             pins.insert("reason", Json(json!("runtime parity probe")));
         }
+        RuntimeParityProbeInput::SetModelRoutingBaseline => {
+            pins.insert("baseline_model", Json(json!(RUNTIME_PARITY_BASELINE_MODEL)));
+            pins.insert("realtime_capable", Json(json!(true)));
+        }
+        RuntimeParityProbeInput::RequestFiniteSwitchTurn
+        | RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
+            let finite = matches!(probe, RuntimeParityProbeInput::RequestFiniteSwitchTurn);
+            let request = if finite {
+                runtime_parity_finite_switch_request()
+            } else {
+                runtime_parity_denied_until_changed_switch_request()
+            };
+            // The shell's own translation of the request.
+            pins.insert("request_id", Json(json!(request.request_id.0.to_string())));
+            pins.insert(
+                "target_model",
+                Json(json!(request.intent.target_model.to_string())),
+            );
+            if finite {
+                // One turn.
+                pins.insert("turns", Json(json!(1)));
+            }
+            pins.insert(
+                "target_realtime_capable",
+                Json(json!(request.target_realtime.target_realtime_capable)),
+            );
+            pins.insert(
+                "requires_approval",
+                Json(json!(!matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::NotRequired
+                ))),
+            );
+            pins.insert(
+                "approval_available",
+                Json(json!(!matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::RequiredButUnavailable
+                ))),
+            );
+            pins.insert(
+                "approval_denied",
+                Json(json!(matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::DeniedByUser
+                ))),
+            );
+            pins.insert(
+                "approval_reason",
+                Json(json!(
+                    request
+                        .approval_reason
+                        .as_ref()
+                        .map(|reason| format!("{reason:?}"))
+                )),
+            );
+            pins.insert(
+                "realtime_detach_allowed",
+                Json(json!(request.target_realtime.allow_realtime_detach)),
+            );
+            // The fixture's runtime has no reconfigure host: the target is
+            // taken to carry the transcript, nobody looks at it for a
+            // reasoning effort level, and no session identity is read.
+            pins.insert("target_carries_transcript", Json(json!(true)));
+            pins.insert("target_reasoning_effort", Json(json!("LegacyUnverified")));
+        }
+        RuntimeParityProbeInput::BeginImageOperation => {
+            let request = runtime_parity_image_request();
+            pins.insert(
+                "operation_id",
+                Json(json!(request.operation_id.0.to_string())),
+            );
+            pins.insert(
+                "target_model",
+                Json(json!(request.target_model.to_string())),
+            );
+            pins.insert(
+                "target_realtime_capable",
+                Json(json!(request.target_realtime.target_realtime_capable)),
+            );
+            pins.insert(
+                "requires_approval",
+                Json(json!(!matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::NotRequired
+                ))),
+            );
+            pins.insert(
+                "approval_available",
+                Json(json!(!matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::RequiredButUnavailable
+                ))),
+            );
+            pins.insert(
+                "approval_denied",
+                Json(json!(matches!(
+                    request.approval,
+                    ModelRoutingApprovalDisposition::DeniedByUser
+                ))),
+            );
+            pins.insert(
+                "approval_reason",
+                Json(json!(
+                    request
+                        .approval_reason
+                        .as_ref()
+                        .map(|reason| format!("{reason:?}"))
+                )),
+            );
+            pins.insert(
+                "realtime_detach_allowed",
+                Json(json!(request.target_realtime.allow_realtime_detach)),
+            );
+            pins.insert(
+                "requires_scoped_override",
+                Json(json!(request.requires_scoped_override)),
+            );
+        }
+        RuntimeParityProbeInput::DenyImageOperationPlan => {
+            let reason = runtime_parity_image_plan_denial();
+            pins.insert(
+                "operation_id",
+                Json(json!(runtime_parity_image_operation_id().0.to_string())),
+            );
+            pins.insert("reason", Json(json!(format!("{reason:?}"))));
+            pins.insert(
+                "terminal_payload",
+                Json(json!(
+                    serde_json::to_string(
+                        &meerkat_core::image_generation::ImageOperationTerminalClass::Denied {
+                            reason,
+                        }
+                    )
+                    .unwrap_or_default()
+                )),
+            );
+        }
+        RuntimeParityProbeInput::ActivateImageOperationOverride => {
+            // The shell reads the target back from the machine's record of
+            // the plan the setup began.
+            let request = runtime_parity_image_request();
+            pins.insert(
+                "operation_id",
+                Json(json!(request.operation_id.0.to_string())),
+            );
+            pins.insert(
+                "target_model",
+                Json(json!(request.target_model.to_string())),
+            );
+            pins.insert(
+                "target_realtime_capable",
+                Json(json!(request.target_realtime.target_realtime_capable)),
+            );
+        }
+        RuntimeParityProbeInput::ClassifyImageOperationTerminal => {
+            // The shell's translation of an empty result with no provider
+            // text: no HTTP status and no provider error code.
+            pins.insert(
+                "operation_id",
+                Json(json!(runtime_parity_image_operation_id().0.to_string())),
+            );
+            pins.insert("observation", Json(json!("EmptyResult")));
+            pins.insert("error_code", Json(json!("Unknown")));
+            pins.insert("provider_text", Json(json!("NotEmitted")));
+        }
+        RuntimeParityProbeInput::CompleteImageOperation => {
+            pins.insert(
+                "operation_id",
+                Json(json!(runtime_parity_image_operation_id().0.to_string())),
+            );
+            pins.insert("terminal", Json(json!("EmptyResult")));
+            pins.insert(
+                "terminal_payload",
+                Json(json!(
+                    serde_json::to_string(&runtime_parity_image_terminal()).unwrap_or_default()
+                )),
+            );
+        }
+        RuntimeParityProbeInput::RestoreImageOperationOverride => {
+            pins.insert(
+                "operation_id",
+                Json(json!(runtime_parity_image_operation_id().0.to_string())),
+            );
+        }
         RuntimeParityProbeInput::InterruptCurrentRun
         | RuntimeParityProbeInput::AbortAll
         | RuntimeParityProbeInput::Recover
         | RuntimeParityProbeInput::Recycle
-        | RuntimeParityProbeInput::Reset => {}
+        | RuntimeParityProbeInput::Reset
+        | RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn => {}
     }
     pins
 }
@@ -55600,6 +55868,36 @@ fn runtime_parity_probe_input_variant(
             SchemaMeerkatMachineInputVariant::StopRuntimeExecutor
         }
         RuntimeParityProbeInput::Destroy => SchemaMeerkatMachineInputVariant::Destroy,
+        RuntimeParityProbeInput::SetModelRoutingBaseline => {
+            SchemaMeerkatMachineInputVariant::SetModelRoutingBaseline
+        }
+        RuntimeParityProbeInput::RequestFiniteSwitchTurn => {
+            SchemaMeerkatMachineInputVariant::RequestFiniteSwitchTurn
+        }
+        RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
+            SchemaMeerkatMachineInputVariant::RequestUntilChangedSwitchTurn
+        }
+        RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn => {
+            SchemaMeerkatMachineInputVariant::AdmitModelRoutingAssistantTurn
+        }
+        RuntimeParityProbeInput::BeginImageOperation => {
+            SchemaMeerkatMachineInputVariant::BeginImageOperation
+        }
+        RuntimeParityProbeInput::DenyImageOperationPlan => {
+            SchemaMeerkatMachineInputVariant::DenyImageOperationPlan
+        }
+        RuntimeParityProbeInput::ActivateImageOperationOverride => {
+            SchemaMeerkatMachineInputVariant::ActivateImageOperationOverride
+        }
+        RuntimeParityProbeInput::ClassifyImageOperationTerminal => {
+            SchemaMeerkatMachineInputVariant::ClassifyImageOperationTerminal
+        }
+        RuntimeParityProbeInput::CompleteImageOperation => {
+            SchemaMeerkatMachineInputVariant::CompleteImageOperation
+        }
+        RuntimeParityProbeInput::RestoreImageOperationOverride => {
+            SchemaMeerkatMachineInputVariant::RestoreImageOperationOverride
+        }
     }
 }
 
@@ -55938,6 +56236,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
                 apply_started: Arc::clone(&apply_started),
                 allow_finish: Arc::clone(&allow_finish),
                 block_first_apply: true,
+                interrupt: None,
             }),
         )
         .await
@@ -56129,6 +56428,7 @@ async fn wake_runtime_if_active_inputs_drains_existing_attached_queue() {
                 apply_started: Arc::clone(&apply_started),
                 allow_finish: Arc::clone(&allow_finish),
                 block_first_apply: true,
+                interrupt: None,
             }),
         )
         .await
@@ -57319,13 +57619,27 @@ fn install_runtime_parity_reconfigure_host(adapter: &Arc<MeerkatMachine>) {
     }));
 }
 
+/// A map of the machine's whose values are enum variants, as the JSON object
+/// of their names.
+fn runtime_parity_variant_names<V: std::fmt::Debug>(
+    map: &BTreeMap<String, V>,
+) -> serde_json::Value {
+    serde_json::Value::Object(
+        map.iter()
+            .map(|(key, value)| (key.clone(), serde_json::json!(format!("{value:?}"))))
+            .collect(),
+    )
+}
+
 /// The fields the audit reads from the generated authority itself, as the
 /// JSON text the oracle's values are compared with, next to the authority's
 /// lifecycle phase: the registration's identity, its runtime binding and
-/// residency, the current run, and the silent intents. The snapshot's formal
-/// projection fills some of these from shell carriers (the driver's runtime
-/// id, the phase the runtime shows), so the audit does not take them from
-/// there.
+/// residency, the current run, the silent intents, and the model-routing
+/// state (baseline, turn and operation overrides, the pending switch, and
+/// the records of switch requests, image operations and approvals). The
+/// snapshot's formal projection fills some of these from shell carriers (the
+/// driver's runtime id, the phase the runtime shows), so the audit does not
+/// take them from there.
 async fn runtime_parity_authority_fields(
     adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
@@ -57335,63 +57649,133 @@ async fn runtime_parity_authority_fields(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = authority.state();
-    let field = |name: &str, value: serde_json::Value| (name.to_string(), value.to_string());
-    let fields = BTreeMap::from([
-        field(
-            "session_id",
-            serde_json::json!(state.session_id.as_ref().map(|id| &id.0)),
+    let mut fields = BTreeMap::new();
+    let mut put = |name: &str, value: serde_json::Value| {
+        fields.insert(name.to_string(), value.to_string());
+    };
+    // Fields whose values serialize as the oracle reads them.
+    macro_rules! plain {
+        ($($name:ident),+ $(,)?) => {
+            $( put(stringify!($name), serde_json::json!(state.$name)); )+
+        };
+    }
+    // Maps from a request or operation id to an enum variant.
+    macro_rules! variants {
+        ($($name:ident),+ $(,)?) => {
+            $( put(stringify!($name), runtime_parity_variant_names(&state.$name)); )+
+        };
+    }
+
+    put(
+        "session_id",
+        serde_json::json!(state.session_id.as_ref().map(|id| &id.0)),
+    );
+    put(
+        "active_runtime_id",
+        serde_json::json!(state.active_runtime_id.as_ref().map(|id| &id.0)),
+    );
+    put(
+        "active_fence_token",
+        serde_json::json!(state.active_fence_token.as_ref().map(|token| token.0)),
+    );
+    put(
+        "active_runtime_generation",
+        serde_json::json!(
+            state
+                .active_runtime_generation
+                .as_ref()
+                .map(|generation| generation.0)
         ),
-        field(
-            "active_runtime_id",
-            serde_json::json!(state.active_runtime_id.as_ref().map(|id| &id.0)),
+    );
+    put(
+        "active_runtime_epoch_id",
+        serde_json::json!(state.active_runtime_epoch_id.as_ref().map(|id| &id.0)),
+    );
+    put(
+        "residency_owner",
+        serde_json::json!(format!("{:?}", state.residency_owner)),
+    );
+    put(
+        "current_run_id",
+        serde_json::json!(state.current_run_id.as_ref().map(|id| &id.0)),
+    );
+    put(
+        "pre_run_phase",
+        serde_json::json!(
+            state
+                .pre_run_phase
+                .as_ref()
+                .map(|phase| format!("{phase:?}"))
         ),
-        field(
-            "active_fence_token",
-            serde_json::json!(state.active_fence_token.as_ref().map(|token| token.0)),
+    );
+    put(
+        "registration_phase",
+        serde_json::json!(format!("{:?}", state.registration_phase)),
+    );
+    plain!(runtime_stop_deferred, silent_intent_overrides);
+
+    plain!(
+        model_routing_baseline_model,
+        model_routing_baseline_realtime,
+        model_routing_topology_epoch,
+        model_routing_turn_override_id,
+        model_routing_turn_request_id,
+        model_routing_turn_target_model,
+        model_routing_turn_realtime,
+        model_routing_turn_remaining_turns,
+        model_routing_operation_override_id,
+        model_routing_operation_target_model,
+        model_routing_operation_realtime,
+        model_routing_pending_switch_request_id,
+        model_routing_pending_switch_target_model,
+        model_routing_pending_switch_realtime,
+        model_routing_pending_switch_turns,
+        model_routing_image_operation_target_models,
+        model_routing_image_operation_realtime,
+        model_routing_image_operation_requires_scoped_override,
+    );
+    put(
+        "model_routing_pending_switch_phase",
+        serde_json::json!(
+            state
+                .model_routing_pending_switch_phase
+                .as_ref()
+                .map(|phase| format!("{phase:?}"))
         ),
-        field(
-            "active_runtime_generation",
-            serde_json::json!(
-                state
-                    .active_runtime_generation
-                    .as_ref()
-                    .map(|generation| generation.0)
-            ),
+    );
+    variants!(
+        model_routing_switch_terminal,
+        model_routing_switch_denials,
+        model_routing_switch_approval_reasons,
+        model_routing_image_operation_phases,
+        model_routing_image_classified_terminals,
+        model_routing_image_classified_provider_text,
+        model_routing_image_terminals,
+        model_routing_image_denials,
+        model_routing_image_approval_reasons,
+        model_routing_image_plan_denials,
+        model_routing_approval_phases,
+        model_routing_approval_parent_kind,
+    );
+    // A terminal payload is JSON text the machine carries and never reads.
+    // It is compared as the JSON value it holds, which is how the oracle's
+    // copy of the text reads back.
+    put(
+        "model_routing_image_terminal_payloads",
+        serde_json::Value::Object(
+            state
+                .model_routing_image_terminal_payloads
+                .iter()
+                .map(|(operation_id, payload)| {
+                    (
+                        operation_id.clone(),
+                        serde_json::from_str(payload)
+                            .unwrap_or_else(|_| serde_json::Value::String(payload.clone())),
+                    )
+                })
+                .collect(),
         ),
-        field(
-            "active_runtime_epoch_id",
-            serde_json::json!(state.active_runtime_epoch_id.as_ref().map(|id| &id.0)),
-        ),
-        field(
-            "residency_owner",
-            serde_json::json!(format!("{:?}", state.residency_owner)),
-        ),
-        field(
-            "current_run_id",
-            serde_json::json!(state.current_run_id.as_ref().map(|id| &id.0)),
-        ),
-        field(
-            "pre_run_phase",
-            serde_json::json!(
-                state
-                    .pre_run_phase
-                    .as_ref()
-                    .map(|phase| format!("{phase:?}"))
-            ),
-        ),
-        field(
-            "registration_phase",
-            serde_json::json!(format!("{:?}", state.registration_phase)),
-        ),
-        field(
-            "runtime_stop_deferred",
-            serde_json::json!(state.runtime_stop_deferred),
-        ),
-        field(
-            "silent_intent_overrides",
-            serde_json::json!(state.silent_intent_overrides),
-        ),
-    ]);
+    );
     Some((format!("{:?}", state.lifecycle_phase), fields))
 }
 
@@ -57470,6 +57854,15 @@ async fn wait_for_runtime_parity_phase(
 }
 
 async fn build_runtime_parity_fixture(phase: RuntimeParityPhase) -> RuntimeParityFixture {
+    build_runtime_parity_fixture_with(phase, RuntimeParityRunInterrupt::Unreachable).await
+}
+
+/// The fixture of `phase`. `run_interrupt` says what the Running fixture's
+/// executor does with a hard cancel of its run; the other phases have no run.
+async fn build_runtime_parity_fixture_with(
+    phase: RuntimeParityPhase,
+    run_interrupt: RuntimeParityRunInterrupt,
+) -> RuntimeParityFixture {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let runtime_id = runtime_id_for_session(&session_id);
@@ -57524,6 +57917,17 @@ async fn build_runtime_parity_fixture(phase: RuntimeParityPhase) -> RuntimeParit
                         apply_started: Arc::clone(&apply_started),
                         allow_finish: Arc::clone(&allow_finish),
                         block_first_apply: true,
+                        interrupt: match run_interrupt {
+                            RuntimeParityRunInterrupt::Unreachable => None,
+                            RuntimeParityRunInterrupt::Acknowledged => {
+                                Some(Arc::new(RuntimeParityInterruptHandle { release: None }))
+                            }
+                            RuntimeParityRunInterrupt::EndsRun => {
+                                Some(Arc::new(RuntimeParityInterruptHandle {
+                                    release: Some(Arc::clone(&allow_finish)),
+                                }))
+                            }
+                        },
                     }),
                 )
                 .await
@@ -57597,8 +58001,178 @@ async fn build_runtime_parity_fixture(phase: RuntimeParityPhase) -> RuntimeParit
     }
 }
 
+/// Model names and ids the routing probes use. The ids are fixed, so the
+/// machine's routing maps read the same on every run.
+const RUNTIME_PARITY_BASELINE_MODEL: &str = "parity-baseline";
+const RUNTIME_PARITY_TURN_TARGET_MODEL: &str = "parity-turn-target";
+const RUNTIME_PARITY_IMAGE_TARGET_MODEL: &str = "parity-image-target";
+const RUNTIME_PARITY_SWITCH_REQUEST: u128 = 0x9101;
+const RUNTIME_PARITY_IMAGE_OPERATION: u128 = 0x9201;
+
+/// A finite switch-turn the machine admits once a baseline is set.
+fn runtime_parity_finite_switch_request() -> SwitchTurnRequest {
+    finite_switch_request(
+        RUNTIME_PARITY_SWITCH_REQUEST,
+        RUNTIME_PARITY_TURN_TARGET_MODEL,
+        meerkat_core::image_generation::FiniteScopedTurnDuration::OneTurn,
+    )
+}
+
+/// An until-changed switch-turn the machine denies: its approval was refused.
+/// A denied request stages its one input and nothing after it; an admitted
+/// one goes on to a reconfigure and its completion.
+fn runtime_parity_denied_until_changed_switch_request() -> SwitchTurnRequest {
+    SwitchTurnRequest {
+        request_id: meerkat_core::image_generation::SwitchTurnRequestId::new(uuid(
+            RUNTIME_PARITY_SWITCH_REQUEST,
+        )),
+        intent: meerkat_core::image_generation::SwitchTurnIntent {
+            target_model: model(RUNTIME_PARITY_TURN_TARGET_MODEL),
+            duration: meerkat_core::image_generation::SwitchTurnDuration::UntilChanged,
+            origin: meerkat_core::image_generation::SwitchTurnOrigin::SystemPolicy {
+                reason: meerkat_core::image_generation::SwitchTurnPolicyReason::SafetyHandoff,
+            },
+        },
+        target_realtime: realtime_policy(true),
+        approval: ModelRoutingApprovalDisposition::DeniedByUser,
+        approval_reason: Some(
+            meerkat_core::image_generation::SwitchTurnApprovalReason::CrossProvider,
+        ),
+    }
+}
+
+fn runtime_parity_image_operation_id() -> meerkat_core::image_generation::ImageOperationId {
+    meerkat_core::image_generation::ImageOperationId::new(uuid(RUNTIME_PARITY_IMAGE_OPERATION))
+}
+
+fn runtime_parity_image_request() -> ImageOperationRoutingRequest {
+    image_request(
+        RUNTIME_PARITY_IMAGE_OPERATION,
+        RUNTIME_PARITY_IMAGE_TARGET_MODEL,
+    )
+}
+
+/// The terminal the image probes classify and complete with.
+fn runtime_parity_image_terminal() -> meerkat_core::image_generation::ImageOperationTerminalClass {
+    meerkat_core::image_generation::ImageOperationTerminalClass::EmptyResult {
+        provider_text: meerkat_core::image_generation::ProviderTextDisposition::NotEmitted,
+    }
+}
+
+/// The planner denial the plan-denial probe sends.
+fn runtime_parity_image_plan_denial() -> meerkat_core::image_generation::ImageOperationDenialReason
+{
+    meerkat_core::image_generation::ImageOperationDenialReason::UnsupportedTarget
+}
+
+/// The model-routing state a routing probe starts from, built through the
+/// calls a caller makes. A step the phase refuses is recorded and left: the
+/// probe then meets the machine without it, which is that phase's row.
+async fn prepare_runtime_parity_routing_probe(
+    fixture: &RuntimeParityFixture,
+    probe: RuntimeParityProbeInput,
+    setup_tags: &mut Vec<String>,
+) {
+    // How far the image operation has come before the probed call: begun,
+    // override active, terminal classified, completed.
+    let image_steps = match probe {
+        RuntimeParityProbeInput::ActivateImageOperationOverride => 1,
+        RuntimeParityProbeInput::ClassifyImageOperationTerminal => 2,
+        RuntimeParityProbeInput::CompleteImageOperation => 3,
+        RuntimeParityProbeInput::RestoreImageOperationOverride => 4,
+        _ => 0,
+    };
+    let needs_baseline = image_steps > 0
+        || matches!(
+            probe,
+            RuntimeParityProbeInput::RequestFiniteSwitchTurn
+                | RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn
+                | RuntimeParityProbeInput::BeginImageOperation
+        );
+    if !needs_baseline {
+        return;
+    }
+
+    let session_id = fixture.session_id.clone();
+    let operation_id = runtime_parity_image_operation_id();
+    let mut steps = vec![(
+        "routing_baseline",
+        MeerkatMachineCommand::ConfigureModelRoutingBaseline {
+            session_id: session_id.clone(),
+            baseline_model: model(RUNTIME_PARITY_BASELINE_MODEL),
+            realtime_capable: true,
+        },
+    )];
+    if image_steps >= 1 {
+        steps.push((
+            "image_begun",
+            MeerkatMachineCommand::BeginImageOperation {
+                session_id: session_id.clone(),
+                request: Box::new(runtime_parity_image_request()),
+            },
+        ));
+    }
+    if image_steps >= 2 {
+        steps.push((
+            "image_override_active",
+            MeerkatMachineCommand::ActivateImageOperationOverride {
+                session_id: session_id.clone(),
+                operation_id,
+            },
+        ));
+    }
+    if image_steps >= 3 {
+        steps.push((
+            "image_terminal_classified",
+            MeerkatMachineCommand::ClassifyImageOperationTerminal {
+                session_id: session_id.clone(),
+                operation_id,
+                observation:
+                    meerkat_core::image_generation::ImageProviderTerminalObservation::EmptyResult,
+                provider_text: meerkat_core::image_generation::ProviderTextDisposition::NotEmitted,
+            },
+        ));
+    }
+    if image_steps >= 4 {
+        steps.push((
+            "image_completed",
+            MeerkatMachineCommand::CompleteImageOperation {
+                session_id: session_id.clone(),
+                operation_id,
+                terminal: runtime_parity_image_terminal(),
+            },
+        ));
+    }
+    for (label, command) in steps {
+        let outcome = fixture
+            .adapter
+            .execute_meerkat_machine_command(Some(Arc::clone(&fixture.adapter)), command)
+            .await;
+        setup_tags.push(format!(
+            "{label}:{}",
+            if outcome.is_ok() { "ok" } else { "refused" }
+        ));
+    }
+    if matches!(
+        probe,
+        RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn
+    ) {
+        let outcome = SessionServiceRuntimeExt::request_switch_turn(
+            fixture.adapter.as_ref(),
+            &session_id,
+            runtime_parity_finite_switch_request(),
+        )
+        .await;
+        setup_tags.push(format!(
+            "finite_switch_pending:{}",
+            if outcome.is_ok() { "ok" } else { "refused" }
+        ));
+    }
+}
+
 async fn prepare_runtime_parity_probe(
     fixture: &mut RuntimeParityFixture,
+    phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
     setup_tags: &mut Vec<String>,
 ) {
@@ -57628,26 +58202,42 @@ async fn prepare_runtime_parity_probe(
         }
     }
 
+    // The two visibility probes name a tool the machine's authority catalog
+    // must hold, and the catalog is seeded through the session's bindings.
+    // Preparing bindings attaches a session that has none, so an Idle or a
+    // Stopped session is probed without the seed: its row is the row of a
+    // session that holds no bindings.
     if matches!(
         probe,
         RuntimeParityProbeInput::RequestDeferredTools
             | RuntimeParityProbeInput::StagePersistentFilter
     ) {
-        let bindings = fixture
-            .adapter
-            .prepare_bindings(fixture.session_id.clone())
-            .await
-            .expect("bindings should prepare for visibility parity probe");
-        let probe_tool = runtime_deferred_tool("probe_tool", "runtime-parity");
-        let deferred_names: &[&str] =
-            if matches!(probe, RuntimeParityProbeInput::RequestDeferredTools) {
-                &["probe_tool"]
-            } else {
-                &[]
-            };
-        seed_deferred_tool_authority_catalog(&bindings, vec![probe_tool], deferred_names);
-        setup_tags.push("visibility_authority_catalog".to_string());
+        if matches!(
+            phase,
+            RuntimeParityPhase::Attached
+                | RuntimeParityPhase::Running
+                | RuntimeParityPhase::Retired
+        ) {
+            let bindings = fixture
+                .adapter
+                .prepare_bindings(fixture.session_id.clone())
+                .await
+                .expect("bindings should prepare for visibility parity probe");
+            let probe_tool = runtime_deferred_tool("probe_tool", "runtime-parity");
+            let deferred_names: &[&str] =
+                if matches!(probe, RuntimeParityProbeInput::RequestDeferredTools) {
+                    &["probe_tool"]
+                } else {
+                    &[]
+                };
+            seed_deferred_tool_authority_catalog(&bindings, vec![probe_tool], deferred_names);
+            setup_tags.push("visibility_authority_catalog".to_string());
+        } else {
+            setup_tags.push("visibility_authority_catalog_unseeded".to_string());
+        }
     }
+
+    prepare_runtime_parity_routing_probe(fixture, probe, setup_tags).await;
 }
 
 fn runtime_parity_probe_command(
@@ -57803,6 +58393,63 @@ fn runtime_parity_probe_command(
         RuntimeParityProbeInput::Destroy => MeerkatMachineCommand::Destroy {
             runtime_id: fixture.runtime_id.clone(),
         },
+        RuntimeParityProbeInput::SetModelRoutingBaseline => {
+            MeerkatMachineCommand::ConfigureModelRoutingBaseline {
+                session_id: fixture.session_id.clone(),
+                baseline_model: model(RUNTIME_PARITY_BASELINE_MODEL),
+                realtime_capable: true,
+            }
+        }
+        RuntimeParityProbeInput::RequestFiniteSwitchTurn
+        | RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
+            unreachable!("switch-turn parity probes use the public helper path")
+        }
+        RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn => {
+            MeerkatMachineCommand::AdmitModelRoutingAssistantTurn {
+                session_id: fixture.session_id.clone(),
+            }
+        }
+        RuntimeParityProbeInput::BeginImageOperation => {
+            MeerkatMachineCommand::BeginImageOperation {
+                session_id: fixture.session_id.clone(),
+                request: Box::new(runtime_parity_image_request()),
+            }
+        }
+        RuntimeParityProbeInput::DenyImageOperationPlan => {
+            MeerkatMachineCommand::DenyImageOperationPlan {
+                session_id: fixture.session_id.clone(),
+                operation_id: runtime_parity_image_operation_id(),
+                reason: runtime_parity_image_plan_denial(),
+            }
+        }
+        RuntimeParityProbeInput::ActivateImageOperationOverride => {
+            MeerkatMachineCommand::ActivateImageOperationOverride {
+                session_id: fixture.session_id.clone(),
+                operation_id: runtime_parity_image_operation_id(),
+            }
+        }
+        RuntimeParityProbeInput::ClassifyImageOperationTerminal => {
+            MeerkatMachineCommand::ClassifyImageOperationTerminal {
+                session_id: fixture.session_id.clone(),
+                operation_id: runtime_parity_image_operation_id(),
+                observation:
+                    meerkat_core::image_generation::ImageProviderTerminalObservation::EmptyResult,
+                provider_text: meerkat_core::image_generation::ProviderTextDisposition::NotEmitted,
+            }
+        }
+        RuntimeParityProbeInput::CompleteImageOperation => {
+            MeerkatMachineCommand::CompleteImageOperation {
+                session_id: fixture.session_id.clone(),
+                operation_id: runtime_parity_image_operation_id(),
+                terminal: runtime_parity_image_terminal(),
+            }
+        }
+        RuntimeParityProbeInput::RestoreImageOperationOverride => {
+            MeerkatMachineCommand::RestoreImageOperationOverride {
+                session_id: fixture.session_id.clone(),
+                operation_id: runtime_parity_image_operation_id(),
+            }
+        }
     }
 }
 
@@ -58161,6 +58808,21 @@ async fn runtime_parity_probed_call(
             .await
             .map(|()| MeerkatMachineCommandResult::Unit)
             .map_err(MeerkatMachineCommandError::from),
+        RuntimeParityProbeInput::RequestFiniteSwitchTurn
+        | RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
+            SessionServiceRuntimeExt::request_switch_turn(
+                fixture.adapter.as_ref(),
+                &fixture.session_id,
+                if matches!(probe, RuntimeParityProbeInput::RequestFiniteSwitchTurn) {
+                    runtime_parity_finite_switch_request()
+                } else {
+                    runtime_parity_denied_until_changed_switch_request()
+                },
+            )
+            .await
+            .map(MeerkatMachineCommandResult::SwitchTurnControlResult)
+            .map_err(MeerkatMachineCommandError::from)
+        }
         _ => {
             fixture
                 .adapter
@@ -58193,13 +58855,27 @@ fn runtime_parity_runtime_deadline_elapsed(
     )
 }
 
+/// What the Running fixture's executor does with a hard cancel, per probe.
+/// Three calls reach the run in flight: the interrupt itself, and a stop and
+/// an unregister, which cancel the run and then wait for it to end. Every
+/// other probe keeps the executor nothing can cancel.
+fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParityRunInterrupt {
+    match probe {
+        RuntimeParityProbeInput::InterruptCurrentRun => RuntimeParityRunInterrupt::Acknowledged,
+        RuntimeParityProbeInput::StopRuntimeExecutor
+        | RuntimeParityProbeInput::UnregisterSession => RuntimeParityRunInterrupt::EndsRun,
+        _ => RuntimeParityRunInterrupt::Unreachable,
+    }
+}
+
 async fn execute_runtime_parity_probe_inner(
     phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
 ) -> RuntimeParityInvocationReport {
-    let mut fixture = build_runtime_parity_fixture(phase).await;
+    let mut fixture =
+        build_runtime_parity_fixture_with(phase, runtime_parity_run_interrupt(probe)).await;
     let mut setup_tags = Vec::new();
-    prepare_runtime_parity_probe(&mut fixture, probe, &mut setup_tags).await;
+    prepare_runtime_parity_probe(&mut fixture, phase, probe, &mut setup_tags).await;
     let before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
@@ -58999,9 +59675,11 @@ fn runtime_parity_audit_failures(
                         .matches(observation) =>
             {
                 used[index] = true;
+                // A runtime refusal took no arm, whatever the oracle fires.
                 if ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index]
                     .kernel
                     .credits_liveness()
+                    && observation.runtime == RuntimeParityOutcomeKind::Ok
                 {
                     fired.insert(observation.input);
                 }
@@ -59478,7 +60156,7 @@ fn write_runtime_modeled_state_audit_report(
 /// The number of command inputs of MeerkatMachine, as the parity audit's
 /// description states it. A new command input needs a probe (or a recorded
 /// gap) and moves this number with it.
-const RUNTIME_PARITY_COMMAND_INPUT_COUNT: usize = 39;
+const RUNTIME_PARITY_COMMAND_INPUT_COUNT: usize = 36;
 
 #[test]
 fn runtime_parity_probe_inventory_closes_required_executable_probes() {

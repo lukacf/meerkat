@@ -14421,6 +14421,42 @@ mod config_tests {
         );
     }
 
+    /// An utterance prompts the response for as long as its speech lasts.
+    /// Gate run 48113618661 (S103): the correction clip began 139 ms before
+    /// the assistant was last audible and was spoken for 1420 ms after that,
+    /// and the reply to it started before its transcript arrived. A clip
+    /// whose speech had ended before the assistant was last audible prompts
+    /// nothing: the next response is still a duplicate readout.
+    #[test]
+    fn a_response_after_speech_that_outlasted_the_assistant_is_prompted() {
+        use serde_json::json;
+        let after = |clip_start_ms: u64| {
+            let mut entries = vec![
+                (63_679, "input_final", json!({"index": 3})),
+                (63_861, "assistant_audio_start", json!({"response": 3})),
+                (
+                    clip_start_ms,
+                    "fixture_start",
+                    json!({"id": 3, "name": "interrupt_correction", "speech_ms": 1559}),
+                ),
+                (
+                    65_359,
+                    "assistant_audio_end",
+                    json!({"last_active_ms": 64_661, "response": 3}),
+                ),
+                (67_162, "assistant_audio_start", json!({"response": 4})),
+            ];
+            entries.sort_by_key(|entry| entry.0);
+            super::unprompted_assistant_response_starts(&timeline(&entries), 59_768)
+        };
+        // The run's own times: spoken from 64522 to 66081, last audible 64661.
+        assert!(after(64_522).is_empty());
+        // Speech that ended exactly as the assistant was last audible counts.
+        assert!(after(64_661 - 1559).is_empty());
+        // Spoken from 62000 to 63559, before the assistant was last audible.
+        assert_eq!(after(62_000), vec![67_162]);
+    }
+
     /// Speech that follows a delivery inside a response opened just before it
     /// voices the result: soak c43aa3db S102 run 2 (" Here's" 1 ms before
     /// the send, " what they said:" after it).

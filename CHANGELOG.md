@@ -358,6 +358,18 @@ them.
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
 
+- A voice request whose worker ends without an answer is no longer dropped
+  without a word. A worker's turn can end with an empty last reply once one
+  of its tool calls succeeded. The request then had no result to hand over:
+  nothing was released and nothing was said, so the user heard the request
+  acknowledged and then nothing, while the request was recorded as completed
+  with a result still to deliver. It now ends as a request that could not be
+  completed: the voice is told so in the words it already uses for a failed
+  request, a work item the worker left open is closed as failed, and
+  requests that waited on it are told it ended without a result. A worker
+  that hands its request back as blocked, or whose answer has text, is
+  treated as before.
+
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the
   model out is not named, as it is in no model request, no search answer and

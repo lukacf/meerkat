@@ -647,9 +647,9 @@ impl crate::WorkOrderCommitHold for HoldOnItsThread {
     }
 }
 
-/// An order step committed under a hold runs on the thread the host called
-/// from, as before: the hold is the host's answer, borrowed for the step,
-/// and it is asked where the host stands.
+/// An order step committed under a hold the caller lends runs on the thread
+/// the host called from, as before: a borrowed hold cannot be taken to
+/// another thread, and it is asked where the host stands.
 #[tokio::test]
 async fn an_order_step_under_a_hold_runs_on_the_thread_the_host_called_from() {
     use crate::WorkGraphStore as _;
@@ -674,6 +674,148 @@ async fn an_order_step_under_a_hold_runs_on_the_thread_the_host_called_from() {
         *hold.asked_on.lock().expect("the hold's record"),
         Some(std::thread::current().id())
     );
+}
+
+/// A hold that records, each time it is asked, the thread it is asked on
+/// and whether the store had the file's write lock then, and lets the step
+/// run.
+struct HoldInsideTheWrite {
+    path: std::path::PathBuf,
+    asked: std::sync::Mutex<Vec<(std::thread::ThreadId, bool)>>,
+}
+
+impl HoldInsideTheWrite {
+    fn over(path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            path: path.to_path_buf(),
+            asked: std::sync::Mutex::default(),
+        })
+    }
+
+    fn asked(&self) -> Vec<(std::thread::ThreadId, bool)> {
+        self.asked.lock().expect("the hold's record").clone()
+    }
+}
+
+impl crate::WorkOrderCommitHold for HoldInsideTheWrite {
+    fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
+        // While the store has the write lock, no other connection takes it.
+        let the_lock_is_the_stores = {
+            let other = rusqlite::Connection::open(&self.path).expect("the row's own connection");
+            other
+                .busy_timeout(Duration::ZERO)
+                .expect("the row does not wait for the lock");
+            match other.execute_batch("BEGIN IMMEDIATE") {
+                Err(_) => true,
+                Ok(()) => {
+                    other
+                        .execute_batch("ROLLBACK")
+                        .expect("the row gives the lock back");
+                    false
+                }
+            }
+        };
+        self.asked
+            .lock()
+            .expect("the hold's record")
+            .push((std::thread::current().id(), the_lock_is_the_stores));
+        commit();
+        true
+    }
+}
+
+/// An order step committed under a hold the caller owns is handed to a
+/// blocking thread like every other call. The hold is asked there, once,
+/// inside the store's write: the transaction begins before the hold is
+/// asked, so the wait for the file's write lock is not inside the hold.
+#[tokio::test]
+async fn an_order_step_under_an_owned_hold_is_handed_over_and_asked_once_inside_the_write() {
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let hold = HoldInsideTheWrite::over(&path);
+    let order = offered("order-1", "key-1", proposed(), 5);
+    let outcome = store
+        .commit_order_step_held(offer_step(&order), hold.clone())
+        .await
+        .expect("the held step");
+    assert!(
+        matches!(
+            outcome,
+            crate::WorkOrderHeldStepOutcome::Step(crate::WorkOrderStepOutcome::Committed(_))
+        ),
+        "{outcome:?}"
+    );
+    let asked = hold.asked();
+    assert_eq!(asked.len(), 1, "the hold is asked once: {asked:?}");
+    let (asked_on, the_lock_was_the_stores) = asked[0];
+    assert_ne!(
+        asked_on,
+        std::thread::current().id(),
+        "the hold is asked on the thread the step was handed to"
+    );
+    assert!(
+        the_lock_was_the_stores,
+        "the hold is asked inside the store's write"
+    );
+}
+
+/// A caller that is dropped while its held step waits for the write lock
+/// does not stop the step: the store then begins its write, asks the hold
+/// once and commits the step whole. The repeat under the step's key writes
+/// nothing.
+#[test]
+fn an_order_step_under_an_owned_hold_whose_caller_is_dropped_runs_to_its_end() {
+    use crate::WorkGraphStore as _;
+    use crate::order_store_tests::{offer_step, offered, proposed};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime of two workers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let hold = HoldInsideTheWrite::over(&path);
+    let order = offered("order-1", "key-1", proposed(), 5);
+    {
+        let (store, hold, step) = (store.clone(), hold.clone(), offer_step(&order));
+        cut_while_its_write_waits(&runtime, &path, async move {
+            store.commit_order_step_held(step, hold).await
+        });
+    }
+    let orders_stored = || {
+        runtime
+            .block_on(store.list_orders(crate::WorkOrderQuery::new(
+                order.realm_id.clone(),
+                order.namespace.clone(),
+            )))
+            .expect("the orders")
+            .len()
+    };
+    assert_eq!(orders_stored(), 1, "the step was made");
+    assert_eq!(
+        hold.asked().len(),
+        1,
+        "the hold was asked once, after the lock came free"
+    );
+    assert!(hold.asked()[0].1, "inside the store's write");
+
+    let repeated = runtime
+        .block_on(store.commit_order_step_held(offer_step(&order), hold.clone()))
+        .expect("the repeat of the step");
+    assert!(
+        matches!(
+            repeated,
+            crate::WorkOrderHeldStepOutcome::Step(crate::WorkOrderStepOutcome::KeyRecorded(_))
+        ),
+        "{repeated:?}"
+    );
+    assert_eq!(orders_stored(), 1, "and the order is stored once");
 }
 
 /// The warnings a row's thread, and the store work handed over from it,
@@ -1106,7 +1248,7 @@ mod the_forwarders_of_the_store {
         let methods = methods();
         assert_eq!(
             methods.len(),
-            96,
+            97,
             "the methods of the trait this store implements"
         );
 

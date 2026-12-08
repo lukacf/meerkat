@@ -3738,6 +3738,8 @@ dependencies = [
  "fs2",
  "futures",
  "hmac 0.12.1",
+ "icu_normalizer",
+ "icu_properties",
  "jsonwebtoken",
  "meerkat",
  "meerkat-authorization",

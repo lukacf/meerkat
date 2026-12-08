@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Agent memory: a contextual recall reads words with letters outside
+  ASCII as whole words, which changes the records it selects for such
+  text. Until now every character outside ASCII ended a word. A query made
+  only of words such as `blåbär`, `höst` or `Москва` left no word and
+  selected nothing; it now selects the records that hold those words, in
+  upper or lower case. The pieces of such a word matched as words of their
+  own (`stlig` of `höstlig`); they no longer do, so a record that was
+  selected only by such a piece is no longer selected by it. This holds
+  wherever records are selected by a query: for a turn, at an agent's
+  build, in the `memory` tool's `recall` and in
+  `meta/agent_memory/recall`. A letter typed as a base letter and a
+  combining mark matches the same letter typed as one character. Words of
+  ASCII letters and digits are read as before, also directly beside
+  another script (`API` in `API를`), and the least lengths (three
+  characters for a word, five for a word matched inside a longer one)
+  count characters, which is what they counted for ASCII. Limits: case is
+  matched by Unicode's lower-case mapping, so `ß` and `ss` stay different;
+  the stopword list is English; the scripts that write no spaces between
+  their words (Chinese, Japanese with katakana included, Thai and others)
+  are served neither better nor worse than before: their characters still
+  separate words, so they give no words of their own. No stored record
+  changes, and tags are stored as before. See
+  [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking

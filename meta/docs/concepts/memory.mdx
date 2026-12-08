@@ -219,8 +219,24 @@ select as follows:
 
 | `selection` | What it returns |
 | --- | --- |
-| `contextual` (default) | The records that match a word of the query in their tags, title or body, best match first. The words of the query are those of `query_text` and `query_terms` without common stopwords and without words shorter than three characters. A word is a run of ASCII letters, digits, `-` and `_`, so a query wholly in a non-Latin script leaves no word and returns nothing. A word of five characters or more also matches inside a longer word of the title or body, which counts for less: one such match alone does not select a record. A record that matches no word is left out, however few records there are, and a recall whose query leaves no word (no query, or only stopwords and short words such as `AI`) returns nothing. |
+| `contextual` (default) | The records that match a word of the query in their tags, title or body, best match first. The words of the query are those of `query_text` and `query_terms`, read as described under this table, without common English stopwords and without words shorter than three characters. A word of five characters or more also matches inside a longer word of the title or body, which counts for less: one such match alone does not select a record. A record that matches no word is left out, however few records there are, and a recall whose query leaves no word (no query, or only stopwords and short words such as `AI`) returns nothing. |
 | `always` | The most recently updated records, newest first, whatever the query. Over more than `max_entries` records it returns the newest `max_entries`, not all of them. |
+
+The words of a text are read the same way for the query and for a record.
+First the text is put in lower case by Unicode's lower-case mapping (`Å`
+matches `å`; `ß` and `ss` stay different), and a letter typed as a base
+letter and a combining mark becomes the single letter Unicode has for it
+(the composed form, NFC). Then a word is the longest run of letters and
+digits of one script. A combining mark counts with the letter it follows,
+and ASCII letters, digits, `-` and `_` count as Latin. So `blåbär`,
+`Москва`, `follow-up`, `snake_case` and `höst-2024` are each one word, and
+`API를` reads as the word `api` and one Korean character too short to be a
+word, because a word ends where another script begins. Every other
+character separates words. That includes the characters of the scripts that
+write no spaces between their words (Chinese, Japanese with katakana
+included, Thai and others): they are served neither better nor worse than
+before, so a word in Latin letters or digits inside such text is still
+read, and a query wholly in such a script leaves no word.
 
 To enumerate an identity's memory, read its manifest.
 `meta/agent_memory/manifest` (`manifest_agent_memory`,

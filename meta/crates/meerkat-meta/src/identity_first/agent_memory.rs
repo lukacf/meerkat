@@ -4,6 +4,7 @@
 //! boundary: callers provide a memory provider, and Meta injects selected
 //! memories into the build draft during identity materialization.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
@@ -23,6 +24,9 @@ use crate::memory::records::{
 };
 use crate::mob_handle_runtime::SessionCreatedContext;
 use async_trait::async_trait;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{Script, WordBreak};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_REALM: &str = "default";
@@ -3340,20 +3344,138 @@ fn build_query_text(context: &AgentBuildContext, spec: &DurableAgentSpec) -> Opt
     (!text.is_empty()).then_some(text)
 }
 
-pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
-    for term in value
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .map(str::trim)
-        .filter(|term| term.len() >= 3)
-        .filter(|term| !is_stopword(term))
-    {
-        terms.insert(term.to_ascii_lowercase());
+/// The fewest characters a word holds to be a term.
+const MIN_TERM_CHARS: usize = 3;
+
+/// The fewest characters a term holds to count where it is only a part of a
+/// longer word of a title or a body.
+const MIN_PARTIAL_TERM_CHARS: usize = 5;
+
+/// The form in which the words of a text are read and compared: lower case
+/// by Unicode's mapping, then canonically composed (NFC), so that a letter
+/// typed as a base letter and a combining mark is the letter typed as one
+/// character. A text of ASCII characters comes out as its ASCII lower case:
+/// the mapping is the same there, and composing changes nothing.
+///
+/// This is Unicode's lower-case mapping, not its case folding: "ß" and "ss"
+/// stay different. Compatibility forms (a full-width letter, a ligature) are
+/// not folded to the letters they stand for.
+fn matching_form(value: &str) -> String {
+    let lowered = value.to_lowercase();
+    let composed = match ComposingNormalizerBorrowed::new_nfc().normalize(&lowered) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(composed) => Some(composed),
+    };
+    composed.unwrap_or(lowered)
+}
+
+/// How a character takes part in the words of a text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordPart {
+    /// A letter of a script that writes spaces between its words. It opens
+    /// or continues a word of its script, and the marks after it are its.
+    Letter(Script),
+    /// A digit, `_` or `-`. It opens or continues a word of its script, and
+    /// no mark is its.
+    Joined(Script),
+    /// A combining mark or a joiner of letters: a part of a word only
+    /// directly after a letter of that word or after another such mark.
+    Mark,
+    /// Everything else stands between words. The letters of a script that
+    /// writes no spaces between its words (Chinese, Japanese, Thai and
+    /// others) are here: this reading cannot tell where their words end.
+    Separator,
+}
+
+/// The part `c` takes, by Unicode's `Word_Break` and `Script` properties.
+///
+/// ASCII letters, digits, `_` and `-` are parts of a Latin word, which keeps
+/// a word of them what it was when no other character could be part of a
+/// word: it ends where another script begins ("API" in "API를") and takes in
+/// only a Latin letter outside ASCII or that letter's marks ("blåbär").
+fn word_part(c: char) -> WordPart {
+    if c.is_ascii() {
+        return if c.is_ascii_alphabetic() {
+            WordPart::Letter(Script::Latin)
+        } else if c.is_ascii_digit() || c == '_' || c == '-' {
+            WordPart::Joined(Script::Latin)
+        } else {
+            WordPart::Separator
+        };
+    }
+    match CodePointMapData::<WordBreak>::new().get(c) {
+        WordBreak::ALetter | WordBreak::HebrewLetter => {
+            WordPart::Letter(CodePointMapData::<Script>::new().get(c))
+        }
+        WordBreak::Numeric => WordPart::Joined(CodePointMapData::<Script>::new().get(c)),
+        WordBreak::Extend | WordBreak::ZWJ => WordPart::Mark,
+        _ => WordPart::Separator,
     }
 }
 
+/// The words of `text`, which is in its matching form: each longest run of
+/// letters, digits, `_` and `-` of one script, with the marks that follow
+/// its letters.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, first) = chars.next()?;
+            let (script, mut takes_marks) = match word_part(first) {
+                WordPart::Letter(script) => (script, true),
+                WordPart::Joined(script) => (script, false),
+                WordPart::Mark | WordPart::Separator => continue,
+            };
+            let mut end = text.len();
+            while let Some(&(at, next)) = chars.peek() {
+                takes_marks = match word_part(next) {
+                    WordPart::Letter(of) if of == script => true,
+                    WordPart::Joined(of) if of == script => false,
+                    WordPart::Mark if takes_marks => true,
+                    _ => {
+                        end = at;
+                        break;
+                    }
+                };
+                chars.next();
+            }
+            return text.get(start..end);
+        }
+    })
+}
+
+/// Whether `text` holds at least `count` characters.
+fn holds_chars(text: &str, count: usize) -> bool {
+    text.chars().take(count).count() == count
+}
+
+/// The terms of `text`, which is in its matching form: its words of
+/// [`MIN_TERM_CHARS`] characters or more that are no stopwords.
+fn matching_terms(text: &str) -> impl Iterator<Item = &str> {
+    words(text)
+        .filter(|word| holds_chars(word, MIN_TERM_CHARS))
+        .filter(|word| !is_stopword(word))
+}
+
+pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
+    let text = matching_form(value);
+    terms.extend(matching_terms(&text).map(str::to_string));
+}
+
+/// The terms of `query` that are terms of `text`, which is in its matching
+/// form. A record's words are looked up as they are read: no set of them is
+/// built for each record of a recall.
+fn query_terms_in<'q>(text: &str, query: &'q BTreeSet<String>) -> BTreeSet<&'q str> {
+    matching_terms(text)
+        .filter_map(|term| query.get(term).map(String::as_str))
+        .collect()
+}
+
+/// Whether `term`, in its matching form, is a word too common to select by.
+/// The list is English.
 fn is_stopword(term: &str) -> bool {
     matches!(
-        term.to_ascii_lowercase().as_str(),
+        term,
         "about"
             | "after"
             | "again"
@@ -3462,28 +3584,29 @@ pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemo
 }
 
 fn record_relevance_score(record: &AgentMemoryRecord, terms: &BTreeSet<String>) -> usize {
-    let title_terms = terms_from_value(&record.title);
-    let body_terms = terms_from_value(&record.body);
-    let tag_terms = record
-        .tags
-        .iter()
-        .flat_map(|tag| terms_from_value(tag))
-        .collect::<BTreeSet<_>>();
-    let title = record.title.to_ascii_lowercase();
-    let body = record.body.to_ascii_lowercase();
+    let title = matching_form(&record.title);
+    let body = matching_form(&record.body);
+    let in_title = query_terms_in(&title, terms);
+    let in_body = query_terms_in(&body, terms);
+    let mut in_tags = BTreeSet::new();
+    for tag in &record.tags {
+        in_tags.extend(query_terms_in(&matching_form(tag), terms));
+    }
     let mut score = 0;
     for term in terms {
-        if tag_terms.contains(term) {
+        let term = term.as_str();
+        let counts_as_a_part = holds_chars(term, MIN_PARTIAL_TERM_CHARS);
+        if in_tags.contains(term) {
             score += 5;
         }
-        if title_terms.contains(term) {
+        if in_title.contains(term) {
             score += 4;
-        } else if term.len() >= 5 && title.contains(term) {
+        } else if counts_as_a_part && title.contains(term) {
             score += 1;
         }
-        if body_terms.contains(term) {
+        if in_body.contains(term) {
             score += 2;
-        } else if term.len() >= 5 && body.contains(term) {
+        } else if counts_as_a_part && body.contains(term) {
             score += 1;
         }
     }

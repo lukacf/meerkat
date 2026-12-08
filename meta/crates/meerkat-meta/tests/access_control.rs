@@ -3519,7 +3519,9 @@ async fn the_mob_status_read_answers_facts_per_member_and_hidden_for_a_refused_o
     .await;
     assert_eq!(status["error"], Value::Null, "{status:#}");
     // So neither fact of either member is observed yet, and neither is read
-    // as a zero.
+    // as a zero. This is how the recorded facts of a member in a turn read
+    // today; whether a status read that meets a member in a turn should
+    // record its open run is an open product question.
     let unobserved = rpc_as(
         &app,
         &root,

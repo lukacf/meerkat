@@ -4,7 +4,10 @@
 # `--client_env=NAME=value` (and its command line) in the build event stream
 # it sends to BuildBuddy. This test needs no BuildBuddy and no network: it
 # points the launcher at a fake `bb` that records its own environment, argv
-# and the bazelrc files it was given, then checks them.
+# and the bazelrc files it was given, then checks them. The real client
+# starts a sidecar unless BB_DISABLE_SIDECAR is set and points Bazel's build
+# event backend at it, so the fake also records whether it would have
+# started one.
 #
 # Every input below is a fake, generated per run, and the launcher runs under
 # `env -i` with only these values, so no real secret is ever in play. Values
@@ -46,6 +49,9 @@ n=\$(ls "\${out}" | grep -c '^env\.' || true)
 n=\$((n + 1))
 env >"\${out}/env.\${n}"
 printf '%s\n' "\$@" >"\${out}/argv.\${n}"
+if [[ "\${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
+  : >"\${out}/sidecar.\${n}"
+fi
 for arg in "\$@"; do
   case "\${arg}" in
     --bazelrc=*)
@@ -122,6 +128,11 @@ check_client_env() {
     fi
   done
   ok "${label}: allowlisted PATH, HOME, TMPDIR, TEST, SMOKE_MODEL, LC_*, CI metadata reach the client"
+  if [[ -e "${work}/out/sidecar.${n}" ]]; then
+    bad "${label}: the client's sidecar is on (the build events would go through it)"
+  else
+    ok "${label}: the client's sidecar is off, so Bazel makes every remote call itself"
+  fi
 }
 
 check_secret_rc() {

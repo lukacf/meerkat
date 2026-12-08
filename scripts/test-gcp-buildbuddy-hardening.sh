@@ -22,8 +22,10 @@
 #       instances.
 #   Bazel wrapper (scripts/buildbuddy-bazel-poc)
 #     - never sends the API key to a non-TLS endpoint, keeps it out of argv,
-#       and for gcp-buildbuddy trusts the control plane CA and pins the
-#       action image by digest.
+#       keeps the client's sidecar out of the run (it reaches no endpoint
+#       behind the control plane CA), and for gcp-buildbuddy refuses a client
+#       without that switch, trusts the control plane CA and pins the action
+#       image by digest.
 #   workflow wiring (buildbuddy.yml and the lane batch action)
 
 set -euo pipefail
@@ -203,10 +205,17 @@ chmod +x "${FAKE_BIN}/gcloud"
 
 # --- fake bb: the wrapper runs it under `env -i`, so it writes next to the
 # allowlisted TMPDIR: its argv, then the contents of every --bazelrc file.
+# Unless BB_DISABLE_SIDECAR is set the real client starts a sidecar and
+# points Bazel's build event backend at it; the fake records whether it
+# would have (fake-bb.sidecar).
 cat >"${FAKE_BIN}/bb" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
 : >"${TMPDIR}/fake-bb.rc"
+rm -f "${TMPDIR}/fake-bb.sidecar"
+if [[ "${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
+  : >"${TMPDIR}/fake-bb.sidecar"
+fi
 for arg in "$@"; do
   case "${arg}" in
     --bazelrc=*) [[ -f "${arg#--bazelrc=}" ]] && cat "${arg#--bazelrc=}" >>"${TMPDIR}/fake-bb.rc" ;;
@@ -215,6 +224,15 @@ done
 echo "INFO: Elapsed time: 0.1s" >&2
 SH
 chmod +x "${FAKE_BIN}/bb"
+# A client from before the sidecar switch: it would run, and its sidecar with
+# it, whatever the wrapper put in its environment.
+cat >"${FAKE_BIN}/bb-without-switch" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
+: >"${TMPDIR}/fake-bb.sidecar"
+echo "INFO: Elapsed time: 0.1s" >&2
+SH
+chmod +x "${FAKE_BIN}/bb-without-switch"
 
 # --- scripts/buildbuddy-bazel-poc -------------------------------------------
 
@@ -282,8 +300,10 @@ expect_ran() {
     fail "the API key is in the client argv (${label})"
   elif ! grep -qxF -- "build --remote_header=x-buildbuddy-api-key=${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bb.rc"; then
     fail "the API key is not in the private bazelrc (${label})"
+  elif [[ -e "${wrapper_work}/tmp/fake-bb.sidecar" ]]; then
+    fail "the client's sidecar is on: the build events would go through it (${label})"
   else
-    pass "wrapper runs ${label} with the key only in its private bazelrc"
+    pass "wrapper runs ${label} with the key only in its private bazelrc and the client's sidecar off"
   fi
 }
 
@@ -357,6 +377,13 @@ if grep -qF -- "x-buildbuddy-platform.container-image" "${wrapper_work}/tmp/fake
 else
   pass "gcp-buildbuddy sends the container image only as a platform property"
 fi
+
+# The sidecar of such a client could not reach the control plane, whose
+# certificate only --tls_certificate vouches for.
+run_wrapper gcp-client-without-switch "${GCP[@]}" BUILDBUDDY_GRPC_URL=grpcs://127.0.0.1:1986 BUILDBUDDY_HTTP_URL=https://localhost:8081 \
+  BUILDBUDDY_TLS_CERTIFICATE="${TEST_ROOT}/control-ca.pem" MEERKAT_BUILDBUDDY_CI_IMAGE="docker://${FAKE_CI_IMAGE}" \
+  BUILDBUDDY_BB="${FAKE_BIN}/bb-without-switch" --
+expect_refused "gcp-buildbuddy with a bb client without the sidecar switch" "does not name BB_DISABLE_SIDECAR"
 
 # --- control plane and executor pool scenarios --------------------------------
 

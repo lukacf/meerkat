@@ -1145,6 +1145,25 @@ while IFS= read -r exported_key; do
       ;;
   esac
 done < <(compgen -e | LC_ALL=C sort)
+# The client's sidecar stays out of the run. By default the bb client starts a
+# sidecar and points Bazel's --bes_backend at it (and --remote_cache, when no
+# remote executor is set). The sidecar opens its own connection to the
+# backend and does not read --tls_certificate, so it cannot reach an endpoint
+# whose certificate a private CA signed (the self-hosted control plane):
+# outside CI the build events were dropped without failing the run, and under
+# CI=true, where the client makes the sidecar synchronous, a green build
+# failed with exit code 38. With the sidecar off, Bazel makes every remote
+# call itself, with one TLS configuration. The switch is an environment
+# variable of the client, so on the self-hosted backend a client that does
+# not name it is refused: its sidecar would stay on.
+bb_client_env+=("BB_DISABLE_SIDECAR=1")
+if [[ "${meerkat_bazel_backend}" == "gcp-buildbuddy" ]]; then
+  bb_path="$(command -v "${bb_bin}" 2>/dev/null || true)"
+  if [[ -z "${bb_path}" ]] || ! LC_ALL=C grep -a -q -F BB_DISABLE_SIDECAR "${bb_path}" 2>/dev/null; then
+    echo "error: the bb client '${bb_bin}' does not name BB_DISABLE_SIDECAR, the switch that keeps its sidecar out of the run; the sidecar cannot reach the self-hosted endpoint, whose certificate only --tls_certificate vouches for. Use the pinned client (make buildbuddy-install) or point BUILDBUDDY_BB at a client that honours the switch" >&2
+    exit 1
+  fi
+fi
 bb_client_exec() {
   env -i "${bb_client_env[@]}" "${bb_bin}" "$@"
 }

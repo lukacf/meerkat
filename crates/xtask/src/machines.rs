@@ -34,6 +34,7 @@ pub use crate::authority_language::collect_authority_language_mismatches;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+mod detached_delivery;
 mod exclusivity_groups;
 mod live_context_deferral;
 
@@ -618,6 +619,32 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("context-deferral coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "DetachedJobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = detached_delivery::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Preserve the original domain census. Only successful action
+                // evidence from the additional profile joins its counters.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Detached delivery witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("delivery witness coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),

@@ -982,11 +982,24 @@ owner sample or preventing exploration of `InProgress` leaves TLC green but
 must fail the action-coverage gate. These controls distinguish the absence of
 an invariant violation from evidence that the required guards were reached.
 
-Including the context-deferral witness, the observed joined census is 83 pairs
-with at least one arm firing, including 52 with both. The claim controls run
+Including the context-deferral and delivery witnesses, the observed joined
+census is 83 pairs with at least one arm firing, including 72 with both. The claim controls run
 only in the WorkGraph group (or an ungrouped local run), with `--no-tests=fail`. Its 100-minute budget includes
 300 additional local seconds for the witness and controls under the existing
 slow-runner projection and setup margin.
+
+DetachedJobMachine has a supplemental CI-profile run with `StringValues =
+{"terminal"}`. The existing `{"alpha"}` run remains: it reaches notification
+delivery, but cannot select the literal terminal delivery ID. The additional
+run keeps the entire model, companion, initialization, next relation, original
+invariants and `CiStateConstraint`. It requires all 20 apply/replay actions
+across Succeeded, Failed, Cancelled, WorkerLost and NeedsAttention to generate
+checked successors, including notification IDs that collide with the terminal
+ID. The combined evidence reaches both actions of all 20 invariant-attributed
+delivery pairs. These remain bounded checks; the baseline is unchanged.
+The remaining-machines group runs controls that reject the original domain's
+missing action coverage and a planted sequence-guard overlap which that domain
+does not expose.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):

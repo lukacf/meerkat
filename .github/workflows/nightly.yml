@@ -864,11 +864,11 @@ jobs:
       matrix:
         include:
           - group: meerkat
-            timeout_minutes: 90
+            timeout_minutes: 100
             machines:
               - meerkat_machine
           - group: mob
-            timeout_minutes: 50
+            timeout_minutes: 55
             machines:
               - mob_machine
           - group: workgraph
@@ -954,6 +954,16 @@ jobs:
       # Reserve 100 more local seconds; the slow projection needs 85 minutes.
       # Image admission reserves 75 more local seconds for its original-action
       # witness and four TLC cases; the slow projection needs 90 minutes.
+      # Live-token admission reserves 75 more local seconds for its 60-action
+      # witness and four TLC cases; the slow projection needs 95 minutes.
+      # Extended context coverage adds close/recovery deferral and delivered
+      # replay: its six TLC cases take 87 seconds locally. Reserve another
+      # 100 local seconds; the slow projection needs a 100-minute group.
+      # Playback extends the context witness to 27 required actions; its eight
+      # TLC cases plus profile contract take 114 seconds locally, up from 87.
+      # Reserve another 100 local seconds. The accumulated 1319.85 local seconds
+      # project to (1319.85 * 2.13 + 1800) * 1.3 = 5994.66 seconds; the existing
+      # 100-minute group limit covers that projection.
       # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"

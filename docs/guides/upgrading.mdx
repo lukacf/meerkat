@@ -131,6 +131,90 @@ release applies a change as that release does: on such a model the change
 waits for a compaction, also when a gateway of this release answered the
 update `applies_at_next_run`.
 
+### Work orders: members with the WorkGraph tools are offered nine more tools
+
+On a Meerkat Meta gateway, every mob member that has the WorkGraph tools
+(`workgraph = true` under its profile's `tools`) is offered nine more tools
+from this release: `workgraph_order_offer`, `workgraph_order_accept`,
+`workgraph_order_decline`, `workgraph_order_withdraw`,
+`workgraph_order_close`, `workgraph_order_sever`, `workgraph_order_get`,
+`workgraph_order_list` and `workgraph_order_pending`. A member offers,
+decides and closes its own work orders with them (see
+[What a member does](/meta/guides/work-orders#what-a-member-does)). They
+come with the WorkGraph tools: nothing in a mob definition or in the
+gateway's options switches them on, so the upgrade adds them to every such
+member although its definition did not change. A member that is private to
+a person has no WorkGraph tools and is offered none.
+
+Nothing else gains them. `rkat`, `rkat-rpc`, `rkat-rest` and `rkat-mcp`
+offer none of the nine, and a Rust host offers them only where it asks:
+`MobBuilder::with_member_work_order_tools` for the members of a mob, or
+`WorkGraphToolSurface::with_order_tools` for a tool surface it builds.
+
+**What they add to a model request.** The nine are ordinary tools, not
+entries of the deferred tool catalog: their definitions are part of every
+model request of a member that has them. As compact JSON (name, description
+and input schema) the nine definitions are 19,321 bytes in 0.9.21. The
+product also tells such a member how to use them, with the text of the
+built-in `work-orders` skill, about 2.4 KB. A new session receives the text in its first prompt or
+at its first fresh run if the host can resolve the skill. On an ordinary
+runtime, an existing session receives it at its next fresh run; if compaction
+later removes that block, a subsequent fresh run can supply it again.
+A governed runtime does not add the block to an existing session, including
+after compaction. If the skill cannot be resolved, the run proceeds without
+it. Mounting the tools and receiving their guidance are separate. See
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
+
+**Keeping them from a profile's members.** To keep the other WorkGraph tools
+and leave the nine out, name them in the profile's `tools.deny`:
+
+```toml
+[profiles.worker.tools]
+comms = true
+workgraph = true
+deny = [
+  "workgraph_order_offer",
+  "workgraph_order_accept",
+  "workgraph_order_decline",
+  "workgraph_order_withdraw",
+  "workgraph_order_close",
+  "workgraph_order_sever",
+  "workgraph_order_get",
+  "workgraph_order_list",
+  "workgraph_order_pending",
+]
+```
+
+A denied tool is not sent to the model, and a call of it is refused with an
+`access_denied` tool error. Both hold from the member's next build on, a
+resume included (see
+[Denying individual tools](/guides/mobs#denying-individual-tools)). On a
+persistent Meta state directory the changed profile is a change of the mob
+definition and is declared as one (see
+[One-shot mob definition update](/meta/reference/configuration#one-shot-mob-definition-update)).
+
+- The list is the profile's: every member built from the profile loses the
+  nine. An agent's own tool choice on Meta (`tool_overrides`) adds tools and
+  removes none, so an agent that should differ from the others of its
+  profile needs a profile of its own.
+- A profile without the WorkGraph tools (`workgraph = false`, the default)
+  has none of the nine and none of the item tools, and its members are not
+  given the text.
+- The deny list hides the tools, not the `work-orders` text: that text
+  follows the tools a build mounts, so a member whose profile denies the
+  nine can still be given it once.
+- A member without the tools cannot read, accept, decline or close an order.
+  Keep them for every member that is offered work.
+- An earlier release does not know the nine names. It refuses to build a
+  member whose deny list names one, as it refuses any tool name it does not
+  know (unless a declared MCP server without a tool list defers that check).
+  Add the names once every host that builds the profile's members runs this
+  release, and take them out again before you step back.
+
+The other WorkGraph tools, their arguments and their answers are unchanged.
+Reading orders writes nothing; the next section says what the first order
+input adds to the store.
+
 ### Work orders: a work graph's SQLite file gains order tables with its first order input
 
 Work orders do not advance the `workgraph` schema version in

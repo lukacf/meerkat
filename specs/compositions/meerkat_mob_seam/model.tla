@@ -65051,6 +65051,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle(arg_session_id,
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Idle"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65079,6 +65080,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached(arg_session
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Attached"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65107,6 +65109,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Running"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65135,6 +65138,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -65163,6 +65167,7 @@ meerkat_ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped(arg_session_
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_webrtc_consumed_tokens)
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_live_webrtc_answer_admission_sequence' = (meerkat_live_webrtc_answer_admission_sequence) + 1
@@ -66429,6 +66434,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle(arg_session_i
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Idle"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66457,6 +66463,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached(arg_sessi
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Attached"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66485,6 +66492,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Running"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66513,6 +66521,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -66541,6 +66550,7 @@ meerkat_ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped(arg_sessio
        /\ (packet.payload.channel_id # "")
        /\ (packet.payload.token # "")
        /\ (packet.payload.observed_at_ms > 0)
+       /\ (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)
        /\ (packet.payload.token \in meerkat_live_websocket_consumed_tokens)
        /\ meerkat_phase' = "Stopped"
        /\ meerkat_live_websocket_token_admission_sequence' = (meerkat_live_websocket_token_admission_sequence) + 1
@@ -156902,11 +156912,11 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebrtcAnswerAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_webrtc_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_webrtc_token_channel_by_token THEN meerkat_live_webrtc_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
@@ -156945,11 +156955,11 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ (((IF (packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session) THEN Some((IF packet.payload.session_id \in DOMAIN meerkat_live_active_channel_by_session THEN meerkat_live_active_channel_by_session[packet.payload.session_id] ELSE "None")) ELSE None) = Some(packet.payload.channel_id))) /\ (((IF (packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel) THEN Some((IF packet.payload.channel_id \in DOMAIN meerkat_live_channel_session_by_channel THEN meerkat_live_channel_session_by_channel[packet.payload.channel_id] ELSE "None")) ELSE None) = Some(packet.payload.session_id))) /\ (~((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
-    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
+    \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ ((packet.payload.token \in meerkat_live_websocket_consumed_tokens))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))
     \/ /\ (packet.variant = "ResolveLiveWebsocketTokenAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.session_id # "")) /\ ((packet.payload.channel_id # "")) /\ ((packet.payload.token # "")) /\ ((packet.payload.observed_at_ms > 0)) /\ ((packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token)) /\ (~((packet.payload.token \in meerkat_live_websocket_consumed_tokens))) /\ (((IF (packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token) THEN Some((IF packet.payload.token \in DOMAIN meerkat_live_websocket_token_channel_by_token THEN meerkat_live_websocket_token_channel_by_token[packet.payload.token] ELSE "None")) ELSE None) # Some(packet.payload.channel_id)))

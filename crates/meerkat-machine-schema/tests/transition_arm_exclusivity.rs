@@ -20,6 +20,9 @@
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
 //! - bounded case splits through `||` and Boolean if/else, retaining context;
 //! - equality chains and incompatible numeric literal bounds;
+//! - a value cannot equal its successor when a conjunct bounds it below u64::MAX;
+//! - congruence of pure record/map projections and set membership, with
+//!   strict/tolerant map-read agreement only at a known-present key;
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
@@ -130,8 +133,19 @@
 //!
 //! Record-field congruence removes ten further checker gaps, leaving 256.
 //! Image admission then keeps released scoped-conflict priority and removes
-//! six real overlaps, leaving 250. A separate TLC witness still requires all
-//! twelve admission actions to produce successors across three phases.
+//! six real overlaps, leaving 250. Live-token known guards remove twenty more
+//! without adding an invariant or changing released error priority, leaving 230.
+//! Separate TLC witnesses require all twelve image admissions across three
+//! phases and all sixty live-token admissions across five phases to fire.
+//! Known-key map congruence then removes twelve Mob checker gaps, leaving 218.
+//! Twelve live-context deferral/replay pairs use the existing complete-channel
+//! binding invariant: binding implies a channel session, a deferred queued
+//! session equals that present session, and a delivered replay has no queued
+//! session. They remain in the baseline with that conditional justification;
+//! no proof assumes that u64 cursor addition cannot overflow.
+//! A separate bounded-successor rule removes three playback checker gaps: both
+//! arms explicitly bound the previous segment below u64::MAX. This leaves 215
+//! baseline entries, without changing any runtime guard or invariant.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
@@ -568,14 +582,44 @@ fn scalar_boolean_atom(expr: &Expr) -> bool {
 /// Equal terms form equivalence classes. A class cannot contain distinct
 /// literals, and a disequality cannot relate two members of the same class.
 fn equality_facts_conflict(facts: &[Expr]) -> bool {
+    // Only these pure projections participate. In particular, never enter a
+    // quantifier body or make a record/map equal from equal projected values.
+    fn arguments(value: &Expr) -> Vec<&Expr> {
+        match value {
+            Expr::FieldAccess { base, .. } => vec![base],
+            Expr::MapGet { map, key }
+            | Expr::MapValue { map, key }
+            | Expr::MapContainsKey { map, key } => vec![map, key],
+            Expr::Contains { collection, value } => vec![collection, value],
+            _ => Vec::new(),
+        }
+    }
+    fn same_function(a: &Expr, b: &Expr) -> bool {
+        match (a, b) {
+            (Expr::FieldAccess { field: a, .. }, Expr::FieldAccess { field: b, .. }) => a == b,
+            (Expr::MapGet { .. }, Expr::MapGet { .. })
+            | (Expr::MapValue { .. }, Expr::MapValue { .. })
+            | (Expr::MapContainsKey { .. }, Expr::MapContainsKey { .. })
+            | (Expr::Contains { .. }, Expr::Contains { .. }) => true,
+            _ => false,
+        }
+    }
+    fn boolean_projection(expr: &Expr) -> bool {
+        matches!(expr, Expr::Contains { .. } | Expr::MapContainsKey { .. })
+    }
+    fn boolean_fact(expr: &Expr) -> Option<(&Expr, bool)> {
+        match expr {
+            Expr::Not(inner) if boolean_projection(inner) => Some((inner, false)),
+            other if boolean_projection(other) => Some((other, true)),
+            _ => None,
+        }
+    }
     fn term<'a>(terms: &mut Vec<&'a Expr>, parents: &mut Vec<usize>, value: &'a Expr) -> usize {
         if let Some(index) = terms.iter().position(|known| *known == value) {
             return index;
         }
-        // Register each record projection's base, including nested fields.
-        // Do not descend into quantifiers or infer a record from its fields.
-        if let Expr::FieldAccess { base, .. } = value {
-            term(terms, parents, base);
+        for argument in arguments(value) {
+            term(terms, parents, argument);
         }
         let index = terms.len();
         terms.push(value);
@@ -591,17 +635,35 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     }
     let mut terms = Vec::new();
     let mut parents = Vec::new();
-    // Include disequality-only projections before closing congruence.
+    let true_expr = Expr::Bool(true);
+    let false_expr = Expr::Bool(false);
+    let truth = term(&mut terms, &mut parents, &true_expr);
+    let falsity = term(&mut terms, &mut parents, &false_expr);
+    // Register disequality-only projections before closing congruence, and
+    // preserve a Boolean predicate's polarity as an equality to true/false.
     for fact in facts {
         if let Expr::Eq(a, b) | Expr::Neq(a, b) = fact {
             term(&mut terms, &mut parents, a);
             term(&mut terms, &mut parents, b);
+        } else if let Some((predicate, _)) = boolean_fact(fact) {
+            term(&mut terms, &mut parents, predicate);
         }
     }
     for fact in facts {
-        if let Expr::Eq(a, b) = fact {
-            let a = term(&mut terms, &mut parents, a);
-            let b = term(&mut terms, &mut parents, b);
+        let equality = if let Expr::Eq(a, b) = fact {
+            Some((
+                term(&mut terms, &mut parents, a),
+                term(&mut terms, &mut parents, b),
+            ))
+        } else {
+            boolean_fact(fact).map(|(predicate, value)| {
+                (
+                    term(&mut terms, &mut parents, predicate),
+                    if value { truth } else { falsity },
+                )
+            })
+        };
+        if let Some((a, b)) = equality {
             let a = root(&mut parents, a);
             let b = root(&mut parents, b);
             parents[a] = b;
@@ -610,24 +672,55 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     let projections = terms
         .iter()
         .enumerate()
-        .filter_map(|(index, expr)| match expr {
-            Expr::FieldAccess { base, field } => Some((
-                index,
-                terms
-                    .iter()
-                    .position(|term| **term == **base)
-                    .expect("registered base"),
-                field,
-            )),
-            _ => None,
+        .filter_map(|(index, expr)| {
+            let args = arguments(expr);
+            (!args.is_empty()).then(|| {
+                (
+                    index,
+                    args.into_iter()
+                        .map(|arg| {
+                            terms
+                                .iter()
+                                .position(|term| **term == *arg)
+                                .expect("registered argument")
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
         })
         .collect::<Vec<_>>();
     loop {
         let mut changed = false;
-        for (i, (projection_a, base_a, field_a)) in projections.iter().enumerate() {
-            for (projection_b, base_b, field_b) in &projections[i + 1..] {
-                if field_a == field_b && root(&mut parents, *base_a) == root(&mut parents, *base_b)
+        for (i, (projection_a, args_a)) in projections.iter().enumerate() {
+            for (projection_b, args_b) in &projections[i + 1..] {
+                if args_a.len() != args_b.len()
+                    || !args_a
+                        .iter()
+                        .zip(args_b)
+                        .all(|(a, b)| root(&mut parents, *a) == root(&mut parents, *b))
                 {
+                    continue;
+                }
+                let a = terms[*projection_a];
+                let b = terms[*projection_b];
+                // A lenient read and a strict read agree only at an existing
+                // key. Do not equate their absent-key behavior or infer
+                // presence from a read in an unevaluated branch.
+                let mixed_map_read = matches!(
+                    (a, b),
+                    (Expr::MapGet { .. }, Expr::MapValue { .. })
+                        | (Expr::MapValue { .. }, Expr::MapGet { .. })
+                );
+                let present = mixed_map_read
+                    && projections.iter().any(|(predicate, args)| {
+                        matches!(terms[*predicate], Expr::MapContainsKey { .. })
+                            && root(&mut parents, *predicate) == root(&mut parents, truth)
+                            && args
+                                .iter()
+                                .zip(args_a)
+                                .all(|(a, b)| root(&mut parents, *a) == root(&mut parents, *b))
+                    });
+                if same_function(a, b) || present {
                     let a = root(&mut parents, *projection_a);
                     let b = root(&mut parents, *projection_b);
                     if a != b {
@@ -637,8 +730,8 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
                 }
             }
         }
-        // Each successful pass merges classes, so nested projections reach
-        // a finite fixed point. Equal fields never imply equal records.
+        // Every successful pass merges classes, so nested projections reach
+        // a finite fixed point. Equal results never imply equal arguments.
         if !changed {
             break;
         }
@@ -650,6 +743,37 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
             if root(&mut parents, a) == root(&mut parents, b) {
                 return true;
             }
+        }
+    }
+    // Arithmetic is otherwise opaque. Only x + 1 is separated from x,
+    // after an unconditional conjunct bounds that same equality class
+    // below MAX. This keeps unchecked native overflow out of the proof and
+    // does not infer a bound from an unevaluated branch or quantifier body.
+    for (sum_index, sum) in terms.iter().enumerate() {
+        let Expr::Add(base, increment) = sum else {
+            continue;
+        };
+        if **increment != Expr::U64(1) {
+            continue;
+        }
+        let Some(base_index) = terms.iter().position(|term| **term == **base) else {
+            continue;
+        };
+        if root(&mut parents, sum_index) != root(&mut parents, base_index) {
+            continue;
+        }
+        if facts.iter().any(|fact| {
+            let subject = match relation(fact) {
+                Some(("lt", subject, Expr::U64Max)) => Some(subject),
+                _ => literal_bounds(fact).and_then(|(subject, _, high)| {
+                    (high < i128::from(u64::MAX)).then_some(subject)
+                }),
+            };
+            subject
+                .and_then(|subject| terms.iter().position(|term| **term == *subject))
+                .is_some_and(|index| root(&mut parents, index) == root(&mut parents, base_index))
+        }) {
+            return true;
         }
     }
     terms.iter().enumerate().any(|(i, a)| {
@@ -1676,6 +1800,34 @@ fn new_pairs(machines: &[MachineSchema]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Each known-token guard closes exactly its two released priority overlaps;
+/// the proof must not depend on a new recovered-state invariant.
+#[test]
+fn consumed_token_without_known_guard_reopens_exactly_two_pairs_per_phase() {
+    for input in [
+        "ResolveLiveWebrtcAnswerAdmission",
+        "ResolveLiveWebsocketTokenAdmission",
+    ] {
+        for phase in ["Idle", "Attached", "Running", "Retired", "Stopped"] {
+            let mut machines = canonical_machine_schemas();
+            let consumed = format!("{input}TokenAlreadyConsumed{phase}");
+            drop_guard(&mut machines, &consumed, "token_known");
+            let expected = ["ChannelNotBound", "TokenNotFound"]
+                .into_iter()
+                .map(|sibling| {
+                    switch_pair(
+                        phase,
+                        input,
+                        consumed.clone(),
+                        format!("{input}{sibling}{phase}"),
+                    )
+                })
+                .collect();
+            assert_eq!(new_pairs(&machines), expected, "{input}/{phase}");
+        }
+    }
+}
+
 /// Mutant: a switch arm of a target that carries the transcript, without
 /// its guard that the evidence is not a refusal, overlaps the denial of a
 /// refused level. The guard on each of the eight arms, in each phase, is
@@ -1866,12 +2018,11 @@ DetachedJobMachine WorkerLost input:MarkDeliveryApplied ApplyWorkerLostNotificat
 DetachedJobMachine WorkerLost input:MarkDeliveryApplied ObserveWorkerLostDeliveryAlreadyApplied ObserveWorkerLostNotificationDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached DecrementFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached RestoreConsumedFiniteSwitchTurnAttached unproven-1811
-MeerkatMachine Attached input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentAttached ReplayLiveAssistantPlaybackSegmentAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached invariant:live_provider_turn_requires_started_conversation
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNextPublishPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationPreviousRevokePendingAttached unproven-1811
@@ -1882,10 +2033,6 @@ MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotatio
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingAttached ObserveSupervisorRotationRejectedAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached ResolveLiveWebrtcAnswerAdmissionTokenNotFoundAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundAttached ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached unproven-1811
-MeerkatMachine Attached input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedAttached ResolveLiveWebsocketTokenAdmissionTokenNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionProceedAttached unproven-1811
 MeerkatMachine Attached input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckAttached ResolveSupervisorAuthorizeAdmissionStaleSupervisorAttached unproven-1811
 MeerkatMachine Attached input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyAttached RevokeLiveChannelCloseCustodyClosedReplayAttached unproven-1811
@@ -1911,12 +2058,11 @@ MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotation
 MeerkatMachine Destroyed input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedDestroyed SubmitSupervisorRotationUnavailableDestroyed unproven-1811
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle DecrementFiniteSwitchTurnIdle unproven-1811
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle RestoreConsumedFiniteSwitchTurnIdle unproven-1811
-MeerkatMachine Idle input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentIdle ReplayLiveAssistantPlaybackSegmentIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle invariant:live_provider_turn_requires_started_conversation
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationPreviousRevokePendingIdle unproven-1811
@@ -1927,10 +2073,6 @@ MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNot
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingIdle ObserveSupervisorRotationRejectedIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle ResolveLiveWebrtcAnswerAdmissionTokenNotFoundIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundIdle ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle unproven-1811
-MeerkatMachine Idle input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedIdle ResolveLiveWebsocketTokenAdmissionTokenNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionProceedIdle unproven-1811
 MeerkatMachine Idle input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckIdle ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle unproven-1811
 MeerkatMachine Idle input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayIdle RevokeLiveChannelCloseCustodyIdle unproven-1811
@@ -1949,10 +2091,6 @@ MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRetired ObserveSupervisorRotationRejectedRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRetired ObserveSupervisorRotationRejectedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRetired ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRetired ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRetired ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired unproven-1811
-MeerkatMachine Retired input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRetired ResolveLiveWebsocketTokenAdmissionTokenNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRetired ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationExistingPendingRetired unproven-1811
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
@@ -1960,12 +2098,11 @@ MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Retired input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedRetired SubmitSupervisorRotationUnavailableRetired unproven-1811
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning DecrementFiniteSwitchTurnRunning unproven-1811
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning RestoreConsumedFiniteSwitchTurnRunning unproven-1811
-MeerkatMachine Running input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentRunning ReplayLiveAssistantPlaybackSegmentRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning invariant:live_provider_turn_requires_started_conversation
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning invariant:live_execution_binding_is_complete_and_channel_scoped
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNextPublishPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNotFoundRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationPreviousRevokePendingRunning unproven-1811
@@ -1976,10 +2113,6 @@ MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRunning ObserveSupervisorRotationRejectedRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning ResolveLiveWebrtcAnswerAdmissionTokenNotFoundRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundRunning ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning unproven-1811
-MeerkatMachine Running input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedRunning ResolveLiveWebsocketTokenAdmissionTokenNotFoundRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionProceedRunning unproven-1811
 MeerkatMachine Running input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckRunning ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning unproven-1811
 MeerkatMachine Running input:RevokeLiveChannelCloseCustody RevokeLiveChannelCloseCustodyClosedReplayRunning RevokeLiveChannelCloseCustodyRunning unproven-1811
@@ -1998,10 +2131,6 @@ MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundStopped ObserveSupervisorRotationRejectedStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingStopped ObserveSupervisorRotationRejectedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundStopped ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedStopped ResolveLiveWebrtcAnswerAdmissionTokenNotFoundStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionChannelNotBoundStopped ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped unproven-1811
-MeerkatMachine Stopped input:ResolveLiveWebsocketTokenAdmission ResolveLiveWebsocketTokenAdmissionTokenAlreadyConsumedStopped ResolveLiveWebsocketTokenAdmissionTokenNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ResolveSupervisorAuthorizeAdmission ResolveSupervisorAuthorizeAdmissionIdempotentAckStopped ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationExistingPendingStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
@@ -2048,18 +2177,6 @@ MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStarted
 MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
 MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
 MobMachine Running input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedRunning ResolveRemoteTurnObligationReplayRunning unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionIdentityMember unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionIdentityMemberUnreadableName unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionNotExternallyAddressable unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionRetiringAsMemberNotFound unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMember ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMemberUnreadableName ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionStaleFenceToken ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffPendingReplayRunning StartPlacedKickoffResolvedReplayRunning unproven-1811
@@ -3363,3 +3480,12 @@ mod record_congruence_controls {
         );
     }
 }
+
+#[path = "transition_arm_exclusivity/map_congruence_controls.rs"]
+mod map_congruence_controls;
+
+#[path = "transition_arm_exclusivity/live_context_invariant_controls.rs"]
+mod live_context_invariant_controls;
+
+#[path = "transition_arm_exclusivity/bounded_successor_controls.rs"]
+mod bounded_successor_controls;

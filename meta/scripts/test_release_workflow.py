@@ -2887,6 +2887,26 @@ class MetaCiGateTests(unittest.TestCase):
         self.assertIn("concluded cancelled", result["warnings"][0])
         self.assertIn("connect[console]", result["warnings"][0])
         self.assertIn("Its gate ran and attested it; the attestation records no cancelled row", result["warnings"][0])
+        # A lane job listed without its rows is no row. GitHub lists it under
+        # its name with the matrix expression still in it when its rows were
+        # never made, and the record names the rows it stood for one by one
+        # as rows that did not run. It ran nothing and reached no time limit,
+        # so the warning does not name it among the rows cancelled.
+        wave = ({"name": "Main unit tests (${{ matrix.name }})", "conclusion": "cancelled", "product": None,
+                 "downstream": False},
+                {"name": "Main unit tests (connect[host])", "conclusion": "not_run", "product": "connect",
+                 "downstream": False})
+        for case, conclusion, ends in (
+                ("no row cancelled", "failure", "the attestation records no cancelled row"),
+                ("a Connect row at its cap", "cancelled",
+                 "cancelled in the attestation, as a row at its time limit is: Main unit tests (connect[console])")):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, conclusion, extra=wave)),),
+                                   reader=True)
+                self.accepted(result)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertTrue(result["warnings"][0].endswith(f". Its gate ran and attested it; {ends}"),
+                                result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):

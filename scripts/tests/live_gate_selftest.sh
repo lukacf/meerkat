@@ -366,7 +366,8 @@ grep -q 'tee "\$out/live-gate.log"' "$workflow" \
   || fail "live-gate.yml must tee the gate log to \$RUNNER_TEMP/live-gate"
 grep -q 'out="\${RUNNER_TEMP}/live-gate"' "$workflow" \
   || fail "live-gate.yml must root its outputs at \$RUNNER_TEMP/live-gate"
-awk '/name = "workspace_runfiles"/{f=1} f&&/^\)/{exit} f' "${ROOT}/BUILD.bazel" | grep -q '"\*\*/\*.log"' \
+runfiles_rule="$(awk '/name = "workspace_runfiles"/{f=1} f&&/^\)/{exit} f' "${ROOT}/BUILD.bazel")"
+grep -q '"\*\*/\*.log"' <<<"$runfiles_rule" \
   || fail "workspace_runfiles must exclude logs so a stray log is never a test input"
 
 # No check of this script pipes a command into a quiet grep. Under pipefail

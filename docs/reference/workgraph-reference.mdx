@@ -2051,6 +2051,13 @@ operation.
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
 
+On main after 0.9.21, a SQLite list that names a party filters candidate
+orders before decoding them. The decoded parties still decide which orders
+match; visibility and stored data are unchanged. An incompatible order
+that the filter excludes cannot break the list. Errors in candidate rows,
+including invalid JSON, can still fail the read. A service read that names
+no party does not use this filter.
+
 **The acting party is never an argument.** Every order tool acts as the party
 the host bound. No tool has a field for it, and a call that adds one
 (`actor`, `offerer`, any field the tool does not name) is refused as invalid
@@ -3214,7 +3221,7 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
-The text bounds the two reads an agent could repeat. An offerer reads its
+Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
 when a party tells it of an order. Neither read is made in a loop: an offer

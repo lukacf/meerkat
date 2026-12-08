@@ -814,8 +814,13 @@ only where its requirement grants a Unix socket (a `custom` requirement can;
 the `workspace` mode grants none). A denied read (`deny_read`) still wins over
 the file and socket allowances. Unrestricted IP access also permits lookup of
 `com.apple.TrustEvaluationAgent`, which the system TLS backend uses for
-certificate verification. It grants no other Mach service, including
+certificate verification. Denied IP and host-limited IP grant no Mach
+services. This TLS allowance adds no other Mach service, including
 `com.apple.SecurityServer`, and no additional keychain path or writable path.
+The trust service is closed source: the acceptance evidence is measured
+behavior, with trusted HTTPS passing and a certificate from an untrusted
+local authority refused. Those checks do not establish every permission
+available through that service.
 
 On Linux each confined launch runs in a pid namespace of its own. Its first
 process, the one the host holds (the launch's PID and the leader of its

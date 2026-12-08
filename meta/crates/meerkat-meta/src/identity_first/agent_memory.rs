@@ -4683,6 +4683,63 @@ mod tests {
             ),
         ];
 
+        /// A letter with a mark and the bare letter are different letters,
+        /// whether the mark is in the letter (e-acute, a Greek vowel with
+        /// its tonos) or follows it (Hebrew points, Arabic vowel marks, a
+        /// Russian stress mark). The word without its marks does not find
+        /// the word with them, nor the other way.
+        const MARKED_LETTER_ROWS: &[Row] = &[
+            row(
+                "an e in the query, an e-acute in the text",
+                "cafe",
+                "Vi ses på café Opera",
+                false,
+                "cafe",
+            ),
+            row(
+                "an e-acute in the query, an e in the text",
+                "café",
+                "The cafe is open",
+                false,
+                "café",
+            ),
+            row(
+                "a Greek word without its tonos",
+                "οδος",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "the same word in capitals, which carry no tonos",
+                "ΟΔΟΣ",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "a Hebrew word without its points",
+                "שלום",
+                "אמרתי ש\u{5b8}\u{5c1}לו\u{5b9}ם לכולם",
+                false,
+                "שלום",
+            ),
+            row(
+                "an Arabic word without its vowel marks",
+                "سلام",
+                "قلت س\u{64e}ل\u{64e}ام للجميع",
+                false,
+                "سلام",
+            ),
+            row(
+                "a Russian word without its stress mark",
+                "замок",
+                "Старый за\u{301}мок на холме",
+                false,
+                "замок",
+            ),
+        ];
+
         /// The least length of a term that counts inside a longer word is
         /// five characters, not five bytes: `höst` is four characters in
         /// five bytes, `färja` five characters in six.
@@ -5137,6 +5194,20 @@ mod tests {
             assert!("ΦΩΣ".ends_with('\u{3a3}'));
             let differing = differing_rows("case", CASE_ROWS)?;
             assert_none_differ(CASE_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_letter_with_a_mark_is_not_the_bare_letter() -> Result<(), Box<dyn Error>> {
+            // The e-acute and the Greek vowel with its tonos are written as
+            // one character each; the points, the vowel marks and the stress
+            // mark follow their letters.
+            assert!("café".ends_with('\u{e9}'));
+            assert!("οδός".contains('\u{3cc}'));
+            assert_eq!("ש\u{5b8}\u{5c1}לו\u{5b9}ם".chars().count(), 7);
+            assert_eq!("س\u{64e}ل\u{64e}ام".chars().count(), 6);
+            let differing = differing_rows("marked letters", MARKED_LETTER_ROWS)?;
+            assert_none_differ(MARKED_LETTER_ROWS.len(), &differing);
             Ok(())
         }
 

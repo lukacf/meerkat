@@ -1,0 +1,724 @@
+//! What a fire addressed to a name does while the launch's record of who
+//! held each name has not read its mob's journal up to the member that
+//! holds the name now: the record reads those rows of the journal first,
+//! and the fire is then read as it is while the record is current. And what
+//! the follower of a private member's end does with a later member's
+//! schedule in that state.
+//!
+//! Each row makes its order by a hold of its own on the launch's reader of
+//! its mob's journal, never by a wait, with synthetic schedule texts. Each
+//! prints what it read (`ROW: ...`).
+
+use meerkat::SchedulePhase;
+
+use super::*;
+use crate::private_owners::{
+    EndFollowed, EndedPrivateMember, MemberEndSeat, PrivateMemberEndFollower,
+};
+
+/// Whether `met` comes to hold ([`eventually`]); `what` is printed when it
+/// never does.
+async fn comes(what: &str, met: impl Fn() -> bool) -> bool {
+    let came = eventually(|| {
+        let met = met();
+        async move { met.then_some(()) }
+    })
+    .await
+    .is_some();
+    if !came {
+        eprintln!("ROW: not within {} s: {what}", NEVER.as_secs());
+    }
+    came
+}
+
+/// Wait until the launch's reader has followed every row its mob's journal
+/// held when this was called: a shared member is seated under `probe`, and
+/// the reader, which follows the journal's rows in order, notes that
+/// seating after them. No schedule is aimed at `probe`, so nothing but the
+/// reader notes its seating.
+async fn journal_followed(launch: &Launch, probe: &str) {
+    let seated = seat_shared(launch, probe).await;
+    launch.expect(
+        seated,
+        format!("a member is seated to mark the journal ({probe})"),
+    );
+    let owners = launch.mob().private_owners().clone();
+    let noted = comes("the reader notes the marking member's seating", || {
+        owners.name_seatings().contains_key(probe)
+    })
+    .await;
+    launch.expect(
+        noted,
+        "the reader follows the journal up to the marking member",
+    );
+}
+
+/// A follower of the ends of private members, in the seat that is handed an
+/// end after the schedules' follower, that does not answer for the end of
+/// the member `at` until the row releases it. The launch's reader of its
+/// mob's journal hands an end over in line, so while this follower holds
+/// one the reader shows the record no later row of the journal. It keeps
+/// the member of every end it is handed.
+struct HeldReader {
+    at: &'static str,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Semaphore,
+    handed: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl PrivateMemberEndFollower for HeldReader {
+    async fn member_ended(&self, ended: &EndedPrivateMember) -> EndFollowed {
+        self.handed.lock().unwrap().push(ended.member.clone());
+        if ended.member == self.at {
+            self.reached.notify_one();
+            let _released = self.released.acquire().await;
+        }
+        EndFollowed::Done
+    }
+}
+
+impl HeldReader {
+    /// Installed over `launch`: its reader will be held at the end of the
+    /// member `at`.
+    async fn at(launch: &Launch, at: &'static str) -> Arc<Self> {
+        let reader = Arc::new(Self {
+            at,
+            reached: tokio::sync::Notify::new(),
+            released: tokio::sync::Semaphore::new(0),
+            handed: std::sync::Mutex::new(Vec::new()),
+        });
+        launch
+            .mob()
+            .private_owners()
+            .follow_member_ends_as(MemberEndSeat::QuestionSets, reader.clone())
+            .await;
+        reader
+    }
+
+    /// Whether the reader comes to be held.
+    async fn holds(&self) -> bool {
+        tokio::time::timeout(NEVER, self.reached.notified())
+            .await
+            .is_ok()
+    }
+
+    /// How many ends of `member` this follower was handed.
+    fn handed(&self, member: &str) -> usize {
+        self.handed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|handed| handed.as_str() == member)
+            .count()
+    }
+
+    /// Release the reader, and wait until it has followed the journal as
+    /// far as a member seated under `probe` now.
+    async fn release(&self, launch: &Launch, probe: &str) {
+        self.released.add_permits(64);
+        journal_followed(launch, probe).await;
+    }
+}
+
+/// The host seats a member private to no one under `name`: whether it did.
+async fn seat_shared(launch: &Launch, name: &str) -> bool {
+    let seated = launch
+        .mob()
+        .handle()
+        .spawn_spec(meerkat_mob::SpawnMemberSpec::new(
+            "worker",
+            AgentIdentity::from(name),
+        ))
+        .await;
+    if let Err(error) = &seated {
+        eprintln!("ROW: no member was seated under {name}: {error:?}");
+    }
+    seated.is_ok()
+}
+
+/// The host seats an ephemeral member private to a person under `name`:
+/// whether it did.
+async fn seat_private(launch: &Launch, name: &str) -> bool {
+    let seated = launch
+        .mob()
+        .handle()
+        .spawn_spec(private_member_spec("planner", name, false))
+        .await;
+    if let Err(error) = &seated {
+        eprintln!("ROW: no private member was seated under {name}: {error:?}");
+    }
+    seated.is_ok()
+}
+
+/// The host retires `name`, and the roster stops holding it: whether both
+/// came.
+async fn ends(launch: &Launch, name: &str) -> bool {
+    let retired = launch.retire(name).await;
+    if let Err(unsettled) = &retired {
+        eprintln!("ROW: the retirement of {name} did not end: {unsettled:?}");
+    }
+    retired.is_ok() && launch.gone(name).await
+}
+
+/// A schedule the row writes through the launch's schedule service, aimed
+/// by a member target at `name` in the launch's mob, sending `text` every
+/// `every` seconds from `first_in` seconds from now: the schedule's id.
+async fn schedule_for(
+    launch: &Launch,
+    name: &str,
+    text: &str,
+    every: u64,
+    first_in: i64,
+) -> String {
+    let trigger: meerkat::TriggerSpec = serde_json::from_value(json!({
+        "type": "interval",
+        "start_at_utc": (chrono::Utc::now() + chrono::Duration::seconds(first_in)).to_rfc3339(),
+        "every_seconds": every
+    }))
+    .expect("an interval trigger");
+    launch
+        .attached
+        .service
+        .create(meerkat::CreateScheduleRequest {
+            name: Some("a reminder".to_owned()),
+            description: None,
+            trigger,
+            target: meerkat::TargetBinding::Mob(Box::new(meerkat::MobTargetBinding::Member {
+                mob_id: launch.mob_id.clone(),
+                member_id: name.to_owned(),
+                action: meerkat::ScheduledMobAction::Send {
+                    content: ContentInput::Text(text.to_owned()),
+                    render_metadata: None,
+                },
+            })),
+            misfire_policy: meerkat::MisfirePolicy::default(),
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: std::collections::BTreeMap::new(),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: Some(1),
+        })
+        .await
+        .expect("the row's schedule is stored")
+        .schedule_id
+        .to_string()
+}
+
+/// One occurrence of `schedule`, for a read of the guard.
+async fn an_occurrence_of(launch: &Launch, schedule: &str) -> meerkat::OccurrenceId {
+    let id = meerkat::ScheduleId::parse(schedule).expect("schedule id");
+    launch
+        .attached
+        .service
+        .list_occurrences(&id)
+        .await
+        .expect("list the occurrences")
+        .into_iter()
+        .next()
+        .expect("the schedule has an occurrence")
+        .occurrence_id
+}
+
+/// What the launch's guard of the fires addressed to a name reads now for
+/// a fire of `schedule` addressed to `name` in the launch's mob: `deliver`,
+/// `kept` or `ended`. It is the read the launch's schedule host makes
+/// before a delivery, composed as the gateway composes it and made by the
+/// row on the occurrence `occurrence`.
+async fn guard_reads(
+    launch: &Launch,
+    schedule: &str,
+    occurrence: &meerkat::OccurrenceId,
+    name: &str,
+) -> &'static str {
+    let fires = crate::schedule_wiring::EndedHolderFires::new(
+        launch.mob().private_owners(),
+        crate::member_key::DefaultMob::new(launch.mob().mob_id().clone()),
+    )
+    .over_host_mobs(launch.runtime.mob_resolver());
+    let id = meerkat::ScheduleId::parse(schedule).expect("schedule id");
+    fires
+        .read_in_tests(
+            &launch.attached.service,
+            &id,
+            occurrence,
+            &launch.mob_id,
+            name,
+        )
+        .await
+}
+
+/// Whether a model request made after the first `since` holds `text`.
+fn text_since(launch: &Launch, since: usize, text: &str) -> bool {
+    launch
+        .seen
+        .all()
+        .into_iter()
+        .skip(since)
+        .any(|request| request.all_messages.contains(text))
+}
+
+/// Whether the transcript of `session` holds `text`.
+async fn transcript_holds(launch: &Launch, session: &SessionId, text: &str) -> bool {
+    let page = launch
+        .sessions
+        .read_history(
+            session,
+            SessionHistoryQuery {
+                offset: 0,
+                limit: None,
+            },
+        )
+        .await
+        .expect("read the history");
+    format!("{:?}", page.messages).contains(text)
+}
+
+/// The seatings the launch's record has noted under `name` in its mobs.
+fn seatings_noted(
+    launch: &Launch,
+    name: &str,
+) -> Option<Vec<(meerkat_mob::MobId, crate::private_owners::NameSeatings)>> {
+    launch
+        .mob()
+        .private_owners()
+        .name_seatings()
+        .get(name)
+        .cloned()
+}
+
+/// Who the launch's record says holds `name` in the launch's mob now, as
+/// the seatings it has noted read: `None` where it has noted none.
+fn holder_noted(launch: &Launch, name: &str) -> Option<String> {
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    seatings_noted(launch, name)?
+        .iter()
+        .find(|(mob, _)| mob.as_str() == launch.mob_id)
+        .map(|(_, seatings)| format!("{:?}", seatings.held_at(now_ms)))
+}
+
+/// A member private to a person with a schedule of its own ends, and a
+/// member private to no one is seated under its name, while the launch's
+/// reader of its mob's journal is held at the end of an earlier member: the
+/// record has been shown neither the retirement nor the new seating. A fire
+/// of the schedule is then addressed to the name the later member holds.
+/// The record reads those rows of the journal for it: the fire ends the
+/// schedule as the ended member's, with the reader still held, and nothing
+/// of the schedule reaches the later member.
+///
+/// The reader is then released and reaches the rows the record has noted
+/// already. It notes nothing twice, and it still hands the ended member's
+/// end to the followers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_private_members_schedule_is_ended_by_its_fire_before_the_reader_shows_its_end() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    let launch = boot("record-behind").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    let schedule = private_member_with_a_schedule(&launch, NAME, false).await;
+
+    // An earlier private member ends: its end holds the reader.
+    launch.expect(
+        seat_private(&launch, EARLIER).await && ends(&launch, EARLIER).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+
+    // The member with the schedule ends and a shared member takes its name:
+    // the reader shows the record neither.
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    let since = launch.seen.all().len();
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let seat = launch.entry(NAME).await;
+    launch.expect(
+        seat.as_ref().is_some_and(|seat| seat.private_to.is_none()),
+        "the member seated under the name is private to no one",
+    );
+
+    // The next fire is addressed to the later member: it ends the schedule,
+    // or its prompt reaches a model request.
+    let (launch_ref, schedule_ref) = (&launch, schedule.as_str());
+    let settled = eventually(move || async move {
+        (launch_ref.phase(schedule_ref).await == Some(SchedulePhase::Deleted)
+            || launch_ref.marker_since(since))
+        .then_some(())
+    })
+    .await
+    .is_some();
+    let ended_by_its_fire = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
+    let holder = holder_noted(&launch, NAME);
+    let noted_by_the_read = seatings_noted(&launch, NAME);
+    println!(
+        "ROW: with the reader held, a fire addressed to the later member settled: {settled}; \
+         the schedule is {:?}; its prompt reached a model request: {}; the record says the name \
+         is held by {holder:?}; the reader was handed the ended member's end {} times",
+        launch.phase(&schedule).await,
+        launch.marker_since(since),
+        reader.handed(NAME)
+    );
+    launch.expect(
+        ended_by_its_fire,
+        format!(
+            "the ended member's schedule is ended by its fire addressed to the later member, \
+             before the reader has shown the record that member (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "no model request made after the name was taken holds the ended member's schedule prompt",
+    );
+    launch.expect(
+        holder.as_deref() == Some("Shared"),
+        format!(
+            "the record has read the journal up to the later member for the fire (it says the \
+             name is held by {holder:?})"
+        ),
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+
+    // The reader goes on over the rows the record noted for the fire.
+    reader.release(&launch, "record-behind-mark").await;
+    let noted_by_both = seatings_noted(&launch, NAME);
+    println!(
+        "ROW: once the reader has followed the journal it was handed the ended member's end {} \
+         times; the seatings noted under the name are as the fire's read left them: {}",
+        reader.handed(NAME),
+        noted_by_the_read == noted_by_both
+    );
+    launch.expect(
+        noted_by_the_read.is_some() && noted_by_the_read == noted_by_both,
+        "a row the record noted for a fire is noted once: the reader that is shown it again \
+         changes nothing of the name's seatings",
+    );
+    launch.expect(
+        reader.handed(NAME) > 0,
+        "the reader hands the ended member's end to the followers when it reaches its row, \
+         though the record had noted that row before",
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "no model request made after the name was taken holds the ended member's schedule prompt",
+    );
+    if let Some(session) = seat.and_then(|seat| seat.session) {
+        launch.expect(
+            !launch.history_holds_marker(&session).await,
+            "the later holder's transcript does not hold the ended member's schedule prompt",
+        );
+    }
+    launch.finish().await;
+}
+
+/// A member private to a person ends, and a member private to no one is
+/// seated under its name and is given a schedule of its own, while the
+/// launch's reader is held at the ended member's end: the record has been
+/// shown the retirement and not the new seating. A fire of the later
+/// member's schedule is delivered to it, with the reader still held, and
+/// the schedule stays stored, also once the reader has gone on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_members_own_schedule_is_delivered_before_the_reader_shows_its_seating() {
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder for the member that holds the name now";
+    let launch = boot("record-behind-own").await;
+    let reader = HeldReader::at(&launch, NAME).await;
+    launch.expect(
+        seat_private(&launch, NAME).await && ends(&launch, NAME).await,
+        "a private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the private member's end",
+    );
+
+    // A shared member takes the name and is given a schedule of its own:
+    // the reader does not show the record its seating.
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let seat = launch.entry(NAME).await;
+    let since = launch.seen.all().len();
+    let schedule = schedule_for(&launch, NAME, TEXT, 2, 0).await;
+
+    // The schedule's fire is delivered, or ends the schedule.
+    let (launch_ref, schedule_ref) = (&launch, schedule.as_str());
+    let settled = eventually(move || async move {
+        (text_since(launch_ref, since, TEXT)
+            || launch_ref.phase(schedule_ref).await == Some(SchedulePhase::Deleted))
+        .then_some(())
+    })
+    .await
+    .is_some();
+    println!(
+        "ROW: with the reader held, a fire of the later member's own schedule settled: \
+         {settled}; its text reached a model request: {}; the schedule is {:?}",
+        text_since(&launch, since, TEXT),
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        text_since(&launch, since, TEXT),
+        "the later member's own schedule is delivered to it before the reader has shown the \
+         record its seating",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the later member's schedule stays stored (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+
+    // The reader goes on: the ended member's end is handed over again.
+    reader.release(&launch, "record-behind-own-mark").await;
+    println!(
+        "ROW: once the reader has followed the journal the later member's schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the later member's schedule is still stored once the reader has followed the \
+             journal (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    if let Some(session) = seat.and_then(|seat| seat.session) {
+        launch.expect(
+            transcript_holds(&launch, &session, TEXT).await,
+            "the member the schedule was made for holds its text",
+        );
+    }
+    launch.finish().await;
+}
+
+/// A member private to a person ends, and a member private to no one is
+/// seated under its name and is given a schedule that comes due in no row,
+/// while the launch's reader is held at the ended member's end. The reader
+/// is then released and hands the ended member's end over again before it
+/// has shown the record the later member's seating: the follower of that
+/// end leaves the later member's schedule as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_members_schedule_is_left_by_the_follower_of_the_ended_members_end() {
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder that comes due in no row";
+    let launch = boot("record-behind-follower").await;
+    let reader = HeldReader::at(&launch, NAME).await;
+    launch.expect(
+        seat_private(&launch, NAME).await && ends(&launch, NAME).await,
+        "a private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the private member's end",
+    );
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let schedule = schedule_for(&launch, NAME, TEXT, 3600, 3600).await;
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        "the later member's schedule is stored",
+    );
+    let handed_before = reader.handed(NAME);
+
+    reader.release(&launch, "record-behind-follower-mark").await;
+    println!(
+        "ROW: the reader was handed the ended member's end {} times while held and {} times in \
+         all; the later member's schedule is {:?}",
+        handed_before,
+        reader.handed(NAME),
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        reader.handed(NAME) > handed_before,
+        "the ended member's end is handed over again once the reader goes on",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the follower of the ended member's end leaves the later member's schedule as it \
+             is (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.finish().await;
+}
+
+/// A member private to no one is seated again while the launch's reader is
+/// held at the end of an earlier member: the record has not been shown the
+/// new seating. A fire of a schedule made for the member is delivered to
+/// it, with the reader still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_seated_again_gets_its_fire_before_the_reader_shows_that_seating() {
+    const EARLIER: &str = "earlier";
+    const DESK: &str = "desk";
+    const TEXT: &str = "a synthetic reminder for a member that is seated again";
+    let launch = boot("record-behind-reseated").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    launch.shared("planner", DESK).await;
+    journal_followed(&launch, "record-behind-reseated-mark-1").await;
+
+    // An earlier private member ends: its end holds the reader.
+    launch.expect(
+        seat_private(&launch, EARLIER).await && ends(&launch, EARLIER).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+
+    // The member is seated again: the reader does not show that seating.
+    let respawned = launch
+        .mob()
+        .handle()
+        .respawn(AgentIdentity::from(DESK), None)
+        .await;
+    launch.expect(
+        respawned.is_ok(),
+        format!("the member is seated again: {:?}", respawned.as_ref().err()),
+    );
+    let since = launch.seen.all().len();
+    let schedule = schedule_for(&launch, DESK, TEXT, 2, 0).await;
+    let delivered = comes("the schedule's text reaches its member", || {
+        text_since(&launch, since, TEXT)
+    })
+    .await;
+    println!(
+        "ROW: with the reader held, the text of a schedule for a member that was seated again \
+         reached a model request: {delivered}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        delivered,
+        "a fire for a member that was seated again is delivered before the reader has shown \
+         the record that seating",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the member's schedule stays stored (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    reader
+        .release(&launch, "record-behind-reseated-mark-2")
+        .await;
+    launch.finish().await;
+}
+
+/// While the record is current, a fire is read as before. A fire for a
+/// member that holds its name is delivered, also once that member was
+/// seated again and the record has read that seating. A fire of a schedule
+/// made for a member private to a person that has ended, addressed to a
+/// later member of the name, ends the schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_is_read_as_before_while_the_record_is_current() {
+    const DESK: &str = "desk";
+    const NAME: &str = "ledger";
+    const DESK_TEXT: &str = "a synthetic reminder for a member that holds its name";
+    const LEDGER_TEXT: &str = "a synthetic reminder for a member that has ended";
+    let launch = boot("record-current").await;
+
+    // A member that holds its name.
+    launch.shared("planner", DESK).await;
+    journal_followed(&launch, "record-current-mark-1").await;
+    let since = launch.seen.all().len();
+    let desks = schedule_for(&launch, DESK, DESK_TEXT, 2, 0).await;
+    let desks_occurrence = an_occurrence_of(&launch, &desks).await;
+    let seated_reads = guard_reads(&launch, &desks, &desks_occurrence, DESK).await;
+    let delivered = comes("the schedule's text reaches its member", || {
+        text_since(&launch, since, DESK_TEXT)
+    })
+    .await;
+    println!(
+        "ROW: with the record current, a fire for a member that holds its name reads \
+         {seated_reads:?} and its text reached a model request: {delivered}"
+    );
+    launch.expect(
+        seated_reads == "deliver" && delivered,
+        format!(
+            "a fire for a member that holds its name is delivered (it reads {seated_reads:?}, \
+             delivered: {delivered})"
+        ),
+    );
+
+    // The same member, seated again: the record reads that seating.
+    let respawned = launch
+        .mob()
+        .handle()
+        .respawn(AgentIdentity::from(DESK), None)
+        .await;
+    launch.expect(
+        respawned.is_ok(),
+        format!("the member is seated again: {:?}", respawned.as_ref().err()),
+    );
+    journal_followed(&launch, "record-current-mark-2").await;
+    let since_again = launch.seen.all().len();
+    let again_reads = guard_reads(&launch, &desks, &desks_occurrence, DESK).await;
+    let delivered_again = comes("the schedule's text reaches its member again", || {
+        text_since(&launch, since_again, DESK_TEXT)
+    })
+    .await;
+    println!(
+        "ROW: once the record has read the member's new seating its fire reads {again_reads:?} \
+         and its text reached a model request: {delivered_again}"
+    );
+    launch.expect(
+        again_reads == "deliver" && delivered_again,
+        format!(
+            "a fire for a member that was seated again is delivered once the record has read \
+             that seating (it reads {again_reads:?}, delivered: {delivered_again})"
+        ),
+    );
+
+    // A member private to a person, with a schedule that comes due in no
+    // row, ends; a shared member takes its name; the record reads both.
+    launch.expect(
+        seat_private(&launch, NAME).await,
+        "a private member is seated",
+    );
+    let ledgers = schedule_for(&launch, NAME, LEDGER_TEXT, 3600, 3600).await;
+    let ledgers_occurrence = an_occurrence_of(&launch, &ledgers).await;
+    launch.expect(ends(&launch, NAME).await, "the private member ends");
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    journal_followed(&launch, "record-current-mark-3").await;
+    let ended_reads = guard_reads(&launch, &ledgers, &ledgers_occurrence, NAME).await;
+    println!(
+        "ROW: with the record current, a fire of the ended private member's schedule addressed \
+         to the later holder reads {ended_reads:?}; the schedule is {:?}",
+        launch.phase(&ledgers).await
+    );
+    launch.expect(
+        ended_reads == "ended",
+        format!("a fire of an ended private member's schedule ends it (it reads {ended_reads:?})"),
+    );
+    launch.expect(
+        launch.deleted(&ledgers).await,
+        format!(
+            "the ended private member's schedule is deleted (it is {:?})",
+            launch.phase(&ledgers).await
+        ),
+    );
+    launch.expect(
+        !text_since(&launch, 0, LEDGER_TEXT),
+        "no model request holds the ended private member's schedule text",
+    );
+    launch.finish().await;
+}

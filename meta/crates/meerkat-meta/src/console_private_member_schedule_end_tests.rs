@@ -4949,3 +4949,10 @@ mod question_set_end;
 /// fail, and on the fires addressed to a name meanwhile, on this rig.
 #[path = "console_private_member_schedule_late_end_tests.rs"]
 mod late_end;
+
+/// The rows on the fires addressed to a name while the launch's record has
+/// not read its mob's journal up to the member that holds the name now, on
+/// what the follower of an end does then, and on the same fires while the
+/// record is current, on this rig.
+#[path = "console_private_member_schedule_record_behind_tests.rs"]
+mod record_behind;

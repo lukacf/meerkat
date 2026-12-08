@@ -244,6 +244,18 @@ them.
   fact for a member none has observed, however often its status was read.
   The three places now say so. Behaviour is unchanged.
 
+- The upgrade guide says what work orders add to the tools of a mob member
+  on a Meerkat Meta gateway. A member that has the WorkGraph tools is
+  offered the nine `workgraph_order_*` tools as well, and no note said so,
+  what they cost or how to leave them out. The guide now names the nine,
+  says that their definitions (about 19 KB as compact JSON) are part of
+  every model request of such a member and that the `work-orders` text is
+  given once to each session, shows the `tools.deny` list that keeps them
+  from a profile's members (a denied tool is not sent to the model and its
+  calls are refused), and says that an earlier release refuses to build a
+  member whose deny list holds these names. The tools and their behaviour
+  are unchanged.
+
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
   directly with `workgraph_close`, with no claim first, by any caller that has

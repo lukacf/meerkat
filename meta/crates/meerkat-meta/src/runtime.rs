@@ -1380,6 +1380,12 @@ impl GatingResolutionObservers {
 /// that receive them. Observers may edit access or take other owners, so a
 /// caller holding an access decision fence or the owner must deliver after
 /// releasing them.
+///
+/// The observers are told in the order the batches are delivered. A batch
+/// holds no notice where the owner handed its notices over itself, in the
+/// order they were decided: an owner of a runtime that keeps its gating
+/// state across restarts does, and tells them once that state is written.
+/// Delivering such a batch tells nobody.
 #[must_use = "deliver the notices after releasing guards"]
 pub struct GatingNoticeBatch {
     notices: Vec<GatingResolutionNotice>,

@@ -1163,6 +1163,20 @@ impl MetaRuntimeHandle {
     /// and the mutation. Resolution notices are returned undelivered:
     /// deliver them after releasing the fence and the owner. Without the
     /// console's attestation the decision records device trust.
+    ///
+    /// What the caller owes the batch, and what its order is. The observers
+    /// are told when a batch is delivered, in the order the batches are
+    /// delivered, not in the order the decisions were taken. So deliver
+    /// each batch as soon as the fence and the owner are released, and
+    /// before the same caller takes another decision. Two callers that
+    /// decide one right after the other can still deliver the wrong way
+    /// round (an approval before the escalation that led to its gate), and
+    /// nothing here orders them. Where the runtime that holds this owner
+    /// keeps its gating state across restarts, the order does not rest on
+    /// the caller: the ends are handed over inside this call, in the order
+    /// they were decided, to be told once the state that records them is
+    /// written, and the batch returned is empty. Delivering it is still
+    /// right, and tells nobody.
     pub fn decide_gating_action_authorized<E>(
         &mut self,
         request: GatingDecideRequest,

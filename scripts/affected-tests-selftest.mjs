@@ -812,14 +812,15 @@ check("end to end: a test target change is narrowed", () => {
       return crateGate(text).state === "always" && tests.tests > tests.ignored;
     });
     if (target && !dir.startsWith("meta/") && !dir.startsWith("connect/")) {
-      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs` };
+      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs`, features: testFeaturesOf(pkg).sort() };
       break;
     }
   }
   assert.ok(pick, "some Core package has a tests/*.rs target");
   const out = cli("--", pick.path);
   assert.equal(out.status, 0, out.stderr);
-  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target`);
+  const featureArgs = pick.features.length > 0 ? ` --features ${pick.features.join(",")}` : "";
+  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg}${featureArgs} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target with its package's test features`);
   assert.ok(!out.stdout.some((line) => line.includes(" check -p ")), "no reverse-dependency closure");
   assert.ok(out.stderr.includes("only test targets changed"), out.stderr);
 });
@@ -832,8 +833,10 @@ check("end to end: a gated, a live-gated and a lane-only test target", () => {
     "crates/meerkat-rpc/tests/live_smoke_rpc.rs",
   );
   assert.equal(out.status, 0, out.stderr);
+  const kernels = workspacePackages(readMetadata()).find((pkg) => pkg.name === "meerkat-machine-kernels");
+  const features = [...new Set(["test-oracle", ...testFeaturesOf(kernels)])].sort();
   assert.ok(
-    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features test-oracle --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
+    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features ${features.join(",")} --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
     `the crate-level test-oracle gate is passed as a feature:\n${out.stdout.join("\n")}`,
   );
   assert.ok(!out.stdout.some((line) => /system_cli_realm_mcp|live_smoke_rpc/.test(line)), "the live-gated and lane-only targets are named, not run");

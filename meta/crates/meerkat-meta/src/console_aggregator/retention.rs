@@ -474,8 +474,8 @@ impl Walk {
 /// Walk `frames`, the log's frames after the step's cursor in the order they
 /// were stored, and decide the step. Both bundled stores decide by this one
 /// walk.
-pub(super) fn walk_old_end(
-    frames: impl Iterator<Item = WalkedFrame<'_>>,
+pub(super) fn walk_old_end<'a>(
+    frames: impl Iterator<Item = WalkedFrame<'a>>,
     prune: &ConsoleLogPrune,
 ) -> Walk {
     let mut walk = Walk::default();

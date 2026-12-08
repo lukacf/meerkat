@@ -336,8 +336,12 @@ fi
 # they declare included, with the package's test features (no dev-dependency
 # turns them on), and names a live-provider target instead of running it.
 # Print-only: these read cargo metadata and the CI planner, no build.
+# Read the package's declared test features, sorted as the selector prints them.
+exact_test_features="$(node scripts/core-workspace-args.mjs --tests -p meerkat-runtime |
+  awk '$0 == "--features" { getline; gsub(/,/, "\n"); print }' | sort | paste -sd, -)"
 exact_test_probe="$(node scripts/affected-tests.mjs -- crates/meerkat-runtime/tests/meerkat_machine.rs 2>&1 || true)"
-if [[ "${exact_test_probe}" == *"nextest run -p meerkat-runtime --features live,local-authorization,sqlite-store,test-support --test meerkat_machine --profile"* &&
+if [[ -n "${exact_test_features}" &&
+  "${exact_test_probe}" == *"nextest run -p meerkat-runtime --features ${exact_test_features} --test meerkat_machine --profile"* &&
   "${exact_test_probe}" == *"meerkat-runtime: only test targets changed (meerkat_machine)"* ]]; then
   pass "affected tests narrow a direct integration test edit to its test binary"
 else

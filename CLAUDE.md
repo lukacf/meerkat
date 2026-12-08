@@ -1401,8 +1401,9 @@ duplicated is the authority; heavy lanes are CI's, below):
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
 the push stage ran these before 0.9.3, 68-116 minutes of every push on 2026-10-14..16,
 and a release candidate's CI runs each of them before merge or on the push a
-release tag requires green (for any other change CI runs only the release
-contracts of the last entry), except the deterministic gate's lib tests under
+release tag requires green (for any other change `ci.yml` runs only the
+release contracts of the last entry, until the next candidate's push), except
+the deterministic gate's lib tests under
 the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
@@ -1411,7 +1412,7 @@ the workspace's unified features, which only nightly's workspace unit lane runs:
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current
 lock graph is compiled by a release candidate's CI Clippy lanes (for any other
-change only by `Builder check`'s compile on the push to `main`) but is not
+change first by `Builder check`'s compile on the push to `main`) but is not
 re-tested locally; the reused tests ran against the prior lock graph, and CI remains
 authoritative. Fail-closed `release-projection-only` and
 `pre-push-harness-only` classifiers can also reuse existing parent source-test
@@ -1438,8 +1439,8 @@ and deterministic tests instead of prepending another standalone `make test` or
 request has those lanes (see GitHub Workflows): for any other pull request
 `ci.yml` plans no lane (its Format + governance job and the planner
 self-tests still run, and hold no merge) and `Builder check` checks
-formatting alone, so no CI lane lints or tests the change and local
-validation carries it. If no pull request will run, retain an appropriate standalone
+formatting alone, so no CI lane lints or tests the change before it merges
+and local validation carries it. If no pull request will run, retain an appropriate standalone
 gate before declaring the work qualified. This changes scheduling, not required
 coverage or hook behavior.
 
@@ -1448,7 +1449,9 @@ paths, test targets and features. The push hook runs no Clippy, no ratchets
 and no tests: for a release candidate CI runs them before merge (the pull
 request's Clippy, unit, integration, ratchet and TLC lanes) or on the push to
 `main` (the `closure-tests` rows, `main-unit`, the closure and feature
-checks), and for any other change no CI lane runs them.
+checks), and for any other change no `ci.yml` lane runs them before the next
+release candidate's push to `main`, which plans every change since the last
+green, attested main commit (nightly's lanes run on `main` every day).
 `scripts/affected-tests.mjs` diffs from `merge-base(origin/main, HEAD)` and adds
 uncommitted changes, which can differ from the dispatcher's remote-ref range.
 The manual deterministic lane covers workspace

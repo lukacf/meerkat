@@ -35988,6 +35988,100 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// The ends of gates are told in the order they were decided, whatever
+    /// became of the write in between. The gate of a promotion is escalated
+    /// while the write of the gating state fails, so that write is to be
+    /// tried again. Then no write can go on at all, and the successor is
+    /// approved. When the writes go on, a host's own observer is told of the
+    /// escalation first and of the approval second, and the steward follows
+    /// the escalation before it applies the approval: the promotion is
+    /// committed in that process, once. Told the other way round, the
+    /// steward would be told of the approval of a gate its promotion does
+    /// not wait on yet, and the promotion would wait for the next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ends_of_gates_are_told_in_the_order_they_were_decided() {
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+        impl Told {
+            fn ends(&self) -> Vec<String> {
+                self.0.lock().expect("the ends told").clone()
+            }
+        }
+
+        let launch = Launch::first().await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+
+        // The escalation: its write fails once and is to be tried again.
+        writer.fail_writes_for_test(true);
+        let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
+        let successor = escalated["result"]["next_pending_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
+            .to_string();
+        tokio::time::sleep(A_MOMENT).await;
+        writer.fail_writes_for_test(false);
+        // The approval of the successor: no write goes on, so its write
+        // waits, and so does the next try of the escalation's.
+        let held = writer.hold_writes_for_test().await;
+        let approved = launch.decide(&successor, APPROVER, "approve").await;
+        assert!(approved["error"].is_null(), "{approved}");
+        tokio::time::sleep(A_MOMENT * 3).await;
+        assert!(
+            told.ends().is_empty(),
+            "nobody is told of an end that is not stored"
+        );
+        launch.nothing_applied(&pending_id, &note).await;
+
+        drop(held);
+        crate::test_wait::poll_until(
+            "the observer is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(
+            told.ends(),
+            vec![pending_id, successor.clone()],
+            "the escalation is told before the approval of its successor"
+        );
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0, "the next start settles nothing");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
     /// After a launch has made its last write of the gating state, at its
     /// shutdown, nothing writes that state again. A rejection is decided
     /// while the write of the gating state fails, with a host's own

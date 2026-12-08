@@ -411,6 +411,17 @@ them.
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
 
+- A mob created for an owner session is stored with its owner or not at
+  all. A create that binds its mob to an owner session (a session's own
+  mob, its delegation mob, a temporary council's mob) wrote the mob's
+  creation and that binding in two steps. A create that was interrupted
+  between the two (the host stopped, or the second write failed) left a
+  stored mob that had lost its owner: the next start restored it as a mob
+  no session owns. The two are now written in one step, in every store
+  (SQLite, in memory, external storage), so after such an interruption the
+  create left nothing or everything. The stored events, their order and
+  their cursors are unchanged.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in

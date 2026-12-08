@@ -2904,6 +2904,20 @@ class MetaCiGateTests(unittest.TestCase):
         late Core publication ends in the wait's own message."""
         self.assertRegex(job_block("floor_check", META_RELEASE_WORKFLOW), r"\n    timeout-minutes: 240\n")
 
+    def test_the_floor_build_runs_inside_the_memory_limit(self):
+        """The floor build once took its runner's memory and the runner with
+        it. It runs through the workflow's own copy of
+        scripts/run-memory-limited, which wraps the whole build command."""
+        block = step_block("Build the packaged Meta crates against published Core", "floor_check",
+                           META_RELEASE_WORKFLOW)
+        self.assertIn('          bash .release-tools/scripts/run-memory-limited "Meta floor check"\n'
+                      "          python3 scripts/published_crates_standalone.py floor --product meta --mode release ",
+                      block)
+        # No other step of the job builds the floor.
+        builds = [line for line in job_block("floor_check", META_RELEASE_WORKFLOW).splitlines()
+                  if "published_crates_standalone.py floor " in line and "--no-build" not in line]
+        self.assertEqual(len(builds), 1, builds)
+
     def test_a_red_run_is_judged_by_the_release_commits_parent_never_by_the_commit_itself(self):
         """The release commit's first parent's copy of the reader judges a
         red run, told what the commit changed: never the checkout's own copy,

@@ -297,7 +297,12 @@ them.
   lift of a stopped mob. A durable member's provision that its session
   answers busy, or whose store cannot serve it now, also ends retryable
   instead of breaking the member; one refused because another runtime owner
-  hosts the session breaks it as before.
+  hosts the session breaks it as before, and so does a store failure that
+  does not clear on its own (stored state that cannot be decoded, for one).
+  A store failure of unknown kind counts as a store that cannot serve now:
+  if it never clears, each wake of the member answers the retryable refusal,
+  with the cause in the log, where it used to be the member's recorded
+  failure.
 
 - A work order list that names a party (`workgraph_order_pending`,
   `workgraph_order_list`, and the same reads of the order service) no longer

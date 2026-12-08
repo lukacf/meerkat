@@ -63,7 +63,11 @@ TypeScript, and other hosted gates.
 
 The pre-push hook runs only fast checks; CI owns clippy and the tests. Run
 the hook's manual stage for them locally (`pre-commit run --hook-stage manual
-cargo-clippy` or `cargo-test`, with `--from-ref origin/main --to-ref HEAD`). A
+cargo-clippy` or `cargo-test`, with `--from-ref origin/main --to-ref HEAD`).
+Only a release candidate (a change of the version stamp or of
+`ci/release-candidate`) starts Meta CI and runs the root CI's lanes; every
+other change is carried by local validation, and the one check required of
+its pull request, `Builder check`, checks formatting. A candidate's
 pull request runs only the CI lanes its changes reach. It leaves the other
 configurations of a Rust change (voice, extension-state, Python SDK, console,
 flow editor) to the push to main, which runs every lane and gates the release,

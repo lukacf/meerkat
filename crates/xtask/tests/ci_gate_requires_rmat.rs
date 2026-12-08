@@ -1230,7 +1230,12 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
     let groups = strategy["matrix"]["include"].as_array().expect("groups");
     let expected = [
-        ("meerkat", 70, 1, 19.85 + 100.0 + 400.0 + 100.0),
+        (
+            "meerkat",
+            80,
+            1,
+            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0,
+        ),
         ("mob", 50, 1, 19.25 + 100.0 + 100.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
@@ -1417,6 +1422,8 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut removal_calls = 0;
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
+    let mut image_calls = 0;
+    let mut run_start_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
@@ -1469,6 +1476,14 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(recoveries, usize::from(name == "meerkat"));
         recovery_calls += recoveries;
+        let images = calls.matches("--lib image_terminal_tlc_controls").count();
+        assert_eq!(images, usize::from(name == "meerkat"));
+        image_calls += images;
+        let run_starts = calls
+            .matches("--lib run_start_release_tlc_controls")
+            .count();
+        assert_eq!(run_starts, usize::from(name == "meerkat"));
+        run_start_calls += run_starts;
         let declared = calls
             .matches("--lib work_declared_release_tlc_controls")
             .count();
@@ -1489,15 +1504,19 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             removal_calls,
             rotation_calls,
             recovery_calls,
+            image_calls,
+            run_start_calls,
             declared_calls
         ),
-        (1, 1, 1, 1, 1, 1, 1, 1)
+        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 8);
+    assert_eq!(all.matches("nextest run").count(), 10);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
+    run("meerkat", "image_terminal_tlc_controls", false);
+    run("meerkat", "run_start_release_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);

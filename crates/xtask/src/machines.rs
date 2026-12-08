@@ -34,6 +34,8 @@ pub use crate::authority_language::collect_authority_language_mismatches;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+mod exclusivity_groups;
+
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
     /// Operate on every registered machine and composition.
@@ -68,6 +70,9 @@ pub struct VerifyArgs {
     /// With --all this selects machines only; compositions have no companion.
     #[arg(long, conflicts_with = "compositions")]
     exclusivity: bool,
+    /// Run one complete, disjoint nightly companion group from nightly.yml.
+    #[arg(long, requires = "exclusivity", conflicts_with_all = ["all", "machines", "compositions"])]
+    exclusivity_group: Option<String>,
     /// TLC config profile to run.
     #[arg(long, value_enum, default_value_t = VerifyProfile::Ci)]
     profile: VerifyProfile,
@@ -139,11 +144,25 @@ pub fn machine_verify(args: VerifyArgs) -> Result<()> {
     let registry = CanonicalRegistry::load();
     registry.validate()?;
 
-    let mut selection = registry.select(&args.selection)?;
+    let root = repo_root()?;
+    let group_selection;
+    let selection_args = if let Some(group) = &args.exclusivity_group {
+        if !matches!(args.profile, VerifyProfile::Ci) {
+            bail!("nightly exclusivity groups require the CI profile");
+        }
+        group_selection = SelectionArgs {
+            all: false,
+            machines: exclusivity_groups::select_group(&root, &registry, group)?,
+            compositions: Vec::new(),
+        };
+        &group_selection
+    } else {
+        &args.selection
+    };
+    let mut selection = registry.select(selection_args)?;
     if args.exclusivity {
         selection.compositions.clear();
     }
-    let root = repo_root()?;
     let budget = TlcRunBudget::resolve(args.workers, args.tlc_run_cap_secs)?;
     let skip_tlc_compositions =
         resolve_skip_tlc_compositions(&selection, &args.skip_tlc_compositions)?;

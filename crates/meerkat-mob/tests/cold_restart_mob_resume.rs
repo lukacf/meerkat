@@ -15843,3 +15843,387 @@ async fn a_wired_pair_with_an_adopted_end_exchanges_messages_after_a_stop_and_st
 
     pair.handle.shutdown().await.expect("shutdown mob");
 }
+
+// ---------------------------------------------------------------------------
+// A member whose stored session is written while the member is resumed
+// ---------------------------------------------------------------------------
+
+/// The second process start of the rows below: member `w-1` dormant over the
+/// session its first start ran a turn on, and the session service the mob
+/// reaches that session through, which can hold the session's resume
+/// verdicts.
+#[cfg(feature = "test-support")]
+struct DormantWorkerStart {
+    handle: MobHandle,
+    sessions: Arc<FailingOnceSessionService>,
+    worker: AgentIdentity,
+    w1_sid: meerkat_core::types::SessionId,
+    _temp: tempfile::TempDir,
+}
+
+/// One turn-driven worker `w-1` runs a turn in a first process start, which
+/// then ends; the second start, over the same stores (HeadCanonical or
+/// WholeBlob), leaves the worker dormant.
+#[cfg(feature = "test-support")]
+async fn start_with_a_dormant_worker(head_canonical: bool) -> DormantWorkerStart {
+    use meerkat_mob::machines::mob_machine::MemberMaterializationPhase;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let worker = AgentIdentity::from("w-1");
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let open_runtime_store = || -> Arc<dyn meerkat_runtime::RuntimeStore> {
+        if head_canonical {
+            Arc::new(
+                meerkat_runtime::store::SqliteRuntimeStore::new_head_canonical(
+                    &paths.realm_db_path,
+                )
+                .expect("open the durable runtime store"),
+            )
+        } else {
+            Arc::new(
+                meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+                    .expect("open the durable runtime store"),
+            )
+        }
+    };
+    let open_service = |runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>| {
+        if head_canonical {
+            persistent_head_canonical_service(&paths, runtime_store).0
+        } else {
+            persistent_service(&paths, runtime_store).0
+        }
+    };
+
+    let runtime_store_1 = open_runtime_store();
+    let service_1 = open_service(runtime_store_1.clone());
+    let handle_1 = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service_1.clone())
+    .with_default_llm_client(openai_test_client())
+    .create()
+    .await
+    .expect("create persistent mob");
+    handle_1
+        .spawn_spec(SpawnMemberSpec::new("worker", worker.clone()))
+        .await
+        .expect("spawn worker");
+    let w1_sid = handle_1
+        .resolve_bridge_session_id(&worker)
+        .await
+        .expect("worker session id");
+    send_and_wait(
+        &handle_1,
+        service_1.as_ref(),
+        "w-1",
+        "PRE_RESTART_RESUME_ROW_TURN",
+        "first start",
+    )
+    .await;
+    handle_1
+        .shutdown()
+        .await
+        .expect("shutdown mob before restart");
+    service_1
+        .discard_live_session(&w1_sid)
+        .await
+        .expect("discard live session before restart");
+    drop(handle_1);
+    drop(service_1);
+    drop(runtime_store_1);
+
+    let persistent_owner: Arc<dyn MobSessionService> = open_service(open_runtime_store());
+    let sessions = FailingOnceSessionService::new(persistent_owner, None, None, 0, false);
+    let handle = MobBuilder::for_resume(
+        MobStorage::persistent(&paths.mob_db_path).expect("reopen mob storage"),
+    )
+    .with_session_service(sessions.clone())
+    .with_default_llm_client(openai_test_client())
+    .notify_orchestrator_on_resume(false)
+    .resume()
+    .await
+    .expect("mob resume after cold restart");
+    assert_eq!(
+        handle.member_materialization_for_test(&worker),
+        Some(MemberMaterializationPhase::Dormant),
+        "the start leaves the member dormant"
+    );
+    DormantWorkerStart {
+        handle,
+        sessions,
+        worker,
+        w1_sid,
+        _temp: temp,
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl DormantWorkerStart {
+    /// Wake the worker in a task of its own.
+    fn wake(&self) -> tokio::task::JoinHandle<Result<(), meerkat_mob::MobError>> {
+        let handle = self.handle.clone();
+        let worker = self.worker.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&worker).await })
+    }
+
+    /// Wait until the worker's resume holds its `count`-th verdict.
+    async fn resume_holds_verdict(&self, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.sessions.resume_verdicts_held() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the worker's resume never took verdict {count}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Write one operator instruction at `revision` for every member, and
+    /// wait until the mob recorded it in the worker's stored session: the
+    /// generation the mob answered.
+    async fn record_operator_instruction(&self, revision: u64) -> u64 {
+        let receipt = self
+            .handle
+            .set_operator_instruction(meerkat_mob::OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: meerkat_mob::OperatorInstructionTarget::Mob,
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("the operator instruction at revision {revision} commits: {error:?}")
+            });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.records_written(receipt.generation) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the mob never recorded generation {} in the worker's session",
+                receipt.generation
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        receipt.generation
+    }
+
+    /// How many records of `generation` wrote the worker's session.
+    fn records_written(&self, generation: u64) -> usize {
+        self.sessions
+            .recorded_instruction_records()
+            .iter()
+            .filter(|record| {
+                record.session_id == self.w1_sid
+                    && record.generation == generation
+                    && record.disposition
+                        == Some(meerkat_core::InstructionRecordDisposition::Recorded)
+            })
+            .count()
+    }
+
+    /// The worker is built, and its session holds the mob's instructions at
+    /// `generation`, with nothing owed.
+    async fn assert_resumed_holding(&self, generation: u64, context: &str) {
+        use meerkat_mob::machines::mob_machine::MemberMaterializationPhase;
+
+        assert_eq!(
+            self.handle.member_materialization_for_test(&self.worker),
+            Some(MemberMaterializationPhase::Live),
+            "[{context}] the member is live"
+        );
+        assert_member_active(&member_entry(&self.handle, "w-1").await, context);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let member = self
+                .handle
+                .operator_instruction_status(meerkat_mob::OperatorInstructionStatusQuery {
+                    agent_identity: Some(self.worker.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|member| member.agent_identity == self.worker);
+            if member.as_ref().is_some_and(|member| {
+                member.delivery.state == meerkat_mob::MemberInstructionDeliveryState::Current
+                    && member.delivery.recorded_generation == Some(generation)
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "[{context}] the worker's session never held generation {generation}: {member:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// An operator instruction the mob records in a dormant member's stored
+/// session while the member is being resumed, after the resume took its
+/// verdict and before the member's provision, moves the session's durable
+/// authority under the resume. The resume takes a fresh verdict and builds
+/// the member from the session as it then stands: the wake that met the
+/// write answers ready, and the built session holds the instruction, which
+/// was written once.
+#[cfg(feature = "test-support")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over(head_canonical: bool) {
+    let start = start_with_a_dormant_worker(head_canonical).await;
+    let gate = start.sessions.hold_resume_verdicts(start.w1_sid.clone());
+    let waking = start.wake();
+    start.resume_holds_verdict(1).await;
+
+    let generation = start.record_operator_instruction(1).await;
+    // The resume goes on from the verdict it holds, which the write is not
+    // in; no later verdict is held.
+    start.sessions.serve_resume_verdicts();
+    gate.add_permits(1);
+
+    let woken = tokio::time::timeout(Duration::from_secs(60), waking)
+        .await
+        .expect("the wake answers")
+        .expect("the wake's task ends");
+    if let Err(error) = &woken {
+        panic!("the wake that met the write resumes the member: {error}");
+    }
+    start
+        .assert_resumed_holding(generation, "after the wake")
+        .await;
+    assert_eq!(
+        start.records_written(generation),
+        1,
+        "the instruction was written to the session once: {:?}",
+        start.sessions.recorded_instruction_records()
+    );
+    send_and_wait(
+        &start.handle,
+        start.sessions.as_ref(),
+        "w-1",
+        "POST_WAKE_RESUME_ROW_TURN",
+        "after the wake",
+    )
+    .await;
+    start
+        .handle
+        .ensure_member_live(&start.worker)
+        .await
+        .expect("a later wake of the live member answers ready");
+    start.handle.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over_head_canonical() {
+    an_instruction_recorded_during_a_members_resume_is_resumed_over(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_recorded_during_a_members_resume_is_resumed_over_whole_blob() {
+    an_instruction_recorded_during_a_members_resume_is_resumed_over(false).await;
+}
+
+/// A stored session that is written again each time its member's resume
+/// takes a verdict never lets that resume finish. The resume gives up after
+/// a bounded number of verdicts with a retryable refusal: the member is
+/// dormant again, never broken. Once the session is at rest, the member's
+/// next wake in the same process resumes it, with every instruction the
+/// writes carried, each written once.
+#[cfg(feature = "test-support")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried(head_canonical: bool) {
+    let start = start_with_a_dormant_worker(head_canonical).await;
+    let gate = start.sessions.hold_resume_verdicts(start.w1_sid.clone());
+    let waking = start.wake();
+    let mut generations = Vec::new();
+    let first = loop {
+        let written = generations.len() as u64;
+        let answered = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if waking.is_finished() {
+                    return true;
+                }
+                if start.sessions.resume_verdicts_held() > written {
+                    return false;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or its resume takes another verdict");
+        if answered {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the resume takes a bounded number of verdicts: {written} so far"
+        );
+        // The session changes under the verdict the resume now holds.
+        generations.push(start.record_operator_instruction(written + 1).await);
+        gate.add_permits(1);
+    };
+    let verdicts = start.sessions.resume_verdicts_held();
+    start.sessions.serve_resume_verdicts();
+
+    // The session is at rest: the member's next wake, in this same process,
+    // resumes it.
+    let retried = tokio::time::timeout(
+        Duration::from_secs(60),
+        start.handle.ensure_member_live(&start.worker),
+    )
+    .await
+    .expect("the next wake answers");
+    assert!(
+        retried.is_ok(),
+        "the member's next wake in the same process resumes it: the first wake answered \
+         {first:?}, the next {retried:?}"
+    );
+    assert!(
+        matches!(
+            first,
+            Err(meerkat_mob::MobError::MemberWakeRefused {
+                refusal: meerkat_mob::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ),
+        "a resume whose session never rests ends with the retryable refusal: {first:?}"
+    );
+    assert!(
+        (2..=8).contains(&verdicts),
+        "the resume took a bounded number of verdicts, more than one: {verdicts}"
+    );
+    let last = *generations.last().expect("the session was written");
+    start.assert_resumed_holding(last, "after the retry").await;
+    for generation in &generations {
+        assert_eq!(
+            start.records_written(*generation),
+            1,
+            "generation {generation} was written to the session once: {:?}",
+            start.sessions.recorded_instruction_records()
+        );
+    }
+    start.handle.shutdown().await.expect("shutdown mob");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried_head_canonical() {
+    a_member_whose_session_changes_at_every_resume_verdict_is_retried(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_whose_session_changes_at_every_resume_verdict_is_retried_whole_blob() {
+    a_member_whose_session_changes_at_every_resume_verdict_is_retried(false).await;
+}

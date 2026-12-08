@@ -2253,6 +2253,12 @@ struct MockSessionService {
     /// resume preparation seam.
     prepared_resume_sessions: RwLock<HashMap<SessionId, Session>>,
     resume_prepare_calls: AtomicU64,
+    /// How many more resume body loads of each session a store-only write
+    /// commits during ([`Self::write_during_next_resume_loads_of`]).
+    resume_load_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// How many more resume verdicts of each session a store-only write
+    /// commits right after ([`Self::write_after_next_resume_verdicts_of`]).
+    resume_verdict_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
     keep_alive_notifiers: RwLock<HashMap<SessionId, Arc<tokio::sync::Notify>>>,
     /// Sessions whose keep-alive turn has entered its wait: the runtime has
     /// the turn's run current (see [`Self::wait_keep_alive_turn_entered`]).
@@ -2767,6 +2773,8 @@ impl MockSessionService {
             next_persisted_session_revision: AtomicU64::new(1),
             prepared_resume_sessions: RwLock::new(HashMap::new()),
             resume_prepare_calls: AtomicU64::new(0),
+            resume_load_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdict_writes_remaining: std::sync::Mutex::new(HashMap::new()),
             keep_alive_notifiers: RwLock::new(HashMap::new()),
             keep_alive_turns_entered: tokio::sync::watch::Sender::new(HashSet::new()),
             session_comms_names: RwLock::new(HashMap::new()),
@@ -4037,6 +4045,55 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` during each of its next
+    /// `count` resume body loads, as a persistent owner's store-only write
+    /// of a dormant session does (an operator-instruction record, say): the
+    /// store issues the session a new revision, so the observations that
+    /// bracket the load differ. `0` ends it.
+    fn write_during_next_resume_loads_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_load_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` right after each of its
+    /// next `count` resume verdicts, as
+    /// [`Self::write_during_next_resume_loads_of`] does during a load: the
+    /// session's revision moves between the verdict and the provision that
+    /// checks it again. `0` ends it.
+    fn write_after_next_resume_verdicts_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_verdict_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Take one of the store-only writes `remaining` still owes `session_id`
+    /// and commit it: the session's document stands and its revision moves.
+    async fn commit_owed_resume_write(
+        &self,
+        remaining: &std::sync::Mutex<HashMap<SessionId, u64>>,
+        session_id: &SessionId,
+    ) {
+        let owed = {
+            let mut remaining = remaining
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match remaining.get_mut(session_id) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if owed {
+            let _authority_guard = self.resume_authority_gate.lock().await;
+            self.issue_persisted_session_revision(session_id).await;
+        }
     }
 
     fn fail_next_session_read_as_absent(&self) {
@@ -6732,10 +6789,14 @@ impl MobSessionService for MockSessionService {
                 .insert(session_id.clone(), prepared);
             self.issue_persisted_session_revision(session_id).await;
         }
-        super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
-            self, session_id,
-        )
-        .await
+        let verdict =
+            super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
+                self, session_id,
+            )
+            .await;
+        self.commit_owed_resume_write(&self.resume_verdict_writes_remaining, session_id)
+            .await;
+        verdict
     }
 
     async fn observe_session_resume_authority(
@@ -6801,13 +6862,16 @@ impl MobSessionService for MockSessionService {
         &self,
         session_id: &SessionId,
     ) -> Result<ResumeSessionLoad, SessionError> {
-        if let Some(session) = self.load_persisted_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Active(Box::new(session)));
-        }
-        if let Some(session) = self.load_revivable_retired_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Revivable(Box::new(session)));
-        }
-        Ok(ResumeSessionLoad::Absent)
+        let load = if let Some(session) = self.load_persisted_session(session_id).await? {
+            ResumeSessionLoad::Active(Box::new(session))
+        } else if let Some(session) = self.load_revivable_retired_session(session_id).await? {
+            ResumeSessionLoad::Revivable(Box::new(session))
+        } else {
+            ResumeSessionLoad::Absent
+        };
+        self.commit_owed_resume_write(&self.resume_load_writes_remaining, session_id)
+            .await;
+        Ok(load)
     }
 
     async fn fork_persisted_session(

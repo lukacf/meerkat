@@ -853,3 +853,324 @@ async fn a_lifted_fork_child_whose_source_the_host_defers_is_built_as_its_source
         rebuilt.external_tool_names
     );
 }
+
+// ---------------------------------------------------------------------------
+// A session written while its member is resumed, and a provision that
+// cannot be served now
+// ---------------------------------------------------------------------------
+
+/// One worker of a mob whose process restarted, left dormant by the
+/// on-demand policy: nothing of it is materialized until it is woken.
+async fn restarted_with_a_dormant_worker()
+-> (MobHandle, Arc<MockSessionService>, AgentIdentity, SessionId) {
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    let resumed = tokio::time::timeout(
+        ROW_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::OnDemand)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the restart answers")
+    .expect("the restart succeeds");
+    assert_eq!(
+        resumed.status().await.expect("the restarted mob answers"),
+        MobState::Running
+    );
+    assert_eq!(
+        phase_of(&resumed, &member),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the lazy start materialized nothing"
+    );
+    (resumed, service, member, session)
+}
+
+/// What one wake of a member left, read right after it answered.
+struct WakeLeft {
+    answer: Result<(), MobError>,
+    status: crate::runtime::handle::MobMemberStatus,
+    error: Option<String>,
+    phase: Option<dsl::MemberMaterializationPhase>,
+    creates: usize,
+}
+
+/// Wake `member` and read what the wake left.
+async fn wake_and_read(
+    resumed: &MobHandle,
+    service: &MockSessionService,
+    member: &AgentIdentity,
+) -> WakeLeft {
+    let answer = tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(member))
+        .await
+        .expect("the wake answers");
+    let status = resumed
+        .member_status(member)
+        .await
+        .expect("the member's status");
+    WakeLeft {
+        answer,
+        status: status.status,
+        error: status.error,
+        phase: phase_of(resumed, member),
+        creates: service.recorded_create_requests().await.len(),
+    }
+}
+
+impl WakeLeft {
+    /// This wake made the member ready: it is live and was built once since
+    /// `creates_before`.
+    fn assert_resumed(&self, creates_before: usize) {
+        assert!(
+            self.answer.is_ok(),
+            "the wake resumes the member: {:?}",
+            self.answer
+        );
+        assert_eq!(self.phase, Some(dsl::MemberMaterializationPhase::Live));
+        assert_eq!(self.creates, creates_before + 1, "the member is built once");
+    }
+
+    /// The cause that kept this wake's restore from finishing has cleared:
+    /// the member's next wake in the same process builds it, once. This wake
+    /// had ended with the retryable refusal and left the member dormant,
+    /// with no restore failure.
+    async fn assert_retryable_and_resumed_by_the_next_wake(
+        &self,
+        resumed: &MobHandle,
+        service: &MockSessionService,
+        member: &AgentIdentity,
+    ) {
+        let retried = tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(member))
+            .await
+            .expect("the next wake answers");
+        assert!(
+            retried.is_ok(),
+            "the member's next wake in the same process resumes it: the first wake answered \
+             {:?}, the next {retried:?}",
+            self.answer
+        );
+        assert!(
+            matches!(
+                &self.answer,
+                Err(MobError::MemberWakeRefused {
+                    refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                    ..
+                })
+            ),
+            "a restore that cannot finish now ends its wake with the retryable refusal: {:?}",
+            self.answer
+        );
+        assert_eq!(
+            self.phase,
+            Some(dsl::MemberMaterializationPhase::Dormant),
+            "the refused wake left the member dormant"
+        );
+        assert_ne!(
+            self.status,
+            crate::runtime::handle::MobMemberStatus::Broken,
+            "a restore that cannot finish now never breaks the member"
+        );
+        assert!(
+            self.error.is_none(),
+            "the member carries no restore failure: {:?}",
+            self.error
+        );
+        assert_eq!(
+            phase_of(resumed, member),
+            Some(dsl::MemberMaterializationPhase::Live)
+        );
+        assert_eq!(
+            service.recorded_create_requests().await.len(),
+            self.creates + 1,
+            "the next wake builds the member once"
+        );
+    }
+}
+
+/// A store-only write that commits while a member's resume loads the
+/// session's body moves the session's durable authority between the two
+/// observations that bracket the load. The resume observes and loads again:
+/// the wake that met the write answers ready, and the member is built once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_resume_load_meets_one_write_resumes_the_member() {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    let creates_before = service.recorded_create_requests().await.len();
+    service.write_during_next_resume_loads_of(&session, 1);
+
+    wake_and_read(&resumed, &service, &member)
+        .await
+        .assert_resumed(creates_before);
+}
+
+/// A store-only write that commits after a member's resume took its verdict
+/// and before the member's provision moves the session's durable authority
+/// under that verdict, and the provision refuses it. The restore takes a
+/// fresh verdict and provisions the member from it: the wake that met the
+/// write answers ready, and the member is built once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_provision_meets_one_write_resumes_the_member() {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    let creates_before = service.recorded_create_requests().await.len();
+    service.write_after_next_resume_verdicts_of(&session, 1);
+
+    wake_and_read(&resumed, &service, &member)
+        .await
+        .assert_resumed(creates_before);
+}
+
+/// A session that is written again after every verdict its member's resume
+/// takes never lets a provision stand on its verdict. The restore takes a
+/// bounded number of verdicts and then ends the wake for a retry: the member
+/// is dormant again, never broken, and once the session rests its next wake
+/// in the same process builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_session_is_written_after_every_verdict_ends_retryable_and_its_retry_resumes()
+{
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    let verdicts_before = service.resume_prepare_calls.load(Ordering::Relaxed);
+    service.write_after_next_resume_verdicts_of(&session, u64::MAX);
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    let verdicts = service.resume_prepare_calls.load(Ordering::Relaxed) - verdicts_before;
+    service.write_after_next_resume_verdicts_of(&session, 0);
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+    assert!(
+        (2..=8).contains(&verdicts),
+        "the unfinished restore took a bounded number of verdicts, more than one: {verdicts}"
+    );
+}
+
+/// A session that is written during every load of its body never lets its
+/// member's resume bracket a body with equal observations. Each verdict
+/// observes and loads a bounded number of times, the restore takes a bounded
+/// number of verdicts, and the wake ends for a retry: the member is dormant
+/// again, never broken, and once the session rests its next wake in the
+/// same process builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_session_is_written_during_every_load_ends_retryable_and_its_retry_resumes() {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    let verdicts_before = service.resume_prepare_calls.load(Ordering::Relaxed);
+    service.write_during_next_resume_loads_of(&session, u64::MAX);
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    let verdicts = service.resume_prepare_calls.load(Ordering::Relaxed) - verdicts_before;
+    service.write_during_next_resume_loads_of(&session, 0);
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+    assert!(
+        (2..=8).contains(&verdicts),
+        "the unfinished restore took a bounded number of verdicts, more than one: {verdicts}"
+    );
+}
+
+/// The lift of a stopped mob whose planned member's session is written
+/// after every verdict of its resume ends that member retryable: Dormant,
+/// never Broken, its owed retry armed. That is the member's own outcome: the
+/// lift answers Ok with the mob Running, every other member is Live, and the
+/// owed retry materializes the member once its session rests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lifted_member_whose_session_is_written_during_its_resume_is_retried_and_the_lift_answers_ok()
+ {
+    let (resumed, service, members) =
+        built_stopped_mob("lift-session-written-during-resume", 3, None).await;
+    let (written, written_session) = members[1].clone();
+    service.write_after_next_resume_verdicts_of(&written_session, u64::MAX);
+
+    let lifted = tokio::time::timeout(ROW_STEP, resumed.resume())
+        .await
+        .expect("the explicit resume answers");
+    service.write_after_next_resume_verdicts_of(&written_session, 0);
+    lifted.expect("a member that ends retryable is its own outcome: the lift answers Ok");
+    assert_eq!(
+        resumed.status().await.expect("the mob answers"),
+        MobState::Running
+    );
+    for (identity, _) in members.iter().filter(|(identity, _)| identity != &written) {
+        assert_eq!(
+            phase_of(&resumed, identity),
+            Some(dsl::MemberMaterializationPhase::Live),
+            "{identity} is Live"
+        );
+    }
+    assert_left_dormant_with_its_retry(&resumed, &written).await;
+}
+
+/// A wake whose provision meets a session that is busy now (the build of
+/// its durable session answers busy) ends for a retry: the member is dormant
+/// again, never broken, and once the session is free its next wake in the
+/// same process builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_is_busy_ends_retryable_and_its_retry_resumes() {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    service
+        .set_create_session_failure_error(&session, || SessionError::Busy {
+            id: SessionId::new(),
+        })
+        .await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    service.clear_create_session_failure(&session).await;
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+}
+
+/// A wake whose provision meets a store that cannot serve the build of its
+/// durable session now ends for a retry: the member is dormant again, never
+/// broken, and once the store serves again its next wake in the same process
+/// builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_an_unavailable_store_ends_retryable_and_its_retry_resumes()
+ {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    service
+        .set_create_session_failure_error(&session, || {
+            SessionError::Store(Box::new(std::io::Error::other(
+                "the session store cannot serve the build now",
+            )))
+        })
+        .await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    service.clear_create_session_failure(&session).await;
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+}
+
+/// A wake whose provision is refused because another runtime owner hosts
+/// the member's session breaks the member, as before: only that owner
+/// letting go clears it, and the member's later wakes answer the recorded
+/// failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_is_served_elsewhere_still_breaks_the_member() {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    service
+        .set_create_session_failure_error(&session, || SessionError::ServedElsewhere {
+            id: SessionId::new(),
+        })
+        .await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    assert!(
+        matches!(&first.answer, Err(MobError::MemberRestoreFailed { .. })),
+        "a session another runtime owner hosts fails the member's restore: {:?}",
+        first.answer
+    );
+    assert_eq!(
+        first.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is broken: {:?}",
+        first.error
+    );
+}

@@ -3332,6 +3332,12 @@ machine! {
                 && response_id_valid
                 && response_discarded
             }
+            // The first-match DSL mutator prioritizes invalid/duplicate input.
+            // Make that partition explicit for the Core authority's strict
+            // classifier, the interpreter and TLC as well.
+            guard "not_a_duplicate" {
+                realtime_delta_is_duplicate(delta_id_present, delta_id_seen) == false
+            }
             update {}
             to Ready
             emit RealtimeTranscriptEventResolved {

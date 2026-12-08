@@ -4,7 +4,7 @@ description: "Let an agent create, change, archive and remove long-term agents u
 icon: "user-plus"
 ---
 
-*Mirrored from Meerkat Meta main at [38f0441d53bd](https://github.com/lukacf/meerkat/commit/38f0441d53bd7f08aa5d9da9f5b38f9b7983ce9d) on 2026-12-05; Meta version 0.9.20 at that commit.*
+*Mirrored from Meerkat Meta main at [50071a3ac714](https://github.com/lukacf/meerkat/commit/50071a3ac714456926e26344e1fa5f1ebe30e683) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -366,9 +366,8 @@ The update's result says what became of the change in
 
 | `kind` | Meaning |
 | --- | --- |
-| `applies_at_next_run` | The change reaches the agent at its next run. |
-| `applies_after_compaction` | The agent's model takes new instructions only at the head of what it reads: the change reaches it after its next compaction at the start of a run, which a short conversation may never reach. |
-| `applies_at_next_session` | The change does not reach the agent as it runs now, for `reason`, and applies when the agent next starts a new conversation. Reasons: `prepared_authorization_required` (a governed runtime), `slot_limit_exceeded`, `active_set_budget_exceeded`, `lowering_unavailable`, `body_too_large`, `record_unavailable`. |
+| `applies_at_next_run` | The change reaches the agent at its next run, on every model that takes a system instruction. |
+| `applies_at_next_session` | The change does not reach the agent as it runs now, for `reason`, and applies when the agent next starts a new conversation. Reasons: `prepared_authorization_required` (a governed runtime), `slot_limit_exceeded`, `active_set_budget_exceeded`, `lowering_unavailable` (the agent's model is asked with no system instruction besides its prompt, or how it takes one could not be read), `body_too_large`, `record_unavailable`. |
 | `unchanged` | The agent holds the same instructions already. |
 
 Whatever the kind, the host's instruction status read

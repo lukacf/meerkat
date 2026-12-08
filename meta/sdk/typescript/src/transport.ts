@@ -542,6 +542,14 @@ export class PersistentTransport {
     this._timeout = options?.timeout ?? 60_000;
   }
 
+  /**
+   * How long a request waits for its answer when the call gives no wait of
+   * its own, in milliseconds (`options.timeout`, 60 seconds by default).
+   */
+  get requestTimeoutMs(): number {
+    return this._timeout;
+  }
+
   setCallbackHandler(handler: CallbackHandler): void {
     this._callbackHandler = handler;
   }

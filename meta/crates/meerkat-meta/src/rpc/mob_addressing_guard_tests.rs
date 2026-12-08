@@ -71,6 +71,10 @@ const HANDLER_FILES: &[(&str, &str)] = &[
         include_str!("memory_scope_methods.rs"),
     ),
     ("rpc/mob_addressing.rs", include_str!("mob_addressing.rs")),
+    (
+        "rpc/mob_host_methods.rs",
+        include_str!("mob_host_methods.rs"),
+    ),
     ("rpc/mob_hosting.rs", include_str!("mob_hosting.rs")),
     ("rpc/mob_methods.rs", include_str!("mob_methods.rs")),
     (
@@ -909,6 +913,7 @@ pub(super) const HOST_SCOPED_STDIO_METHODS: &[&str] = &[
 const STDIO_FAMILY_GUARDS: &[&str] = &[
     "MOBPACK_AUTHORING_METHODS.contains(&method)",
     "mob_methods::is_member_declaration_method(method)",
+    "mob_host_methods::is_mob_host_method(method)",
     "tool_grant_methods::is_tool_grant_method(method)",
     "identity_methods::is_identity_family_method(method)",
     "realm_mcp_methods::is_realm_mcp_method(method)",

@@ -7304,3 +7304,241 @@ export function parseMobDestroyResult(raw: unknown): MobDestroyResult {
     destroyReport: hostingReport(answer.destroy_report, "MobDestroyResult.destroy_report"),
   };
 }
+
+// -- A mob's member hosts (`meta/mob_hosts/*`) --------------------------------
+
+/**
+ * The bind phases this SDK knows: a host whose bind is open or failed
+ * (`requested`: nothing is committed for it) and a bound host. The mob may
+ * gain phases; a word this SDK does not know is kept as it came.
+ */
+export type MobHostBindPhase = "requested" | "bound";
+
+/**
+ * What a bound member host declared it can do, as the mob recorded it at the
+ * bind.
+ *
+ * `resolvableProviders` names the providers the host can build a member for;
+ * the vocabulary is open, and a name this SDK does not know is kept.
+ * `liveEndpoint` is the host's live base URL, and `null` for a host that
+ * serves no live channel. `trackedInputCancel` is false for a host that did
+ * not state it.
+ */
+export interface MobHostCapabilities {
+  readonly protocolMin: number;
+  readonly protocolMax: number;
+  readonly engineVersion: string;
+  readonly durableSessions: boolean;
+  readonly autonomousMembers: boolean;
+  readonly hardCancelMember: boolean;
+  readonly trackedInputCancel: boolean;
+  readonly memoryStore: boolean;
+  readonly mcp: boolean;
+  readonly approvalForwarding: boolean;
+  readonly resolvableProviders: readonly string[];
+  readonly liveEndpoint: string | null;
+}
+
+/**
+ * One member host a mob tracks, as `meta/mob_hosts/list` answers it.
+ *
+ * `hostId` is the host's id: the value a bind answers, a revoke takes and an
+ * agent's `placement` names. `bindPhase` is `"bound"` or `"requested"` (a
+ * bind that is open or failed: the mob committed nothing for the host, and a
+ * revoke clears it); a word this SDK does not know is kept as it came, and
+ * `bound` says whether the mob holds a committed binding.
+ *
+ * `endpoint`, `authorityEpoch` and `capabilities` are the facts a bind
+ * commits. They are `null` for a host that is not bound: nothing is known of
+ * them, which is not an empty endpoint or a host without capabilities.
+ *
+ * `controlReachability` (`"reachable"`, `"stale"`, `"unreachable"` or
+ * `"unknown"`), `lastSeenMs` and `freshnessReason` are what this gateway
+ * observed of the host since it started; `null` until it has observed the
+ * host once. They are an observation, never a fact of the binding.
+ *
+ * `materializedMemberCount` counts the members the mob placed on the host.
+ */
+export interface MobHostStatus {
+  readonly hostId: string;
+  readonly bindPhase: MobHostBindPhase | (string & {});
+  readonly bound: boolean;
+  readonly materializedMemberCount: number;
+  readonly endpoint: string | null;
+  readonly authorityEpoch: number | null;
+  readonly capabilities: MobHostCapabilities | null;
+  readonly controlReachability: string | null;
+  readonly lastSeenMs: number | null;
+  readonly freshnessReason: string | null;
+}
+
+/**
+ * What `meta/mob_hosts/bind` answers for a committed bind: the host's id (the
+ * `placement` of an agent to be placed on it), the capabilities it declared
+ * and the authority epoch the mob recorded for the binding.
+ */
+export interface MobBindHostResult {
+  readonly hostId: string;
+  readonly capabilities: MobHostCapabilities;
+  readonly authorityEpoch: number;
+}
+
+/**
+ * What `meta/mob_hosts/revoke` answers: the id of the revoked host and the
+ * members that were placed on it, whose materializations the revoke ended.
+ * Their placement stays recorded: the mob does not move them to another host.
+ */
+export interface MobRevokeHostResult {
+  readonly hostId: string;
+  readonly releasedMembers: readonly string[];
+}
+
+/**
+ * An answer of a member host call, or a part of one, as an object. The
+ * request left and the gateway acted on it, so an answer that cannot be read
+ * is a `ContractMismatchError`, never a `TypeError` (that is for the caller's
+ * arguments, refused before anything is sent).
+ */
+function hostAnswer(raw: unknown, owner: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ContractMismatchError(`${owner} must be an object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function hostText(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string" || value === "") {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+function hostOptionalText(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): string | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
+function hostCount(answer: Record<string, unknown>, name: string, owner: string): number {
+  const value = answer[name];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function hostOptionalCount(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): number | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  return hostCount(answer, name, owner);
+}
+
+function hostFlag(answer: Record<string, unknown>, name: string, owner: string): boolean {
+  const value = answer[name];
+  if (typeof value !== "boolean") {
+    throw new ContractMismatchError(`${owner}.${name} must be a boolean`);
+  }
+  return value;
+}
+
+/** Read a host's declared capabilities. Throws `ContractMismatchError` without a part. */
+export function parseMobHostCapabilities(
+  raw: unknown,
+  owner = "MobHostCapabilities",
+): MobHostCapabilities {
+  const answer = hostAnswer(raw, owner);
+  const providers = answer.resolvable_providers ?? [];
+  if (!Array.isArray(providers) || !providers.every((name) => typeof name === "string")) {
+    throw new ContractMismatchError(`${owner}.resolvable_providers must be a list of strings`);
+  }
+  return {
+    protocolMin: hostCount(answer, "protocol_min", owner),
+    protocolMax: hostCount(answer, "protocol_max", owner),
+    engineVersion: hostText(answer, "engine_version", owner),
+    durableSessions: hostFlag(answer, "durable_sessions", owner),
+    autonomousMembers: hostFlag(answer, "autonomous_members", owner),
+    hardCancelMember: hostFlag(answer, "hard_cancel_member", owner),
+    trackedInputCancel:
+      answer.tracked_input_cancel === undefined || answer.tracked_input_cancel === null
+        ? false
+        : hostFlag(answer, "tracked_input_cancel", owner),
+    memoryStore: hostFlag(answer, "memory_store", owner),
+    mcp: hostFlag(answer, "mcp", owner),
+    approvalForwarding: hostFlag(answer, "approval_forwarding", owner),
+    resolvableProviders: [...(providers as string[])],
+    liveEndpoint: hostOptionalText(answer, "live_endpoint", owner),
+  };
+}
+
+/** Read one tracked host. Throws `ContractMismatchError` without its id, phase or count. */
+export function parseMobHostStatus(raw: unknown, owner = "MobHostStatus"): MobHostStatus {
+  const answer = hostAnswer(raw, owner);
+  const bindPhase = hostText(answer, "bind_phase", owner);
+  const capabilities = answer.capabilities;
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    bindPhase,
+    bound: bindPhase === "bound",
+    materializedMemberCount: hostCount(answer, "materialized_member_count", owner),
+    endpoint: hostOptionalText(answer, "endpoint", owner),
+    authorityEpoch: hostOptionalCount(answer, "authority_epoch", owner),
+    capabilities:
+      capabilities === undefined || capabilities === null
+        ? null
+        : parseMobHostCapabilities(capabilities, `${owner}.capabilities`),
+    controlReachability: hostOptionalText(answer, "control_reachability", owner),
+    lastSeenMs: hostOptionalCount(answer, "last_seen_ms", owner),
+    freshnessReason: hostOptionalText(answer, "freshness_reason", owner),
+  };
+}
+
+/**
+ * The hosts of a `meta/mob_hosts/list` answer, in the order it gave them. An
+ * answer without its `hosts` is not read as a mob without hosts.
+ */
+export function parseMobHosts(raw: unknown): MobHostStatus[] {
+  const answer = hostAnswer(raw, "meta/mob_hosts/list");
+  if (!Array.isArray(answer.hosts)) {
+    throw new ContractMismatchError("meta/mob_hosts/list.hosts must be a list");
+  }
+  return answer.hosts.map((host, index) =>
+    parseMobHostStatus(host, `meta/mob_hosts/list.hosts[${index}]`),
+  );
+}
+
+/** Read a `meta/mob_hosts/bind` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobBindHostResult(raw: unknown): MobBindHostResult {
+  const owner = "MobBindHostResult";
+  const answer = hostAnswer(raw, owner);
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    capabilities: parseMobHostCapabilities(answer.capabilities, `${owner}.capabilities`),
+    authorityEpoch: hostCount(answer, "authority_epoch", owner),
+  };
+}
+
+/** Read a `meta/mob_hosts/revoke` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobRevokeHostResult(raw: unknown): MobRevokeHostResult {
+  const owner = "MobRevokeHostResult";
+  const answer = hostAnswer(raw, owner);
+  const released = answer.released_members;
+  if (!Array.isArray(released) || !released.every((member) => typeof member === "string")) {
+    throw new ContractMismatchError(`${owner}.released_members must be a list of strings`);
+  }
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    releasedMembers: [...(released as string[])],
+  };
+}

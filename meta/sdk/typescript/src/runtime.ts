@@ -492,14 +492,20 @@ import {
   MOB_ADDRESSING,
   MOB_STANDING,
   parseHostedMob,
+  parseMobBindHostResult,
   parseMobDestroyResult,
+  parseMobHosts,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobRevokeHostResult,
   parseMobStanding,
   type HostedMob,
+  type MobBindHostResult,
   type MobDestroyResult,
+  type MobHostStatus,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobRevokeHostResult,
   type MobStanding,
 } from "./types.js";
 
@@ -646,6 +652,13 @@ const COMPACT_MEMBER_DEFAULT_TIMEOUT_MS = 60_000;
  * in-place rebuilds of the member and the transcript reads around them).
  */
 const COMPACT_MEMBER_TRANSPORT_HEADROOM_MS = 30_000;
+/**
+ * A bind or a revoke of a member host has the gateway wait for the host's
+ * answer, up to a minute, before it answers. The transport is told to wait
+ * at least this long for the answer: a caller that gives up first cannot
+ * tell a bind that committed from one that did not.
+ */
+const MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS = 90_000;
 // Backoff between exact-ticket observation retries after an admitted
 // delivery's wait failed for a transport or RPC reason; bounded by the
 // caller's remaining deadline.
@@ -2399,6 +2412,19 @@ export class MetaRuntime {
       );
     }
     return this._rpcUnchecked(method, params, options);
+  }
+
+  /**
+   * How long the transport waits for the answer of a request that names no
+   * wait of its own, in milliseconds; `undefined` when the transport does
+   * not say (or there is none).
+   *
+   * @internal
+   */
+  _transportRequestTimeoutMs(): number | undefined {
+    const configured = (this._transport as { requestTimeoutMs?: unknown } | null)
+      ?.requestTimeoutMs;
+    return typeof configured === "number" && Number.isFinite(configured) ? configured : undefined;
   }
 
   private async _rpcUnchecked(
@@ -8172,6 +8198,102 @@ export class MobHandle {
   /** Remove the label set for `runId`. */
   async deleteRunLabels(runId: string): Promise<void> {
     await this._runtime._rpc("meta/run_labels/delete", { run_id: runId });
+  }
+
+  // -- Member hosts: bind, list and revoke on the running mob ------------
+
+  /**
+   * How long the transport waits for the answer of a bind or a revoke: its
+   * own request timeout, and never less than the time the gateway may wait
+   * for the member host.
+   */
+  private _hostAnswerTransportTimeoutMs(): number {
+    const configured = this._runtime._transportRequestTimeoutMs();
+    return configured !== undefined && configured > MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS
+      ? configured
+      : MOB_HOST_ANSWER_TRANSPORT_FLOOR_MS;
+  }
+
+  /**
+   * List the member hosts this mob tracks (`meta/mob_hosts/list`).
+   *
+   * One {@link MobHostStatus} for each host a bind was started for: a bound
+   * host with its endpoint, authority epoch and declared capabilities, and a
+   * host whose bind is open or failed (`bindPhase === "requested"`) with none
+   * of them. The read asks no host anything, changes nothing, and is served
+   * by a candidate launch. A mob no host was bound to answers an empty list.
+   */
+  async hosts(): Promise<MobHostStatus[]> {
+    return parseMobHosts(await this._runtime._rpc("meta/mob_hosts/list", {}));
+  }
+
+  /**
+   * Bind a member host to this running mob (`meta/mob_hosts/bind`).
+   *
+   * `descriptor` is the binding descriptor the member host wrote when it
+   * started (`rkat mob host --descriptor-out`), as the object its JSON
+   * holds: `kind` (`"host"`), `address`, `identity`, `bootstrap_token` and,
+   * for a host that serves live channels, `live_endpoint`. The mob and its
+   * members are left as they are: nothing is stopped, recreated or built
+   * again. The answer's `hostId` is the `placement` of an agent to be placed
+   * on the host, and what {@link revokeHost} takes.
+   *
+   * The descriptor holds the host's one-time bootstrap token. It is sent
+   * once, in this request, and nothing of it is kept: no property, no cache,
+   * no log line. Read it from the host's file when you call this and do not
+   * store it elsewhere.
+   *
+   * The call reaches what the gateway's own connection may do and no more. A
+   * refusal of the mob is thrown as the `RpcError` the gateway answered, with
+   * the mob's code and data. A candidate launch refuses every bind (`-32047`,
+   * `kind` `candidate_launch`). A bind that could not reach its host binds
+   * nothing and leaves the host listed as `requested`: bind again with the
+   * host's descriptor, or clear it with {@link revokeHost}. Binding a bound
+   * host again with its descriptor answers the same binding.
+   */
+  async bindHost(descriptor: Readonly<Record<string, unknown>>): Promise<MobBindHostResult> {
+    if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
+      // Nothing of the argument is quoted: a caller may have passed the
+      // descriptor's text, which holds the token.
+      throw new TypeError(
+        "descriptor must be the object of a member host's binding descriptor " +
+          "(parse the file's JSON first)",
+      );
+    }
+    return parseMobBindHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/bind",
+        { descriptor: { ...descriptor } },
+        { transportTimeoutMs: this._hostAnswerTransportTimeoutMs() },
+      ),
+    );
+  }
+
+  /**
+   * Revoke a member host of this running mob (`meta/mob_hosts/revoke`).
+   *
+   * `hostId` is the host's id, as {@link bindHost} and {@link hosts} answer
+   * it. A bound host is told first and ends the members the mob placed on
+   * it; the answer names them (`releasedMembers`). Their placement stays
+   * recorded: the mob does not move them to another host. A host that is
+   * only `requested` is cleared without a word to any host. The mob's other
+   * members are left as they are.
+   *
+   * A candidate launch refuses every revoke (`-32047`, `kind`
+   * `candidate_launch`), and a refusal of the mob is thrown as the `RpcError`
+   * the gateway answered.
+   */
+  async revokeHost(hostId: string): Promise<MobRevokeHostResult> {
+    if (typeof hostId !== "string" || hostId === "") {
+      throw new TypeError("hostId must be a non-empty string: a host's id");
+    }
+    return parseMobRevokeHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/revoke",
+        { host_id: hostId },
+        { transportTimeoutMs: this._hostAnswerTransportTimeoutMs() },
+      ),
+    );
   }
 }
 

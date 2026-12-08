@@ -537,6 +537,9 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ),
     ("meta/mob_events/query", true, true, UnknownMob::Foreign),
     ("meta/mob_events/subscribe", true, true, UnknownMob::Foreign),
+    ("meta/mob_hosts/bind", true, false, UnknownMob::Foreign),
+    ("meta/mob_hosts/list", true, false, UnknownMob::Foreign),
+    ("meta/mob_hosts/revoke", true, false, UnknownMob::Foreign),
     ("meta/mob_labels/delete", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/get", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/set", true, true, UnknownMob::Foreign),
@@ -1656,7 +1659,7 @@ fn console_dispatch() -> &'static str {
 /// The family registries a dispatcher serves through: each with the tests
 /// of the family a dispatcher's text calls when it serves it. A dispatcher
 /// that calls one of them serves every name of the registry.
-fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 15] {
+fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 16] {
     [
         (
             crate::rpc::identity_methods::IDENTITY_FAMILY_METHODS,
@@ -1665,6 +1668,12 @@ fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 1
         (
             crate::rpc::mob_hosting::MOB_HOSTING_METHODS,
             &["is_mob_hosting_method(", "host_serves_mob_hosting("],
+        ),
+        // A mob's member hosts: the stdio dispatch alone serves them,
+        // through the test of the family.
+        (
+            crate::rpc::mob_host_methods::MOB_HOST_METHODS,
+            &["is_mob_host_method("],
         ),
         (
             crate::rpc::tool_grant_methods::TOOL_GRANT_METHODS,

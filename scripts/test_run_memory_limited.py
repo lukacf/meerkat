@@ -369,6 +369,19 @@ class RunMemoryLimitedTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertEqual(self.machine(sampler=False).run(*command).returncode, status)
 
+    def test_a_samples_file_that_cannot_be_written_changes_nothing_and_says_nothing(self):
+        """The readings are kept in a file for the summary. Where it cannot
+        be written the build runs as it would and every reading is in the
+        log all the same, and no line of the log is about the file: the
+        sampler would repeat it every minute of a build."""
+        machine = self.machine(sudo="refuse")
+        machine.temp.rmdir()
+        result = machine.run("sh", "-c", f"{UNTIL_THE_SAMPLER_SLEEPS}; exit 3")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(len(readings(result)), 2, result.stdout)
+        self.assertNotIn("No such file or directory", result.stderr)
+        self.assertIn("No sample was taken.", machine.summary.read_text())
+
     def test_the_swap_is_topped_up_to_sixteen_gib_and_the_build_is_limited(self):
         # What is missing of 16 GiB, rounded up to a MiB, and one MiB more
         # for the page mkswap keeps, in a file of the script's own.

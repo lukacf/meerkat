@@ -4240,6 +4240,16 @@ fn run_tlc_capture_inner(
             .into());
         }
         Some(status) if !tlc_run_succeeded(&status) => {
+            if combined.contains("Java ran out of memory")
+                || combined.contains("java.lang.OutOfMemoryError")
+                || combined.contains("Java heap space")
+            {
+                output.push_str(
+                    "TLC JVM memory exhausted: verification FAILED. Preserve the measured JVM \
+                     settings; use a larger runner with a measured heap budget or split the model \
+                     into bounded profiles. Raising the time cap does not fix a heap failure.\n",
+                );
+            }
             return Err(TlcRunError::Failed {
                 slug: slug.to_owned(),
                 config: config_name.to_owned(),

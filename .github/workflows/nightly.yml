@@ -28,6 +28,8 @@ name: Nightly
 #                       Then the AuthMachine source-credential publication
 #                       audit over the whole domains of the inputs its CI
 #                       profile samples, which ci.yml's audit runs sampled
+#   machine-verify-exclusivity - standalone transition companions, real TLC
+#                       controls, and payload-domain/action coverage ratchets
 #   sdk-host          - Python + TypeScript SDK suites, unconditional
 #   nushell-rows      - the shell tool's ignored real-shell rows (which no
 #                       other lane runs) against the one Nushell release the
@@ -77,7 +79,7 @@ name: Nightly
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
-#          yet)
+#          yet) > machine-verify-exclusivity (61 locally, 150-minute limit)
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -849,6 +851,7 @@ jobs:
 
   machine-verify-exclusivity:
     name: Transition exclusivity TLC and domain coverage
+    needs: nushell-rows
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150

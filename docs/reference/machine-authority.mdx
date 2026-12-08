@@ -896,6 +896,12 @@ accepts a `TLC_RUN_CAP_SECS` override. The nightly job runs one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. The coverage
 trees need space for long-lived objects; an untuned 8–10 GiB heap exhausts
 memory on MeerkatMachine. Local parallel runs need capacity for each JVM.
+The workflow contract pins both heap and young-generation settings. A separate
+real-TLC control exhausts a tiny isolated heap and requires a failed run with
+the original memory error; it cannot pass as a timeout or skipped check. If
+the model outgrows the measured heap, the lane retains that error and advises
+a larger runner with a measured heap budget or smaller bounded profiles.
+Raising the time cap does not solve a memory failure.
 `--profile deep` selects `exclusivity-deep.cfg` for a deliberate deeper run.
 Companions retain the original model's invariants and bounds and add
 `NoAmbiguousTransition`. Their independent cap and job budget do not change

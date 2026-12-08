@@ -50,6 +50,78 @@ fn tlc_success_uses_process_status_not_stdout_folklore() {
     assert!(tlc_run_succeeded(&succeeded));
 }
 
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn exclusivity_tlc_oom_is_a_visible_failure() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    // Isolate JVM settings in a child test process, without mutating the
+    // environment shared by other tests or the nightly's real model runs.
+    if std::env::var("MEERKAT_TLC_OOM_CONTROL_CHILD").as_deref() != Ok("1") {
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "machines::tests::exclusivity_tlc_oom_is_a_visible_failure",
+                "--nocapture",
+            ])
+            .env("MEERKAT_TLC_OOM_CONTROL_CHILD", "1")
+            .env("JAVA_TOOL_OPTIONS", "-Xmx64m -Xmn16m")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .output()
+            .expect("run isolated tiny-heap control");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let dir = tempdir().expect("OOM fixture directory");
+    fs::write(
+        dir.path().join("exclusivity.tla"),
+        "---- MODULE exclusivity ----\nEXTENDS Naturals\nVARIABLE payload\n\
+         Init == payload = [i \\in 1..100000000 |-> i]\n\
+         Next == UNCHANGED payload\n\
+         Spec == Init /\\ [][Next]_payload\n\
+         NoAmbiguousTransition == TRUE\n====\n",
+    )
+    .expect("write allocation fixture");
+    fs::write(
+        dir.path().join("exclusivity-ci.cfg"),
+        "SPECIFICATION Spec\nINVARIANT NoAmbiguousTransition\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write allocation config");
+    let captured = run_tlc_capture(
+        dir.path(),
+        "exclusivity_oom_control",
+        "exclusivity-ci.cfg",
+        VerifyProfile::Ci,
+        TlcRunBudget {
+            workers: 1,
+            cap: Duration::from_mins(1),
+            gc_threads: Some(1),
+            heap_mb: Some(64),
+        },
+        true,
+    );
+    let error = captured.result.expect_err("an exhausted JVM cannot pass");
+    assert!(matches!(
+        error.downcast_ref::<TlcRunError>(),
+        Some(TlcRunError::Failed { .. })
+    ));
+    assert!(
+        captured.output.contains("Java heap space"),
+        "{}",
+        captured.output
+    );
+    assert!(captured.output.contains("verification FAILED"));
+    assert!(captured.output.contains("larger runner"));
+    assert!(!error.to_string().contains("INCOMPLETE"));
+}
+
 #[test]
 fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let meerkat = owner_test_specs_for_machine("meerkat_machine");

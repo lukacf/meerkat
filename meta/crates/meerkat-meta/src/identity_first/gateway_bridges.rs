@@ -1936,6 +1936,147 @@ model = "gpt-5.5"
         }
     }
 
+    /// One external tool as an SDK host writes it into the draft it returns.
+    fn wire_tool(name: &str) -> Value {
+        json!({
+            "name": name,
+            "description": format!("host tool {name}"),
+            "input_schema": {"type": "object"}
+        })
+    }
+
+    /// The answer of an SDK host whose `customize_build` returned `tools`,
+    /// wire objects, as its draft's external tools.
+    fn customize_answer(tools: Value) -> Value {
+        let (_, _, draft) = artifact_test_context();
+        let mut answer = serde_json::to_value(draft).unwrap();
+        answer["external_tools"] = tools;
+        answer
+    }
+
+    /// A customizer tool's `discovery` decides its entry in the catalog of
+    /// the tools its build publishes: `"deferred"` makes it an entry that may
+    /// wait behind the deferred catalog, owned by the SDK host's callback
+    /// source; no key, `null` and `"inline"` leave it the inline entry it
+    /// was. Every tool stays listed, in the draft and in the published
+    /// tools, and the catalog stays exact.
+    #[tokio::test]
+    async fn customize_build_publishes_a_tool_that_opts_into_discovery_as_a_deferred_entry() {
+        let with_discovery = |name: &str, discovery: Value| {
+            let mut tool = wire_tool(name);
+            tool["discovery"] = discovery;
+            tool
+        };
+        let mock = Arc::new(MockBridge::new());
+        mock.set_response(
+            "callback/agent_customizer/customize_build",
+            Ok(customize_answer(json!([
+                wire_tool("no_key"),
+                with_discovery("null_key", Value::Null),
+                with_discovery("said_inline", json!("inline")),
+                with_discovery("opted_in", json!("deferred")),
+            ]))),
+        )
+        .await;
+        let customizer = GatewayAgentCustomizer::new(mock.clone());
+        let (context, spec, mut draft) = artifact_test_context();
+        customizer
+            .customize_build(&context, &spec, &mut draft)
+            .await
+            .unwrap();
+        let names = ["no_key", "null_key", "said_inline", "opted_in"];
+        assert_eq!(
+            draft
+                .external_tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let published = draft
+            .local_external_tools
+            .dispatcher()
+            .expect("the build's published tools");
+        assert_eq!(
+            published
+                .tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let inline = meerkat_core::ToolCatalogDeferredEligibility::InlineOnly;
+        assert_eq!(
+            published
+                .tool_catalog()
+                .iter()
+                .map(|entry| (
+                    entry.tool.name.to_string(),
+                    entry.deferred_eligibility.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("no_key".to_string(), inline.clone()),
+                ("null_key".to_string(), inline.clone()),
+                ("said_inline".to_string(), inline),
+                (
+                    "opted_in".to_string(),
+                    meerkat_core::ToolCatalogDeferredEligibility::DeferredEligible {
+                        provenance: meerkat_core::types::ToolProvenance {
+                            kind: meerkat_core::types::ToolSourceKind::Callback,
+                            source_id: SDK_CALLBACK_SOURCE_ID.into(),
+                            artifact: None,
+                        },
+                    }
+                ),
+            ]
+        );
+        assert!(
+            published.tool_catalog_capabilities().exact_catalog,
+            "a build's customizer tools are their own exact catalog"
+        );
+    }
+
+    /// A `discovery` that is neither `"inline"` nor `"deferred"` refuses the
+    /// build, and nothing of the refused answer is published.
+    #[tokio::test]
+    async fn customize_build_refuses_a_tool_with_an_unknown_discovery() {
+        for discovery in [
+            json!("lazy"),
+            json!("Deferred"),
+            json!(""),
+            json!(true),
+            json!(1),
+        ] {
+            let mut tool = wire_tool("weekly_report");
+            tool["discovery"] = discovery.clone();
+            let mock = Arc::new(MockBridge::new());
+            mock.set_response(
+                "callback/agent_customizer/customize_build",
+                Ok(customize_answer(json!([tool]))),
+            )
+            .await;
+            let customizer = GatewayAgentCustomizer::new(mock.clone());
+            let (context, spec, mut draft) = artifact_test_context();
+            let refusal = customizer
+                .customize_build(&context, &spec, &mut draft)
+                .await
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                refusal.as_deref().is_some_and(|reason| {
+                    reason.contains("weekly_report") && reason.contains("discovery")
+                }),
+                "discovery {discovery} is refused with a reason that names the tool and the \
+                 key: {refusal:?}"
+            );
+            assert!(
+                draft.external_tools.is_empty() && !draft.local_external_tools.is_some(),
+                "nothing from a refused build is published"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_identity_first_gateway_customizer_customize_build() {
         let mock = Arc::new(MockBridge::new());

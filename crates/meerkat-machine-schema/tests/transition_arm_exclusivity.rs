@@ -20,6 +20,8 @@
 //! - `==` against `!=`, and order complements (`a < b` against `b <= a`);
 //! - bounded case splits through `||` and Boolean if/else, retaining context;
 //! - equality chains and incompatible numeric literal bounds;
+//! - congruence of pure record/map projections and set membership, with
+//!   strict/tolerant map-read agreement only at a known-present key;
 //! - helper calls inlined with capture-avoiding substitution;
 //! - the lowered `m.get_cloned(k)` option view, rewritten to membership plus
 //!   the stored value;
@@ -570,14 +572,44 @@ fn scalar_boolean_atom(expr: &Expr) -> bool {
 /// Equal terms form equivalence classes. A class cannot contain distinct
 /// literals, and a disequality cannot relate two members of the same class.
 fn equality_facts_conflict(facts: &[Expr]) -> bool {
+    // Only these pure projections participate. In particular, never enter a
+    // quantifier body or make a record/map equal from equal projected values.
+    fn arguments(value: &Expr) -> Vec<&Expr> {
+        match value {
+            Expr::FieldAccess { base, .. } => vec![base],
+            Expr::MapGet { map, key }
+            | Expr::MapValue { map, key }
+            | Expr::MapContainsKey { map, key } => vec![map, key],
+            Expr::Contains { collection, value } => vec![collection, value],
+            _ => Vec::new(),
+        }
+    }
+    fn same_function(a: &Expr, b: &Expr) -> bool {
+        match (a, b) {
+            (Expr::FieldAccess { field: a, .. }, Expr::FieldAccess { field: b, .. }) => a == b,
+            (Expr::MapGet { .. }, Expr::MapGet { .. })
+            | (Expr::MapValue { .. }, Expr::MapValue { .. })
+            | (Expr::MapContainsKey { .. }, Expr::MapContainsKey { .. })
+            | (Expr::Contains { .. }, Expr::Contains { .. }) => true,
+            _ => false,
+        }
+    }
+    fn boolean_projection(expr: &Expr) -> bool {
+        matches!(expr, Expr::Contains { .. } | Expr::MapContainsKey { .. })
+    }
+    fn boolean_fact(expr: &Expr) -> Option<(&Expr, bool)> {
+        match expr {
+            Expr::Not(inner) if boolean_projection(inner) => Some((inner, false)),
+            other if boolean_projection(other) => Some((other, true)),
+            _ => None,
+        }
+    }
     fn term<'a>(terms: &mut Vec<&'a Expr>, parents: &mut Vec<usize>, value: &'a Expr) -> usize {
         if let Some(index) = terms.iter().position(|known| *known == value) {
             return index;
         }
-        // Register each record projection's base, including nested fields.
-        // Do not descend into quantifiers or infer a record from its fields.
-        if let Expr::FieldAccess { base, .. } = value {
-            term(terms, parents, base);
+        for argument in arguments(value) {
+            term(terms, parents, argument);
         }
         let index = terms.len();
         terms.push(value);
@@ -593,17 +625,35 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     }
     let mut terms = Vec::new();
     let mut parents = Vec::new();
-    // Include disequality-only projections before closing congruence.
+    let true_expr = Expr::Bool(true);
+    let false_expr = Expr::Bool(false);
+    let truth = term(&mut terms, &mut parents, &true_expr);
+    let falsity = term(&mut terms, &mut parents, &false_expr);
+    // Register disequality-only projections before closing congruence, and
+    // preserve a Boolean predicate's polarity as an equality to true/false.
     for fact in facts {
         if let Expr::Eq(a, b) | Expr::Neq(a, b) = fact {
             term(&mut terms, &mut parents, a);
             term(&mut terms, &mut parents, b);
+        } else if let Some((predicate, _)) = boolean_fact(fact) {
+            term(&mut terms, &mut parents, predicate);
         }
     }
     for fact in facts {
-        if let Expr::Eq(a, b) = fact {
-            let a = term(&mut terms, &mut parents, a);
-            let b = term(&mut terms, &mut parents, b);
+        let equality = if let Expr::Eq(a, b) = fact {
+            Some((
+                term(&mut terms, &mut parents, a),
+                term(&mut terms, &mut parents, b),
+            ))
+        } else {
+            boolean_fact(fact).map(|(predicate, value)| {
+                (
+                    term(&mut terms, &mut parents, predicate),
+                    if value { truth } else { falsity },
+                )
+            })
+        };
+        if let Some((a, b)) = equality {
             let a = root(&mut parents, a);
             let b = root(&mut parents, b);
             parents[a] = b;
@@ -612,24 +662,55 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     let projections = terms
         .iter()
         .enumerate()
-        .filter_map(|(index, expr)| match expr {
-            Expr::FieldAccess { base, field } => Some((
-                index,
-                terms
-                    .iter()
-                    .position(|term| **term == **base)
-                    .expect("registered base"),
-                field,
-            )),
-            _ => None,
+        .filter_map(|(index, expr)| {
+            let args = arguments(expr);
+            (!args.is_empty()).then(|| {
+                (
+                    index,
+                    args.into_iter()
+                        .map(|arg| {
+                            terms
+                                .iter()
+                                .position(|term| **term == *arg)
+                                .expect("registered argument")
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
         })
         .collect::<Vec<_>>();
     loop {
         let mut changed = false;
-        for (i, (projection_a, base_a, field_a)) in projections.iter().enumerate() {
-            for (projection_b, base_b, field_b) in &projections[i + 1..] {
-                if field_a == field_b && root(&mut parents, *base_a) == root(&mut parents, *base_b)
+        for (i, (projection_a, args_a)) in projections.iter().enumerate() {
+            for (projection_b, args_b) in &projections[i + 1..] {
+                if args_a.len() != args_b.len()
+                    || !args_a
+                        .iter()
+                        .zip(args_b)
+                        .all(|(a, b)| root(&mut parents, *a) == root(&mut parents, *b))
                 {
+                    continue;
+                }
+                let a = terms[*projection_a];
+                let b = terms[*projection_b];
+                // A lenient read and a strict read agree only at an existing
+                // key. Do not equate their absent-key behavior or infer
+                // presence from a read in an unevaluated branch.
+                let mixed_map_read = matches!(
+                    (a, b),
+                    (Expr::MapGet { .. }, Expr::MapValue { .. })
+                        | (Expr::MapValue { .. }, Expr::MapGet { .. })
+                );
+                let present = mixed_map_read
+                    && projections.iter().any(|(predicate, args)| {
+                        matches!(terms[*predicate], Expr::MapContainsKey { .. })
+                            && root(&mut parents, *predicate) == root(&mut parents, truth)
+                            && args
+                                .iter()
+                                .zip(args_a)
+                                .all(|(a, b)| root(&mut parents, *a) == root(&mut parents, *b))
+                    });
+                if same_function(a, b) || present {
                     let a = root(&mut parents, *projection_a);
                     let b = root(&mut parents, *projection_b);
                     if a != b {
@@ -639,8 +720,8 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
                 }
             }
         }
-        // Each successful pass merges classes, so nested projections reach
-        // a finite fixed point. Equal fields never imply equal records.
+        // Every successful pass merges classes, so nested projections reach
+        // a finite fixed point. Equal results never imply equal arguments.
         if !changed {
             break;
         }
@@ -2058,18 +2139,6 @@ MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStarted
 MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedAfterCancellationRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
 MobMachine Running input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshRunning ResolvePlacedKickoffStartedReplayRunning unproven-1811
 MobMachine Running input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedRunning ResolveRemoteTurnObligationReplayRunning unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionIdentityMember unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionIdentityMemberUnreadableName unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionNotExternallyAddressable unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionRetiringAsMemberNotFound unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCurrentRuntimeNotLive ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMember ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMemberUnreadableName ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionStaleFenceToken ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffPendingReplayRunning StartPlacedKickoffResolvedReplayRunning unproven-1811
@@ -3373,3 +3442,6 @@ mod record_congruence_controls {
         );
     }
 }
+
+#[path = "transition_arm_exclusivity/map_congruence_controls.rs"]
+mod map_congruence_controls;

@@ -2976,13 +2976,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -2993,13 +2996,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3010,13 +3016,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3038,13 +3047,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],

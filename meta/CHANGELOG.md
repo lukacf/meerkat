@@ -156,6 +156,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- The documentation of `meta/mob_status` said more than the read does. It
+  said that the mob records a member's work in flight and health class
+  when the member's status is read (`meta/member_status`). The mob records
+  them when a status read observes the member: the member's session answers
+  the read within the short time the read waits for it. A member in a turn
+  answers only when the turn ends, so a status read that meets it in a turn
+  longer than that wait is answered with the run state the runtime reports
+  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
+  then answers the facts of the last status read that observed the member,
+  or `never_observed` when none has, however often the member's status was
+  read. The API reference now says so. Behaviour is unchanged.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

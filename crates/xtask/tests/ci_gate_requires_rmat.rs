@@ -1236,7 +1236,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             1,
             19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0 + 75.0 + 75.0,
         ),
-        ("mob", 50, 1, 19.25 + 100.0 + 100.0),
+        ("mob", 55, 1, 19.25 + 100.0 + 100.0 + 75.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
@@ -1420,6 +1420,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
     let mut removal_calls = 0;
+    let mut submit_rejection_calls = 0;
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
     let mut image_calls = 0;
@@ -1469,6 +1470,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(removals, usize::from(name == "mob"));
         removal_calls += removals;
+        let submissions = calls.matches("--lib submit_rejection_tlc_controls").count();
+        assert_eq!(submissions, usize::from(name == "mob"));
+        submit_rejection_calls += submissions;
         let rotations = calls
             .matches("--lib meerkat_rotation_witness_tlc_controls")
             .count();
@@ -1525,9 +1529,10 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
     assert_eq!(live_token_calls, 1);
+    assert_eq!(submit_rejection_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 13);
+    assert_eq!(all.matches("nextest run").count(), 14);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
@@ -1538,6 +1543,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);
+    run("mob", "submit_rejection_tlc_controls", false);
     assert!(!run("mob", "", true).contains("nextest run"));
     run("workgraph", "workgraph_claim_witness_tlc_controls", false);
     assert!(!run("workgraph", "", true).contains("nextest run"));

@@ -35602,7 +35602,8 @@ mod steward_promotion_gate_tests {
                     launch
                 }
                 End::ExpiredByADream => {
-                    launch.asked_long_ago(&pending_id, Duration::from_secs(8 * 24 * 60 * 60));
+                    // Eight days: past the store's seven-day expiry.
+                    launch.asked_long_ago(&pending_id, Duration::from_hours(8 * 24));
                     let _ = launch.dream().await;
                     launch
                 }

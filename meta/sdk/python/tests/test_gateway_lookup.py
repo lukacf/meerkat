@@ -133,23 +133,27 @@ def test_a_run_that_finds_no_gateway_says_where_it_looked_and_how_to_build_one(t
         assert _BUILD_COMMAND in line, line
 
 
-def test_a_quiet_run_ends_by_saying_where_it_looked(temporary_home: Path) -> None:
+def test_a_quiet_run_says_in_its_summary_where_it_looked(temporary_home: Path) -> None:
     lanes = [_lane_gateway(_METAS_WRAPPER), _lane_gateway(_ROOT_WRAPPER)]
-    # Without -rs a skipped row prints no reason: the run's own last lines do.
+    # Without -rs a skipped row prints no reason: one line of the run's
+    # summary does, before pytest's own totals.
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "tests/test_wire_cross_mob_real_gateways.py",
          "-q", "-p", "no:cacheprovider"],
         cwd=_SDK, capture_output=True, text=True, check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    said = [line for line in run.stdout.splitlines() if line.startswith("rpc_gateway for the rows that look for one: ")]
+    printed = run.stdout.splitlines()
+    said = [line for line in printed if line.startswith("rpc_gateway for the rows that look for one: ")]
     assert len(said) == 1, run.stdout
     for lane in lanes:
         assert str(lane) in said[0], said[0]
     assert _BUILD_COMMAND in said[0], said[0]
+    totals = [number for number, line in enumerate(printed) if " skipped in " in line]
+    assert totals and printed.index(said[0]) < totals[-1], run.stdout
 
 
-def test_the_last_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
+def test_the_line_names_the_gateway_and_the_wrapper_that_built_it(temporary_home: Path) -> None:
     built = _built(_lane_gateway(_ROOT_WRAPPER))
     assert gateway_lookup.find_gateway().report_line() == (
         f"rpc_gateway for the rows that look for one: {built} (built with the repository's wrapper)"

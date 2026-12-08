@@ -2856,7 +2856,9 @@ async fn a_respawns_and_a_resets_retirement_start_read_from_the_store_is_no_end(
 /// A shared member is seated under a private side chat's name as soon as
 /// the roster stops holding the side chat, before anything else is waited
 /// for. The ended side chat's schedule is deleted, and nothing of it
-/// reaches the member.
+/// reaches the member. The delete follows the side chat's end in the
+/// journal, which the seating does not wait for: the row prints what the
+/// schedule was when the member was seated, and waits for the delete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_private_side_chat() {
     let launch = boot("atonce").await;
@@ -2878,13 +2880,6 @@ async fn a_member_seated_under_the_name_at_once_gets_no_schedule_of_the_ended_pr
         "ROW: the ended side chat's schedule was {when_the_name_was_free:?} when the roster \
          stopped holding the side chat, and {when_the_member_was_seated:?} when a member was \
          seated under the name"
-    );
-    launch.expect(
-        when_the_member_was_seated == Some(meerkat::SchedulePhase::Deleted),
-        format!(
-            "the ended side chat's schedule is deleted by the time a member is seated under \
-             the name (it was {when_the_member_was_seated:?})"
-        ),
     );
     let since = launch.seen.all().len();
     launch.expect(
@@ -3147,13 +3142,28 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
     let launch = boot("pump-of-an-earlier-mob").await;
     let (app, owner) = private_side_chat(&launch).await;
 
-    let pump = |record: &PrivateOwners| {
-        let cursors: Arc<dyn PersistentMetadataStore> =
-            Arc::new(crate::InMemoryMetadataStore::new());
+    // Each pump has a cursor store of its own, which holds the journal's
+    // last event: a pump started on a stored cursor is shown every later
+    // event, whenever it comes to subscribe.
+    let seeded = journal(&launch)
+        .await
+        .last()
+        .map_or(0, |event| event.cursor);
+    let cursors_of_an_earlier_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    let cursors_of_the_mob: Arc<dyn PersistentMetadataStore> =
+        Arc::new(crate::InMemoryMetadataStore::new());
+    for cursors in [&cursors_of_an_earlier_mob, &cursors_of_the_mob] {
+        cursors
+            .set_subscription_cursor(&launch.mob_id, seeded)
+            .await
+            .expect("store the cursor");
+    }
+    let pump = |record: &PrivateOwners, cursors: &Arc<dyn PersistentMetadataStore>| {
         tokio::spawn(run_mob_events_subscription(
             launch.mob().handle(),
             MobEventsStore::new(),
-            cursors,
+            Arc::clone(cursors),
             None,
             record.clone(),
             true,
@@ -3166,9 +3176,10 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         .follow_member_ends(kept_of_an_earlier_mob.clone())
         .await;
     of_the_mob.follow_member_ends(kept_of_the_mob.clone()).await;
-    let pumps = [pump(&of_an_earlier_mob), pump(&of_the_mob)];
-    // Both pumps subscribe to the journal.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pumps = [
+        pump(&of_an_earlier_mob, &cursors_of_an_earlier_mob),
+        pump(&of_the_mob, &cursors_of_the_mob),
+    ];
     // A create under the mob's id is admitted in the first record.
     of_an_earlier_mob.admit_a_create_in_tests(&launch.mob_id, "another-mob");
 
@@ -3180,8 +3191,31 @@ async fn a_pump_made_before_a_create_under_its_mobs_id_follows_no_end_of_that_mo
         )
         .await
         .unwrap_or_default();
-    // The first pump is shown the same event: it is given as long again.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The first pump is shown the same event: it stores its cursor for the
+    // retirement's start once it has done with it.
+    let start = retirement_starts(&launch, SIDE_NAME)
+        .await
+        .last()
+        .map(|start| start.cursor);
+    let (earlier_cursors, mob_id) = (&cursors_of_an_earlier_mob, launch.mob_id.as_str());
+    let shown = match start {
+        Some(start) => eventually(move || async move {
+            stored_cursor(earlier_cursors, mob_id)
+                .await
+                .filter(|cursor| *cursor >= start)
+        })
+        .await
+        .is_some(),
+        None => false,
+    };
+    launch.expect(
+        shown,
+        format!(
+            "the pump made before the create under its mob's id is shown the side chat's end \
+             too (the retirement's start is at {start:?}, its cursor at {:?})",
+            stored_cursor(&cursors_of_an_earlier_mob, &launch.mob_id).await
+        ),
+    );
     for pump in pumps {
         pump.abort();
         let _ = pump.await;

@@ -1262,6 +1262,255 @@ fn the_ready_report_and_the_status_read_build_no_member() {
     lazy.stop();
 }
 
+/// The agent whose stored record the rows below write in a later form.
+const LATER_FORM_IDENTITY: &str = "later";
+
+/// The member of that stored record which this build does not know.
+const LATER_FORM_MEMBER: &str = "a_member_this_build_does_not_know";
+
+/// The gateway's ready-time warning about the agents whose stored record it
+/// cannot read.
+const UNREADABLE_READY_LOG_MESSAGE: &str = "whose stored record this build cannot read";
+
+/// The mob store a launch over `state` keeps.
+fn mob_store_of(state: &std::path::Path) -> std::path::PathBuf {
+    state.join("event_log.sqlite3")
+}
+
+/// The records of the ready-report mob's agents in the store under `state`,
+/// as Core counts a store no mob runs over: how many there are, and how many
+/// of them this build cannot read.
+fn stored_identity_records(state: &std::path::Path) -> (usize, usize) {
+    let rows = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the store read")
+        .block_on(meerkat_mob::MobStorage::read_identity_record_rows(
+            mob_store_of(state),
+        ))
+        .expect("Core counts the store's identity records");
+    rows.get(&meerkat_mob::MobId::from(READY_REPORT_MOB_ID))
+        .map_or((0, 0), |rows| (rows.created_rows, rows.unreadable))
+}
+
+/// Write into the mob store under `state` the record of one more agent of
+/// the ready-report mob, in the form a later build would have written it:
+/// this build's own record of a present agent, with one member more that
+/// this build does not know. Nothing else of the store is touched, and the
+/// store must be the ready-report mob's.
+fn write_an_identity_record_of_a_later_form(state: &std::path::Path) {
+    let member = meerkat_meta::member_comms_id::roster_member_id_for_identity(LATER_FORM_IDENTITY);
+    let record = meerkat_mob::CreatedIdentityRecord::with_spec(
+        meerkat_mob::MobId::from(READY_REPORT_MOB_ID),
+        meerkat_mob::CreatedIdentitySpec::new(member.clone(), "default"),
+        1,
+        meerkat_mob::CreatedIdentityPresence::Present,
+        meerkat_mob::CreatedIdentityProvenance::new("create-the-later-agent", 1),
+    )
+    .expect("this build's record of the agent");
+    let mut stored = serde_json::to_value(&record).expect("encode the record");
+    stored
+        .as_object_mut()
+        .expect("a record object")
+        .insert(LATER_FORM_MEMBER.to_string(), json!(true));
+    let store =
+        rusqlite::Connection::open(mob_store_of(state)).expect("the store the first launch left");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let events_of_the_mob: u32 = store
+        .query_row(
+            "SELECT COUNT(*) FROM mob_events
+             WHERE json_extract(CAST(event_json AS TEXT), '$.event.mob_id') = ?1",
+            rusqlite::params![READY_REPORT_MOB_ID],
+            |row| row.get(0),
+        )
+        .expect("count the mob's events");
+    assert!(
+        events_of_the_mob >= 1,
+        "the store is the ready-report mob's: it holds the mob's events"
+    );
+    let written = store
+        .execute(
+            "INSERT INTO mob_identity_intents (mob_id, agent_identity, record_json)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                READY_REPORT_MOB_ID,
+                member.as_str(),
+                serde_json::to_vec(&stored).expect("encode the stored record")
+            ],
+        )
+        .expect("write the record of a later form");
+    assert_eq!(written, 1, "one record written");
+}
+
+/// The members `meta/list_members` reads that are not broken.
+fn members_listed_not_broken(boot: &mut ReadyReportBoot) -> std::collections::BTreeSet<String> {
+    let listed = boot.call("list-members", "meta/list_members", json!({}));
+    listed["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a member list: {listed}"))
+        .iter()
+        .filter(|member| member["state"] != "broken")
+        .map(|member| {
+            member["agent_identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a listed member names itself: {member}"))
+                .to_string()
+        })
+        .collect()
+}
+
+/// A start over a store that holds one agent's record in a form this build
+/// cannot read (a later build wrote it, and the deployment went back to this
+/// one) is ready, restores every other agent as a start without that record
+/// does, and names the one: in its ready report, in `meta/status`, and in one
+/// warning that carries names only. Nothing is guessed about the agent: the
+/// report carries its name and what the record itself says of why it does
+/// not read. The store keeps the record as it was written.
+#[test]
+fn a_start_names_the_agent_whose_record_this_build_cannot_read_and_restores_the_rest() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let mut seated = home.boot("init-ur1-seat", 3, json!({}), false);
+    assert!(
+        seated.settled.get("unreadable_identities").is_none(),
+        "a start over records it reads names none: {}",
+        seated.settled
+    );
+    let status = seated.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("unreadable_identities").is_none(),
+        "{status}"
+    );
+    seated.stop();
+
+    let (records, unreadable) = stored_identity_records(&state);
+    assert_eq!(unreadable, 0, "the first launch left no record unread");
+    write_an_identity_record_of_a_later_form(&state);
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + 1, 1),
+        "Core counts the written record as one this build cannot read"
+    );
+
+    let mut again = home.boot(
+        "init-ur1-again",
+        3,
+        json!({ "member_restore": "eager" }),
+        false,
+    );
+
+    // Every other agent is restored as a start without the record restores
+    // it.
+    assert_eq!(
+        again.settled["identity_bootstrap"]["counts"]["broken"], 0,
+        "{}",
+        again.settled
+    );
+    assert_eq!(
+        again.settled["member_restore"],
+        json!({ "boot_set": "observed" }),
+        "{}",
+        again.settled
+    );
+    assert!(
+        again.settled.get("broken_members").is_none(),
+        "{}",
+        again.settled
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+
+    // The one is named, with what its record says of why it does not read.
+    let named = again.settled["unreadable_identities"].clone();
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "the ready report names the agent whose record this build cannot read: {}",
+        again.settled
+    );
+    assert_eq!(object_keys(&named[0]), ["detail", "identity"], "{named}");
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    assert!(
+        named[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_MEMBER)),
+        "the entry says what the record does not read for: {named}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "outcome", "unreadable_identities"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&again.settled),
+        settled_keys,
+        "the ready report is a healthy start's with the one member more: {}",
+        again.settled
+    );
+
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["unreadable_identities"], named,
+        "meta/status names the same agent: {status}"
+    );
+
+    let warnings = again.stderr_lines_with(UNREADABLE_READY_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("unreadable_identity_count=1"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains(LATER_FORM_IDENTITY), "{warnings:?}");
+    assert!(
+        !warnings[0].contains(LATER_FORM_MEMBER),
+        "the warning carries names only: {warnings:?}"
+    );
+    again.stop();
+
+    assert_eq!(
+        stored_identity_records(&state),
+        (records + 1, 1),
+        "the start left the record as it was written"
+    );
+}
+
+/// The default restore names the agent too, and reading it builds no
+/// member: a restart asks the agent customizer for no member build before
+/// ready, and for none when `meta/status` reads the same list.
+#[test]
+fn naming_the_agent_whose_record_cannot_be_read_builds_no_member() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-ur2-seat", 3, json!({}), true).stop();
+    write_an_identity_record_of_a_later_form(&state);
+
+    let mut lazy = home.boot("init-ur2-lazy", 3, json!({}), true);
+    assert_eq!(
+        lazy.customizer_builds, 0,
+        "the default restore builds no member before ready"
+    );
+    let named = lazy.settled["unreadable_identities"].clone();
+    assert_eq!(
+        named.as_array().map(Vec::len),
+        Some(1),
+        "the ready report names the agent whose record this build cannot read: {}",
+        lazy.settled
+    );
+    assert_eq!(named[0]["identity"], LATER_FORM_IDENTITY, "{named}");
+    let status = lazy.call("status", "meta/status", json!({}));
+    assert_eq!(status["result"]["unreadable_identities"], named, "{status}");
+    assert_eq!(
+        lazy.customizer_builds, 0,
+        "reading the agents whose record cannot be read built a member"
+    );
+    lazy.stop();
+}
+
 #[test]
 fn refusal_before_the_first_durable_phase_settles_failed_with_no_durable_effects() {
     let mut gateway = Gateway::spawn();

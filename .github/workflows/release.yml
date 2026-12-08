@@ -1569,12 +1569,12 @@ jobs:
     # and 2026-12-07 four of the 21 four-job builds that ran to an end lost
     # their runner 64 to 67 minutes in, and one was shut down 41 minutes in:
     # the build needs more memory than the hosted runner has. It now runs
-    # one job per 7 GiB of the runner's memory (two on the hosted runner),
-    # inside a memory limit of its own, with the binaries built one after
-    # the other (.github/actions/build-windows-cross, whose comments give
-    # the readings). A build that pages inside its limit is slow, so the cap
-    # is 240 minutes. The cross-compiled build still needs verification on a
-    # real Windows runner: verify_windows_binaries runs the binaries there.
+    # one job per 7 GiB of the runner's memory (two on the hosted runner)
+    # inside a memory limit of its own (.github/actions/build-windows-cross,
+    # whose comments give the readings). A build that pages inside its
+    # limit is slow, so the cap is 240 minutes. The cross-compiled build
+    # still needs verification on a real Windows runner:
+    # verify_windows_binaries runs the binaries there.
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -217,37 +217,17 @@ runs:
         if ! confine_build; then
           echo "::warning title=Windows cross-build memory::the build could not be moved into a control group of its own and runs without a memory limit"
         fi
+        # One command for the four packages. Beyond the catalog,
+        # meerkat-runtime and meerkat-mob nothing in this build is large:
+        # the other libraries held up to 4.5 GiB, rkat's own rustc 4.2 GiB,
+        # the three smaller binaries and their linker under 3 GiB each
+        # (readings of 2026-12-08), so building the binaries apart from each
+        # other, in one job or in four, would not change what the build
+        # needs.
         # Package names (for cargo build -p); binary names differ via [[bin]].
-        # Every stage names the same four packages, so Cargo resolves the
-        # same features and builds the same units in each.
-        build() {
-          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
-            --jobs "${jobs}" \
-            -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server "$@"
-        }
-        # The libraries, then each binary on its own, rkat last. A binary is
-        # one rustc process and its linker over the whole dependency graph.
-        # The plain command starts the binaries beside each other and beside
-        # the libraries that are still compiling, as many as it has jobs; in
-        # stages, a binary has the memory to itself.
-        echo "::group::Libraries"
-        build --lib
-        echo "::endgroup::"
-        for bin in rkat-rpc rkat-rest rkat-mcp rkat; do
-          echo "::group::Binary ${bin}"
-          build --bin "${bin}"
-          echo "::endgroup::"
-        done
-        # The plain command, as a release build always ran it: it must find
-        # every unit built. A package it still compiles has a target the
-        # stages above do not name.
-        echo "::group::All targets of the four packages"
-        build 2>&1 | tee "${RUNNER_TEMP}/windows-cross-plain-build.log"
-        echo "::endgroup::"
-        # Cargo colours its status words here, so the escape sequences go first.
-        if sed -e 's/\x1b\[[0-9;]*m//g' "${RUNNER_TEMP}/windows-cross-plain-build.log" | grep -E '^[[:space:]]*Compiling '; then
-          echo "::warning title=Windows cross-build stages::the plain build still compiled the packages above: name their targets in the staged build of .github/actions/build-windows-cross"
-        fi
+        cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+          --jobs "${jobs}" \
+          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 
     - name: Save Windows SDK cache
       if: ${{ inputs.save-sdk-cache == 'true' && !startsWith(github.ref, 'refs/tags/') && steps.sdk-cache.outputs.cache-hit != 'true' }}

@@ -849,20 +849,21 @@ release's product does not depend on (`require_ci_green`):
   undeclared input of a local action or a reusable workflow, a
   configuration variable `.github/actionlint.yaml` does not list (a pull
   request that adds a `vars.` name to a workflow adds it to that list), a
-  `uses:` of a local path that is no action or workflow of the tree (the
-  linter itself skips such a step without a word), and
+  step whose local action the linter looked up and did not find, however the
+  step is written (the linter itself skips such a step without a word; the
+  lint reads what the linter looked up from its debug output), and
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
   the event to use; the one workflow still started by it is the lint's one
   named exception). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
-  workflow file. The lint's own checks read lines, so each reads one
-  spelling and fails the others a workflow is written with: a step's
-  `uses: <target>` on one line (not flow style, not with the value on the
-  next line), an event as a plain name, a configuration line as a plain key
-  or item. A file written to be misread is not caught (a `uses` key spelled
-  with a YAML escape, say; the script's header names the forms). The
+  workflow file. The events of `on:` and the configuration are read as
+  lines, so each has one spelling and any other fails: an event as a plain
+  name, a configuration line as a plain key or item. A step through the
+  tooling checkout is written as `uses: ./.release-tooling/<path>` on one
+  line: only that form is read against the tree's action, and another
+  fails. The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another

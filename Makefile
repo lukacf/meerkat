@@ -654,16 +654,16 @@ deprecated-backend-gate:
 # names a context its key does not have, an unknown key, a `needs` on a job
 # that does not exist, an input a local action or a reusable workflow does not
 # declare, a configuration variable .github/actionlint.yaml does not list.
-# The lint's own checks fail what the linter passes over: a `uses:` of a
-# local path that is no action or workflow of the tree, a local action no
-# workflow uses, an ignore in the lint's configuration, a workflow started
-# by `pull_request_target`, and the other spellings a workflow is written
-# with where those checks read one (a step in flow style, a `uses` value on
-# the next line, an event that is no plain name, a configuration line that
-# is no plain key or item). Not read: the steps inside a composite action,
-# the `run:` scripts, the inputs of another repository's action, whether a
-# `secrets.` name exists, and a file written to be misread (the script's
-# header names the forms).
+# The lint's own checks fail what the linter passes over: a step whose local
+# action the linter looked up and did not find (read from its debug output,
+# however the step is written), a local action it read for no workflow, an
+# ignore in the lint's configuration, a workflow started by
+# `pull_request_target`, an event of `on:` that is no plain name, a
+# configuration line that is no plain key or item, and a step through the
+# release tooling checkout that is not `uses: ./.release-tooling/<path>` on
+# one line. Not read: the steps inside a composite action, the `run:`
+# scripts, the inputs of another repository's action, and whether a
+# `secrets.` name exists.
 # The target is a step of the required `Builder check` and of ci.yml's
 # Format + governance job.
 # The fixture test runs first: the same command must still fail on each

@@ -843,20 +843,33 @@ GitHub evaluates to an empty string without an error, fails here. Before it
 lints the tree, the same command has to fail on each fixture defect under
 `scripts/tests/fixtures/workflow-lint`.
 
-The linter passes over what it cannot find, without a word, so the target
-adds checks of its own:
+The linter passes over what it cannot find, without a word: it skips a step
+whose local action is not there, the step's `with:` included, and it never
+reads an action no workflow uses. Its debug output does say what it looked
+up for each step, so the target gives it each file alone, with that output
+on, and reads what it says:
 
+- A local action the linter looked up and did not find fails, at the step
+  that uses it and however the step is written: the linter read the file as
+  YAML, and the target reads the linter, not the file's lines.
 - A step of `release.yml` that takes a local action through the job's
   tooling checkout (`uses: ./.release-tooling/...`) names a directory the
-  tree does not hold. The linter would skip the step, its `with:` included;
-  the target gives it such a file with that prefix removed, so that the step
-  is read against this tree's action.
-- A `uses:` of a local path that holds no action metadata and is no workflow
-  file fails: the linter skips such a step the same way.
-- A local action no workflow uses fails: nothing would have read it.
+  tree does not hold. The target gives the linter each file with that prefix
+  removed, so that the step is read against this tree's action. Only a
+  `uses: ./.release-tooling/<path>` on one line is rewritten: a step that
+  takes the checkout in another spelling (flow style, say) fails, since the
+  linter would skip it.
+- A local action whose metadata the linter read for no workflow fails:
+  nothing would have read it. A line of a script that names the action is no
+  use of it.
 - `.github/actionlint.yaml` may hold no `paths` entry and no `ignore` list.
   The lint ignores no finding; each is settled in the workflow file it
   names.
+
+The linter resolves a local action against the directory it takes for the
+project, the nearest one above the file with a `.git` beside
+`.github/workflows`. When that is not the tree the target runs in, or there
+is none, the target refuses: what the linter read would not be this tree's.
 
 The target also fails a workflow whose `on:` names the `pull_request_target`
 event. In a public repository GitHub
@@ -870,16 +883,13 @@ still started by that event and does not start; the lint script names it as
 its one exception, prints it as a note, and fails once that workflow no
 longer names the event.
 
-The target's own checks read lines, not YAML. Each reads one spelling of
-what it checks and fails the others a workflow is written with, so that a
-habit of writing does not pass unread: a step's `uses` is `uses: <target>`
-on one line (not flow style, not with the value on the next line, not with a
-quoted key); an event of `on:` is a plain name, in the file's first YAML
+Two of the target's checks read lines, not YAML: the events of `on:` and the
+configuration. Each reads one spelling of what it checks and fails the
+others a file is written with, so that a habit of writing does not pass
+unread: an event of `on:` is a plain name, in the file's first YAML
 document; a line of `.github/actionlint.yaml` is a plain key or a plain list
-item. A file written to be misread is not caught: a `uses` key spelled with a
-YAML escape, as a complex key or behind an anchor, a tag or an alias, a
-`uses` value that goes on over the next line, and a line inside a quoted
-scalar that only looks like the top-level `on:`.
+item. What such a reader cannot know: a line inside a quoted scalar that only
+looks like the top-level `on:` is taken for it.
 
 When the lint fails on a pull request, the step "Workflow files pass the
 linter" of the `Format` job fails, and with it `Builder check`. The step's

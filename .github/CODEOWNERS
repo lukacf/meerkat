@@ -1,7 +1,9 @@
-# Governance paths. A pull request that changes one of these needs the
-# maintainer's review ("Protect MAIN" ruleset, code owner review). Every
-# other path has no owner here, so a builder merges it once the required
-# check passes.
+# Governance paths. A pull request that changes one of these needs an
+# owner's review unless the builder identity (the GitHub App
+# `meerkat-builder`) merges it: the ruleset "Governance paths: owner review,
+# builder exempt" exempts that App and nobody else. The maintainer reviews
+# no pull requests. Every other path has no owner here. In all cases the
+# required check of the "Protect MAIN" ruleset has to pass.
 #
 # CI, release and dependency-update configuration.
 /.github/ @lukacf

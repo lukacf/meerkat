@@ -26,6 +26,8 @@ exclude = [
 ]
 
 [features]
+# Non-shipping diagnostics for this crate’s own machine-driving tests.
+transition-exclusivity-checks = ["meerkat-machine-schema/transition-exclusivity-checks"]
 integration-real-tests = []
 # Internal, not for consumers: compiles the unit tests that need the
 # workspace (a crate this one cannot depend on once published). Only the
@@ -62,6 +64,9 @@ meerkat-tools = { workspace = true, default-features = false }
 tempfile.workspace = true
 # Paused virtual time for owner-deadline tests; production features unchanged.
 tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.meerkat.standalone-tests]
+features = ["transition-exclusivity-checks"]
 
 [lints]
 workspace = true

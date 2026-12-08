@@ -173,7 +173,10 @@ jobs:
       # against that parent, with their status and a rename as a deletion and
       # an addition, and refuses a commit that changes what decides the
       # evidence or moves a package. A parent without the reader, or a
-      # failure to list the changes, leaves only a green run counting.
+      # failure to list the changes, leaves only a green run counting. A run
+      # that concluded cancelled is judged as a failed one when it has that
+      # attestation: a run in which a row reached its time cap has it, a run
+      # cancelled before its gate has not.
       - name: Checkout the release commit and its parent
         if: ${{ needs.resolve_release.outputs.ci_bypass != 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -472,7 +475,8 @@ jobs:
               return { run: null, count: metaRuns.length };
             }
 
-            // A failed exact-main run still counts for Meta when every
+            // A failed exact-main run, or one that concluded cancelled with
+            // its gate's attestation, still counts for Meta when every
             // failure sits in rows Meta does not depend on (a Connect row,
             // say): its exact-tree attestation records each job's product, and
             // the release commit's parent's scripts/ci-product-evidence.mjs
@@ -619,6 +623,7 @@ jobs:
               const key = `${run.id}/${run.run_attempt}`;
               if (!verdicts.has(key)) {
                 let verdict = { accepted: false, reasons: ["no product-scoped evidence reader"] };
+                let cancelled = [];
                 if (evidence) {
                   // The attestation read has three outcomes, kept apart.
                   // NOT YET KNOWN: cut by the deadline, failed in a retried
@@ -695,9 +700,19 @@ jobs:
                     } catch (error) {
                       throw ends("The evidence reader of the release commit's parent failed while judging", error);
                     }
+                    // The rows the record names as cancelled (its shape was
+                    // tested above). It does not say why: a row at its time
+                    // limit is cancelled (no matrix of ci.yml cancels its
+                    // other rows, each sets fail-fast: false), and so is a
+                    // row of a cancelled attempt whose gate ran in a later
+                    // one.
+                    const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
+                    cancelled = Array.isArray(jobs)
+                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      : [];
                   }
                 }
-                verdicts.set(key, verdict);
+                verdicts.set(key, { ...verdict, cancelled });
                 core.info(`CI attempt ${run.run_attempt} (${run.html_url}) ${verdict.accepted ? "is" : "is not"} enough for Meta: ${verdict.reasons.join("; ")}`);
               }
               return verdicts.get(key);
@@ -720,7 +735,16 @@ jobs:
               let success = runs.find((run) => run.status === "completed" && run.conclusion === "success");
               let scoped = null;
               if (!success) {
-                for (const run of runs.filter((candidate) => candidate.status === "completed" && candidate.conclusion === "failure")) {
+                // A run that concluded cancelled is judged as a failed one
+                // is. A row that reaches its time cap is cancelled, and
+                // GitHub then concludes the run cancelled although the run
+                // itself was not: its gate ran and attested every job, the
+                // capped row as cancelled. A run cancelled before its gate
+                // (superseded, or cancelled by hand) left no attestation, so
+                // nothing accepts it.
+                for (const run of runs.filter(
+                  (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
+                )) {
                   const verdict = await metaScopedVerdict(run);
                   if (verdict.accepted) {
                     success = run;
@@ -731,18 +755,15 @@ jobs:
               }
               let meta = null;
               if (success) {
-                const ciEvidence = scoped ? "exact-main CI that failed only in rows Meta does not depend on" : "green exact-main CI";
+                const outcome = success.conclusion === "cancelled" ? "concluded cancelled, unsuccessful" : "failed";
+                const ciEvidence = scoped ? `exact-main CI that ${outcome} only in rows Meta does not depend on` : "green exact-main CI";
                 // A CI answer that counts, in hand only at or after the
                 // deadline: no credit, and the Meta read is not begun.
                 if (timeLeft() <= 0) {
                   late(ciEvidence);
                   return;
                 }
-                core.info(
-                  scoped
-                    ? `Release commit ${ref} has exact-main CI that failed only in rows Meta does not depend on: ${success.html_url}`
-                    : `Release commit ${ref} has green exact-main CI: ${success.html_url}`
-                );
+                core.info(`Release commit ${ref} has ${ciEvidence}: ${success.html_url}`);
                 const metaRead = await readOrNotYet("the Meta CI runs", metaEvidence);
                 meta = metaRead.known ? metaRead.value : { run: null, count: 0 };
                 if (meta.run) {
@@ -754,7 +775,22 @@ jobs:
                   }
                   core.info(`Release commit ${ref} has green Meta CI with Meta's lanes: ${meta.run.html_url}`);
                   if (scoped) {
-                    core.warning(`Exact-main CI at ${ref} failed (${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}`);
+                    // The warning of a red run, and for a run that concluded
+                    // cancelled also why it is taken: its gate ran and
+                    // attested it, and which rows the attestation records as
+                    // cancelled. Why a row was cancelled is not recorded; a
+                    // row at its time limit is.
+                    const taken =
+                      success.conclusion !== "cancelled"
+                        ? ""
+                        : ". Its gate ran and attested it; " +
+                          (scoped.cancelled.length > 0
+                            ? `cancelled in the attestation, as a row at its time limit is: ${scoped.cancelled.join(", ")}`
+                            : "the attestation records no cancelled row");
+                    core.warning(
+                      `Exact-main CI at ${ref} ${success.conclusion === "cancelled" ? "concluded cancelled" : "failed"} ` +
+                        `(${success.html_url}), only in rows Meta does not depend on: ${scoped.reasons.join("; ")}${taken}`
+                    );
                   }
                   core.setOutput("run_id", String(success.id));
                   core.setOutput("run_attempt", String(success.run_attempt));
@@ -764,12 +800,14 @@ jobs:
               } else {
                 // ci.yml lets a newer main commit cancel an older commit's
                 // first attempt unless the commit names a release; it never
-                // cancels a re-run attempt, so re-running recovers.
+                // cancels a re-run attempt, so re-running recovers. The same
+                // holds for a run that concluded cancelled with a capped row
+                // Meta depends on.
                 const cancelled = runs.find((run) => run.status === "completed" && run.conclusion === "cancelled");
                 if (cancelled && !cancelledReported) {
                   cancelledReported = true;
                   core.warning(
-                    `Exact-main CI at ${ref} was cancelled: ${cancelled.html_url}. ` +
+                    `Exact-main CI at ${ref} concluded cancelled and does not count: ${cancelled.html_url}. ` +
                       `Re-run it with: gh run rerun ${cancelled.id} --repo ${owner}/${repo}`
                   );
                 }

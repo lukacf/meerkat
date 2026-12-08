@@ -15,6 +15,10 @@ categories.workspace = true
 [features]
 default = []
 test-oracle = []
+transition-exclusivity-checks = ["meerkat-machine-schema/transition-exclusivity-checks"]
+
+[package.metadata.meerkat.standalone-tests]
+features = ["test-oracle", "transition-exclusivity-checks"]
 
 [package.metadata.cargo-machete]
 ignored = ["indexmap"]

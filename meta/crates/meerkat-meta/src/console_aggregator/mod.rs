@@ -11358,17 +11358,25 @@ struct OwedSessionPass {
 /// How many times its own duration a pass an event asked for keeps the
 /// next such pass of its session away ([`session_pass_floor`]).
 const SESSION_PASS_FLOOR_MULTIPLE: u32 = 4;
-/// The longest wait [`session_pass_floor`] answers: the discovery sweep
-/// reads a session at this interval whatever its events ask.
+/// The longest wait [`session_pass_floor`] answers: the interval of the
+/// discovery sweep. A discovery sweep that meets the slot in use asks
+/// nothing of it ([`run_targeted_session_history_backfill`]), so a session
+/// that changes without an event is read by the first such sweep that finds
+/// the slot free.
 const SESSION_PASS_FLOOR_LONGEST: Duration = SESSION_HISTORY_DISCOVERY_INTERVAL;
 
 /// How long after a pass of `session_id` that took `pass_took` the next
-/// pass an event asks of the session waits: four times as long as that
-/// pass took, and no longer than the discovery interval. A session whose
-/// events keep asking is read a fifth of the time at most, so the passes of
-/// a busy member take a bounded share of a processor however much each one
-/// reads. A pass that the gates stopped took next to nothing and keeps the
-/// next one away for as little.
+/// pass of the session's slot waits: four times as long as that pass took,
+/// and no longer than the discovery interval. `pass_took` counts from the
+/// moment the pass took the slot, so it holds the wait for a pass permit
+/// and for the session's projection lock as well as the reads. While a
+/// pass takes no more than a quarter of the discovery interval (1.25
+/// seconds), a session whose events keep asking is read a fifth of the time
+/// at most; a longer pass waits the whole interval and no more, so its
+/// share grows with its length (two seconds of pass and five of wait are
+/// two sevenths). The floor spaces a session's passes: it bounds neither a
+/// processor's share nor the time a pass takes. A pass that the gates
+/// stopped took next to nothing and keeps the next one away for as little.
 fn session_pass_floor(session_id: &str, pass_took: Duration) -> Duration {
     if !session_keeps_pass_floor(session_id) {
         return Duration::ZERO;
@@ -11447,7 +11455,9 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// or waits after it ([`session_pass_wait`]), a request is answered by the
 /// one pass after it, which is forced when any request it answers was. A
 /// request that is neither forced nor asks the settled read is not kept
-/// while a pass is in flight, as before: the pass in flight reads for it.
+/// while the slot is in use, as it was not kept while a pass was in
+/// flight: the pass in flight reads for it, and what changes after that
+/// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
 /// again by the slot after its wait, and said in the log each time. Only a
 /// refresh of every session ([`MetaConsoleAggregator::refresh_session_history`])

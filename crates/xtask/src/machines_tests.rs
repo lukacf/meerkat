@@ -2,6 +2,8 @@
 
 #[cfg(feature = "machine-authority")]
 use std::collections::BTreeSet;
+#[cfg(feature = "machine-authority")]
+use std::fmt::Write as _;
 use std::fs;
 
 use super::*;
@@ -48,6 +50,78 @@ fn tlc_success_uses_process_status_not_stdout_folklore() {
     assert!(tlc_run_succeeded(&succeeded));
 }
 
+#[cfg(all(unix, feature = "machine-authority"))]
+#[test]
+fn exclusivity_tlc_oom_is_a_visible_failure() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    // Isolate JVM settings in a child test process, without mutating the
+    // environment shared by other tests or the nightly's real model runs.
+    if std::env::var("MEERKAT_TLC_OOM_CONTROL_CHILD").as_deref() != Ok("1") {
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "machines::tests::exclusivity_tlc_oom_is_a_visible_failure",
+                "--nocapture",
+            ])
+            .env("MEERKAT_TLC_OOM_CONTROL_CHILD", "1")
+            .env("JAVA_TOOL_OPTIONS", "-Xmx64m -Xmn16m")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .output()
+            .expect("run isolated tiny-heap control");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let dir = tempdir().expect("OOM fixture directory");
+    fs::write(
+        dir.path().join("exclusivity.tla"),
+        "---- MODULE exclusivity ----\nEXTENDS Naturals\nVARIABLE payload\n\
+         Init == payload = [i \\in 1..100000000 |-> i]\n\
+         Next == UNCHANGED payload\n\
+         Spec == Init /\\ [][Next]_payload\n\
+         NoAmbiguousTransition == TRUE\n====\n",
+    )
+    .expect("write allocation fixture");
+    fs::write(
+        dir.path().join("exclusivity-ci.cfg"),
+        "SPECIFICATION Spec\nINVARIANT NoAmbiguousTransition\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write allocation config");
+    let captured = run_tlc_capture(
+        dir.path(),
+        "exclusivity_oom_control",
+        "exclusivity-ci.cfg",
+        VerifyProfile::Ci,
+        TlcRunBudget {
+            workers: 1,
+            cap: Duration::from_mins(1),
+            gc_threads: Some(1),
+            heap_mb: Some(64),
+        },
+        true,
+    );
+    let error = captured.result.expect_err("an exhausted JVM cannot pass");
+    assert!(matches!(
+        error.downcast_ref::<TlcRunError>(),
+        Some(TlcRunError::Failed { .. })
+    ));
+    assert!(
+        captured.output.contains("Java heap space"),
+        "{}",
+        captured.output
+    );
+    assert!(captured.output.contains("verification FAILED"));
+    assert!(captured.output.contains("larger runner"));
+    assert!(!error.to_string().contains("INCOMPLETE"));
+}
+
 #[test]
 fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let meerkat = owner_test_specs_for_machine("meerkat_machine");
@@ -72,10 +146,95 @@ fn owner_tests_are_registered_only_for_remaining_canonical_surfaces() {
     let mob = owner_test_specs_for_machine("mob_machine");
     assert_eq!(mob.len(), 1);
     assert!(mob.iter().all(|spec| spec.package == "meerkat-mob"));
-    // meerkat-mob's test features: its lib test stops on the test-feature
-    // canary without them, and meerkat-integration-tests declares none.
-    assert!(mob.iter().all(|spec| spec.features == ["test-support"]));
-    assert!(meerkat.iter().all(|spec| spec.features.is_empty()));
+}
+
+/// The test features of the package whose manifest is at `manifest` (a path
+/// from the repository root), as scripts/ci-products.mjs testFeaturesOf
+/// defines them: the features its
+/// `[package.metadata.meerkat.standalone-tests]` lists, then
+/// `workspace-tests` when the package declares that feature.
+fn manifest_test_features(package: &str, manifest: &str) -> Vec<String> {
+    let path = repo_root().expect("repo root").join(manifest);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let manifest: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+    assert_eq!(
+        manifest
+            .get("package")
+            .and_then(|table| table.get("name"))
+            .and_then(toml::Value::as_str),
+        Some(package),
+        "{} is not the manifest of {package}",
+        path.display()
+    );
+    let mut features: Vec<String> = manifest
+        .get("package")
+        .and_then(|table| table.get("metadata"))
+        .and_then(|metadata| metadata.get("meerkat"))
+        .and_then(|meerkat| meerkat.get("standalone-tests"))
+        .and_then(|tests| tests.get("features"))
+        .and_then(toml::Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{}: a feature is no string", path.display()))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if manifest
+        .get("features")
+        .and_then(|declared| declared.get("workspace-tests"))
+        .is_some()
+    {
+        features.push("workspace-tests".to_string());
+    }
+    features
+}
+
+/// The Cargo-backed steps of `machine-verify` name a package's test features
+/// by hand. A library test of such a package stops on its test-feature canary
+/// unless the command passes every one of them, so a feature added to a
+/// package's list has to reach the step that builds that package's tests.
+/// This row holds the hand-written lists to the manifests.
+#[test]
+fn cargo_backed_steps_pass_each_packages_test_features() {
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("meerkat-integration-tests", "tests/integration/Cargo.toml"),
+        ("meerkat-mob", "crates/meerkat-mob/Cargo.toml"),
+    ];
+    for slug in ["meerkat_machine", "mob_machine"] {
+        for spec in owner_test_specs_for_machine(slug) {
+            let manifest = MANIFESTS
+                .iter()
+                .find_map(|(package, manifest)| (*package == spec.package).then_some(*manifest))
+                .unwrap_or_else(|| panic!("no manifest is listed here for {}", spec.package));
+            assert_eq!(
+                spec.features,
+                manifest_test_features(spec.package, manifest),
+                "the owner test {}::{}/{} must pass the test features of {}",
+                spec.package,
+                spec.target,
+                spec.filter,
+                spec.package
+            );
+        }
+    }
+    // The generated kernel tests are a step of machines.rs alone.
+    #[cfg(feature = "machine-authority")]
+    assert_eq!(
+        KERNEL_TEST_FEATURES,
+        manifest_test_features(
+            "meerkat-machine-kernels",
+            "crates/meerkat-machine-kernels/Cargo.toml"
+        ),
+        "the generated kernel tests must pass the test features of meerkat-machine-kernels"
+    );
 }
 
 /// A repository root whose `scripts/repo-cargo` is a stand-in that prints
@@ -1716,5 +1875,887 @@ fn composition_routes_must_all_fire() {
     assert!(
         message.contains(&missing) && message.contains("1 of"),
         "{message}"
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn companion_coverage_requires_checked_action_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_grant_authority_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("companion names");
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for name in wrappers.values() {
+        writeln!(
+            &mut output,
+            "<{name} line 1, col 1 to line 1, col 10 of module exclusivity>: 1:3"
+        )
+        .expect("coverage line");
+    }
+    let mut complete = parse_tlc_coverage(&output);
+    credit_machine_exclusivity_coverage(&schema, &mut complete).expect("credit checked actions");
+    ensure_machine_transition_coverage(&schema, &complete).expect("checked successors count");
+    for (transition, wrapper) in &wrappers {
+        for counts in [None, Some(TlcCoverageCounts::default())] {
+            let mut coverage = parse_tlc_coverage(&output);
+            coverage.counts_by_operator.remove(wrapper);
+            if let Some(counts) = counts {
+                coverage.counts_by_operator.insert(wrapper.clone(), counts);
+            }
+            // A same-named imported operator or inner guard cannot mask a
+            // missing/zero checked action in the companion.
+            coverage.counts_by_operator.insert(
+                transition.clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: 99,
+                },
+            );
+            credit_machine_exclusivity_coverage(&schema, &mut coverage)
+                .expect("credit checked actions");
+            assert!(ensure_machine_transition_coverage(&schema, &coverage).is_err());
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn companion_profiles_are_known_but_unknown_configs_still_fail() {
+    let root = tempdir().expect("temporary root");
+    let dir = root.path().join("specs/machines/grant_authority");
+    fs::create_dir_all(&dir).expect("machine directory");
+    for name in [
+        "ci.cfg",
+        "deep.cfg",
+        "exclusivity-ci.cfg",
+        "exclusivity-deep.cfg",
+    ] {
+        fs::write(dir.join(name), "").expect("known config");
+    }
+    assert!(
+        collect_stale_cfg_mismatches(root.path())
+            .expect("known profiles")
+            .is_empty()
+    );
+    fs::write(dir.join("orphan.cfg"), "").expect("unknown config");
+    let mismatches = collect_stale_cfg_mismatches(root.path()).expect("stale config detection");
+    assert_eq!(mismatches.len(), 1);
+    assert!(mismatches[0].ends_with("orphan.cfg"));
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn canonical_machine_profile_requires_explicit_companion_opt_in() {
+    assert_eq!(machine_profile_config(VerifyProfile::Ci, false), "ci.cfg");
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Deep, false),
+        "deep.cfg"
+    );
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Ci, true),
+        "exclusivity-ci.cfg"
+    );
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Deep, true),
+        "exclusivity-deep.cfg"
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_grant_authority_machine();
+    let triggers = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>();
+    let output = triggers.iter().fold(String::new(), |mut output, trigger| {
+        writeln!(output, "\"MEERKAT_EXCLUSIVITY_DOMAIN {trigger} eligible\"")
+            .expect("write to string");
+        output
+    });
+    assert_eq!(
+        exclusivity_domain_census(&schema, &[], &output).expect("complete evidence"),
+        ExclusivityDomainCensus { total: 0, empty: 0 }
+    );
+    assert!(exclusivity_domain_census(&schema, &[], "").is_err());
+    assert!(exclusivity_domain_census(&schema, &[], &format!("{output}{output}")).is_err());
+    assert!(
+        exclusivity_domain_census(
+            &schema,
+            &[],
+            &format!("{output}MEERKAT_EXCLUSIVITY_DOMAIN input:typo eligible\n")
+        )
+        .is_err()
+    );
+    assert!(exclusivity_domain_census(&schema, &[], &output.replace("eligible", "maybe")).is_err());
+    let stale =
+        parse_exclusivity_baseline("GrantAuthorityMachine Ready input:Missing A B unproven-1811")
+            .expect("baseline syntax");
+    assert!(exclusivity_domain_census(&schema, &stale, &output).is_err());
+    assert!(
+        parse_exclusivity_baseline("GrantAuthorityMachine Ready input:Missing B A unproven-1811")
+            .is_err()
+    );
+    assert!(parse_exclusivity_baseline("").is_err());
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
+    for schema in canonical_machine_schemas() {
+        let ceiling = match schema.machine.as_str() {
+            "MeerkatMachine" => 114,
+            "MobMachine" => 63,
+            _ => 0,
+        };
+        let permitted = ExclusivityDomainCensus {
+            total: ceiling + 1,
+            empty: ceiling,
+        };
+        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &permitted).is_ok());
+        let increased = ExclusivityDomainCensus {
+            total: ceiling + 1,
+            empty: ceiling + 1,
+        };
+        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &increased).is_err());
+        assert!(
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Deep, &increased).is_err()
+        );
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_census_counts_the_same_pair_when_its_payload_domain_changes() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_auth_machine();
+    let pairs = parse_exclusivity_baseline("AuthMachine Expiring input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromExpiring ObserveCredentialFreshnessExpiring unproven-1811").expect("known unresolved pair");
+    let output = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .fold(String::new(), |mut output, trigger| {
+            writeln!(output, "\"MEERKAT_EXCLUSIVITY_DOMAIN {trigger} eligible\"")
+                .expect("write to string");
+            output
+        });
+    let eligible = exclusivity_domain_census(&schema, &pairs, &output).expect("nonempty domains");
+    assert_eq!(eligible, ExclusivityDomainCensus { total: 1, empty: 0 });
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &eligible).is_ok());
+    let output = output.replace(
+        "input:ObserveCredentialFreshness eligible",
+        "input:ObserveCredentialFreshness empty",
+    );
+    let empty =
+        exclusivity_domain_census(&schema, &pairs, &output).expect("empty domain still reports");
+    assert_eq!(empty, ExclusivityDomainCensus { total: 1, empty: 1 });
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &empty).is_err());
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_cli_is_opt_in_and_refuses_compositions() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        verify: VerifyArgs,
+    }
+    let canonical = Cli::try_parse_from(["verify", "--all"]).expect("canonical selector");
+    assert!(!canonical.verify.exclusivity);
+    let companion =
+        Cli::try_parse_from(["verify", "--all", "--exclusivity"]).expect("companion selector");
+    assert!(companion.verify.exclusivity);
+    assert!(
+        Cli::try_parse_from([
+            "verify",
+            "--exclusivity",
+            "--composition",
+            "auth_lease_bundle"
+        ])
+        .is_err()
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_action_census_distinguishes_neither_one_and_both_firing() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_auth_machine();
+    let pairs = parse_exclusivity_baseline("AuthMachine Expiring input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromExpiring ObserveCredentialFreshnessExpiring unproven-1811").expect("pair");
+    let mut coverage = TlcCoverageSummary::default();
+    let neither = exclusivity_action_census(&schema, &pairs, &coverage);
+    assert_eq!(
+        neither,
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 1,
+            both: 0
+        }
+    );
+    assert!(check_exclusivity_action_ratchet(&schema, &neither).is_err());
+    coverage.counts_by_operator.insert(
+        pairs[0].first.clone(),
+        TlcCoverageCounts {
+            truth_hits: 99,
+            evaluations: 0,
+        },
+    );
+    assert_eq!(
+        exclusivity_action_census(&schema, &pairs, &coverage),
+        neither,
+        "guard evaluations alone do not count as successors"
+    );
+    coverage.counts_by_operator.insert(
+        pairs[0].first.clone(),
+        TlcCoverageCounts {
+            truth_hits: 0,
+            evaluations: 1,
+        },
+    );
+    let one = exclusivity_action_census(&schema, &pairs, &coverage);
+    assert_eq!(
+        one,
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 0,
+            both: 0
+        }
+    );
+    assert!(check_exclusivity_action_ratchet(&schema, &one).is_ok());
+    coverage.counts_by_operator.insert(
+        pairs[0].second.clone(),
+        TlcCoverageCounts {
+            truth_hits: 0,
+            evaluations: 1,
+        },
+    );
+    assert_eq!(
+        exclusivity_action_census(&schema, &pairs, &coverage),
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 0,
+            both: 1
+        }
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn workgraph_claim_profile_preserves_original_model_and_refuses_missing_anchors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_graph_lifecycle_machine();
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let (witness, witness_config) =
+        workgraph_claim_profile(&model, &companion, &config).expect("claim profile");
+    let body = companion.trim_end().rsplit_once('\n').expect("footer").0;
+    assert!(
+        witness.starts_with(body),
+        "every generated guard/action is retained"
+    );
+    let restored = witness_config
+        .replace("ExclusivityClaimWitnessOwnerValues", "WorkOwnerKeyValuesCi")
+        .replace(
+            "ExclusivityClaimWitnessStateConstraint",
+            "CiStateConstraint",
+        );
+    assert_eq!(
+        restored, config,
+        "all original invariants/configuration survive"
+    );
+    assert!(witness.contains("CiStateConstraint /\\ model_step_count <= 2"));
+    for anchor in [
+        "  WorkOwnerKeyValues <- WorkOwnerKeyValuesCi\n",
+        "  CiStateConstraint\n",
+    ] {
+        assert!(workgraph_claim_profile(&model, &companion, &config.replace(anchor, "")).is_err());
+        assert!(workgraph_claim_profile(&model, &companion, &format!("{config}{anchor}")).is_err());
+    }
+    assert!(workgraph_claim_profile(&model, "no module footer", &config).is_err());
+    assert!(
+        workgraph_claim_profile(
+            &format!("{model}\nExclusivityClaimWitnessOwnerValues == {{}}\n"),
+            &companion,
+            &config,
+        )
+        .is_err()
+    );
+    let census = ExclusivityActionCensus {
+        total: 4,
+        neither: 1,
+        both: 0,
+    };
+    assert!(check_exclusivity_action_ratchet(&schema, &census).is_err());
+}
+
+/// The nightly Make target enables real TLC. Both negative controls complete
+/// without invariant violations but must fail the action-coverage gate.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn workgraph_claim_witness_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_graph_lifecycle_machine();
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let dir = tempfile::tempdir().expect("claim controls directory");
+    fs::write(dir.path().join("exclusivity.tla"), &companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(900)).expect("budget");
+    let empty_owners = model
+        .lines()
+        .map(|line| {
+            if line.starts_with("WorkOwnerKeyValuesDeep == ") {
+                "WorkOwnerKeyValuesDeep == {}"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_ne!(empty_owners, model, "typed owner sample anchor must exist");
+    let short_path = model.replace(
+        "CiStateConstraint == /\\ model_step_count <= 5",
+        "CiStateConstraint == /\\ model_step_count <= 1",
+    );
+    assert_ne!(short_path, model, "path-bound anchor must exist");
+    for (name, input_model, missing) in [
+        ("positive", &model, None),
+        ("empty_owners", &empty_owners, Some("ClaimOpen")),
+        (
+            "unreachable_phase",
+            &short_path,
+            Some("ClassifyConfirmationAdmissionEvidenceKindInProgress"),
+        ),
+    ] {
+        fs::write(dir.path().join("model.tla"), input_model).expect("model");
+        let capture = run_workgraph_claim_witness(dir.path(), &schema, budget);
+        assert!(
+            capture
+                .output
+                .contains("Model checking completed. No error has been found."),
+            "{name} must finish TLC: {}",
+            capture.output
+        );
+        match missing {
+            None => {
+                capture.result.expect("all required checked actions fire");
+            }
+            Some(action) => {
+                let error = capture.result.expect_err("green TLC alone is insufficient");
+                assert!(
+                    format!("{error:#}").contains(&format!(
+                        "claim witness did not generate a checked successor for {action}"
+                    )),
+                    "{name}: {error:#}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn mob_kickoff_exclusivity_requires_both_checked_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_mob_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let actions = ["KickoffMarkStarting", "KickoffMarkStartingReplayRunning"];
+    for missing in actions {
+        let mut coverage = TlcCoverageSummary::default();
+        for action in actions {
+            coverage.counts_by_operator.insert(
+                wrappers[action].clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: u64::from(action != missing),
+                },
+            );
+        }
+        let error = ensure_mob_kickoff_exclusivity_coverage(&schema, &coverage)
+            .expect_err("each arm required");
+        assert!(format!("{error:#}").contains(missing));
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn work_declared_release_requires_both_checked_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    for missing in ["ReleaseOwed", "ReleaseRows"] {
+        let mut coverage = TlcCoverageSummary::default();
+        for action in ["ReleaseOwed", "ReleaseRows"] {
+            coverage.counts_by_operator.insert(
+                wrappers[action].clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: u64::from(action != missing),
+                },
+            );
+        }
+        let error = ensure_work_declared_release_coverage(&schema, &coverage)
+            .expect_err("each arm required");
+        assert!(format!("{error:#}").contains(missing));
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn work_declared_release_tlc_controls() {
+    use meerkat_machine_schema::Expr;
+
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(120)).expect("budget");
+    for missing in [None, Some("ReleaseOwed"), Some("ReleaseRows")] {
+        let dir = tempfile::tempdir().expect("declared-rows control");
+        let mut changed = companion.clone();
+        if let Some(action) = missing {
+            let needle = format!("Checked_{action}(");
+            let selected = |line: &&str| line.starts_with("    \\/ ") && line.contains(&needle);
+            assert_eq!(companion.lines().filter(selected).count(), 1);
+            changed = companion
+                .lines()
+                .filter(|line| !selected(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            assert_ne!(changed, companion);
+        }
+        fs::write(dir.path().join("model.tla"), &model).expect("model");
+        fs::write(dir.path().join("exclusivity.tla"), changed).expect("companion");
+        fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
+        let checked = run_tlc_capture(
+            dir.path(),
+            "declared-rows-release-control",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            budget,
+            true,
+        );
+        let coverage = checked
+            .result
+            .expect("invariants must pass even with a path removed")
+            .expect("counters");
+        let required = ensure_work_declared_release_coverage(&schema, &coverage);
+        if let Some(action) = missing {
+            assert!(
+                format!("{:#}", required.expect_err("missing action must fail")).contains(action)
+            );
+        } else {
+            required.expect("both actions generate successors");
+        }
+        eprintln!("declared-rows real TLC control missing={missing:?}: expected coverage verdict");
+    }
+    let mut mutant = schema;
+    let helper = mutant
+        .helpers
+        .iter_mut()
+        .find(|h| h.name == "released_with_mob")
+        .expect("release helper");
+    let Expr::And(guards) = &mut helper.body else {
+        panic!("release conjunction")
+    };
+    assert_eq!(guards.len(), 2);
+    let removed = guards.remove(1);
+    assert!(matches!(removed, Expr::Or(_)));
+    assert!(format!("{removed:?}").contains("Binding(\"mob_now\")"));
+    let changed_model = render_machine_semantic_model(&mutant).expect("mutant model");
+    let changed_companion = render_machine_exclusivity_model(&mutant).expect("mutant companion");
+    assert_ne!(changed_model, model);
+    let dir = tempfile::tempdir().expect("overlap control");
+    fs::write(dir.path().join("model.tla"), changed_model).expect("model");
+    fs::write(dir.path().join("exclusivity.tla"), changed_companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), config).expect("config");
+    let checked = run_tlc_capture(
+        dir.path(),
+        "declared-rows-release-overlap",
+        "exclusivity-ci.cfg",
+        VerifyProfile::Ci,
+        budget,
+        true,
+    );
+    assert!(checked.result.is_err());
+    assert!(
+        checked
+            .output
+            .contains("Invariant NoAmbiguousTransition is violated"),
+        "{}",
+        checked.output
+    );
+    eprintln!("declared-rows missing standing condition: NoAmbiguousTransition violated");
+}
+
+/// A completed TLC search with either payload sample removed must fail the
+/// domain ratchet. Kickoff uses identity alone, so only that mutation must also
+/// fail the named-action gate and action ratchet.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn mob_kickoff_exclusivity_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_mob_machine();
+    let baseline = read_exclusivity_baseline(&repo_root().expect("root")).expect("baseline");
+    let dir = tempfile::tempdir().expect("Mob controls directory");
+    fs::write(
+        dir.path().join("model.tla"),
+        render_machine_semantic_model(&schema).expect("model"),
+    )
+    .expect("model");
+    fs::write(
+        dir.path().join("exclusivity.tla"),
+        render_machine_exclusivity_model(&schema).expect("companion"),
+    )
+    .expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(180)).expect("budget");
+    for missing in [
+        None,
+        Some("AgentIdentityValues"),
+        Some("AgentRuntimeIdValues"),
+    ] {
+        let mut input = config.clone();
+        if let Some(domain) = missing {
+            let line = config
+                .lines()
+                .find(|line| line.starts_with(&format!("  {domain} = ")))
+                .expect("sample");
+            input = input.replace(line, &format!("  {domain} = {{}}"));
+            assert_ne!(input, config);
+        }
+        fs::write(dir.path().join("exclusivity-ci.cfg"), input).expect("config");
+        let capture = run_tlc_capture(
+            dir.path(),
+            "mob-kickoff-control",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            budget,
+            true,
+        );
+        let mut coverage = capture
+            .result
+            .expect("TLC must complete without invariant violations")
+            .expect("counters");
+        let actions = ensure_mob_kickoff_exclusivity_coverage(&schema, &coverage);
+        let domains =
+            exclusivity_domain_census(&schema, &baseline, &capture.output).expect("domain census");
+        credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
+        let census = exclusivity_action_census(&schema, &baseline, &coverage);
+        eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
+        if missing.is_none() {
+            actions.expect("both kickoff actions generate successors");
+            assert_eq!(domains.empty, 63);
+            assert_eq!(census.both, 1);
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
+                .expect("domain gate");
+            check_exclusivity_action_ratchet(&schema, &census).expect("action gate");
+        } else {
+            assert!(
+                check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
+                "missing {missing:?}: {domains:?}"
+            );
+            if missing == Some("AgentIdentityValues") {
+                let error = actions.expect_err("green TLC alone is insufficient");
+                assert!(
+                    format!("{error:#}")
+                        .contains("Mob kickoff did not generate a checked successor")
+                );
+                assert!(
+                    check_exclusivity_action_ratchet(&schema, &census).is_err(),
+                    "missing identity: {census:?}"
+                );
+            } else {
+                actions.expect("kickoff uses identity, not runtime identity");
+                assert_eq!(census.both, 1);
+                check_exclusivity_action_ratchet(&schema, &census)
+                    .expect("identity still reaches kickoff");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let (witness, witness_config) =
+        meerkat_rotation_profile(&schema, &model, &companion, &config).expect("profile");
+    let (original_prefix, original_next) = companion
+        .split_once("\nExclusivityNext ==\n")
+        .expect("Next");
+    let (witness_prefix, witness_next) =
+        witness.split_once("\nExclusivityNext ==\n").expect("Next");
+    assert_eq!(
+        original_prefix, witness_prefix,
+        "all sibling guards, Init and checked bodies survive unchanged"
+    );
+    let suffix = original_next.split_once("\n\n").expect("Next end").1;
+    let original_tail = suffix.trim_end().rsplit_once('\n').expect("footer").0;
+    assert!(
+        witness_next
+            .split_once("\n\n")
+            .expect("Next end")
+            .1
+            .starts_with(original_tail)
+    );
+    let restored = witness_config
+        .replace("StringValues = {\"sessionid_1\"}", "StringValues = {}")
+        .replace(
+            "SessionIdValues = {\"sessionid_1\"}",
+            "SessionIdValues = {}",
+        )
+        .replace("RunIdValues = {\"runid_1\"}", "RunIdValues = {}")
+        .replace(
+            "ExclusivityRotationWitnessStateConstraint",
+            "CiStateConstraint",
+        );
+    assert_eq!(
+        restored, config,
+        "original invariants and all other config survive"
+    );
+    assert!(witness.contains("DeepStateConstraint /\\ model_step_count <= 6"));
+    let deep = render_machine_exclusivity_cfg(&schema, true).expect("Deep config");
+    for (domain, sample) in [
+        ("StringValues", "sessionid_1"),
+        ("SessionIdValues", "sessionid_1"),
+        ("RunIdValues", "runid_1"),
+    ] {
+        assert!(
+            deep.lines()
+                .find(|line| line.starts_with(&format!("  {domain} = ")))
+                .expect("Deep domain")
+                .contains(&format!("\"{sample}\"")),
+            "sample belongs to the generated Deep domain"
+        );
+    }
+    assert_eq!(meerkat_rotation_witness_actions().len(), 102);
+    let next = witness_next.split_once("\n\n").expect("Next end").0;
+    assert_eq!(
+        next.lines().count(),
+        meerkat_rotation_witness_actions().len() + 1
+    );
+    for line in next.lines() {
+        assert!(
+            original_next.lines().any(|original| original == line),
+            "never rewrite a selected disjunct"
+        );
+    }
+    for anchor in [
+        "  StringValues = {}\n",
+        "  SessionIdValues = {}\n",
+        "  RunIdValues = {}\n",
+        "  CiStateConstraint\n",
+    ] {
+        assert!(
+            meerkat_rotation_profile(&schema, &model, &companion, &config.replace(anchor, ""))
+                .is_err()
+        );
+        assert!(
+            meerkat_rotation_profile(&schema, &model, &companion, &format!("{config}{anchor}"))
+                .is_err()
+        );
+    }
+    assert!(
+        meerkat_rotation_profile(
+            &schema,
+            &model,
+            &format!("{companion}\nExclusivityRotationWitnessStateConstraint == TRUE\n"),
+            &config
+        )
+        .is_err()
+    );
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let selected = meerkat_rotation_witness_actions()
+        .iter()
+        .map(|action| wrappers[action].clone())
+        .collect();
+    for invalid in [
+        companion.replace("\nExclusivityNext ==\n", "\nWrongNext ==\n"),
+        companion.replace("    \\/ Checked_Initialize\n", ""),
+        companion.replace(
+            "    \\/ Checked_Initialize\n",
+            "    \\/ Checked_Initialize\n    \\/ Checked_Initialize\n",
+        ),
+        companion.replace("    \\/ ExclusivityTerminalStutter", "    \\/ OtherStutter"),
+    ] {
+        assert!(project_exclusivity_next(&invalid, &selected).is_err());
+    }
+    for missing in &[
+        "Initialize",
+        "SupervisorRotationNextPublishedDestroyed",
+        "SupervisorTrustEdgePublishedStopped",
+    ] {
+        let coverage = TlcCoverageSummary {
+            counts_by_operator: meerkat_rotation_witness_actions()
+                .iter()
+                .map(|action| {
+                    (
+                        wrappers[action].clone(),
+                        TlcCoverageCounts {
+                            truth_hits: 99,
+                            evaluations: u64::from(action.as_str() != *missing),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let error = ensure_meerkat_rotation_witness_coverage(&schema, &coverage)
+            .expect_err("every named successor required");
+        assert!(format!("{error:#}").contains(missing));
+    }
+}
+
+/// Actual TLC controls: missing payload domains and a too-short path are green models
+/// but fail successor requirements. An ambiguous sibling excluded from Next
+/// must still violate NoAmbiguousTransition through a selected action.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn meerkat_rotation_witness_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    let baseline = read_exclusivity_baseline(&repo_root().expect("root")).expect("baseline");
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let dir = tempfile::tempdir().expect("rotation controls");
+    fs::write(dir.path().join("model.tla"), &model).expect("model");
+    fs::write(dir.path().join("exclusivity.tla"), &companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(180)).expect("budget");
+    let positive = run_meerkat_rotation_witness(dir.path(), &schema, budget);
+    assert!(
+        positive.result.is_ok(),
+        "{}\n{:?}",
+        positive.output,
+        positive.result
+    );
+    let mut coverage = positive
+        .result
+        .expect("production witness succeeds")
+        .expect("counters");
+    credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
+    let census = exclusivity_action_census(&schema, &baseline, &coverage);
+    // Pin this witness's coverage, not the unrelated baseline pairs that
+    // shrink as other guards are proved exclusive. Report those below.
+    assert_eq!(census.both, 78);
+    eprintln!("Meerkat rotation positive: {census:?}");
+
+    let (witness, witness_config) =
+        meerkat_rotation_profile(&schema, &model, &companion, &config).expect("profile");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), &witness_config).expect("config");
+    for (name, mutated, mutated_config) in [
+        (
+            "empty_strings",
+            witness.clone(),
+            // Starving every scheduled Idle action is also a deadlock. Disable
+            // only that check in this negative control, so invariant success
+            // must still be rejected by the independent successor gate.
+            format!(
+                "{}\nCHECK_DEADLOCK FALSE\n",
+                witness_config.replace("StringValues = {\"sessionid_1\"}", "StringValues = {}")
+            ),
+        ),
+        (
+            "empty_session_ids",
+            witness.clone(),
+            witness_config.replace(
+                "SessionIdValues = {\"sessionid_1\"}",
+                "SessionIdValues = {}",
+            ),
+        ),
+        (
+            "empty_run_ids",
+            witness.clone(),
+            witness_config.replace("RunIdValues = {\"runid_1\"}", "RunIdValues = {}"),
+        ),
+        (
+            "short_path",
+            witness.replace(
+                "DeepStateConstraint /\\ model_step_count <= 6",
+                "DeepStateConstraint /\\ model_step_count <= 4",
+            ),
+            witness_config.clone(),
+        ),
+    ] {
+        assert!(mutated != witness || mutated_config != witness_config);
+        fs::write(dir.path().join("exclusivity.tla"), mutated).expect("mutant");
+        fs::write(dir.path().join("exclusivity-ci.cfg"), mutated_config).expect("mutant config");
+        let capture = run_tlc_capture(
+            dir.path(),
+            name,
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            budget,
+            true,
+        );
+        assert!(
+            capture.result.is_ok(),
+            "{name}: {}\n{:?}",
+            capture.output,
+            capture.result
+        );
+        let coverage = capture
+            .result
+            .expect("negative must complete TLC without invariant violations")
+            .expect("counters");
+        let error = ensure_meerkat_rotation_witness_coverage(&schema, &coverage)
+            .expect_err("green TLC alone is insufficient");
+        assert!(format!("{error:#}").contains("did not generate a checked successor"));
+        eprintln!("Meerkat rotation {name}: rejected missing successors: {error:#}");
+    }
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let selected = meerkat_rotation_witness_actions()
+        .iter()
+        .filter(|action| action.as_str() != "SubmitSupervisorRotationConflictRunning")
+        .map(|action| wrappers[action].clone())
+        .collect();
+    let projected = project_exclusivity_next(&witness, &selected)
+        .expect("omit conflicting action from scheduling");
+    let header = "GuardEnabled_SubmitSupervisorRotationConflictRunning(";
+    let start = projected.find(header).expect("retained sibling guard");
+    let end = start + projected[start..].find("\n\n").expect("guard end");
+    let declaration_end = start + projected[start..].find(" ==\n").expect("guard body") + 4;
+    let mut ambiguous = projected;
+    ambiguous.replace_range(declaration_end..end, "    TRUE");
+    fs::write(dir.path().join("exclusivity.tla"), ambiguous).expect("ambiguity mutant");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), &witness_config).expect("config");
+    let capture = run_tlc_capture(
+        dir.path(),
+        "excluded_ambiguous_sibling",
+        "exclusivity-ci.cfg",
+        VerifyProfile::Ci,
+        budget,
+        true,
+    );
+    assert!(
+        capture.result.is_err(),
+        "excluded sibling must still be checked"
+    );
+    assert!(
+        capture
+            .output
+            .contains("Invariant NoAmbiguousTransition is violated"),
+        "{}",
+        capture.output
+    );
+    eprintln!(
+        "Meerkat rotation excluded ambiguous sibling: NoAmbiguousTransition violated as required"
     );
 }

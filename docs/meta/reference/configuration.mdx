@@ -4,7 +4,7 @@ description: "Configuration reference for Meta: module definitions, runtime opti
 icon: "gear"
 ---
 
-*Mirrored from Meerkat Meta main at [50071a3ac714](https://github.com/lukacf/meerkat/commit/50071a3ac714456926e26344e1fa5f1ebe30e683) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 Meta is configured through Rust types passed at startup. This page documents every configuration surface.
 
@@ -2679,7 +2679,7 @@ LocalJsonMemoryBackendConfig {
 | `state_path` | `String` | Local JSON file holding the operational assertion ledger (`meta/memory/*`). Runtime-owned: read once at bootstrap into memory, and rewritten wholesale on every `meta/memory/index`. The whole state is written to the sibling `state_path.with_extension("tmp")` (replacing the final extension: `memory-ledger-state.json` stages through `memory-ledger-state.tmp`), then renamed over the original file. Not a shared append log; see below. |
 | `health_check_endpoint` | `Option<String>` | Optional HTTP base URL probed with `GET /v1/health` at the bootstrap load and before every persist; a failed probe refuses that load or persist. No ledger data is ever sent to it |
 
-For SDK builds that boot through `rpc_gateway`, `state_path` is derived from `.persistent_state(path)` as `<path>/memory-ledger-state.json`; callers provide only `backend: "local_json"` (and optionally `health_check_endpoint`). `MemoryBackendConfig` has no other variant: the predecessor's backend shape was removed in 0.9 with no alias, so serialized configuration that still names its `kind` fails to decode and must be rewritten as `kind = "local_json"`. The ledger file itself holds only assertions and conflict signals, with no backend field, so adoption carries it over unchanged. Real external memory hub integration is the wire-boundary provider described in `docs/design/memory-hub-roadmap.md`.
+For SDK builds that boot through `rpc_gateway`, `state_path` is derived from `.persistent_state(path)` as `<path>/memory-ledger-state.json`; callers provide only `backend: "local_json"` (and optionally `health_check_endpoint`). `MemoryBackendConfig` has no other variant: the predecessor's backend shape was removed in 0.9 with no alias, so serialized configuration that still names its `kind` fails to decode and must be rewritten as `kind = "local_json"`. The ledger file itself holds only assertions and conflict signals, with no backend field, so adoption carries it over unchanged. Real external memory hub integration is the wire-boundary provider described in `meta/docs/design/memory-hub-roadmap.md`.
 
 **Ownership of the assertion ledger.** The file is a snapshot of runtime
 state, not a log that other writers may append to. `MetaRuntimeHandle` loads

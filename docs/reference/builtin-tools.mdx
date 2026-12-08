@@ -1165,10 +1165,16 @@ queue, reads no session and wakes no member.
 Each fact is `{"state": "observed", "value": ...}` or `{"state":
 "not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
 fact that was not read is never written as one. The mob records a running
-member's work in flight and health class when the member's status is read
-(`mob_check_member`), so both are as fresh as that last read, and read
-`not_observed` for a member whose status was never read. A member that is
-seated and not running needs no such read.
+member's work in flight and health class when a status read
+(`mob_check_member`) observes the member, that is when the member's session
+answers the read within the short time the read waits for it. A member in a
+turn answers only when the turn ends: a status read that meets it in a turn
+longer than that wait is still answered, with `progress.run_state` as the
+runtime reports it and `progress.health` `unknown`, and records nothing.
+Both facts are therefore those of the last status read that observed the
+member, and read `not_observed` for a member no status read has observed,
+however often its status was read. A member that is seated and not running
+needs no such read.
 
 The answer holds this one member's facts and the build's limit, and no
 figure of any other member. The call is refused as `mob_member_inbox`
@@ -1216,7 +1222,7 @@ An update, a pause, a resume or a delete that another writer of the same store o
 
 A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`; a create, and an update that sets the target, also answer `target`, the kind and ids of the stored target as the schedule's row in `meerkat_schedule_list` carries them, without its action), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
 
-`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one on main. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
+`meerkat_schedule_create` and `meerkat_schedule_update` also take the optional members `expires_at_utc`, `overdue`, `read_at_wake` and `successor`, and `condition` on a host that registers a condition host: the two schemas offer `condition` only there, and no stock host registers one. An update's receipt names the ones the call set among its `fields`. A turn that a schedule starts reads which trigger woke it, and what the schedule's `read_at_wake` refers to, in its request-only context. Composing that context reads the schedule from the store once at each delivery, and reads each work item it refers to once, as the woken session. See the [scheduling guide](/guides/scheduling#what-a-wake-tells-its-turn).
 </Accordion>
 
 ## WorkGraph tools

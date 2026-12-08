@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+transition-exclusivity-checks = ["meerkat-machine-kernels/transition-exclusivity-checks"]
+
+[package.metadata.meerkat.standalone-tests]
+features = ["transition-exclusivity-checks"]
+
 [dependencies]
 meerkat-machine-dsl = { path = "../../../crates/meerkat-machine-dsl" }
 meerkat-machine-schema = { path = "../../../crates/meerkat-machine-schema" }

@@ -17245,13 +17245,20 @@ mod tests {
 
     // These are tool projection rows. Give their caller a real hosted seat;
     // a separate session's factory snapshot proves nothing about its tools.
+    //
+    // Every call seats its caller in a mob with an id of its own. A seated
+    // mob's supervisor holds `<mob_id>/__mob_supervisor__` in the
+    // process-global in-process comms registry, so two rows that seat one
+    // id while both run collide with `ParticipantNameOccupied`.
     async fn member_surface_with_tools(
         tools: Vec<Arc<ToolDef>>,
         filter: Option<meerkat_core::ToolFilter>,
     ) -> AgentMobToolSurface {
+        static SEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seat = SEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let state = MobMcpState::new_in_memory();
         let mob = state
-            .mob_create_definition(sample_definition("tool-projection"))
+            .mob_create_definition(sample_definition(&format!("tool-projection-{seat}")))
             .await
             .expect("create the caller's mob");
         let parent = AgentIdentity::from("parent");

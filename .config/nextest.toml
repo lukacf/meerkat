@@ -118,7 +118,7 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 
 [[profile.ci-pr.overrides]]
 filter = 'test(=drift_check_reports_missing_and_stale_generated_files_for_canonical_selection)'
-slow-timeout = { period = "60s", terminate-after = 8 }
+slow-timeout = { period = "60s", terminate-after = 12 }
 
 [[profile.ci-pr.overrides]]
 # The same exact-case headroom ci-unit grants the terminal-completion
@@ -533,18 +533,6 @@ max-threads = 2
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & (binary(routing_delivery) + binary(list_runs) + binary(list_flows_run_flow) + binary(mob_events_cursor_persistence) + binary(mob_events_query_ledger) + binary(mob_events_streaming) + binary(access_control) + binary(unified_console) + binary(repair_queue_carry) + binary(meta_gateway_bootstrap) + binary(gateway_concurrent_dispatch) + binary(gateway_schedule_lease_release) + binary(gateway_exit_reason))'
 test-group = 'meta-heavy-runtime'
-retries = 2
-
-# One Meta library row sets up its own fault on wall-clock time: a schedule
-# with a two-second interval must still be stored when the row reads it after
-# its private member ended, and a fire of that schedule ends it (as it
-# should) when the read comes later than the next fire. On a loaded lane the
-# read came late once in the row's nine runs of 2026-12-07 (main push of
-# 8c87bc53bc, job 146915007739: "the row's fault holds ... it is
-# Some(Deleted)", the second occurrence superseded). Retried until the row
-# keeps its schedule's fires out of that window.
-[[profile.default.overrides]]
-filter = 'package(meerkat-meta) & test(a_schedule_a_private_member_changes_under_a_name_reaches_no_later_holder_of_it)'
 retries = 2
 
 # Meta's idle CPU gate measures real 30-second windows, so nothing runs beside

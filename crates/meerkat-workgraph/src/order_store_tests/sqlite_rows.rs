@@ -1794,3 +1794,353 @@ async fn an_acceptance_moves_the_claim_and_the_order_in_one_transaction() {
         assert_eq!(row_count(&path, "workgraph_order_events"), 2, "{fault}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A read by party
+// ---------------------------------------------------------------------------
+
+/// A record in state `offered` put straight into the order table and stored
+/// as given: what no step of this build writes.
+fn plant_offered_row(path: &Path, order_id: &str, second: u32, order_json: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO workgraph_orders
+                (realm_id, namespace, order_id, version, state, item_id, live_slot,
+                 created_at_utc, updated_at_utc, order_json)
+             VALUES (?1, ?2, ?3, 1, 'offered', NULL, NULL, ?4, ?4, ?5)",
+            rusqlite::params![
+                REALM,
+                namespace().as_str(),
+                order_id,
+                at(second).to_rfc3339(),
+                order_json
+            ],
+        )
+        .unwrap();
+}
+
+/// The stored form of an offer from `ops` to `acceptor` that this build
+/// cannot decode: an order of a kind only a later release knows.
+fn offer_of_a_later_release(id: &str, acceptor: &WorkOrderParty, second: u32) -> String {
+    let mut order = offered(id, &format!("key-{id}"), proposed(), second);
+    order.acceptor = acceptor.clone();
+    let mut stored = serde_json::to_value(&order).unwrap();
+    stored["kind"] = serde_json::json!("a_kind_of_a_later_release");
+    stored.to_string()
+}
+
+/// The read the order service makes for the offers still open to `party`.
+fn pending_of(party: &WorkOrderParty) -> WorkOrderQuery {
+    WorkOrderQuery {
+        party: Some(party.clone()),
+        acceptor_party: Some(party.clone()),
+        states: BTreeSet::from([WorkOrderState::Offered]),
+        limit: Some(101),
+        ..WorkOrderQuery::new(REALM, namespace())
+    }
+}
+
+/// An offer from `ops` to `acceptor`, committed to `store`.
+async fn offer_to(
+    store: &dyn WorkGraphStore,
+    id: &str,
+    acceptor: &WorkOrderParty,
+    second: u32,
+) -> WorkOrder {
+    let mut order = offered(id, &format!("key-{id}"), proposed(), second);
+    order.acceptor = acceptor.clone();
+    committed(store.commit_order_step(offer_step(&order)).await.unwrap());
+    order
+}
+
+/// What a read answered: the ids of its orders, or the store's refusal.
+fn read_ids(read: &Result<Vec<WorkOrder>, WorkGraphError>) -> Result<Vec<&str>, String> {
+    match read {
+        Ok(orders) => Ok(orders.iter().map(|order| order.id.as_str()).collect()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A read by party reads that party's orders and no other party's. A record
+/// of another party that this build cannot decode does not fail it, and a
+/// party that was offered nothing is answered the empty list. The party
+/// whose own record cannot be decoded is still told so, and so is a read
+/// that names no party.
+#[tokio::test]
+async fn a_read_by_party_reads_no_order_of_another_party() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workgraph.sqlite3");
+    let sqlite = open(&path);
+    // One real offer, from ops to dev. The first step creates the storage.
+    offer_to(&sqlite, "order-real", &party("dev"), 5).await;
+    // Two records this build cannot decode: an offer to pm of a kind only a
+    // later release knows, and a record with none of an order's members.
+    plant_offered_row(
+        &path,
+        "order-later",
+        7,
+        &offer_of_a_later_release("order-later", &party("pm"), 7),
+    );
+    plant_offered_row(&path, "order-bare", 9, r#"{"id":"order-bare"}"#);
+
+    let of_qa = sqlite.list_orders(pending_of(&party("qa"))).await;
+    assert_eq!(
+        read_ids(&of_qa),
+        Ok(vec![]),
+        "qa was offered nothing and reads no other party's record"
+    );
+    let of_dev = sqlite.list_orders(pending_of(&party("dev"))).await;
+    assert_eq!(
+        read_ids(&of_dev),
+        Ok(vec!["order-real"]),
+        "dev reads the one offer made to it"
+    );
+    // Every way of naming a party is cut alike.
+    let scope = || WorkOrderQuery::new(REALM, namespace());
+    for query in [
+        WorkOrderQuery {
+            party: Some(party("qa")),
+            ..scope()
+        },
+        WorkOrderQuery {
+            offerer_party: Some(party("qa")),
+            ..scope()
+        },
+        WorkOrderQuery {
+            acceptor: Some(party("qa").designation()),
+            ..scope()
+        },
+        WorkOrderQuery {
+            offerer: Some(party("qa").designation()),
+            ..scope()
+        },
+    ] {
+        let read = sqlite.list_orders(query.clone()).await;
+        assert_eq!(read_ids(&read), Ok(vec![]), "{query:?}");
+    }
+
+    // The record offered to pm cannot be decoded, and pm's read says so.
+    let of_pm = sqlite.list_orders(pending_of(&party("pm"))).await;
+    assert!(matches!(of_pm, Err(WorkGraphError::Store(_))), "{of_pm:?}");
+    // A read that names no party reads every record of the scope.
+    let whole = sqlite.list_orders(scope()).await;
+    assert!(matches!(whole, Err(WorkGraphError::Store(_))), "{whole:?}");
+}
+
+/// `workgraph_order_pending` of the principal `name`, over `store`.
+async fn pending_through_the_tool(
+    store: &Arc<dyn WorkGraphStore>,
+    name: &str,
+) -> Result<serde_json::Value, crate::WorkOrderToolError> {
+    let facts = Arc::new(RowFacts::seated(&[]));
+    let service = order_service(store, &facts, Some(principal_actor(name)));
+    crate::handle_work_order_tools_call(&service, "workgraph_order_pending", &serde_json::json!({}))
+        .await
+}
+
+/// The same through the tool: `workgraph_order_pending` of a party that was
+/// offered nothing answers no row, whatever records of other parties the
+/// scope holds.
+#[tokio::test]
+async fn a_pending_read_through_the_tool_reads_no_order_of_another_party() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workgraph.sqlite3");
+    let store: Arc<dyn WorkGraphStore> = Arc::new(open(&path));
+    offer_to(store.as_ref(), "order-real", &party("dev"), 5).await;
+    plant_offered_row(
+        &path,
+        "order-later",
+        7,
+        &offer_of_a_later_release("order-later", &party("pm"), 7),
+    );
+
+    let of_qa = pending_through_the_tool(&store, "qa").await;
+    assert!(
+        matches!(
+            &of_qa,
+            Ok(answer) if answer["rows"] == serde_json::json!([]) && answer["truncated"] == false
+        ),
+        "qa was offered nothing: {of_qa:?}"
+    );
+    let of_dev = pending_through_the_tool(&store, "dev").await;
+    assert!(
+        matches!(
+            &of_dev,
+            Ok(answer) if answer["rows"].as_array().is_some_and(|rows| {
+                rows.len() == 1 && rows[0]["id"] == "order-real"
+            })
+        ),
+        "dev reads the one offer made to it: {of_dev:?}"
+    );
+}
+
+/// A read by the counterpart of an exchange is cut by the exchange and the
+/// party reference its record states. The generation is left to the
+/// comparison of the decoded parties, so the cut is wider than that
+/// comparison and never narrower.
+#[tokio::test]
+async fn a_read_by_a_counterpart_is_cut_by_exchange_and_reference_and_judged_by_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workgraph.sqlite3");
+    let sqlite = open(&path);
+    let counterpart = |exchange: &str, generation: u64, party_ref: &str| {
+        WorkOrderParty::counterpart(
+            WorkExchangeId::new(exchange).unwrap(),
+            generation,
+            WorkCounterpartPartyRef::new(party_ref).unwrap(),
+        )
+    };
+    let theirs = counterpart("exchange-1", 3, "their-dev");
+    for (index, acceptor) in [
+        theirs.clone(),
+        // The same party under the next generation of the declaration.
+        counterpart("exchange-1", 4, "their-dev"),
+        // Another party of the same exchange, and the same reference under
+        // another exchange.
+        counterpart("exchange-1", 3, "their-qa"),
+        counterpart("exchange-2", 3, "their-dev"),
+        // An owner of this graph whose id is that reference.
+        party("their-dev"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let second = 5 + u32::try_from(index).unwrap();
+        offer_to(&sqlite, &format!("order-{index}"), acceptor, second).await;
+    }
+    plant_offered_row(
+        &path,
+        "order-later",
+        30,
+        &offer_of_a_later_release("order-later", &party("pm"), 30),
+    );
+
+    let scope = || WorkOrderQuery::new(REALM, namespace());
+    // By party: the one order pinned to that generation.
+    for query in [
+        WorkOrderQuery {
+            acceptor_party: Some(theirs.clone()),
+            ..scope()
+        },
+        WorkOrderQuery {
+            party: Some(theirs.clone()),
+            ..scope()
+        },
+        pending_of(&theirs),
+    ] {
+        let read = sqlite.list_orders(query.clone()).await;
+        assert_eq!(read_ids(&read), Ok(vec!["order-0"]), "{query:?}");
+    }
+    // By designation: the party in every generation, newest first.
+    let read = sqlite
+        .list_orders(WorkOrderQuery {
+            acceptor: Some(theirs.designation()),
+            ..scope()
+        })
+        .await;
+    assert_eq!(read_ids(&read), Ok(vec!["order-1", "order-0"]));
+    // The counterpart offered none of them.
+    let read = sqlite
+        .list_orders(WorkOrderQuery {
+            offerer_party: Some(theirs.clone()),
+            ..scope()
+        })
+        .await;
+    assert_eq!(read_ids(&read), Ok(vec![]));
+}
+
+/// A read by an owner of this graph is cut by the id of its owner key. The
+/// key's kind and the seat are left to the comparison of the decoded
+/// parties: a member in another seat, and an owner of another kind under
+/// the same id, are cut in and judged out. A party stored with no seat (an
+/// owner that is no mob member; the seat is the one member a stored party
+/// may lack) is found by the same cut.
+#[tokio::test]
+async fn a_read_by_an_owner_is_cut_by_its_key_id_and_judged_by_kind_and_seat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workgraph.sqlite3");
+    let sqlite = open(&path);
+    let seated =
+        |generation: u64| WorkOrderParty::mob_member(member("liaison"), seat(generation)).unwrap();
+    // A principal whose id is the member key's id: no seat, another kind.
+    let namesake = WorkOrderParty::local(principal(&member("liaison").id)).unwrap();
+    for (index, acceptor) in [seated(3), seated(4), namesake.clone(), party("dev")]
+        .iter()
+        .enumerate()
+    {
+        let second = 5 + u32::try_from(index).unwrap();
+        offer_to(&sqlite, &format!("order-{index}"), acceptor, second).await;
+    }
+    plant_offered_row(
+        &path,
+        "order-later",
+        30,
+        &offer_of_a_later_release("order-later", &party("pm"), 30),
+    );
+
+    let by_party = |party: &WorkOrderParty| WorkOrderQuery {
+        acceptor_party: Some(party.clone()),
+        ..WorkOrderQuery::new(REALM, namespace())
+    };
+    for (party, expected) in [
+        (seated(3), "order-0"),
+        (seated(4), "order-1"),
+        (namesake, "order-2"),
+        (party("dev"), "order-3"),
+    ] {
+        let read = sqlite.list_orders(by_party(&party)).await;
+        assert_eq!(read_ids(&read), Ok(vec![expected]), "{party:?}");
+        let read = sqlite.list_orders(pending_of(&party)).await;
+        assert_eq!(read_ids(&read), Ok(vec![expected]), "pending of {party:?}");
+    }
+    // A seat that holds no order.
+    let read = sqlite.list_orders(by_party(&seated(5))).await;
+    assert_eq!(read_ids(&read), Ok(vec![]));
+    // By designation: the member in every seat, and not its namesake.
+    let read = sqlite
+        .list_orders(WorkOrderQuery {
+            acceptor: Some(seated(3).designation()),
+            ..WorkOrderQuery::new(REALM, namespace())
+        })
+        .await;
+    assert_eq!(read_ids(&read), Ok(vec!["order-1", "order-0"]));
+}
+
+/// The cut compares an id as the stored record's decode gives it: an id the
+/// stored text writes with escapes, or outside ASCII, is found. For an id
+/// that holds a control character no cut is made, and the comparison of the
+/// decoded parties alone selects its orders.
+#[tokio::test]
+async fn a_read_by_party_finds_an_id_the_stored_record_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workgraph.sqlite3");
+    let sqlite = open(&path);
+    let escaped = party("dev \"the\\reviewer\" \u{e9} \u{1d11e}");
+    // No constructor admits a control character; a key can still hold one.
+    let controlled = WorkOrderParty::local(WorkOwnerKey {
+        kind: crate::types::WorkOwnerKind::Principal,
+        id: "dev\u{0}two\tthree".to_string(),
+    })
+    .unwrap();
+    offer_to(&sqlite, "order-0", &escaped, 5).await;
+    offer_to(&sqlite, "order-1", &controlled, 6).await;
+    offer_to(&sqlite, "order-2", &party("dev"), 7).await;
+
+    for (party, expected) in [
+        (escaped, "order-0"),
+        (controlled, "order-1"),
+        (party("dev"), "order-2"),
+    ] {
+        for query in [
+            pending_of(&party),
+            WorkOrderQuery {
+                acceptor: Some(party.designation()),
+                ..WorkOrderQuery::new(REALM, namespace())
+            },
+        ] {
+            let read = sqlite.list_orders(query.clone()).await;
+            assert_eq!(read_ids(&read), Ok(vec![expected]), "{query:?}");
+        }
+    }
+}

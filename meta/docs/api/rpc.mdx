@@ -6,6 +6,20 @@ icon: "plug"
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
+`meta/capabilities` says what a surface serves: its `methods` name the
+methods the gateway serves there for the mob it is asked about, and on a
+Console that enforces access rules they leave out some that the caller's
+rules do not give. The list is not the caller's permission for a method that
+acts on one agent: such a method is judged when it is called, on the agent
+the request names, and is refused where the caller's rules do not give its
+action on that agent (`-32030` `access_denied`, unless the method's section
+names another answer), whether or not the list names the method. Whether a
+caller may act on one agent is said per agent, by the `affordances` of each
+agent in `GET /console/experience` (see
+[What gets enforced](/concepts/access-control#what-gets-enforced)): a client
+offers an agent's actions from that agent's affordances, and reads the list
+for what the gateway serves.
+
 ## Protocol
 
 - **SDK transport:** JSON lines over stdio (one JSON object per line)
@@ -7373,10 +7387,13 @@ id or step. The key stays recorded; nothing is written again.
 `at` is an RFC 3339 time in UTC, as are the `created_at`, `updated_at` and
 `terminal_at` of a read and the `at` of each decision. The gateway writes
 such a time with the fractional digits its instant has, in groups of three
-up to nine: a time read from the clock has nine almost always, as here, and
-can have six, three or none. A reader must accept any number of fractional
-digits. A time a caller stated, such as `offer_expires_at`, is written by
-the same rule: three digits or none, since it is whole milliseconds.
+up to nine. How many a time read from the clock has depends on the host's
+clock: nine in these examples, which come from a Linux host, and six, three
+or none are as valid. A reader must accept any number of fractional digits.
+A time a caller stated, such as `offer_expires_at`, is written by the same
+rule: three digits or none, since it is whole milliseconds. The gateway's
+output is unchanged: it has written these times so since it has these
+methods, and only the examples here changed, which showed three digits.
 
 A receipt also carries `item` (`{item_id, revision_before?, revision_after}`)
 when its commit changed the subject item, which an offer does not, and

@@ -37,17 +37,60 @@ them.
 
 ### Fixed
 
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in
-  the realtime sidecar. A pre-fix 0.9.21 reader rejects them during replay;
-  once such an event is written, do not roll back to that reader or share the
+  the realtime sidecar. A reader without this fix (0.9.21 and earlier) rejects
+  them during replay.
+  Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents
   `Some`, matching Rust `Option` ordering and generated TLA+ comparisons. This changes comparisons
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
+
+- Mob work-submission refusal guards no longer overlap when a request names
+  a stale session and the member is retiring or lacks a delivery route.
+  Callers keep the existing answers: `MemberNotFound` for retirement and
+  `NotExternallyAddressable` for missing external or peer-only internal
+  delivery, with `StaleSessionBinding` reserved for the remaining stale-session
+  cases.
+
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650, in Cargo.lock, in the example workspaces' lockfiles and
+  in the Bazel locks (`MODULE.bazel.lock` and
+  `tools/bazel/meerkat_live_crates.Cargo.lock`); no other package moves. The
+  workspace now requires `serde_json` 1.0.157 (it required 1.0), and so do
+  the two example workspaces, so a build that resolves `serde_json` with a
+  lock of its own cannot take an earlier version through a Meerkat crate.
+  Both advisories are about the object key that serde_json reserves for its
+  `RawValue` type, `$serde_json::private::RawValue`, in input that is not
+  trusted. RUSTSEC-2026-0650: when a `Value` was read from JSON in which
+  objects with that key are nested in each other, each of them was parsed
+  with a nesting budget of its own, so the limit of 128 levels did not
+  hold, and deep enough nesting overflowed the stack and ended the process.
+  RUSTSEC-2026-0649: a `RawValue` read from a
+  `serde_json::Map<String, Value>`, used as the deserializer, was taken
+  without a check that it holds one JSON value. In 1.0.157 a `RawValue` is
+  checked wherever it is read: its text has to be one JSON value, and an
+  object in it whose first key is the reserved one is refused
+  (`unsupported nesting of RawValue`). The check also runs where a
+  `RawValue` is read from JSON text, so JSON that holds such an object
+  inside a part read as `RawValue` is refused where 1.0.154 accepted it; in
+  this workspace `RawValue` carries the `params` and `result` of JSON-RPC
+  messages and the arguments of tool calls. Two rows of `meerkat-comms` pin
+  the nested form at the plain line classifier: such a line is text, not a
+  structured payload, and it is classified without overflowing the stack at
+  the depth the advisory uses.
 
 ## [0.9.21] - 2026-12-07
 

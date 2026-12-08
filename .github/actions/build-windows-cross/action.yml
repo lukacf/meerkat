@@ -86,36 +86,67 @@ runs:
         path: ${{ runner.temp }}/xwin-cache
         key: xwin-sdk-${{ runner.os }}-cargo-xwin-${{ inputs.cargo-xwin-version }}
 
-    # The largest generated crates peak above 13 GB of resident rustc memory
-    # at four parallel jobs (measured 2026-09-18). Linux overcommits, but a
-    # 16 GB hosted runner still needs somewhere to page; swap turns an
-    # OOM kill into a slower tail.
-    - name: Ensure swap
-      shell: bash
-      run: |
-        set -euo pipefail
-        # Hosted runners already mount a /swapfile; top up only when the total
-        # is under 8 GB, with a separate file so the live one is never touched.
-        swap_kb="$(awk '/SwapTotal/ { print $2 }' /proc/meminfo)"
-        if (( swap_kb < 8 * 1024 * 1024 )); then
-          sudo fallocate -l 8G /xwin-swapfile
-          sudo chmod 600 /xwin-swapfile
-          sudo mkswap /xwin-swapfile
-          sudo swapon /xwin-swapfile
-        fi
-        free -g
-
+    # This build is larger than a 16 GB hosted runner (15.6 GiB reported,
+    # 14.3 to 14.7 of it available before the build). Readings of 2026-12-08
+    # on such runners, resident memory plus what was in swap: rustc for the
+    # machine catalog (meerkat-machine-schema) holds 10.7 GiB while it
+    # analyses the crate, and during code generation more the more threads it
+    # gets (15.7 GiB at four jobs, about 8 GiB at two); rustc for
+    # meerkat-runtime 10.8 GiB and for meerkat-mob 12.9 GiB. Cargo starts a
+    # dependent crate as soon as its dependency's metadata exists, so they
+    # overlap: the catalog and runtime side by side held 23 to 24 GiB at
+    # four jobs, with 0.7 GiB of memory left available and 9.9 of 11 GiB of
+    # swap in use. So the build pages. It runs through
+    # scripts/run-memory-limited, whose comments say what a build that takes
+    # a hosted runner's memory does to the runner: swap topped up to 16 GiB,
+    # a memory reading in this step's log every 60 seconds, and the build in
+    # a control group that may hold the machine's memory less 2 GiB, so that
+    # it pages inside its own limit, or loses a process and fails with its
+    # log, and does not take the runner with it.
     - name: Cross-compile surface binaries
       shell: bash
       env:
         CARGO_TARGET_DIR: target
         CARGO_INCREMENTAL: "0"
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
+        # The workflow-ref checkout this action is loaded from.
+        MEMORY_LIMITED: ${{ github.action_path }}/../../../scripts/run-memory-limited
       run: |
         set -euo pipefail
+        # One Cargo job per 7 GiB of the machine's memory, at most one per
+        # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
+        # (15.6 GiB reported), where Cargo's default is four. A machine with
+        # 7 GiB or more per CPU keeps one job per CPU.
+        # Four jobs took 74, 83 and 100 minutes of Cargo on the hosted runner
+        # and two jobs 86, 90 and 110: the runners differ by more than the
+        # job counts do. At four the catalog and meerkat-runtime overlap in
+        # full and the machine pages for about ten minutes; at two they put
+        # 2 to 4 GiB into swap for two or three.
+        # Two jobs do not make the build fit either: of the first builds at
+        # two jobs, two lost their runner about 71 minutes in, one of them a
+        # build of the rkat binary alone. What keeps the runner is the
+        # memory limit.
+        mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+        cpus="$(nproc)"
+        jobs=$(( mem_kib / (7 * 1024 * 1024) ))
+        if (( jobs < 1 )); then
+          jobs=1
+        fi
+        if (( jobs > cpus )); then
+          jobs="${cpus}"
+        fi
+        echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
+        # One command for the four packages. Beyond the catalog,
+        # meerkat-runtime and meerkat-mob nothing in this build is large:
+        # the other libraries and rkat's own rustc held 5 GiB or less, the
+        # three smaller binaries and their linker under 3 GiB each (readings
+        # of 2026-12-08), so building the binaries apart from each other, in
+        # one job or in four, would not change what the build needs.
         # Package names (for cargo build -p); binary names differ via [[bin]].
-        cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
-          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
+        bash "${MEMORY_LIMITED}" "Windows cross-build" \
+          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+            --jobs "${jobs}" \
+            -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 
     - name: Save Windows SDK cache
       if: ${{ inputs.save-sdk-cache == 'true' && !startsWith(github.ref, 'refs/tags/') && steps.sdk-cache.outputs.cache-hit != 'true' }}

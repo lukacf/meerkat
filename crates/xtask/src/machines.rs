@@ -36,6 +36,7 @@ use syn::visit::Visit;
 
 mod detached_delivery;
 mod exclusivity_groups;
+mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod mob_member_removal;
@@ -682,6 +683,31 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("image-terminal coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
+                let witness = image_admission::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // The original payload-domain census remains unchanged.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Image admission witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("image-admission coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -5550,7 +5576,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 143,
+        (VerifyProfile::Ci, "MeerkatMachine") => 137,
         (VerifyProfile::Ci, "MobMachine") => 63,
         _ => 0,
     };
@@ -5619,7 +5645,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 62,
+        "MeerkatMachine" => 56,
         "MobMachine" => 76,
         _ => 0,
     };

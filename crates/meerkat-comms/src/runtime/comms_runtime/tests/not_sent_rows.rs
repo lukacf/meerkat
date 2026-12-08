@@ -41,7 +41,7 @@ impl Entry {
         let params = serde_json::json!({ "probe": format!("{self:?}") });
         let reply_endpoint =
             || parse_peer_address("tcp://127.0.0.1:4311").expect("a reply endpoint");
-        let deadline = || Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = || Instant::now() + std::time::Duration::from_mins(1);
         match self {
             Self::WithId => {
                 runtime

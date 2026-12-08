@@ -97,8 +97,8 @@ them.
   outcome as one the host may have applied.
 
   A send that never held a connection to the host's address is now told
-  apart: the dial failed, it was still waiting when the send's wait
-  (`ack_timeout_secs`) ended, or the address is one that is never dialled.
+  apart: the dial failed, it was still waiting when the send's wait of 30
+  seconds ended, or the address is one that is never dialled.
   The bind or the revoke is refused with the new `MobError::HostUnreachable`
   (wire code `host_unavailable` with the host in `details.host` and the
   address in the message; JSON-RPC code -32026, `rkat` exit status 46), and
@@ -112,9 +112,7 @@ them.
   What does not change: a bind or a revoke that the host's address took and
   that got no usable answer still has an uncertain outcome, and the mob's
   actor still stops until a restart. So does one whose own deadline (60
-  seconds for a bind, 120 for a revoke) ends while it is in flight; with
-  `ack_timeout_secs` set to 0, or to that deadline or more, that includes a
-  dial that is still waiting.
+  seconds for a bind, 120 for a revoke) ends while it is in flight.
 
   In `meerkat-comms` only the exact-correlation peer requests change
   (`CommsRuntime::send_peer_request_with_id`,

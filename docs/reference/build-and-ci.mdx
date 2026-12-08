@@ -636,7 +636,9 @@ part rows compiles and a part row that would select no test of its own.
 `scripts/affected-tests.mjs` prints the same part rows for a local run. The
 `integration` job
 gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
-swap before the build, one build job, and the memory readings after it. A
+swap before the build, the unit jobs' build-job count (one on a runner with
+less than 48 GiB of memory, eight from there on), and the memory readings
+after it. A
 reader whose features need live-provider credentials
 (`integration-real-tests`, `openai-live-e2e`) runs in no CI lane: the plan
 names it (`reader_not_run`) and the `CI gate` prints it. Documentation inside a

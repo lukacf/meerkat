@@ -201,15 +201,19 @@ them.
   successors from all nine Running refusal classifications and exercises
   missing-action and reachable-overlap controls.
 
-- The Clippy row over every target of `meerkat-meta` takes its build-job
-  count from its runner's memory. It ran one build job on every runner, a
-  rule written for hosted runners with 15 GiB, on which the crate's library
-  and its library test target must not be checked side by side. On a push
-  runner with 30 processors and 117.9 GiB that made the crate's 258 units
-  run one after another: 187 minutes, with 16 GiB in use at the most. From
-  48 GiB of memory on the row now runs eight build jobs; below, one, as
-  before. The lint command is unchanged, and so are its targets, features
-  and lints. CI only.
+- The CI rows that build or check `meerkat-meta` for itself take their
+  build-job count from their runner's memory: the Clippy row over every
+  target, the unit rows, a reader row of the crate's library, and the
+  closure check of every target with every feature. Each ran one build job
+  on every runner, a rule written for hosted runners with 15 GiB, on which
+  the crate's library and its library test target must not be built side
+  by side. On push runners with 30 and 32 processors and 118 to 126 GiB the
+  rule made a row's units of the crate run one after another: 187 minutes
+  for the Clippy row's 258 units, with 16 GiB in use at the most, and 100
+  to 138 minutes for each of the three unit rows that also build the
+  crate's binaries. From 48 GiB of memory on such a row now runs eight
+  build jobs; below, one, as before. The commands are unchanged, and so are
+  their targets, features, lints and tests. CI only.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event

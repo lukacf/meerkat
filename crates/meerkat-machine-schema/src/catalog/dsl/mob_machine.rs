@@ -12468,6 +12468,9 @@ macro_rules! mob_catalog_machine_dsl {
         transition RecoverRosterMemberRetiringRunning {
             on signal RecoverRosterMemberRetiring { agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id }
             guard { self.lifecycle_phase == Phase::Running }
+            // Exact recovery replay belongs to the no-op arm below. Advancing
+            // the topology epoch again would invalidate unchanged authority.
+            guard "not_already_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring) }
             guard "runtime_recovered" { self.live_runtime_ids.contains(agent_runtime_id) == true }
             guard "identity_matches" { self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id) }
             guard "generation_matches" { self.identity_runtime_generations.get_copied(agent_identity) == Some(generation) }
@@ -14573,7 +14576,9 @@ macro_rules! mob_catalog_machine_dsl {
         // entry, or to a name reserved unreadable, is refused as an identity
         // member whatever session it names: a stale session answer would
         // invite a retry that can only be refused again, so this arm never
-        // answers it.
+        // answers it. Retirement and missing external/internal delivery
+        // routes also keep their earlier refusal: a stale expected session
+        // must not enable a second classification beside those answers.
         transition ResolveSubmitWorkRejectionStaleSessionBinding {
             on input ResolveSubmitWorkRejection { agent_identity, agent_runtime_id, fence_token, expected_session_id, origin }
             guard { self.lifecycle_phase == Phase::Running }
@@ -14586,6 +14591,16 @@ macro_rules! mob_catalog_machine_dsl {
                 origin != WorkOrigin::External
                 || (self.identity_entry_origins.contains_key(agent_identity) == false
                     && self.identity_entry_unreadable.contains(agent_identity) == false)
+            }
+            guard "member_not_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring) }
+            guard "external_addressability_not_rejected" {
+                origin != WorkOrigin::External
+                || self.externally_addressable_runtime_ids.contains(agent_runtime_id)
+            }
+            guard "internal_route_not_rejected" {
+                origin != WorkOrigin::Internal
+                || self.member_session_bindings.get_cloned(agent_identity) != None
+                || self.member_peer_ids.contains_key(agent_identity)
             }
             update {}
             to Running
@@ -22958,10 +22973,13 @@ macro_rules! mob_catalog_machine_dsl {
             to Destroyed
             emit AuthorizeMobEventRouterMemberRemoval { agent_identity: agent_identity }
         }
+        // An unbound identity is handled by the preceding arms even when its
+        // runtime is gone. Keep that priority and its identical authorization.
         transition AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Running }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Running
@@ -22971,6 +22989,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Stopped
@@ -22980,6 +22999,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Completed
@@ -22989,6 +23009,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Destroyed }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Destroyed

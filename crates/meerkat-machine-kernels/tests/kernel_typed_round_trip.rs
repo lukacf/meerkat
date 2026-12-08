@@ -84,6 +84,122 @@ fn option_some(value: KernelValue) -> KernelValue {
     )]))
 }
 
+/// Guard-level dispatch matrix, including the syntactic Destroyed arms.
+/// The mapped Destroyed fixtures are deliberately stronger than reachability:
+/// ordinary destruction clears the identity. TLC separately witnesses the
+/// overlap through real transitions in Running, Stopped and Completed.
+#[test]
+fn mob_router_member_removal_has_one_arm_in_each_phase() {
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for phase_name in ["Running", "Stopped", "Completed", "Destroyed"] {
+        for (present, bound, live, expected_arm) in [
+            (false, false, false, Some("Missing")),
+            (true, false, true, Some("Unbound")),
+            (true, true, true, None),
+            (true, false, false, Some("Unbound")),
+            (true, true, false, Some("RuntimeNotLive")),
+        ] {
+            checked += 1;
+            let identity = named_string("AgentIdentity", "member");
+            let runtime = named_string("AgentRuntimeId", "runtime");
+            let mut state = kernel.initial_state().expect("initial Mob state");
+            state.phase = phase(phase_name);
+            if present {
+                state.fields.insert(
+                    field("identity_to_runtime"),
+                    KernelValue::Map(BTreeMap::from([(identity.clone(), runtime.clone())])),
+                );
+            }
+            if bound {
+                state.fields.insert(
+                    field("member_session_bindings"),
+                    KernelValue::Map(BTreeMap::from([(
+                        identity.clone(),
+                        named_string("SessionId", "session"),
+                    )])),
+                );
+            }
+            if live {
+                state.fields.insert(
+                    field("live_runtime_ids"),
+                    KernelValue::Set(std::collections::BTreeSet::from([runtime])),
+                );
+            }
+            let result = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("AuthorizeMobEventRouterMemberRemoval"),
+                    fields: BTreeMap::from([(field("agent_identity"), identity.clone())]),
+                },
+            );
+            match (expected_arm, result) {
+                (Some(arm), Ok(result)) => {
+                    assert_eq!(result.transition, transition(&format!("AuthorizeMobEventRouterMemberRemoval{arm}{phase_name}")));
+                    assert_eq!(result.next_state, state, "authorization changes no field");
+                    assert_eq!(result.effects, vec![KernelEffect {
+                        variant: effect("AuthorizeMobEventRouterMemberRemoval"),
+                        fields: BTreeMap::from([(field("agent_identity"), identity)]),
+                    }]);
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                (expected, actual) => failures.push(format!("phase={phase_name} present={present} bound={bound} live={live}, expected {expected:?}, got {actual:?}")),
+            }
+        }
+    }
+    assert_eq!(checked, 20);
+    assert!(
+        failures.is_empty(),
+        "removal authorization must have one arm or refuse a live bound member:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A reachable native-dispatch witness for the two formerly agreeing arms.
+/// Keep this path in the suite that enables debug exclusivity assertions.
+#[test]
+fn mob_unbound_destroyed_runtime_removal_preserves_state_and_authorizes_once() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal,
+        SpawnPolicyRuntimeMode,
+    };
+
+    let identity = AgentIdentity::from("member");
+    let runtime = AgentRuntimeId::from("runtime");
+    let mut authority = MobMachineAuthority::new();
+    authority
+        .apply_signal(MobMachineSignal::RecoverRosterMember {
+            agent_identity: identity.clone(),
+            agent_runtime_id: runtime.clone(),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            profile_name: "worker".into(),
+            runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+            external_addressable: false,
+        })
+        .expect("recover unbound member");
+    authority
+        .apply_signal(MobMachineSignal::ObserveRuntimeDestroyed {
+            agent_runtime_id: runtime,
+            fence_token: FenceToken(1),
+        })
+        .expect("observe the recovered runtime ending");
+    let before = authority.state().clone();
+    let removal = authority
+        .apply(MobMachineInput::AuthorizeMobEventRouterMemberRemoval {
+            agent_identity: identity.clone(),
+        })
+        .expect("authorize removal of the unbound, nonlive member");
+    assert_eq!(authority.state(), &before);
+    assert!(matches!(
+        removal.effects(),
+        [MobMachineEffect::AuthorizeMobEventRouterMemberRemoval { agent_identity }]
+            if agent_identity == &identity
+    ));
+}
+
 /// TLC found that a duplicate delta on a discarded response enabled both
 /// InvalidOrDuplicate and Discarded. Check the entire finite classifier,
 /// including parity with the production mutator's existing first-arm priority.
@@ -248,6 +364,244 @@ fn realtime_assistant_delta_has_one_arm_and_preserves_duplicate_priority() {
             }
         }
     }
+}
+
+/// A stale expected session must not compete with an earlier refusal. TLC
+/// found all three overlaps after roster recovery: external addressability,
+/// peer-only internal delivery, and retirement. Reach those states through
+/// ordinary signals, then compare the exhaustive kernel with the mutator's
+/// existing refusal priority, including requests that need no refusal.
+#[test]
+fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal, SessionId,
+        SpawnPolicyRuntimeMode, SubmitWorkRejectReasonKind as Reason, WorkOrigin,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut ambiguities = Vec::new();
+    let mut checked = 0;
+    for externally_addressable in [false, true] {
+        // Peer-only and session-bound members, both live and retiring, are
+        // reachable through ordinary recovery and retirement signals.
+        for (bound, retiring) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut authority = MobMachineAuthority::new();
+            let mut state = kernel.initial_state().expect("initial Mob state");
+            let mut advance = |name: &str, fields, actual_signal| {
+                state = kernel
+                    .transition_signal(
+                        &state,
+                        &KernelSignal {
+                            variant: signal(name),
+                            fields,
+                        },
+                    )
+                    .expect("the recovery/retirement signal has one arm")
+                    .next_state;
+                authority
+                    .apply_signal(actual_signal)
+                    .expect("mutator reaches the same state");
+            };
+            advance(
+                "RecoverRosterMember",
+                BTreeMap::from([
+                    (
+                        field("agent_identity"),
+                        named_string("AgentIdentity", "member"),
+                    ),
+                    (
+                        field("agent_runtime_id"),
+                        named_string("AgentRuntimeId", "runtime"),
+                    ),
+                    (field("fence_token"), named_u64("FenceToken", 1)),
+                    (field("generation"), named_u64("Generation", 1)),
+                    (field("profile_name"), KernelValue::String("worker".into())),
+                    (
+                        field("runtime_mode"),
+                        named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                    ),
+                    (
+                        field("external_addressable"),
+                        KernelValue::Bool(externally_addressable),
+                    ),
+                ]),
+                MobMachineSignal::RecoverRosterMember {
+                    agent_identity: AgentIdentity::from("member"),
+                    agent_runtime_id: AgentRuntimeId::from("runtime"),
+                    fence_token: FenceToken(1),
+                    generation: Generation(1),
+                    profile_name: "worker".into(),
+                    runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                    external_addressable: externally_addressable,
+                },
+            );
+            if bound {
+                advance(
+                    "RecoverMemberSessionBinding",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (
+                            field("bridge_session_id"),
+                            named_string("SessionId", "current"),
+                        ),
+                        (field("replacing"), KernelValue::None),
+                    ]),
+                    MobMachineSignal::RecoverMemberSessionBinding {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        bridge_session_id: SessionId::from("current"),
+                        replacing: None,
+                    },
+                );
+            }
+            if retiring {
+                advance(
+                    "RetireMember",
+                    BTreeMap::from([
+                        (
+                            field("agent_identity"),
+                            named_string("AgentIdentity", "member"),
+                        ),
+                        (
+                            field("agent_runtime_id"),
+                            named_string("AgentRuntimeId", "runtime"),
+                        ),
+                        (field("fence_token"), named_u64("FenceToken", 1)),
+                        (
+                            field("session_id"),
+                            if bound {
+                                option_some(named_string("SessionId", "current"))
+                            } else {
+                                KernelValue::None
+                            },
+                        ),
+                    ]),
+                    MobMachineSignal::RetireMember {
+                        agent_identity: AgentIdentity::from("member"),
+                        agent_runtime_id: AgentRuntimeId::from("runtime"),
+                        fence_token: FenceToken(1),
+                        session_id: bound.then(|| SessionId::from("current")),
+                    },
+                );
+            }
+            for (origin_name, origin) in [
+                ("External", WorkOrigin::External),
+                ("Internal", WorkOrigin::Internal),
+                ("Ingest", WorkOrigin::Ingest),
+            ] {
+                for expected_session in [None, Some("current"), Some("stale")] {
+                    for fence in [1, 2] {
+                        checked += 1;
+                        let expected = if fence != 1 {
+                            Some(Reason::StaleFenceToken)
+                        } else if retiring {
+                            Some(Reason::MemberNotFound)
+                        } else if (origin == WorkOrigin::External && !externally_addressable)
+                            || (origin == WorkOrigin::Internal && !bound)
+                        {
+                            Some(Reason::NotExternallyAddressable)
+                        } else if expected_session.is_some()
+                            && expected_session != bound.then_some("current")
+                        {
+                            Some(Reason::StaleSessionBinding)
+                        } else {
+                            None
+                        };
+                        let result = kernel.transition(
+                            &state,
+                            &KernelInput {
+                                variant: input("ResolveSubmitWorkRejection"),
+                                fields: BTreeMap::from([
+                                    (
+                                        field("agent_identity"),
+                                        named_string("AgentIdentity", "member"),
+                                    ),
+                                    (
+                                        field("agent_runtime_id"),
+                                        named_string("AgentRuntimeId", "runtime"),
+                                    ),
+                                    (field("fence_token"), named_u64("FenceToken", fence)),
+                                    (
+                                        field("expected_session_id"),
+                                        expected_session.map_or(KernelValue::None, |s| {
+                                            option_some(named_string("SessionId", s))
+                                        }),
+                                    ),
+                                    (field("origin"), named_variant("WorkOrigin", origin_name)),
+                                ]),
+                            },
+                        );
+                        match result {
+                            Ok(result) => {
+                                assert_eq!(result.next_state, state, "a refusal changes no state");
+                                let [answer] = result.effects.as_slice() else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(answer.variant, effect("SubmitWorkRejected"));
+                                let reason = expected.expect("a refusal is required");
+                                assert_eq!(
+                                    answer.fields.get(&field("reason")),
+                                    Some(&named_variant(
+                                        "SubmitWorkRejectReasonKind",
+                                        &format!("{reason:?}")
+                                    ))
+                                );
+                            }
+                            Err(TransitionRefusal::NoMatchingTransition { .. }) => {
+                                assert_eq!(expected, None);
+                            }
+                            Err(TransitionRefusal::AmbiguousTransition { transitions, .. }) => {
+                                ambiguities.push(format!("external={externally_addressable} bound={bound} retiring={retiring} origin={origin_name} expected_session={expected_session:?} fence={fence}: {transitions:?}"));
+                            }
+                            Err(error) => panic!("unexpected refusal: {error}"),
+                        }
+                        let before = authority.state().clone();
+                        let actual = MobMachineMutator::apply(
+                            &mut authority,
+                            MobMachineInput::ResolveSubmitWorkRejection {
+                                agent_identity: AgentIdentity::from("member"),
+                                agent_runtime_id: AgentRuntimeId::from("runtime"),
+                                fence_token: FenceToken(fence),
+                                expected_session_id: expected_session.map(SessionId::from),
+                                origin,
+                            },
+                        );
+                        match expected {
+                            Some(reason) => {
+                                let actual = actual.expect("the existing refusal still applies");
+                                let [
+                                    MobMachineEffect::SubmitWorkRejected {
+                                        reason: actual_reason,
+                                        ..
+                                    },
+                                ] = actual.effects()
+                                else {
+                                    panic!("one refusal effect")
+                                };
+                                assert_eq!(*actual_reason, reason);
+                            }
+                            None => assert!(actual.is_err(), "no refusal should be manufactured"),
+                        }
+                        assert_eq!(authority.state(), &before);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 144);
+    assert!(
+        ambiguities.is_empty(),
+        "refusal guards overlap:\n{}",
+        ambiguities.join("\n")
+    );
 }
 
 fn identity_reconciliation_fields(
@@ -427,6 +781,123 @@ fn commit_membership_ack_fields() -> Vec<(FieldId, KernelValue)> {
         (field("provision_operation_id"), KernelValue::None),
         (field("definition_wiring_exempt"), KernelValue::Bool(false)),
     ]
+}
+
+#[test]
+fn mob_progress_option_order_matches_the_dsl_mutator() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, MobMachineAuthority, MobMachineInput, MobMachineMutator,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut state = kernel.initial_state().expect("initial state");
+    let mut authority = MobMachineAuthority::new();
+    // Cover all seven progress arms, including the first observation with
+    // no timestamp, an equal timestamp, a stale timestamp, and u64's edge.
+    for (member, at, open, token, arm) in [
+        ("worker", 1_000, true, "first", "ChangedOpen"),
+        ("worker", 1_000, true, "first", "UnchangedOpenHealthy"),
+        ("worker", 61_000, true, "first", "UnchangedOpenDegraded"),
+        ("worker", 301_000, true, "first", "UnchangedOpenWedged"),
+        ("worker", 60_000, false, "stale", "Stale"),
+        ("worker", 301_000, false, "first", "UnchangedIdle"),
+        ("worker", 301_001, false, "next", "ChangedIdle"),
+        ("edge", u64::MAX - 1, true, "edge", "ChangedOpen"),
+        ("edge", u64::MAX, true, "edge", "UnchangedOpenHealthy"),
+        ("edge", u64::MAX - 1, false, "stale", "Stale"),
+    ] {
+        let identity = AgentIdentity::from(member);
+        let key = named_string("AgentIdentity", member);
+        let in_flight = u64::from(open);
+        let outcome = kernel
+            .transition(
+                &state,
+                &KernelInput {
+                    variant: input("ObserveMemberProgress"),
+                    fields: BTreeMap::from([
+                        (field("agent_identity"), key.clone()),
+                        (field("run_open"), KernelValue::Bool(open)),
+                        (field("in_flight_work"), KernelValue::U64(in_flight)),
+                        (field("progress_token"), KernelValue::String(token.into())),
+                        (field("observed_at_ms"), KernelValue::U64(at)),
+                    ]),
+                },
+            )
+            .expect("progress observation is accepted");
+        assert_eq!(
+            outcome.transition,
+            transition(&format!("ObserveMemberProgress{arm}Running"))
+        );
+        assert!(outcome.effects.is_empty());
+        if arm == "Stale" {
+            assert_eq!(
+                outcome.next_state, state,
+                "a stale observation changes nothing"
+            );
+        }
+        state = outcome.next_state;
+        let applied = MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::ObserveMemberProgress {
+                agent_identity: identity.clone(),
+                run_open: open,
+                in_flight_work: in_flight,
+                progress_token: token.into(),
+                observed_at_ms: at,
+            },
+        )
+        .expect("DSL progress observation is accepted");
+        assert!(applied.effects().is_empty());
+        let typed = authority.state();
+        // Compare every state field this input can update, not just which
+        // arm the interpreter reports. The first observation must populate
+        // these maps instead of silently taking the stale/no-op arm.
+        for (name, expected) in [
+            (
+                "member_last_observed_at_ms",
+                KernelValue::U64(typed.member_last_observed_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_at_ms",
+                KernelValue::U64(typed.member_last_progress_at_ms[&identity]),
+            ),
+            (
+                "member_last_progress_event",
+                named_variant(
+                    "MemberProgressEventKind",
+                    &format!("{:?}", typed.member_last_progress_event[&identity]),
+                ),
+            ),
+            (
+                "member_health_class",
+                named_variant(
+                    "MemberHealthClass",
+                    &format!("{:?}", typed.member_health_class[&identity]),
+                ),
+            ),
+            (
+                "member_run_open",
+                KernelValue::Bool(typed.member_run_open[&identity]),
+            ),
+            (
+                "member_in_flight_work",
+                KernelValue::U64(typed.member_in_flight_work[&identity]),
+            ),
+            (
+                "member_progress_tokens",
+                KernelValue::String(typed.member_progress_tokens[&identity].clone()),
+            ),
+        ] {
+            let KernelValue::Map(actual) = &state.fields[&field(name)] else {
+                panic!("{name} must be a map");
+            };
+            assert_eq!(
+                actual.get(&key),
+                Some(&expected),
+                "{name} at {member}/{at}/{arm}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1041,5 +1512,504 @@ mod auth_freshness_boundary {
         assert_eq!(at_window_boundary.next_state.phase, phase("Valid"));
         let at_expiry = observe(&kernel, &at_window_boundary.next_state, 1_000, 60);
         assert_expired(&at_expiry);
+    }
+}
+
+/// Replaying retirement recovery must not invalidate an unchanged topology.
+/// The signal currently has no runtime caller, but the public machine API and
+/// TLC can reach it. Exercise both peer-only and session-bound live members.
+#[test]
+fn mob_retiring_recovery_replay_changes_no_state_and_emits_nothing() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineSignal, MobMemberState, SessionId, SpawnPolicyRuntimeMode,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut failures = Vec::new();
+    for bound in [false, true] {
+        let identity = AgentIdentity::from("member");
+        let runtime = AgentRuntimeId::from("runtime");
+        let mut authority = MobMachineAuthority::new();
+        let mut state = kernel.initial_state().expect("initial Mob state");
+        let roster = KernelSignal {
+            variant: signal("RecoverRosterMember"),
+            fields: BTreeMap::from([
+                (
+                    field("agent_identity"),
+                    named_string("AgentIdentity", "member"),
+                ),
+                (
+                    field("agent_runtime_id"),
+                    named_string("AgentRuntimeId", "runtime"),
+                ),
+                (field("fence_token"), named_u64("FenceToken", 1)),
+                (field("generation"), named_u64("Generation", 1)),
+                (field("profile_name"), KernelValue::String("worker".into())),
+                (
+                    field("runtime_mode"),
+                    named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                ),
+                (field("external_addressable"), KernelValue::Bool(false)),
+            ]),
+        };
+        state = kernel
+            .transition_signal(&state, &roster)
+            .expect("recover roster")
+            .next_state;
+        authority
+            .apply_signal(MobMachineSignal::RecoverRosterMember {
+                agent_identity: identity.clone(),
+                agent_runtime_id: runtime.clone(),
+                fence_token: FenceToken(1),
+                generation: Generation(1),
+                profile_name: "worker".into(),
+                runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                external_addressable: false,
+            })
+            .expect("recover typed roster");
+        if bound {
+            state = kernel
+                .transition_signal(
+                    &state,
+                    &KernelSignal {
+                        variant: signal("RecoverMemberSessionBinding"),
+                        fields: BTreeMap::from([
+                            (
+                                field("agent_identity"),
+                                named_string("AgentIdentity", "member"),
+                            ),
+                            (
+                                field("agent_runtime_id"),
+                                named_string("AgentRuntimeId", "runtime"),
+                            ),
+                            (
+                                field("bridge_session_id"),
+                                named_string("SessionId", "current"),
+                            ),
+                            (field("replacing"), KernelValue::None),
+                        ]),
+                    },
+                )
+                .expect("recover session binding")
+                .next_state;
+            authority
+                .apply_signal(MobMachineSignal::RecoverMemberSessionBinding {
+                    agent_identity: identity.clone(),
+                    agent_runtime_id: runtime.clone(),
+                    bridge_session_id: SessionId::from("current"),
+                    replacing: None,
+                })
+                .expect("recover typed session binding");
+        }
+        let recovery = KernelSignal {
+            variant: signal("RecoverRosterMemberRetiring"),
+            fields: BTreeMap::from([
+                (
+                    field("agent_identity"),
+                    named_string("AgentIdentity", "member"),
+                ),
+                (
+                    field("agent_runtime_id"),
+                    named_string("AgentRuntimeId", "runtime"),
+                ),
+                (field("fence_token"), named_u64("FenceToken", 1)),
+                (field("generation"), named_u64("Generation", 1)),
+                (
+                    field("session_id"),
+                    if bound {
+                        option_some(named_string("SessionId", "current"))
+                    } else {
+                        KernelValue::None
+                    },
+                ),
+                (field("host_id"), KernelValue::None),
+            ]),
+        };
+        let typed_recovery = MobMachineSignal::RecoverRosterMemberRetiring {
+            agent_identity: identity,
+            agent_runtime_id: runtime.clone(),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            session_id: bound.then(|| SessionId::from("current")),
+            host_id: None,
+        };
+        let epoch_before = authority.state().topology_epoch;
+        let first = kernel
+            .transition_signal(&state, &recovery)
+            .expect("fresh retirement recovery");
+        assert_eq!(
+            first.transition,
+            transition("RecoverRosterMemberRetiringRunning")
+        );
+        assert!(first.effects.is_empty());
+        let typed_first = authority
+            .apply_signal(typed_recovery.clone())
+            .expect("typed fresh retirement recovery");
+        assert!(typed_first.effects().is_empty());
+        assert_eq!(
+            authority.state().member_state_markers.get(&runtime),
+            Some(&MobMemberState::Retiring)
+        );
+        assert!(authority.state().live_runtime_ids.contains(&runtime));
+        assert_eq!(authority.state().topology_epoch, epoch_before + 1);
+        let after_first = authority.state().clone();
+
+        let second = kernel.transition_signal(&first.next_state, &recovery);
+        let typed_second = authority
+            .apply_signal(typed_recovery)
+            .expect("typed retirement replay");
+        assert!(typed_second.effects().is_empty(), "replay emits no effect");
+        if authority.state() != &after_first {
+            failures.push(format!(
+                "bound={bound}: typed replay changed state; epoch {} -> {}",
+                after_first.topology_epoch,
+                authority.state().topology_epoch
+            ));
+        }
+        match second {
+            Ok(second) => {
+                assert_eq!(
+                    second.transition,
+                    transition("RecoverRosterMemberRetiringReplay")
+                );
+                assert_eq!(
+                    second.next_state, first.next_state,
+                    "every kernel field stays unchanged"
+                );
+                assert!(second.effects.is_empty(), "kernel replay emits no effect");
+            }
+            Err(error) => {
+                failures.push(format!("bound={bound}: exhaustive replay refused: {error}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "retirement replay violated idempotence:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn meerkat_agreeing_recovered_record_classifiers_preserve_answers() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let state = kernel
+        .transition_signal(
+            &kernel.initial_state().expect("initial state"),
+            &KernelSignal {
+                variant: signal("Initialize"),
+                fields: BTreeMap::new(),
+            },
+        )
+        .expect("initialize")
+        .next_state;
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for kind in [
+        "BackgroundToolCapacitySlot",
+        "BackgroundToolOp",
+        "MobMemberChild",
+        "DetachedJobWait",
+    ] {
+        for status in [
+            "Absent",
+            "Provisioning",
+            "Running",
+            "Retiring",
+            "Completed",
+            "Failed",
+            "Aborted",
+            "Cancelled",
+            "Retired",
+            "Terminated",
+        ] {
+            for witnesses in 0_u8..8 {
+                checked += 1;
+                let nonterminal =
+                    matches!(status, "Absent" | "Provisioning" | "Running" | "Retiring");
+                let expected = if kind == "BackgroundToolCapacitySlot" {
+                    Some((
+                        "ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle",
+                        "DiscardRecoveredOperationRecord",
+                    ))
+                } else if (!nonterminal && witnesses == 7)
+                    || (kind == "DetachedJobWait" && status == "Running" && witnesses == 0)
+                {
+                    Some((
+                        "ClassifyRecoveredOperationRecordRetainIdle",
+                        "RetainTerminalRecord",
+                    ))
+                } else if nonterminal && witnesses == 0 {
+                    Some((
+                        "ClassifyRecoveredOperationRecordDiscardIdle",
+                        "DiscardRecoveredOperationRecord",
+                    ))
+                } else {
+                    None
+                };
+                let result = kernel.transition(
+                    &state,
+                    &KernelInput {
+                        variant: input("ClassifyRecoveredOperationRecord"),
+                        fields: BTreeMap::from([
+                            (
+                                field("operation_id"),
+                                KernelValue::String("operation".into()),
+                            ),
+                            (field("status"), named_variant("OperationStatus", status)),
+                            (field("kind"), named_variant("OperationKind", kind)),
+                            (
+                                field("terminal_outcome_present"),
+                                KernelValue::Bool(witnesses & 1 != 0),
+                            ),
+                            (
+                                field("terminal_payload_present"),
+                                KernelValue::Bool(witnesses & 2 != 0),
+                            ),
+                            (
+                                field("completion_sequence_present"),
+                                KernelValue::Bool(witnesses & 4 != 0),
+                            ),
+                            (field("source"), KernelValue::None),
+                        ]),
+                    },
+                );
+                match (expected, result) {
+                    (Some((arm, answer)), Ok(result)) => {
+                        assert_eq!(result.transition, transition(arm));
+                        assert_eq!(result.next_state, state);
+                        assert_eq!(result.effects, vec![KernelEffect {
+                            variant: effect(answer),
+                            fields: BTreeMap::from([(field("operation_id"), KernelValue::String("operation".into()))]),
+                        }]);
+                    }
+                    (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                    (expected, actual) => failures.push(format!("kind={kind} status={status} witnesses={witnesses}: expected {expected:?}, got {actual:?}")),
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 320);
+    assert!(
+        failures.is_empty(),
+        "recovered record classification changed:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The TLC trace reaches both obligations in Attached by reusing a replacement
+/// id. Current runtime producers mint independent UUIDs. The other phase rows
+/// below check dispatch directly; they are not claims of TLC reachability.
+#[test]
+fn meerkat_agreeing_recovery_cancellations_preserve_state_and_effect() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for phase_name in ["Idle", "Attached", "Running", "Retired", "Stopped"] {
+        for (context, result_obligation, ended, expected_arm) in [
+            (None, None, 0, None),
+            (Some(("replacement", "session")), None, 0, Some("Context")),
+            (
+                None,
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("other", "session")),
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("other", "session")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("replacement", "other")),
+                Some(("replacement", "session")),
+                0,
+                Some("DelegationResult"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "other")),
+                0,
+                Some("Context"),
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                1,
+                None,
+            ),
+            (
+                Some(("replacement", "session")),
+                Some(("replacement", "session")),
+                2,
+                None,
+            ),
+        ] {
+            checked += 1;
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            for (prefix, obligation) in [("context", context), ("result", result_obligation)] {
+                if let Some((replacement, session)) = obligation {
+                    for (suffix, value) in [("replacement", replacement), ("session", session)] {
+                        state.fields.insert(
+                            field(&format!("live_{prefix}_recovery_{suffix}_by_channel")),
+                            KernelValue::Map(BTreeMap::from([(
+                                KernelValue::String("closing".into()),
+                                KernelValue::String(value.into()),
+                            )])),
+                        );
+                    }
+                }
+            }
+            if ended == 1 {
+                state.fields.insert(
+                    field("live_cancelled_recovery_channels"),
+                    KernelValue::Set(std::collections::BTreeSet::from([KernelValue::String(
+                        "replacement".into(),
+                    )])),
+                );
+            } else if ended == 2 {
+                state.fields.insert(
+                    field("live_channel_session_by_channel"),
+                    KernelValue::Map(BTreeMap::from([(
+                        KernelValue::String("replacement".into()),
+                        KernelValue::String("session".into()),
+                    )])),
+                );
+            }
+            let mut fields = BTreeMap::from([
+                (field("session_id"), KernelValue::String("session".into())),
+                (
+                    field("closing_channel_id"),
+                    KernelValue::String("closing".into()),
+                ),
+                (
+                    field("replacement_channel_id"),
+                    KernelValue::String("replacement".into()),
+                ),
+            ]);
+            let effect_fields = fields.clone();
+            for name in [
+                "retained_sessions",
+                "retained_cursors",
+                "retained_digests",
+                "retained_commits",
+                "retained_dispositions",
+                "retained_append_by_cursor",
+            ] {
+                fields.insert(field(name), KernelValue::Map(BTreeMap::new()));
+            }
+            let result = kernel.transition(
+                &state,
+                &KernelInput {
+                    variant: input("CancelLiveRecoveryObligation"),
+                    fields,
+                },
+            );
+            match (expected_arm, result) {
+                (Some(arm), Ok(result)) => {
+                    assert_eq!(result.transition, transition(&format!("CancelLive{arm}RecoveryObligation{phase_name}")));
+                    let mut expected = state.clone();
+                    expected.fields.insert(field("live_cancelled_recovery_channels"), KernelValue::Set(std::collections::BTreeSet::from([KernelValue::String("replacement".into())])));
+                    assert_eq!(result.next_state, expected);
+                    assert_eq!(result.effects, vec![KernelEffect { variant: effect("LiveRecoveryObligationCancelled"), fields: effect_fields }]);
+                }
+                (None, Err(TransitionRefusal::NoMatchingTransition { .. })) => {}
+                (expected, actual) => failures.push(format!("phase={phase_name}, context={context:?}, result={result_obligation:?}, ended={ended}: expected {expected:?}, got {actual:?}")),
+            }
+        }
+    }
+    assert_eq!(checked, 50);
+    assert!(
+        failures.is_empty(),
+        "recovery cancellation changed:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let record = |record_phase: &str| KernelValue::Named {
+        type_name: NamedTypeId::parse("ModelRoutingHandoffRecord").expect("record type"),
+        value: Box::new(KernelValue::Map(BTreeMap::from([
+            (
+                KernelValue::String("phase".into()),
+                named_variant("RoutingHandoffPhase", record_phase),
+            ),
+            (
+                KernelValue::String("originating_run".into()),
+                KernelValue::String("run".into()),
+            ),
+            (
+                KernelValue::String("target_model".into()),
+                KernelValue::String("model".into()),
+            ),
+            (
+                KernelValue::String("applied_model".into()),
+                if record_phase == "Realized" {
+                    option_some(named_string("RoutingAppliedModel", "model"))
+                } else {
+                    KernelValue::None
+                },
+            ),
+            (
+                KernelValue::String("denial_reason".into()),
+                KernelValue::None,
+            ),
+        ]))),
+    };
+    for phase_name in ["Idle", "Attached", "Running"] {
+        for record_phase in ["Claimed", "Realized"] {
+            let observed = record(record_phase);
+            let mut state = kernel.initial_state().expect("initial state");
+            state.phase = phase(phase_name);
+            state.fields.insert(
+                field("session_id"),
+                option_some(named_string("SessionId", "session")),
+            );
+            state.fields.insert(
+                field("model_routing_handoff"),
+                KernelValue::Map(BTreeMap::from([(
+                    KernelValue::String("request".into()),
+                    observed.clone(),
+                )])),
+            );
+            let result = kernel
+                .transition(
+                    &state,
+                    &KernelInput {
+                        variant: input("ClaimModelRoutingHandoff"),
+                        fields: BTreeMap::from([
+                            (field("request_id"), KernelValue::String("request".into())),
+                            (field("observed"), observed),
+                            (field("record"), record("Claimed")),
+                        ]),
+                    },
+                )
+                .expect("one replay arm");
+            assert_eq!(
+                result.transition,
+                transition(&format!(
+                    "ClaimModelRoutingHandoffAlready{record_phase}{phase_name}"
+                ))
+            );
+            assert_eq!(result.next_state, state);
+            assert!(result.effects.is_empty());
+        }
     }
 }

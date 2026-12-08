@@ -19,7 +19,7 @@ meerkat-session = { path = "../../crates/meerkat-session" }
 meerkat-runtime = { path = "../../crates/meerkat-runtime", default-features = false }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 indexmap = { version = "2", features = ["serde"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

@@ -6,10 +6,12 @@
 //! A spawn names a member that does not exist yet, so the door judges it by
 //! the name alone. The two flags say whether the caller may make a member
 //! under a name of its own choosing (a side chat's): the door's answer for a
-//! name no rule lists. The list names a method that makes a member where
-//! the door would make one under some name: a name no rule lists, or a name
-//! an allow rule lists. The rows sign in as persons, each under rules of its
-//! own, and ask the door.
+//! name no rule lists. The list names a method that makes a new member
+//! where the door would make one under some name: a name no rule lists, or
+//! a name an allow rule lists. `meta/ensure_member` also answers a member
+//! that already holds the name, judged on that member's record, so the list
+//! names it to a caller an allow rule gives the spawn on some agent. The
+//! rows sign in as persons, each under rules of its own, and ask the door.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -79,9 +81,25 @@ const PEOPLE: [(&str, bool, bool); 12] = [
     (DRIVER, false, false),
 ];
 
+/// The persons of the rows who hold the spawn on no agent: one a deny with
+/// no selector takes it from, and one no rule gives it.
+const HOLD_NO_SPAWN: [&str; 2] = [BARRED, DRIVER];
+
+/// A name no member of the rows holds and no rule lists.
+const NEW_NAME: &str = "alpha-new";
+
 /// The methods that make a member under a name their request gives it.
 const MAKE_A_MEMBER: [&str; 5] = [
     "meta/ensure_member",
+    "meta/spawn_helper",
+    "meta/attach_existing_session",
+    "meta/fork_member",
+    "meta/fork_helper",
+];
+
+/// Those of them that answer no member that already holds the name: they
+/// make a new member or nothing.
+const MAKE_A_NEW_MEMBER: [&str; 4] = [
     "meta/spawn_helper",
     "meta/attach_existing_session",
     "meta/fork_member",
@@ -282,13 +300,18 @@ async fn the_spawn_flags_say_what_the_door_answers_a_fork_under_a_new_name() -> 
     Ok(())
 }
 
-/// `meta/capabilities` lists the methods that make a member to a person
-/// the door would make one for under some name, and to no other person of
-/// the rows: to one whose rules give the spawn of a name no rule lists, and
-/// to one an allow rule gives the spawn of a name it lists; not to one
-/// whose spawn is given for a role, for a label or in another mob alone,
-/// and not to one a deny keeps from every name, with or without a selector
-/// on the deny.
+/// `meta/capabilities` lists the methods that make a new member to a
+/// person the door would make one for under some name, and to no other
+/// person of the rows: to one whose rules give the spawn of a name no rule
+/// lists, and to one an allow rule gives the spawn of a name it lists; not
+/// to one whose spawn is given for a role, for a label or in another mob
+/// alone, and not to one a deny keeps from every name, with or without a
+/// selector on the deny.
+///
+/// `meta/ensure_member` also answers a member that already holds the name,
+/// so it is listed to every person an allow rule gives the spawn on some
+/// agent, whatever the rule selects: not to one a deny with no selector
+/// takes the spawn from, and not to one no rule gives it.
 #[tokio::test]
 async fn a_method_that_makes_a_member_is_listed_where_the_door_would_make_one() -> TestResult {
     let (_temp_dir, _runtime, app) = console_of_the_rows().await?;
@@ -305,20 +328,85 @@ async fn a_method_that_makes_a_member_is_listed_where_the_door_would_make_one() 
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let listed: Vec<&str> = MAKE_A_MEMBER
+        let listed: Vec<&str> = MAKE_A_NEW_MEMBER
             .into_iter()
             .filter(|method| methods.contains(&json!(method)))
             .collect();
-        let expected: &[&str] = if under_some_name { &MAKE_A_MEMBER } else { &[] };
+        let expected: &[&str] = if under_some_name {
+            &MAKE_A_NEW_MEMBER
+        } else {
+            &[]
+        };
         if listed != expected {
             wrong.push(format!("{person} is listed {listed:?}"));
+        }
+        let ensure_is_listed = methods.contains(&json!("meta/ensure_member"));
+        if ensure_is_listed == HOLD_NO_SPAWN.contains(&person) {
+            wrong.push(format!(
+                "{person}: meta/ensure_member listed is {ensure_is_listed}"
+            ));
         }
     }
     assert_eq!(
         wrong,
         Vec::<String>::new(),
-        "the methods that make a member are listed to a person the door would make one for \
-         under some name, and to no other"
+        "the methods that make a new member are listed to a person the door would make one \
+         for under some name, and meta/ensure_member to a person who holds the spawn on some \
+         agent"
+    );
+    Ok(())
+}
+
+/// `meta/ensure_member` answers a member that already holds the name it is
+/// given, and makes nothing: the door judges such a request on that
+/// member's record, so a rule for the member's role, or for a label it
+/// carries, passes it. Such a person is listed `meta/ensure_member` and no
+/// method that makes a new member, is answered the member that exists, and
+/// is refused a new name as a spawn.
+#[tokio::test]
+async fn ensure_member_is_listed_and_answers_a_member_that_exists_under_a_rule_for_its_role()
+-> TestResult {
+    let (_temp_dir, runtime, app) = console_of_the_rows().await?;
+    for person in [OF_A_ROLE, OF_A_LABEL] {
+        let bearer = signed_in(person);
+        let capabilities =
+            console_rpc_as(&app, Some(&bearer), "meta/capabilities", json!({})).await;
+        let methods = capabilities["result"]["methods"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let ensured = |name: &str| json!({ "role": "worker", "agent_identity": name });
+        let of_the_member =
+            console_rpc_as(&app, Some(&bearer), "meta/ensure_member", ensured(SOURCE)).await;
+        let of_a_new_name =
+            console_rpc_as(&app, Some(&bearer), "meta/ensure_member", ensured(NEW_NAME)).await;
+        assert!(
+            methods.contains(&json!("meta/ensure_member")),
+            "{person} is listed meta/ensure_member"
+        );
+        assert!(
+            MAKE_A_NEW_MEMBER
+                .into_iter()
+                .all(|method| !methods.contains(&json!(method))),
+            "{person} is listed no method that makes a new member"
+        );
+        assert_eq!(
+            of_the_member["result"]["agent_identity"],
+            json!(SOURCE),
+            "{person} is answered the member that exists: {of_the_member:#}"
+        );
+        assert!(
+            refuses_the_spawn(&of_a_new_name),
+            "{person} is refused a new name as a spawn: {of_a_new_name:#}"
+        );
+    }
+    assert!(
+        runtime
+            .handle()
+            .get_member(&AgentIdentity::from(NEW_NAME))
+            .await?
+            .is_none(),
+        "no member was made under the new name"
     );
     Ok(())
 }

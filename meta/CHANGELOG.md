@@ -91,12 +91,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   withdrawal of a change that waits for a decision.
 
 - Console: what the Console tells a caller of making members now follows
-  what the gateway answers a spawn. A spawn names a member that does not
-  exist yet, so the gateway judges `agent.spawn` on the name alone: an
-  allow with no resource selector gives it, one whose `agents` lists the
-  name or `"*"`, and one whose `mobs` selects the Console's mob, unless a
-  `deny` reaches the name. An allow for a role or a label gives the spawn
-  of no new member, which has neither when the spawn is judged.
+  what the gateway answers a spawn. No decision of the gateway changes:
+  only two flags and a list do. A spawn names a member that does not exist
+  yet, so the gateway judges `agent.spawn` on the name alone: an allow
+  with no resource selector gives it, one whose `agents` lists the name or
+  `"*"`, and one whose `mobs` selects the Console's mob, unless a `deny`
+  reaches the name. An allow for a role or a label gives the spawn of no
+  new member, which has neither when the spawn is judged.
   - `runtime_capabilities.can_spawn_members`, in `GET /console/experience`
     and in `meta/capabilities`, now says in both places whether the caller
     may make a member under a name of its own choosing, which a side chat
@@ -111,23 +112,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     whose rule gives the spawn only for an agent's own name, for a role or
     for a label reads no in both: a side chat has a new name, so such a
     rule forks none.
-  - `meta/capabilities` lists the methods that make a member
-    (`meta/ensure_member`, `meta/spawn_helper`,
-    `meta/attach_existing_session`, `meta/fork_member` and
-    `meta/fork_helper`) to a caller the gateway would make one for under
-    some name: a name no rule lists, or a name an allow rule lists for
-    the caller. They were listed only by a rule with no selector. So a
-    caller whose rule gives the spawn by `agents` or by `mobs` is now
-    listed them. A caller a `deny` keeps from every name by
-    `agents = ["*"]` or by `mobs` is no longer listed them, as a caller
-    kept by a `deny` with no selector never was: the gateway refuses that
-    caller every spawn.
-  - What the list does not tell: `meta/ensure_member` for an agent that
-    already exists is judged on that agent's record, so a rule by role or
-    label passes it though that rule does not list the method; and a rule
-    that lists a name a member already holds lists the forks, though that
-    name is taken. A Console whose access rules are not enforced, or that
-    has no access configuration, answers as before.
+  - `meta/capabilities` lists the methods that make a new member
+    (`meta/spawn_helper`, `meta/attach_existing_session`,
+    `meta/fork_member` and `meta/fork_helper`) to a caller the gateway
+    would make one for under some name: a name no rule lists, or a name an
+    allow rule lists for the caller. They were listed only by a rule with
+    no selector. So a caller whose rule gives the spawn by `agents` or by
+    `mobs` is now listed them. A caller a `deny` keeps from every name by
+    `agents = ["*"]` or by `mobs` is no longer listed them: every call of
+    them by that caller was refused, so no call that worked is lost.
+  - `meta/ensure_member` also answers a member that already holds the
+    name it is given, and makes nothing then: the gateway judges such a
+    request on that member's record, so a rule for the member's role or
+    for a label it carries passes it. It is therefore listed like the
+    changes of one agent in the entry above: to a caller an allow rule
+    gives the spawn, whatever the rule selects, unless a `deny` with no
+    selector takes it. It was listed only by a rule with no selector.
+  - Listed and refused, as before the list changed: `meta/ensure_member`
+    for a new name, to a caller whose rule gives the spawn for a role, a
+    label or another mob, or whom a `deny` with a selector keeps from
+    every name; and a fork or a helper under a name an allow rule lists,
+    where a member already holds that name. A Console whose access rules
+    are not enforced, or that has no access configuration, answers as
+    before.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such

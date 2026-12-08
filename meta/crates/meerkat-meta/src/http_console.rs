@@ -11728,6 +11728,16 @@ fn console_method_makes_the_member_it_names(method: &str) -> bool {
             })
 }
 
+/// Whether `method`, which makes the member it names, also answers a
+/// member that already holds the name. `meta/ensure_member` does: it
+/// answers that member and makes nothing, and the door judges such a
+/// request on that member's record, so a rule for the member's role or for
+/// a label it carries passes it. The list therefore asks it what it asks a
+/// method that acts on an agent that exists.
+fn console_method_also_answers_a_member_that_exists(method: &str) -> bool {
+    method == "meta/ensure_member"
+}
+
 /// Whether `meta/capabilities` lists `method` to the caller of `view`, whose
 /// rules are enforced. Two questions, and the method is listed when either
 /// passes; a method with no access requirements is always listed.
@@ -11753,7 +11763,11 @@ fn console_method_makes_the_member_it_names(method: &str) -> bool {
 /// made under ([`AccessView::may_spawn_under_some_name`]): the first
 /// question reads no deny with a selector, so it kept the method for a
 /// caller a deny keeps from every name, and the action on some agent is
-/// given by a role or a label, which no new member has.
+/// given by a role or a label, which no new member has. The one such
+/// method that also answers a member that exists
+/// ([`console_method_also_answers_a_member_that_exists`]) is asked the two
+/// questions like any other: a rule for a role or a label passes its call
+/// for such a member.
 fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
     let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
         console_rpc_access_requirements(method, request).is_none_or(|requirements| {
@@ -11764,7 +11778,9 @@ fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
         })
     };
     let named = console_requests_naming_an_agent(method);
-    if console_method_makes_the_member_it_names(method) {
+    if console_method_makes_the_member_it_names(method)
+        && !console_method_also_answers_a_member_that_exists(method)
+    {
         return named.iter().any(|request| {
             met(request, &|action| {
                 if action == ACTION_AGENT_SPAWN {
@@ -20327,8 +20343,9 @@ async fn handle_console_runtime_rpc_with_visibility(
             // another field (a change of one agent) is listed to a caller
             // who holds its action on some agent; both are enforced per
             // call. A method that makes the member it names is listed to a
-            // caller the door would make one for under some name
-            // ([`console_method_listed_to`]).
+            // caller the door would make one for under some name; the one
+            // that also answers a member that exists is listed like a
+            // change of one agent ([`console_method_listed_to`]).
             if let Some(view) = access_view.filter(|view| view.enforced()) {
                 methods.retain(|method| console_method_listed_to(view, method));
                 // The purge is irreversible: it is offered only to a caller

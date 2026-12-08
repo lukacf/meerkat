@@ -54192,7 +54192,7 @@ impl RuntimeParityFixture {
             .stop_runtime_executor(&self.session_id, "runtime parity cleanup".to_string())
             .await;
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            RUNTIME_PARITY_FIXTURE_DEADLINE,
             crate::traits::RuntimeControlPlane::destroy(self.adapter.as_ref(), &self.runtime_id),
         )
         .await
@@ -54241,17 +54241,11 @@ enum RuntimeParityRunInterrupt {
     /// It acknowledges the cancel and keeps the run going, so the row shows
     /// the machine right after the interrupt input.
     Acknowledged,
-    /// It ends the run, as an executor that unwinds its turn does: a stop or
-    /// an unregister of the running session can then complete.
-    EndsRun,
 }
 
-/// The interrupt handle of [`RuntimeParityBlockingExecutor`].
-struct RuntimeParityInterruptHandle {
-    /// Present where a cancel ends the run: the notifier the blocked apply
-    /// waits on.
-    release: Option<Arc<Notify>>,
-}
+/// The interrupt handle of [`RuntimeParityBlockingExecutor`]: it
+/// acknowledges a hard cancel and leaves the run as it is.
+struct RuntimeParityInterruptHandle;
 
 #[async_trait::async_trait]
 impl CoreExecutorInterruptHandle for RuntimeParityInterruptHandle {
@@ -54260,9 +54254,6 @@ impl CoreExecutorInterruptHandle for RuntimeParityInterruptHandle {
         _expected_run_id: &RunId,
         _reason: String,
     ) -> Result<bool, CoreExecutorError> {
-        if let Some(release) = &self.release {
-            release.notify_one();
-        }
         Ok(true)
     }
 }
@@ -58513,12 +58504,19 @@ async fn runtime_parity_snapshot_summary(
     })
 }
 
+/// How long a fixture waits for its session to reach the phase it builds,
+/// and for its cleanup to end. The audit builds a fixture for every cell, so
+/// one slow moment on a loaded host must not fail it. Each wait returns as
+/// soon as its condition holds, so the bound costs nothing where the host is
+/// fast.
+const RUNTIME_PARITY_FIXTURE_DEADLINE: Duration = Duration::from_secs(10);
+
 async fn wait_for_runtime_parity_phase(
     adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
     expected: RuntimeState,
 ) {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(RUNTIME_PARITY_FIXTURE_DEADLINE, async {
         loop {
             match adapter.meerkat_machine_spine_snapshot(session_id).await {
                 Some(snapshot) if snapshot.control.phase == expected => break,
@@ -58597,12 +58595,7 @@ async fn build_runtime_parity_fixture_with(
                         interrupt: match run_interrupt {
                             RuntimeParityRunInterrupt::Unreachable => None,
                             RuntimeParityRunInterrupt::Acknowledged => {
-                                Some(Arc::new(RuntimeParityInterruptHandle { release: None }))
-                            }
-                            RuntimeParityRunInterrupt::EndsRun => {
-                                Some(Arc::new(RuntimeParityInterruptHandle {
-                                    release: Some(Arc::clone(&allow_finish)),
-                                }))
+                                Some(Arc::new(RuntimeParityInterruptHandle))
                             }
                         },
                     }),
@@ -58622,7 +58615,7 @@ async fn build_runtime_parity_fixture_with(
             );
             let completion =
                 completion.expect("running fixture prompt should expose a completion handle");
-            tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            tokio::time::timeout(RUNTIME_PARITY_FIXTURE_DEADLINE, apply_started.notified())
                 .await
                 .expect("running fixture executor should enter apply");
             wait_for_runtime_parity_phase(&adapter, &session_id, RuntimeState::Running).await;
@@ -59586,7 +59579,6 @@ fn runtime_parity_runtime_deadline_elapsed(
 fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParityRunInterrupt {
     match probe {
         RuntimeParityProbeInput::InterruptCurrentRun => RuntimeParityRunInterrupt::Acknowledged,
-        RuntimeParityProbeInput::UnregisterSession => RuntimeParityRunInterrupt::EndsRun,
         _ => RuntimeParityRunInterrupt::Unreachable,
     }
 }
@@ -59690,8 +59682,11 @@ fn runtime_parity_staged_inputs(
         // An unregister opens the drain window, closes its three
         // obligations (the runtime loop's exit among them) and only then
         // unregisters. With an executor attached it stops the executor
-        // first. From Running the run's commit comes in between: that cell
-        // is a recorded gap (`RUNTIME_PARITY_CELL_GAPS`).
+        // first. The executor's exit is staged before the final input in
+        // every phase, so that input is applied from Stopped, or from
+        // Retired (`RUNTIME_PARITY_UNFIRED_ARMS`). From Running the run's
+        // commit comes in between: that cell is a recorded gap
+        // (`RUNTIME_PARITY_CELL_GAPS`).
         (Probe::UnregisterSession, Phase::Idle | Phase::Retired | Phase::Stopped) => vec![
             Staged::BeginUnregisterSession,
             Staged::RuntimeLoopStoppedForUnregister,
@@ -60991,6 +60986,15 @@ const RUNTIME_PARITY_UNCOMPARED_CHANGES: &[(SchemaMeerkatMachineInputVariant, &[
     ),
 ];
 
+/// The size of [`RUNTIME_PARITY_UNCOMPARED_CHANGES`], as the audit's
+/// description states it: its entries, the fields they list between them,
+/// and the cells whose call changes a listed field. One more entry, one
+/// more field or one more such cell fails the audit until these numbers and
+/// the description move with it.
+const RUNTIME_PARITY_UNCOMPARED_ENTRIES: usize = 3;
+const RUNTIME_PARITY_UNCOMPARED_FIELDS: usize = 36;
+const RUNTIME_PARITY_UNCOMPARED_CELLS: usize = 8;
+
 /// The fields [`RUNTIME_PARITY_UNCOMPARED_CHANGES`] lists for `input`.
 fn runtime_parity_uncompared_changes(
     input: SchemaMeerkatMachineInputVariant,
@@ -61073,13 +61077,64 @@ const RUNTIME_PARITY_CELL_GAPS: &[(RuntimeParityPhase, SchemaMeerkatMachineInput
     ),
 ];
 
-/// Notes a row carries about what its probe does and does not replay.
-const RUNTIME_PARITY_ROW_NOTES: &[(SchemaMeerkatMachineInputVariant, &str)] = &[(
-    SchemaMeerkatMachineInputVariant::RequestUntilChangedSwitchTurn,
-    "the row sends a request the machine denies, which stages this one input; a granted request \
-     is a sequence of three inputs (this one, the reconfigure, \
-     CompleteUntilChangedSwitchTurnReconfigure) and no row replays it",
-)];
+const RUNTIME_PARITY_UNREGISTER_ARM_REASON: &str = "every unregister stages the executor's exit \
+     before its final input, which is therefore applied from Stopped, or from Retired for a \
+     retired session";
+
+/// Arms of a probed input that no call of its probe fires, because of the
+/// order in which the shell stages its inputs, and why. It is not a list of
+/// every arm the rows leave unfired: an arm chosen by the call's arguments
+/// is not in it. A row whose replay fires a listed arm fails, and so does an
+/// entry whose arm the machine no longer has: the entry goes in the change
+/// that makes either true.
+const RUNTIME_PARITY_UNFIRED_ARMS: &[(SchemaMeerkatMachineInputVariant, &str, &str)] = &[
+    (
+        SchemaMeerkatMachineInputVariant::UnregisterSession,
+        "UnregisterSessionIdle",
+        RUNTIME_PARITY_UNREGISTER_ARM_REASON,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::UnregisterSession,
+        "UnregisterSessionAttached",
+        RUNTIME_PARITY_UNREGISTER_ARM_REASON,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::UnregisterSession,
+        "UnregisterSessionRunning",
+        RUNTIME_PARITY_UNREGISTER_ARM_REASON,
+    ),
+];
+
+/// What a row of an admission command shows, the admission itself not being
+/// replayed.
+const RUNTIME_PARITY_ADMISSION_ROW_NOTE: &str = "the admission inputs the shell stages with this \
+     command are not replayed. Where the shell accepts the input, the row shows that the oracle \
+     fires the command's own arm from the State the call started in, and that the State the call \
+     left equals the oracle's in every other compared field; the twelve fields the admission \
+     writes are named in RUNTIME_PARITY_UNCOMPARED_CHANGES and are not compared";
+
+/// Notes a row carries about what its probe does and does not replay, and
+/// what the row therefore shows.
+const RUNTIME_PARITY_ROW_NOTES: &[(SchemaMeerkatMachineInputVariant, &str)] = &[
+    (
+        SchemaMeerkatMachineInputVariant::RequestUntilChangedSwitchTurn,
+        "the row sends a request the machine denies, which stages this one input; a granted \
+         request is a sequence of three inputs (this one, the reconfigure, \
+         CompleteUntilChangedSwitchTurnReconfigure) and no row replays it",
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::AcceptWithCompletion,
+        RUNTIME_PARITY_ADMISSION_ROW_NOTE,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::AcceptWithoutWake,
+        RUNTIME_PARITY_ADMISSION_ROW_NOTE,
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::Ingest,
+        RUNTIME_PARITY_ADMISSION_ROW_NOTE,
+    ),
+];
 
 fn runtime_parity_cell_gap(
     phase: RuntimeParityPhase,
@@ -61289,10 +61344,26 @@ fn runtime_parity_audit_failures(
             ));
         }
     }
+    let listed_fields = RUNTIME_PARITY_UNCOMPARED_CHANGES
+        .iter()
+        .map(|(_, fields, _)| fields.len())
+        .sum::<usize>();
+    if RUNTIME_PARITY_UNCOMPARED_CHANGES.len() != RUNTIME_PARITY_UNCOMPARED_ENTRIES
+        || listed_fields != RUNTIME_PARITY_UNCOMPARED_FIELDS
+    {
+        failures.push(format!(
+            "RUNTIME_PARITY_UNCOMPARED_CHANGES holds {} entries that list {listed_fields} fields \
+             between them, and the audit pins {RUNTIME_PARITY_UNCOMPARED_ENTRIES} and \
+             {RUNTIME_PARITY_UNCOMPARED_FIELDS}: a field that is named and not compared moves the \
+             pin and the audit's description with it",
+            RUNTIME_PARITY_UNCOMPARED_CHANGES.len()
+        ));
+    }
 
     let mut shell_answer_used = vec![false; RUNTIME_PARITY_SHELL_ANSWERS.len()];
     let mut mark_used = vec![false; RUNTIME_PARITY_MARKED_ROWS.len()];
     let mut uncompared_seen = BTreeSet::new();
+    let mut uncompared_cells = 0usize;
     let mut observed = BTreeSet::new();
     let mut fired = BTreeSet::new();
     for observation in observations {
@@ -61333,13 +61404,18 @@ fn runtime_parity_audit_failures(
         // listed for the call's input with the reason it is not.
         let listed = runtime_parity_uncompared_changes(observation.input);
         let mut unlisted = Vec::new();
+        let mut changed_listed = false;
         for field in &observation.uncompared_changes {
             match listed.iter().find(|listed| **listed == field.as_str()) {
                 Some(listed) => {
                     uncompared_seen.insert((observation.input, *listed));
+                    changed_listed = true;
                 }
                 None => unlisted.push(field.as_str()),
             }
+        }
+        if changed_listed {
+            uncompared_cells += 1;
         }
         if !unlisted.is_empty() {
             failures.push(format!(
@@ -61517,6 +61593,13 @@ fn runtime_parity_audit_failures(
             }
         }
     }
+    if uncompared_cells != RUNTIME_PARITY_UNCOMPARED_CELLS {
+        failures.push(format!(
+            "{uncompared_cells} cells change a field that is named and not compared, and the \
+             audit pins {RUNTIME_PARITY_UNCOMPARED_CELLS}: one more such cell moves the pin and \
+             the audit's description with it"
+        ));
+    }
 
     for input in &observed {
         let gap = RUNTIME_PARITY_KERNEL_LIVENESS_GAPS
@@ -61550,6 +61633,38 @@ fn runtime_parity_audit_failures(
         }
     }
 
+    // An arm the shell's own order of staging keeps every row from firing
+    // stays unfired, and stays an arm of the machine.
+    for (input, arm, reason) in RUNTIME_PARITY_UNFIRED_ARMS {
+        if reason.trim().is_empty() {
+            failures.push(format!("unfired arm {arm} has no written reason"));
+        }
+        let is_arm = schema.transitions.iter().any(|transition| {
+            transition.name.as_str() == *arm
+                && matches!(
+                    &transition.on,
+                    meerkat_machine_schema::TriggerMatch::Input { variant, .. }
+                        if variant.as_str() == input.as_str()
+                )
+        });
+        if !is_arm {
+            failures.push(format!(
+                "stale unfired arm {arm}: the machine has no such arm of {}",
+                input.as_str()
+            ));
+        }
+        let fired_step = format!("{}: {arm}", input.as_str());
+        if let Some(observation) = observations.iter().find(|observation| {
+            observation.input == *input && observation.replayed.contains(&fired_step)
+        }) {
+            failures.push(format!(
+                "stale unfired arm {arm}: the row {} {} fires it",
+                observation.phase.schema_name(),
+                observation.input.as_str()
+            ));
+        }
+    }
+
     // Every input with a probe and an arm in an audited phase must reach the
     // verdict: rows that drop out would otherwise leave it silently.
     for input in SchemaMeerkatMachineInput::variant_manifest()
@@ -61576,15 +61691,15 @@ fn runtime_parity_audit_failures(
 
 /// Every kernel row, one line each: the machine side first (the oracle's
 /// answer, with the inputs it was asked where the cell states them, the
-/// compared fields that differ, the fields changed unseen), the shell's
-/// answer after the bar.
+/// compared fields that differ, the fields the call changed that are not
+/// compared), the shell's answer after the bar.
 fn runtime_parity_observation_table(observations: &[RuntimeParityObservation]) -> String {
     observations
         .iter()
         .map(|observation| {
             format!(
-                "{:<9} {:<30} kernel {:?}{} differing keys {:?} changed unseen {:?} | shell \
-                 {:?} [{}]{}",
+                "{:<9} {:<30} kernel {:?}{} differing keys {:?} changed, not compared {:?} | \
+                 shell {:?} [{}]{}",
                 observation.phase.schema_name(),
                 observation.input.as_str(),
                 observation.kernel,
@@ -61649,6 +61764,9 @@ fn runtime_parity_gap_table() -> String {
             "uncompared changes {} {fields:?}: {reason}",
             input.as_str()
         ));
+    }
+    for (input, arm, reason) in RUNTIME_PARITY_UNFIRED_ARMS {
+        lines.push(format!("unfired arm {arm} of {}: {reason}", input.as_str()));
     }
     for (input, note) in RUNTIME_PARITY_ROW_NOTES {
         lines.push(format!("row note {}: {note}", input.as_str()));
@@ -62404,6 +62522,30 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
         says("Retire has a probe and a MeerkatMachine arm in an audited phase but no kernel row"),
         "a probed input without a row dropped out: {failures:?}"
     );
+    // The number of cells that change a named, uncompared field is pinned:
+    // a lone agreeing row shows none of them.
+    assert!(
+        RUNTIME_PARITY_UNCOMPARED_CELLS == 0
+            || says("cells change a field that is named and not compared, and the audit pins"),
+        "another number of cells with named changes than the pin fails: {failures:?}"
+    );
+
+    // An arm listed as unfired fails as soon as a row's replay fires it.
+    if let Some((input, arm, _)) = RUNTIME_PARITY_UNFIRED_ARMS.first() {
+        let failures = runtime_parity_audit_failures(
+            schema,
+            &[RuntimeParityObservation {
+                input: *input,
+                replayed: vec![format!("{}: {arm}", input.as_str())],
+                ..agreeing()
+            }],
+        );
+        let stale = format!("stale unfired arm {arm}: the row");
+        assert!(
+            failures.iter().any(|failure| failure.contains(&stale)),
+            "an unfired arm that a row fires is stale: {failures:?}"
+        );
+    }
 
     // An input none of whose rows fires its arm is not live, and a liveness
     // gap for an input whose arm does fire is stale.
@@ -62496,18 +62638,47 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
 /// What it does not cover. The runtime-internal inputs have no command, so
 /// no row here drives them, except the ones a stated list holds and
 /// `InterruptCurrentRun`, which has a probe through its public helper. A
-/// cell in `RUNTIME_PARITY_CELL_GAPS` is not probed. A field listed in
-/// `RUNTIME_PARITY_UNCOMPARED_CHANGES` is named and not compared: no row
-/// replays the admission of an accepted input. For an arm that changes
-/// nothing, an agreeing row shows that the State is what the arm leaves; the
-/// State cannot show that the shell staged the input. The oracle starts
-/// from the machine's declared initial value for every state field that is
-/// not compared, so a guard that reads such a field is evaluated on that
-/// initial value. For those inputs and fields no test compares the generated
-/// authority's answers with the oracle's; what holds for them is that the
-/// runtime's machine is the catalog's definition
+/// cell in `RUNTIME_PARITY_CELL_GAPS` is not probed.
+///
+/// No row replays the admission of an accepted input. The twelve fields it
+/// writes are named and not compared on the rows of the three admission
+/// commands (`RUNTIME_PARITY_UNCOMPARED_CHANGES`: three entries, thirty-six
+/// listed fields, eight cells that change one, all three numbers pinned).
+/// Such a row shows that the oracle fires the command's own arm from the
+/// State the call started in, and that the State the call left equals the
+/// oracle's in every other compared field.
+///
+/// An agreeing row on an arm that changes nothing shows that the State is
+/// what the arm leaves, not that the input was staged. The arms of
+/// `AbortAll`, `Abort`, `Wait` and `StagePersistentFilter` are such arms: the
+/// dispatch of the first three commands stages no input at all, and the
+/// command of the fourth stages `StageVisibilityFilter` in its place.
+///
+/// No row fires the arms `UnregisterSessionIdle`, `UnregisterSessionAttached`
+/// and `UnregisterSessionRunning` (`RUNTIME_PARITY_UNFIRED_ARMS`): every
+/// unregister stages the executor's exit before its final input, which is
+/// therefore applied from Stopped, or from Retired for a retired session.
+///
+/// The oracle starts from the machine's declared initial value for every
+/// state field that is not compared, so a guard that reads such a field is
+/// evaluated on that initial value. For those inputs and fields no test
+/// compares the generated authority's answers with the oracle's; what holds
+/// for them is that the runtime's machine is the catalog's definition
 /// (`phase1_production_machine_schemas_match_catalog_shape` compares state,
 /// inputs and transitions) and that the definition is model-checked.
+///
+/// A follow-up outside this test. The oracle's evaluator does not implement
+/// the value projection of a map read, `m.get(k).get("value")`, in an update
+/// or an effect: there the read returns the plain value and the projection
+/// over it is refused, where the generated authority reads the entry's
+/// value and the model renders the projection as the read itself. By a text
+/// scan of the catalog, not run through the oracle, 58 MeerkatMachine
+/// transitions hold such a projection of a state map in an update or an
+/// effect, 17 of them in the plain `get` form, 6 of those over
+/// `input_phases`. Until the evaluator in meerkat-machine-kernels knows the
+/// projection, with rows of its own, this audit cannot judge those arms. It
+/// meets one of them, `AbandonInput`, on the marked `Destroy` row from
+/// Running.
 #[tokio::test]
 async fn runtime_parity_audit_writers_execute_required_probe_inventory() {
     let schema = runtime_parity_schema();

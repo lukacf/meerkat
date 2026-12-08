@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# PROBE ONLY. RUSTC_WRAPPER for the Windows cross-build: Cargo runs every
+# crate as
+#   $RUSTC_WRAPPER rustc ARGS
+# While HEAVY_RUSTC_LOCK names a lock file, a crate named in HEAVY_EXCLUSIVE
+# (space separated crate names) compiles under an exclusive flock(1) and a
+# crate named in HEAVY_SHARED under a shared one: no listed crate runs beside
+# an exclusive one, and shared ones may run beside each other. Every other
+# crate runs unchanged. A rustc waiting for the lock still holds its Cargo
+# job slot.
+set -euo pipefail
+
+lock="${HEAVY_RUSTC_LOCK:-}"
+if [[ -n "${lock}" ]]; then
+  previous=""
+  for arg in "$@"; do
+    if [[ "${previous}" == "--crate-name" ]]; then
+      case " ${HEAVY_EXCLUSIVE:-} " in
+        *" ${arg} "*)
+          # --no-fork: rustc replaces flock and keeps the lock, so a rustc the
+          # kernel kills reports its signal to Cargo, not flock's exit code.
+          exec flock --no-fork --exclusive "${lock}" "$@"
+          ;;
+      esac
+      case " ${HEAVY_SHARED:-} " in
+        *" ${arg} "*)
+          exec flock --no-fork --shared "${lock}" "$@"
+          ;;
+      esac
+      break
+    fi
+    previous="${arg}"
+  done
+fi
+exec "$@"

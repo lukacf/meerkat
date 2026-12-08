@@ -1,10 +1,10 @@
 name: Validate Windows cross-build
 
-# PROBE BRANCH ONLY, never merged: the Windows cross-build under several
-# settings, each on its own hosted runner, with a memory reading every
-# minute that is also posted as a commit status of this probe commit (so the
-# readings before a lost runner stay readable), and Cargo's timing report.
-# It publishes nothing and attests nothing.
+# PROBE BRANCH ONLY, never merged: the Windows cross-build with a rustc
+# wrapper that keeps its largest crates from compiling side by side, each
+# setting on its own hosted runner, with a memory reading every minute that
+# is also posted as a commit status of this probe commit, and Cargo's timing
+# report. It publishes nothing and attests nothing.
 on:
   workflow_dispatch:
   push:
@@ -15,6 +15,10 @@ permissions:
   contents: read
   statuses: write
 
+env:
+  HEAVIEST: meerkat_machine_schema meerkat_runtime meerkat_mob rkat
+  MIDDLE: meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
+
 jobs:
   build_windows_cross:
     name: Probe ${{ matrix.name }}
@@ -24,50 +28,54 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: plain build at 4 jobs, no limit
-            slug: plain-4-open
+          - name: 4 jobs, heaviest alone, middle crates together
+            slug: lock-4-two-classes
             jobs: "4"
-            confine: "false"
-            staged: "false"
-          - name: plain build at 2 jobs, no limit
-            slug: plain-2-open
-            jobs: "2"
-            confine: "false"
-            staged: "false"
-          - name: plain build at 8 jobs, no limit
-            slug: plain-8-open
-            jobs: "8"
-            confine: "false"
-            staged: "false"
-          - name: plain build at 8 jobs, in a control group
-            slug: plain-8-group
-            jobs: "8"
-            confine: "true"
-            staged: "false"
-          - name: plain build at 4 jobs, in a control group
-            slug: plain-4-group
+            exclusive: heaviest
+            shared: middle
+          - name: 4 jobs, every listed crate alone
+            slug: lock-4-all-alone
             jobs: "4"
-            confine: "true"
-            staged: "false"
-          - name: staged build at 2 jobs, in a control group
-            slug: staged-2-group
+            exclusive: both
+            shared: none
+          - name: 6 jobs, every listed crate alone
+            slug: lock-6-all-alone
+            jobs: "6"
+            exclusive: both
+            shared: none
+          - name: 2 jobs, heaviest never side by side
+            slug: lock-2-heaviest
             jobs: "2"
-            confine: "true"
-            staged: "true"
+            exclusive: heaviest
+            shared: none
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - uses: ./.github/actions/setup-rust-ci
 
-      - name: Resolve workspace version
+      - name: Resolve workspace version and the lock classes
         id: version
         shell: bash
+        env:
+          EXCLUSIVE: ${{ matrix.exclusive }}
+          SHARED: ${{ matrix.shared }}
         run: |
           set -euo pipefail
           version="$(awk -F '"' '/^\[workspace.package\]/ { in_pkg = 1 } in_pkg && /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
           [[ -n "${version}" ]] || { echo "workspace version not found" >&2; exit 1; }
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          class() {
+            case "$1" in
+              heaviest) echo "${HEAVIEST}" ;;
+              middle) echo "${MIDDLE}" ;;
+              both) echo "${HEAVIEST} ${MIDDLE}" ;;
+              none) echo "" ;;
+              *) echo "unknown class $1" >&2; exit 1 ;;
+            esac
+          }
+          echo "exclusive=$(class "${EXCLUSIVE}")" >> "${GITHUB_OUTPUT}"
+          echo "shared=$(class "${SHARED}")" >> "${GITHUB_OUTPUT}"
 
       - name: Build
         uses: ./.github/actions/build-windows-cross
@@ -75,9 +83,11 @@ jobs:
           version: ${{ steps.version.outputs.version }}
           save-sdk-cache: ${{ github.event_name != 'workflow_dispatch' }}
           probe-jobs: ${{ matrix.jobs }}
-          probe-confine: ${{ matrix.confine }}
-          probe-staged: ${{ matrix.staged }}
+          probe-confine: "false"
+          probe-staged: "false"
           probe-status-context: probe/${{ matrix.slug }}
+          probe-exclusive: ${{ steps.version.outputs.exclusive }}
+          probe-shared: ${{ steps.version.outputs.shared }}
 
       - name: Upload the timing reports and the memory samples
         if: ${{ always() }}

@@ -4204,3 +4204,6 @@ mod containment;
 
 /// A lock let go by a task that then waits is served to another caller.
 mod lock_handoff;
+
+/// A call that waits for a scope says who holds it.
+mod slow_wait;

@@ -31,15 +31,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selects, and `meta/identity/plan` also to a caller who is listed a create
   or a change it could plan. A caller a `deny` rule with no selector takes
   the action from is not listed the method, since that rule refuses the
-  action on every agent; a `deny` rule with a selector is not read for the
-  list, so a caller it refuses on every agent an allow selects is listed
-  the method and refused at the call. Every call is judged on the agent it
-  names, as before, and no method is taken from a list. A Console whose
+  action on every agent. The list can still name a method to a caller who
+  is given it on no agent: where a `deny` rule with a selector (which the
+  list does not read) refuses every agent an allow selects, where an allow
+  names an agent no record holds, and where an allow reaches another mob
+  only. The gateway refuses such a call as before: every call is judged on
+  the agent it names, and no method is taken from a list. A Console whose
   access rules are not enforced, or that has no access configuration,
   lists what it listed. `meta/identity/list`, `directory`, `operation` and
-  `withdraw` name no agent and are still listed only to a caller who views
-  agents by a rule with no selector; the stock Console's edit form and its
-  read of a change that waits for a decision use them.
+  `withdraw` name no agent and are still listed, and served, only to a
+  caller who views agents by a rule with no selector. So in the stock
+  Console a person whose rule selects agents can now archive and remove an
+  agent the rule selects, and the edit form stays closed to that person
+  (it reads the directory first), as do the list of archived agents and
+  with it the unarchive, and the read and the withdrawal of a change that
+  waits for a decision.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such

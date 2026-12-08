@@ -1014,11 +1014,12 @@ coverage. The image terminal guard repair removes fifteen real overlaps,
 leaving 274 pairs, and adds a separate witness described below. Quantified
 complements then remove eight checker gaps, leaving 266. Record-field
 congruence removes ten more, leaving 256. Image admission removes six real
-overlaps, leaving 250. The measured action-firing ratchet now allows 56
-unresolved pairs with neither action firing for MeerkatMachine and 76 for
-MobMachine, and zero for every other machine: 132 of 250 in total.
-This differs from the 200 pairs blocked by empty domains in the ordinary CI
-profiles. The nightly lane does not claim that all 250 pairs have been
+overlaps, leaving 250. Live-token known guards close twenty more, leaving 230.
+The measured action-firing ratchet now allows 36 unresolved pairs with neither
+action firing for MeerkatMachine and 76 for MobMachine, and zero for every
+other machine: 112 of 230 in total. This differs from the 180 pairs blocked by
+empty domains in the ordinary CI profiles. The nightly lane does not claim
+that all 230 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1257,6 +1258,39 @@ four TLC cases plus profile contract took 54.65 seconds with four workers
 and a 10 GiB heap. The group reserves 75 additional local seconds and raises
 its projected timeout from 85 to 90 minutes, retaining the existing
 slow-runner factor, setup allowance and margin.
+
+Live-token admission has a separate supplemental witness for both WebRTC and
+WebSocket. It starts at the original initializer, registers a session, opens a
+live channel and issues one token per transport. Binding, preparation,
+retirement and executor exit reach Idle, Attached, Running, Retired and Stopped.
+The profile retains the original model and invariants and all Deep cardinality
+constraints; its explicit step bound is twelve, allowing the two token issues
+and repeated admission attempts. Both matching and mismatched channels, known
+and missing tokens, and times before and after expiry are explored.
+
+All sixty admission actions must generate checked successors. A control removes
+Running WebRTC consumed-token admission: TLC still completes, but the action
+coverage gate must fail. Two other controls remove the accepted arm's
+single-use exclusion, one per transport, and must violate
+`NoAmbiguousTransition`. These are reachable mutation controls; they do not
+claim that consumed-but-unknown tokens are reachable from initialization.
+The Make target runs the controls in the Meerkat group or the all-groups run.
+
+The consumed-token arms now also require a known token, preserving the released
+0.9.21 priority: unknown tokens already select a binding or not-found error
+before consumed-token handling. No declared invariant or recovery boundary is
+added. A native/generic-oracle matrix checks the released decision table over
+5,760 cases, including partial bindings, consumed-but-unknown recovered state,
+empty tokens, zero time and absent expiry records. A separate recovery test
+reads the SHA-bound lifecycle BLOB written by published rkat 0.8.10 through the
+current cold-recovery helper, then issues and uses tokens for both transports.
+That released record does not persist bearer-token maps; the test establishes
+recovery and subsequent use, not retention of old tokens. The local witness
+visited 434 distinct states (6,874 generated) in 12 seconds; the four TLC cases
+plus profile contract took 56.46 seconds with four workers and a 10 GiB heap.
+The nightly group reserves another 75 local seconds for these checks, raising
+the projected timeout from 90 to 95 minutes with the same slow-runner factor,
+setup allowance and margin.
 
 Image terminal classification has its own supplemental witness. Original
 initialization, session registration, binding, run preparation and image-plan

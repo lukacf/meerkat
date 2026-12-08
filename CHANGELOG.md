@@ -97,6 +97,12 @@ them.
 
 ### Fixed
 
+- WebRTC and WebSocket token-admission guards now require a known token before
+  selecting the consumed-token arm. This removes twenty guard overlaps while
+  preserving the released 0.9.21 error priority, including for recovered states
+  with a consumed token but no token-map entry. No new recovery invariant, input
+  or effect is introduced; unknown tokens keep their binding/not-found errors.
+
 - Image-admission guards no longer overlap when a scoped image operation is
   already active and a new request also lacks approval or has been denied.
   The 0.9.21 dispatch priority is preserved: scoped conflict precedes both

@@ -2003,7 +2003,7 @@ mod gating_identity_tests {
             notices.delivered(),
             vec![GatingResolutionNotice {
                 pending_id: pending_id.clone(),
-                action_id: entry.action_id.clone(),
+                action_id: entry.action_id,
                 approved: false,
                 next_pending_id: None,
                 cause: "timeout_fallback".to_string(),
@@ -2203,6 +2203,64 @@ mod gating_identity_tests {
         assert_eq!(
             approval_on_record(&owner),
             Some(GatingRecordedApproval::RequestNotOnRecord)
+        );
+    }
+
+    /// A request ends once, and its first end is its end. The owner
+    /// refuses a decision or a withdrawal of a request that has ended, so
+    /// its audit holds one end of each request; an audit that holds a
+    /// second (written by hand here) is read by the first. An approval the
+    /// audit holds after a timeout of the same request is no approval of
+    /// it: the standing is the timeout.
+    #[test]
+    fn the_standing_of_a_request_is_its_first_end() {
+        let mut owner = owner();
+        let pending_id = owner
+            .evaluate_gating_action(r3())
+            .pending_id
+            .expect("pends");
+        owner
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .expect("approves");
+        let approved = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "approval_decided"
+                    && entry.pending_id.as_deref() == Some(pending_id.as_str())
+            })
+            .expect("the audit holds the approval");
+        let mut timed_out = owner.gating_audit[approved].clone();
+        timed_out.audit_id = owner.mint_gating_id("audit").expect("an audit id");
+        timed_out.event_type = "timeout_fallback".to_string();
+        timed_out.outcome = GatingOutcome::SafeDraft;
+        timed_out.detail = serde_json::json!({
+            "fallback": "safe_draft",
+            "reason": "approval_timeout",
+            "origin": null,
+        });
+        let action_id = timed_out.action_id.clone();
+        owner.gating_audit.insert(approved, timed_out);
+
+        let standing = owner.gating_request_standing(&pending_id);
+        assert_eq!(
+            standing,
+            GatingRequestStanding::Ended {
+                notice: GatingResolutionNotice {
+                    pending_id,
+                    action_id,
+                    approved: false,
+                    next_pending_id: None,
+                    cause: "timeout_fallback".to_string(),
+                },
+                approval: None,
+            },
+            "the timeout, which the audit holds first, is the request's end"
         );
     }
 

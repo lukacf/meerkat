@@ -33342,6 +33342,67 @@ mod steward_promotion_gate_tests {
     struct State {
         dir: tempfile::TempDir,
         metadata: Arc<dyn PersistentMetadataStore>,
+        /// The database the launch's memory store keeps the realm in, once
+        /// a launch has opened that store.
+        memory_db: Option<std::path::PathBuf>,
+    }
+
+    /// Every row of every table of a database, by table.
+    type EveryRow = std::collections::BTreeMap<String, Vec<String>>;
+
+    /// Every row of every table of the SQLite database at `path`, each row
+    /// as its values in the table's column order: what a launch that may
+    /// write nothing there leaves as it found it.
+    fn every_row_of(path: &std::path::Path) -> EveryRow {
+        use rusqlite::types::ValueRef;
+
+        let database = rusqlite::Connection::open(path).expect("the database");
+        let tables = database
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .and_then(|mut tables| {
+                tables
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .expect("the tables of the database");
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut rows = database
+                    .prepare(&format!("SELECT * FROM \"{table}\""))
+                    .and_then(|mut rows| {
+                        let columns = rows.column_count();
+                        rows.query_map([], |row| {
+                            let mut values = Vec::with_capacity(columns);
+                            for column in 0..columns {
+                                values.push(match row.get_ref(column)? {
+                                    ValueRef::Null => "NULL".to_string(),
+                                    ValueRef::Integer(value) => value.to_string(),
+                                    ValueRef::Real(value) => value.to_string(),
+                                    ValueRef::Text(text) => {
+                                        String::from_utf8_lossy(text).into_owned()
+                                    }
+                                    ValueRef::Blob(blob) => format!("{blob:02x?}"),
+                                });
+                            }
+                            Ok(values.join(" | "))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_else(|error| panic!("the rows of {table}: {error}"));
+                rows.sort_unstable();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// The wall clock in milliseconds, as the gating owner stamps its
+    /// entries and judges their deadlines by it.
+    fn now_ms() -> u64 {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after the epoch");
+        crate::runtime::entry_time_ms(u64::try_from(wall.as_millis()).expect("a time in u64"))
     }
 
     impl State {
@@ -33351,7 +33412,20 @@ mod steward_promotion_gate_tests {
                 SqliteMetadataStore::open(dir.path().join("meta_metadata.sqlite3"))
                     .expect("a metadata store"),
             );
-            Self { dir, metadata }
+            Self {
+                dir,
+                metadata,
+                memory_db: None,
+            }
+        }
+
+        /// Every row of the memory store the launch that is down kept.
+        fn memory_rows(&self) -> EveryRow {
+            every_row_of(
+                self.memory_db
+                    .as_deref()
+                    .expect("a launch opened the memory store"),
+            )
         }
 
         /// The document the gateway that is down left its gating state in.
@@ -33471,7 +33545,7 @@ mod steward_promotion_gate_tests {
         /// writes wait for a review in this launch. `steward` names the
         /// steward options this launch sets beside the ones every launch of
         /// these rows sets.
-        async fn start(state: State, steward: Value, wired: Steward) -> Self {
+        async fn start(mut state: State, steward: Value, wired: Steward) -> Self {
             let mut steward_options = json!({
                 "enabled": true, "min_signals": 1, "runs_per_day": 16,
             });
@@ -33558,6 +33632,7 @@ mod steward_promotion_gate_tests {
                 memory.config.llm_writes,
             )));
             let store = Arc::new(store);
+            state.memory_db = Some(store.path_for_realm(REALM));
             let model = Arc::new(PromotingModel::default());
             let late = StewardLateRuntime::default();
             late.bind(Arc::clone(&runtime));
@@ -33904,6 +33979,27 @@ mod steward_promotion_gate_tests {
                 self.record(note).await.status,
                 RecordStatus::Quarantined { .. }
             ));
+        }
+
+        /// Every row of the launch's memory store, read beside the launch.
+        fn memory_rows(&self) -> EveryRow {
+            every_row_of(&self.store.path_for_realm(REALM))
+        }
+
+        /// Wait until the deadline `deadline_at_ms` of the launch's one
+        /// gate has passed and the gating owner has ended the gate. The
+        /// owner applies a deadline when it is next asked: it is asked for
+        /// the pending approvals here.
+        async fn gate_ended_by_its_deadline(&self, deadline_at_ms: u64) {
+            // The window has to pass: no clock is moved here.
+            let left = deadline_at_ms.saturating_sub(now_ms());
+            tokio::time::sleep(Duration::from_millis(left + 50)).await;
+            crate::test_wait::poll_until(
+                "the gating owner ends the gate whose deadline passed",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || self.pending().await.is_empty(),
+            )
+            .await;
         }
     }
 
@@ -34475,12 +34571,222 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// How long a gate is kept open across the start of a candidate, in the
+    /// order the rows try: a candidate that took longer than one to start
+    /// found its gate ended, and the row starts over with the next.
+    const OPEN_ACROSS_A_START_MS: [u64; 3] = [3_000, 12_000, 48_000];
+
+    /// How long a row gives a settlement that must not come to show itself:
+    /// a steward that is told of a gate's end settles the promotion in a
+    /// task of its own, within a moment.
+    const A_MOMENT: Duration = Duration::from_millis(500);
+
+    /// A candidate launch that started while the gate of one promotion was
+    /// open, over what the launch that speaks for the mob left.
+    struct CandidateBesideAnOpenGate {
+        candidate: Launch,
+        note: String,
+        pending_id: String,
+        /// When the gate's deadline passes.
+        deadline_at_ms: u64,
+        /// The stored gating state as it was when the candidate started.
+        gating_before: String,
+        /// Every row of the steward's store as it was when the candidate
+        /// started.
+        rows_before: EveryRow,
+    }
+
+    /// A launch that speaks for the mob raises a gate and stops, and a
+    /// candidate launch starts over what it left while the gate is still
+    /// open: the deadline of the stored request is moved to a few seconds
+    /// from then, so it passes while the candidate runs.
+    async fn a_candidate_beside_an_open_gate() -> CandidateBesideAnOpenGate {
+        for open_for_ms in OPEN_ACROSS_A_START_MS {
+            let launch = Launch::first().await;
+            let (note, gate) = launch.raise(TITLE, BODY).await;
+            let pending_id = id_of(&gate);
+            let state = launch.shut_down().await;
+            let mut stored = state.gating_state().await;
+            let deadline_at_ms = now_ms() + open_for_ms;
+            for request in &mut stored.pending {
+                request.deadline_at_ms = deadline_at_ms;
+            }
+            state.store_gating_state(Some(&stored)).await;
+            let gating_before = state.gating_document().await;
+            let rows_before = state.memory_rows();
+
+            let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+            assert!(!candidate.runtime.speaks_for_composition());
+            assert_eq!(candidate.settled_at_start, 0);
+            if candidate.pending().await.len() == 1 {
+                return CandidateBesideAnOpenGate {
+                    candidate,
+                    note,
+                    pending_id,
+                    deadline_at_ms,
+                    gating_before,
+                    rows_before,
+                };
+            }
+            // The candidate took longer than the window to start.
+            let _ = candidate.shut_down().await;
+        }
+        panic!(
+            "no candidate started while its gate was open, in windows of {OPEN_ACROSS_A_START_MS:?} ms"
+        );
+    }
+
+    /// A candidate launch settles no promotion while it runs either. A gate
+    /// that is open when the candidate starts ends in the candidate's
+    /// gating owner once its deadline has passed and the owner is asked for
+    /// the pending approvals. The candidate's steward is told of no end:
+    /// the promotion waits as it did, its staged batch is kept, and every
+    /// row of the steward's store is as the candidate found it. The launch
+    /// that speaks for the mob settles the promotion at its next start,
+    /// once: whether it finds the gate's end in the gating state the
+    /// candidate left, or finds the gating state as it was before the
+    /// candidate started (a candidate that ran over a copy of the state, or
+    /// that ended before it wrote) and ends the gate itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_that_ends_while_a_candidate_runs_is_settled_by_the_launch_that_speaks_for_the_mob()
+     {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum GatingState {
+            AsTheCandidateLeftIt,
+            AsItWasBeforeTheCandidate,
+        }
+        for gating_state in [
+            GatingState::AsTheCandidateLeftIt,
+            GatingState::AsItWasBeforeTheCandidate,
+        ] {
+            let CandidateBesideAnOpenGate {
+                candidate,
+                note,
+                pending_id,
+                deadline_at_ms,
+                gating_before,
+                rows_before,
+            } = a_candidate_beside_an_open_gate().await;
+            candidate.gate_ended_by_its_deadline(deadline_at_ms).await;
+            let waiting = candidate.waiting_promotions().await;
+            assert_eq!(waiting.len(), 1, "the promotion still waits: {waiting:?}");
+            assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+            assert_eq!(
+                waiting[0]["gate"],
+                Value::Null,
+                "no gate is open for it: {waiting:?}"
+            );
+            tokio::time::sleep(A_MOMENT).await;
+            candidate.nothing_applied(&pending_id, &note).await;
+            assert_eq!(
+                candidate.memory_rows(),
+                rows_before,
+                "the candidate changed no row of the steward's store"
+            );
+            let state = candidate.shut_down().await;
+            assert_eq!(
+                state.memory_rows(),
+                rows_before,
+                "the candidate left the steward's store as it found it"
+            );
+            if gating_state == GatingState::AsItWasBeforeTheCandidate {
+                state
+                    .store_gating_document(Some(gating_before.as_str()))
+                    .await;
+            }
+
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(
+                launch.promotion(&pending_id),
+                "expired",
+                "the launch that speaks for the mob settles it: {gating_state:?}"
+            );
+            assert_eq!(launch.settled_at_start, 1, "{gating_state:?}");
+            launch.audit_row("timeout_fallback", &pending_id).await;
+            assert!(
+                launch.shared_titles().await.is_empty(),
+                "a timeout approves nothing"
+            );
+            assert!(matches!(
+                launch.record(&note).await.status,
+                RecordStatus::Quarantined { .. }
+            ));
+
+            let launch = launch.restart().await;
+            assert_eq!(
+                launch.settled_at_start, 0,
+                "a second start settles nothing: {gating_state:?}"
+            );
+            assert_eq!(launch.promotion(&pending_id), "expired");
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// A candidate launch applies no approval. Over what a gateway left
+    /// that ended between an approval and its settlement, a candidate
+    /// settles nothing at its start, answers the reads of the pending
+    /// approvals and of the promotions that wait, and leaves every row of
+    /// the steward's store as it found it. The launch that speaks for the
+    /// mob applies the approval at its next start, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_leaves_an_approval_nobody_applied_to_the_launch_that_speaks_for_the_mob()
+     {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let rows_before = state.memory_rows();
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        assert_eq!(candidate.settled_at_start, 0);
+        assert!(
+            candidate.pending().await.is_empty(),
+            "the gate ended as an approval"
+        );
+        let waiting = candidate.waiting_promotions().await;
+        assert_eq!(waiting.len(), 1, "the promotion still waits: {waiting:?}");
+        assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+        tokio::time::sleep(A_MOMENT).await;
+        candidate.nothing_applied(&pending_id, &note).await;
+        let state = candidate.shut_down().await;
+        assert_eq!(
+            state.memory_rows(),
+            rows_before,
+            "the candidate left the steward's store as it found it"
+        );
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the launch that speaks for the mob applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start applies nothing more"
+        );
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        let _ = launch.shut_down().await;
+    }
+
     /// A gateway that ended between an approval and its settlement: a
     /// launch whose steward does not listen raises a gate, the host
     /// approves it as `approver`, and the gateway stops. What it kept, the
     /// note and the gate's id.
     async fn ended_after_an_approval(approver: &str) -> (State, String, String) {
-        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        ended_after_an_approval_under(json!({}), approver).await
+    }
+
+    /// [`ended_after_an_approval`] of a launch that sets the steward
+    /// options `steward`: its gate names the approver they configure.
+    async fn ended_after_an_approval_under(
+        steward: Value,
+        approver: &str,
+    ) -> (State, String, String) {
+        let launch = Launch::start(State::new(), steward, Steward::NotListening).await;
         let (note, gate) = launch.raise(TITLE, BODY).await;
         let pending_id = id_of(&gate);
         let decided = launch.decide(&pending_id, approver, "approve").await;
@@ -34488,6 +34794,18 @@ mod steward_promotion_gate_tests {
         assert_eq!(decided["result"]["outcome"], json!("allowed"), "{decided}");
         launch.nothing_applied(&pending_id, &note).await;
         (launch.shut_down().await, note, pending_id)
+    }
+
+    /// The stored audit row of kind `event_type` of the request
+    /// `pending_id`: its place in `stored`'s audit.
+    fn stored_row(stored: &GatingStateSnapshot, event_type: &str, pending_id: &str) -> usize {
+        stored
+            .audit
+            .iter()
+            .position(|row| {
+                row.event_type == event_type && row.pending_id.as_deref() == Some(pending_id)
+            })
+            .unwrap_or_else(|| panic!("the stored audit holds a {event_type} row of {pending_id}"))
     }
 
     /// A gateway that ended between an approval and its settlement left an
@@ -34552,36 +34870,125 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// An approval is applied at a start as the approver its gate named. A
+    /// gate that names its approver, approved as that approver while no
+    /// steward listened, is committed at the next start, once: the gating
+    /// audit the gateway kept shows whom the gate named and who approved
+    /// it, and the next launch need not name that approver again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_made_as_the_approver_its_gate_named_is_applied_at_the_next_start_once() {
+        let (state, note, pending_id) = ended_after_an_approval_under(
+            json!({ "promotion_gate": { "requested_approver": APPROVER } }),
+            APPROVER,
+        )
+        .await;
+        let stored = state.gating_state().await;
+        let created = stored_row(&stored, "pending_created", &pending_id);
+        assert_eq!(
+            stored.audit[created].detail["requested_approver"],
+            json!(APPROVER),
+            "the audit shows whom the gate named"
+        );
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        assert_eq!(
+            stored.audit[approved].detail["approver_id"],
+            json!(APPROVER),
+            "the audit shows who approved it"
+        );
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the note is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
     /// The start applies an approval only where the gating audit shows it
     /// was made as the approver the gate named. The gating owner refuses
-    /// any other, so its audit shows none: the stored audit is changed by
-    /// hand here. An approval the audit shows as another approver's, and an
-    /// approval of a gate whose creation row the audit no longer holds,
-    /// commit nothing: the promotion is left as it is.
+    /// any other and records who made each decision, so its audit shows
+    /// none of these: the stored audit is changed by hand here. An approval
+    /// the audit shows as another approver's than the gate named, an
+    /// approval of a gate whose creation row the audit no longer holds, and
+    /// an approval whose row names no approver, also of a gate that named
+    /// none, commit nothing: the promotion is left as it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_approval_the_audit_does_not_show_as_the_named_approvers_commits_nothing() {
         #[derive(Debug, Clone, Copy)]
         enum Audit {
-            NamesAnotherApprover,
+            /// The row of the gate's creation names an approver, and the
+            /// row of its approval another.
+            CreationNamesAnotherApprover,
+            /// The row of the approval names another approver than the gate
+            /// named.
+            ApprovalNamesAnotherApprover,
             HoldsNoCreationRow,
+            /// The row of the approval names no approver; the gate named
+            /// one.
+            ApprovalOfANamedGateNamesNoApprover,
+            /// The row of the approval names no approver; the gate named
+            /// none.
+            ApprovalNamesNoApprover,
         }
-        for audit in [Audit::NamesAnotherApprover, Audit::HoldsNoCreationRow] {
-            let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        for audit in [
+            Audit::CreationNamesAnotherApprover,
+            Audit::ApprovalNamesAnotherApprover,
+            Audit::HoldsNoCreationRow,
+            Audit::ApprovalOfANamedGateNamesNoApprover,
+            Audit::ApprovalNamesNoApprover,
+        ] {
+            let (state, note, pending_id) = match audit {
+                Audit::CreationNamesAnotherApprover
+                | Audit::HoldsNoCreationRow
+                | Audit::ApprovalNamesNoApprover => ended_after_an_approval(OTHER).await,
+                Audit::ApprovalNamesAnotherApprover
+                | Audit::ApprovalOfANamedGateNamesNoApprover => {
+                    ended_after_an_approval_under(
+                        json!({ "promotion_gate": { "requested_approver": APPROVER } }),
+                        APPROVER,
+                    )
+                    .await
+                }
+            };
             let mut stored = state.gating_state().await;
-            let created = stored
-                .audit
-                .iter()
-                .position(|row| {
-                    row.event_type == "pending_created"
-                        && row.pending_id.as_deref() == Some(pending_id.as_str())
-                })
-                .expect("the stored audit holds the row of the gate's creation");
+            let created = stored_row(&stored, "pending_created", &pending_id);
+            let approved = stored_row(&stored, "approval_decided", &pending_id);
             match audit {
-                Audit::NamesAnotherApprover => {
+                Audit::CreationNamesAnotherApprover => {
                     stored.audit[created].detail["requested_approver"] = json!(APPROVER);
+                }
+                Audit::ApprovalNamesAnotherApprover => {
+                    stored.audit[approved].detail["approver_id"] = json!(OTHER);
                 }
                 Audit::HoldsNoCreationRow => {
                     stored.audit.remove(created);
+                }
+                Audit::ApprovalOfANamedGateNamesNoApprover | Audit::ApprovalNamesNoApprover => {
+                    let named = stored.audit[approved]
+                        .detail
+                        .as_object_mut()
+                        .expect("the row of an approval carries its detail")
+                        .remove("approver_id");
+                    assert!(
+                        named.is_some(),
+                        "the owner recorded who approved: {audit:?}"
+                    );
                 }
             }
             state.store_gating_state(Some(&stored)).await;
@@ -34592,6 +34999,59 @@ mod steward_promotion_gate_tests {
             launch.nothing_applied(&pending_id, &note).await;
             let _ = launch.shut_down().await;
         }
+    }
+
+    /// A request ends once, and its first end is its end. The gating owner
+    /// refuses a decision of a request that has ended, so its audit shows
+    /// no approval after another end: the stored audit is changed by hand
+    /// here, to hold a timeout of the request before its approval. The
+    /// start applies no such approval: the promotion is expired, as the
+    /// timeout expires it, nothing is committed, and a later start commits
+    /// nothing either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_the_audit_holds_after_the_end_of_its_gate_is_not_applied() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+        let mut stored = state.gating_state().await;
+        let approved = stored_row(&stored, "approval_decided", &pending_id);
+        let mut timed_out = stored.audit[approved].clone();
+        // An id of the owner that wrote the state, after the ones it issued.
+        let (of_the_owner, _) = timed_out
+            .audit_id
+            .rsplit_once('-')
+            .expect("an audit id ends in its sequence");
+        timed_out.audit_id = format!("{of_the_owner}-{:06}", stored.next_sequence);
+        stored.next_sequence += 1;
+        timed_out.event_type = "timeout_fallback".to_string();
+        timed_out.outcome = crate::runtime::GatingOutcome::SafeDraft;
+        timed_out.detail = json!({
+            "fallback": "safe_draft",
+            "reason": "approval_timeout",
+            "origin": null,
+        });
+        stored.audit.insert(approved, timed_out);
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "the first end of the gate settles the promotion"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "an approval after the end of its gate is not applied"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.settled_at_start, 0);
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert!(launch.shared_titles().await.is_empty());
+        let _ = launch.shut_down().await;
     }
 
     /// A commit and the settlement that follows it are two writes. A

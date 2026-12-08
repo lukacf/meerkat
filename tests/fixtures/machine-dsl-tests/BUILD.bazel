@@ -49,7 +49,9 @@ rust_library(
     aliases = aliases(package_name = "tests/fixtures/machine-dsl-tests"),
     crate_name = "machine_dsl_tests",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -88,7 +90,9 @@ rust_test(
     ),
     crate_name = "machine_dsl_tests",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -146,7 +150,9 @@ rust_test(
     ),
     crate_name = "compile_fail_tests",
     crate_root = "tests/compile_fail_tests.rs",
-    crate_features = [],
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
@@ -180,6 +186,61 @@ rust_test(
         "RUST_MIN_STACK": "8388608",
         "RUST_TEST_THREADS": "1",
         "CARGO_TARGET_DIR": "trybuild-target",
+    },
+    proc_macro_deps = [
+        "//crates/meerkat-machine-dsl:meerkat_machine_dsl",
+    ] + all_crate_deps(
+        package_name = "tests/fixtures/machine-dsl-tests",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
+        "//crates/meerkat-machine-kernels:meerkat_machine_kernels",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "//tests/fixtures/machine-dsl-tests:machine_dsl_tests",
+    ] + all_crate_deps(
+        package_name = "tests/fixtures/machine-dsl-tests",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "transition_exclusivity_test",
+    aliases = aliases(
+        package_name = "tests/fixtures/machine-dsl-tests",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "transition_exclusivity",
+    crate_root = "tests/transition_exclusivity.rs",
+    crate_features = [
+        "transition-exclusivity-checks",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+    ],
+    srcs = [
+        "tests/transition_exclusivity.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "transition_exclusivity",
+        "CARGO_MANIFEST_DIR": "./tests/fixtures/machine-dsl-tests",
+    },
+    tags = [
+        "fixture",
+    ],
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
     },
     proc_macro_deps = [
         "//crates/meerkat-machine-dsl:meerkat_machine_dsl",

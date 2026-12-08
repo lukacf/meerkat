@@ -7,7 +7,7 @@
 # so none of these lines.
 #
 #   sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]]
-#       Until terminated: every INTERVAL seconds (60 when not given) prints
+#       Until it is killed: every INTERVAL seconds (60 when not given) prints
 #       one line to standard output and appends the same reading to
 #       SAMPLES_FILE. The line states the memory available, the swap in use,
 #       the share of the last minute in which the machine stalled on memory,
@@ -26,6 +26,20 @@
 #       available memory plus free swap. A build that stays clear of them
 #       raises none. GitHub stores a step's annotations when the step ends,
 #       so they show after the build, not during it.
+#       It handles no signal, so whoever stops it can count on it ending at
+#       once, wherever it is. It used to stop through a trap handler. When
+#       the signal arrives while one command substitution of a command runs
+#       and another follows in that command, bash 5.2.21 runs the handler
+#       inside its parse of the next one, where the handler's own text does
+#       not parse ("trap: line 2: unexpected EOF while looking for matching
+#       `)'") and is lost. A reading is made of such commands: the sampler
+#       ran on, and the script that waited for it never ended.
+#   sample-build-memory once LABEL SAMPLES_FILE [CGROUP_DIR]
+#       One more reading in the same form, printed and appended to
+#       SAMPLES_FILE, for the caller that has stopped `run` because the build
+#       ended: the readings come once a minute, and a build that loses a
+#       process to the kernel ends within seconds of it. It counts OOM kills
+#       from where `run` began, and reports no pressure level.
 #   sample-build-memory summary LABEL SAMPLES_FILE
 #       Prints, as Markdown, the samples with the least memory available,
 #       the most swap in use, the longest stall and the most held by the
@@ -34,6 +48,10 @@
 # It reads /proc and /sys/fs/cgroup and calls ps and df. It changes nothing
 # and cannot fail its caller: a reading it cannot take prints as 0 or "?".
 set -u
+
+# The kernel's counters, named in this one place: the contract test of the
+# script that runs this one gives its copy another file in this line alone.
+vmstat=/proc/vmstat
 
 kib_as_gib() {
   awk -v kib="${1:-0}" 'BEGIN { printf "%.1f", kib / 1048576 }'
@@ -111,14 +129,24 @@ warn() {
 }
 
 run_sampler() {
-  local label="$1" samples="$2" interval="${3:-60}" group="${4:-}"
+  local label="$1" samples="$2" interval="${3:-60}" group="${4:-}" once="${5:-0}"
   local swap_rungs=(50 75 90) stall_rungs=(10 25 50) headroom_rungs=(2 1)
   local next_swap=0 next_stall=0 next_headroom=0
-  local oom_start sleeper=""
-  oom_start="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
+  local oom_start oom_kernel
+  oom_start="$(awk '$1 == "oom_kill" { print $2 }' "${vmstat}" 2>/dev/null)"
   oom_start="${oom_start:-0}"
-  trap 'if [[ -n "${sleeper}" ]]; then kill "${sleeper}" 2>/dev/null; fi; exit 0' TERM INT
-  : >"${samples}" 2>/dev/null || true
+  if ((once == 1)); then
+    # The count `run` began with: its first sample holds the kernel's count
+    # then and the kills counted until then. A pressure level `run` has
+    # reported is not known here, so none is reported.
+    oom_kernel="$(awk -F '\t' 'NR == 1 && $16 ~ /^[0-9]+$/ { print $16 - $9 }' "${samples}" 2>/dev/null)"
+    oom_start="${oom_kernel:-${oom_start}}"
+    next_swap=${#swap_rungs[@]}
+    next_stall=${#stall_rungs[@]}
+    next_headroom=${#headroom_rungs[@]}
+  else
+    : >"${samples}" 2>/dev/null || true
+  fi
   while true; do
     local now clock total available swap_total swap_free swap_used
     local some full oom disk largest line reason
@@ -146,8 +174,9 @@ run_sampler() {
     ' /proc/pressure/memory 2>/dev/null)
     some="${some:-0}"
     full="${full:-0}"
-    oom="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
-    oom=$((${oom:-0} - oom_start))
+    oom_kernel="$(awk '$1 == "oom_kill" { print $2 }' "${vmstat}" 2>/dev/null)"
+    oom_kernel="${oom_kernel:-0}"
+    oom=$((oom_kernel - oom_start))
     disk="$(df --output=avail -k . 2>/dev/null | tail -n 1 | tr -d ' ')"
     [[ "${disk}" =~ ^[0-9]+$ ]] || disk=0
     largest="$(largest_processes)"
@@ -162,10 +191,12 @@ run_sampler() {
     fi
     line+=" largest: ${largest}"
     echo "${line}"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    # The sixteenth field, the kernel's own count of OOM kills, is what
+    # `once` counts from.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${now}" "${clock}" "${total}" "${available}" "${swap_total}" "${swap_used}" \
       "${some}" "${full}" "${oom}" "${disk}" "${largest}" \
-      "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" >>"${samples}" 2>/dev/null || true
+      "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" "${oom_kernel}" >>"${samples}" 2>/dev/null || true
 
     reason=""
     while ((next_swap < ${#swap_rungs[@]})) && ((swap_total > 0)) &&
@@ -189,10 +220,12 @@ run_sampler() {
     done
     if [[ -n "${reason}" ]]; then warn "${label}" "${reason}" "${line}"; fi
 
-    sleep "${interval}" >/dev/null 2>&1 &
-    sleeper=$!
-    wait "${sleeper}" 2>/dev/null
-    sleeper=""
+    if ((once == 1)); then
+      return 0
+    fi
+    # Killed in this wait, the sampler leaves a sleep behind that holds
+    # neither of its output streams and ends within the interval.
+    sleep "${interval}" >/dev/null 2>&1
   done
 }
 
@@ -237,14 +270,18 @@ print_summary() {
 }
 
 usage() {
-  echo "usage: sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]] | summary LABEL SAMPLES_FILE" >&2
+  echo "usage: sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]] | once LABEL SAMPLES_FILE [CGROUP_DIR] | summary LABEL SAMPLES_FILE" >&2
   exit 2
 }
 
 case "${1:-}" in
   run)
     [[ -n "${2:-}" && -n "${3:-}" ]] || usage
-    run_sampler "$2" "$3" "${4:-60}" "${5:-}"
+    run_sampler "$2" "$3" "${4:-60}" "${5:-}" 0
+    ;;
+  once)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    run_sampler "$2" "$3" 60 "${4:-}" 1
     ;;
   summary)
     [[ -n "${2:-}" && -n "${3:-}" ]] || usage

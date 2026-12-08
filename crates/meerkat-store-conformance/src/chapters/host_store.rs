@@ -5,11 +5,12 @@
 //! kills a process by dropping its handle, with any commit it has in flight,
 //! and opens another over the same realm. A process that stopped acquires
 //! the fence again on its own handle, as Core's writer does after a failed
-//! renew. Where the contract lets a store meet an obligation either by
-//! refusing at commit or by resolving at load, the rows accept both; a
-//! commit under a superseded token must be refused at commit (obligation 5),
-//! and a scope that loads as a typed conflict must be listed as one, per
-//! scope, never by failing its page (obligation 4).
+//! renew, and one row drops such an acquire part way first, as Core drops
+//! one at its timeout. Where the contract lets a store meet an obligation
+//! either by refusing at commit or by resolving at load, the rows accept
+//! both; a commit under a superseded token must be refused at commit
+//! (obligation 5), and a scope that loads as a typed conflict must be listed
+//! as one, per scope, never by failing its page (obligation 4).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -59,6 +60,7 @@ pub async fn host_store(factory: &dyn HostStoreFactory) -> Result<(), Conformanc
     retry(&mut chapter, &writer).await?;
     rows_removal_listing(&mut chapter, &writer).await?;
     let writer = reacquire_lists_another_writers_commits(&mut chapter, writer).await?;
+    let writer = an_acquire_dropped_part_way(&chapter, writer).await?;
     #[cfg(not(target_arch = "wasm32"))]
     independence(&mut chapter, &writer).await?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -283,7 +285,7 @@ async fn ensure_shows(
 }
 
 /// A future that wakes itself and answers `Pending` once: a portable yield
-/// to the executor between two polls of a commit.
+/// to the executor between two polls of a call.
 #[derive(Default)]
 struct YieldOnce {
     yielded: bool,
@@ -303,15 +305,12 @@ impl Future for YieldOnce {
     }
 }
 
-/// Poll a commit at most `polls` times with the task's own context, so a real
+/// Poll a call at most `polls` times with the task's own context, so a real
 /// store makes progress, yielding once between polls. Answers the outcome if
-/// the commit finished, and leaves it unfinished otherwise.
-async fn poll_up_to<F>(
-    pending: &mut Pin<Box<F>>,
-    polls: usize,
-) -> Option<Result<(), HostStoreError>>
+/// the call finished, and leaves it unfinished otherwise.
+async fn poll_up_to<F>(pending: &mut Pin<Box<F>>, polls: usize) -> Option<F::Output>
 where
-    F: Future<Output = Result<(), HostStoreError>> + ?Sized,
+    F: Future + ?Sized,
 {
     for poll in 0..polls {
         if poll > 0 {
@@ -2166,6 +2165,162 @@ async fn reacquire_lists_another_writers_commits(
         ),
     )?;
     Ok(writer)
+}
+
+/// A holder's acquire on its own handle is dropped part way, as Core drops
+/// an acquire of its re-acquire at its timeout, and the holder acquires
+/// again on that handle. A store may keep the progress of an unfinished
+/// acquire in its handle, but the handle's next acquires answer from what
+/// the store shows in their own call, as a new handle's would.
+///
+/// Every lease lapses first, so the acquire is exclusive with no holder in
+/// its way, and it is polled once. One that answers at that poll is an
+/// ordinary grant, and the row checks nothing more. Otherwise the call is
+/// dropped, and the store says what it left: a renew of the holder's token
+/// succeeds (no higher token exists), or it answers `FencedOut` naming a
+/// token above it, which the store granted the dropped call and which
+/// renews as the current token does. Either way a lease is live again and
+/// stays live to the end of the row, so the dropped exclusive acquire can no
+/// longer be granted. The handle's next exclusive acquire then answers
+/// `Held` naming that holder, never a grant: not the grant the dropped call
+/// was given, and not one decided on what the dropped call read. The
+/// takeover after it answers a token above every token the store named,
+/// with what remains of the live holder's lease.
+///
+/// The dropped acquire is exclusive, not a takeover: a store may complete a
+/// request its caller dropped, and a takeover completed after this row's own
+/// would supersede it.
+async fn an_acquire_dropped_part_way(
+    chapter: &Chapter<'_>,
+    writer: Writer,
+) -> Result<Writer, ConformanceFailure> {
+    const STEP: &str = "an_acquire_dropped_part_way";
+    let steps = chapter.steps;
+    let Writer { store, token: held } = writer;
+    chapter.factory.lapse_fence_leases().await?;
+
+    let mut pending = store.acquire_fence(AcquireMode::Exclusive);
+    let early = poll_up_to(&mut pending, 1).await;
+    // A call still in flight is dropped here, part way.
+    drop(pending);
+    if let Some(answered) = early {
+        // The acquire answered at its first poll: an ordinary grant.
+        let grant = steps.wrap(STEP, answered)?;
+        steps.ensure(
+            STEP,
+            grant.token > held && grant.superseded_lease.is_zero(),
+            format!(
+                "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got {grant:?}"
+            ),
+        )?;
+        return Ok(Writer {
+            store,
+            token: grant.token,
+        });
+    }
+
+    // What the dropped call left, as the store says it.
+    let current = match store.renew_fence(held).await {
+        // No token above the holder's exists, and its lease is live again.
+        Ok(()) => held,
+        // The store granted the dropped call. Its token is the current one:
+        // its renew succeeds, and its lease is live.
+        Err(HostStoreError::FencedOut { current }) => {
+            steps.ensure(
+                STEP,
+                current > held,
+                format!(
+                    "a renew of token {held} after its holder's acquire was dropped answered FencedOut naming token {current}, which is not above it"
+                ),
+            )?;
+            let renewed = store.renew_fence(current).await;
+            steps.ensure(
+                STEP,
+                renewed == Ok(()),
+                format!(
+                    "token {current}, which the store named current after the holder's acquire was dropped, must renew as the current token does, got {renewed:?}"
+                ),
+            )?;
+            current
+        }
+        Err(error) => {
+            return Err(steps.fail(
+                STEP,
+                format!(
+                    "a renew of token {held} after its holder's acquire was dropped must succeed or answer FencedOut, got {error}"
+                ),
+            ));
+        }
+    };
+
+    // A lease is live, so the handle's exclusive acquire answers `Held`,
+    // whatever the dropped call read or was given.
+    let holder = match store.acquire_fence(AcquireMode::Exclusive).await {
+        Err(HostStoreError::Held { holder, remaining })
+            if holder >= current && !remaining.is_zero() =>
+        {
+            holder
+        }
+        Ok(grant) if grant.token <= current => {
+            return Err(steps.fail(
+                STEP,
+                format!(
+                    "token {} was the current token before this call, so the call answered a grant an earlier call of the handle was given: such a grant is not answered by a later call",
+                    grant.token
+                ),
+            ));
+        }
+        Ok(grant) => {
+            return Err(steps.fail(
+                STEP,
+                format!(
+                    "an exclusive acquire beside the live holder {current} must answer Held, got a grant of token {}: each call applies its own mode to what the store shows in that call",
+                    grant.token
+                ),
+            ));
+        }
+        other => {
+            return Err(steps.fail(
+                STEP,
+                format!(
+                    "an exclusive acquire beside the live holder {current} must answer Held by it, or by a later holder, with lease left, got {other:?}"
+                ),
+            ));
+        }
+    };
+
+    let grant = steps.wrap(STEP, store.acquire_fence(AcquireMode::Takeover).await)?;
+    steps.ensure(
+        STEP,
+        grant.token > holder,
+        format!(
+            "a takeover must answer a token above every token the store named before it, the last being {holder}, got {}",
+            grant.token
+        ),
+    )?;
+    steps.ensure(
+        STEP,
+        !grant.superseded_lease.is_zero(),
+        format!(
+            "a takeover of the live holder {holder} must answer the holder's remaining lease as the store records it in that call, got none"
+        ),
+    )?;
+    let renewed = store.renew_fence(held).await;
+    steps.ensure(
+        STEP,
+        renewed
+            == Err(HostStoreError::FencedOut {
+                current: grant.token,
+            }),
+        format!(
+            "renewing token {held} after the takeover must answer FencedOut with token {}, got {renewed:?}",
+            grant.token
+        ),
+    )?;
+    Ok(Writer {
+        store,
+        token: grant.token,
+    })
 }
 
 /// Scopes commit concurrently: no realm-wide lock or sequence serializes them

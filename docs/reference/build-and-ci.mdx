@@ -737,7 +737,7 @@ The gate emits a schema-4 attestation for every push to `main` and to a
 the repository, exact commit SHA, Git tree SHA, workflow run and attempt,
 event, and ref. Its backend is `github-hosted-cargo`; `plan` records the
 selected mode and counts, and `component_results` records every lane result.
-Pull requests, dispatched runs and runs cancelled before the gate emit no
+Pull requests, dispatched runs and attempts cancelled before the gate emit no
 such attestation.
 
 `.github/workflows/cargo.yml` remains a separate reusable/manual workflow with

@@ -439,10 +439,49 @@ const CUT_CANARY: &str = "Qz7Jx4Vw9Kp2Mb6Td8Rg1Y";
 const CUT_CAP: usize = 40;
 
 /// The first three characters in a row of `value` that `text` holds.
+///
+/// The names of temporary directories are taken out of `text` first
+/// ([`without_temporary_directory_names`]). A result says where its command
+/// ran, and the rows run in directories whose names end in six random
+/// letters and digits. Six such characters spell three characters in a row
+/// of a 22-character value about once in three thousand names: four places
+/// in the name, twenty parts of the value, 62 letters and digits. Such a
+/// name is chosen before the launch and holds nothing of a slot's value.
 fn part_shown<'a>(value: &'a str, text: &str) -> Option<&'a str> {
+    let text = without_temporary_directory_names(text);
     (0..=value.len().saturating_sub(3))
         .map(|start| &value[start..start + 3])
         .find(|part| text.contains(part))
+}
+
+/// `text` with a space in place of each name `tempfile` gives the rows'
+/// directories: `.tmp` and six letters or digits. Everything else stays,
+/// also what follows such a name, and the space keeps what stood on either
+/// side of a name apart.
+fn without_temporary_directory_names(text: &str) -> String {
+    const PREFIX: &str = ".tmp";
+    const RANDOM: usize = 6;
+
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(PREFIX) {
+        let after = &rest[at + PREFIX.len()..];
+        let random = after
+            .bytes()
+            .take(RANDOM)
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        kept.push_str(&rest[..at]);
+        if random == RANDOM {
+            kept.push(' ');
+            rest = &after[RANDOM..];
+        } else {
+            kept.push_str(PREFIX);
+            rest = after;
+        }
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// A temporary directory's name is no place where a slot's value can stand.
@@ -468,6 +507,9 @@ fn a_temporary_directorys_name_is_not_taken_for_a_part_of_the_value() {
     // name.
     let in_another_name = format!("/tmp/.tmp{part}/work");
     assert_eq!(part_shown(CUT_CANARY, &in_another_name), Some(part));
+    // What stood on either side of a name is not read as one text.
+    let around_the_name = format!("{}.tmpAbC123{}", &part[..1], &part[1..]);
+    assert_eq!(part_shown(CUT_CANARY, &around_the_name), None);
 }
 
 /// `project`'s configuration with the short cap, declaring the row's slot

@@ -4027,13 +4027,16 @@ may view and may not change answers `access_denied`. What the caller may
 view is decided on the agent's own record, its profile as its role and its
 labels, so a rule about a role or a label holds for an agent no member is
 seated for as it holds for a seated one. A read-only Console refuses the
-changes. `meta/capabilities` lists a method that names one agent (`get`,
-`tools`, `update`, `archive`, `unarchive`, `remove`, `adopt`) to a caller
-who holds its action on some agent (an administrator, or a caller an allow
-rule gives the action, whatever agents, roles, labels or mobs the rule
-selects, unless a deny rule with no resource selector takes it); it also
-lists `plan` where it lists a create or one of those changes, and each call
-is still judged on the agent it names.
+changes.
+
+On main after Meta 0.9.21, the Console's `meta/capabilities` list accounts
+for scoped allow rules when it advertises `get`, `tools`, `update`,
+`archive`, `unarchive`, `remove` and `adopt`. In 0.9.21 the list could omit
+a method even when a direct call on the selected agent was allowed. The
+Console also lists `plan` when it lists a create or change the caller could
+plan. Listing a method does not mean any particular call will succeed:
+scoped deny rules can cover every agent selected by an allow rule. See
+[What gets enforced](/concepts/access-control#what-gets-enforced).
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console

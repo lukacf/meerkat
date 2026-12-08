@@ -53828,6 +53828,11 @@ struct RuntimeParityInvocationReport {
     admitted_wake_mode: Option<crate::policy::WakeMode>,
     /// See [`runtime_parity_identity_churn`]: never a parity answer either.
     identity_churn: Option<String>,
+    /// The arguments of the probed call's machine input, where they were
+    /// read off the command the shell prepared for it. The oracle is asked
+    /// with them; the written report leaves them out.
+    #[serde(skip)]
+    captured_arguments: Option<BTreeMap<&'static str, RuntimeModeledPin>>,
 }
 
 impl RuntimeParityInvocationReport {
@@ -53935,6 +53940,9 @@ struct RuntimeParityPairSummary {
     unprobed_rows: usize,
     /// Command inputs without a probe whose gap is recorded with its reason.
     probe_gap_rows: usize,
+    /// Rows of a probed input one of whose two cells the audit leaves out
+    /// with a recorded reason.
+    cell_gap_rows: usize,
     surface_only_unprobed_rows: usize,
     runtime_internal_unprobed_rows: usize,
 }
@@ -53956,6 +53964,7 @@ struct RuntimeParityAuditSummary {
     mismatched_rows: usize,
     unprobed_rows: usize,
     probe_gap_rows: usize,
+    cell_gap_rows: usize,
     surface_only_unprobed_rows: usize,
     runtime_internal_unprobed_rows: usize,
 }
@@ -54037,6 +54046,10 @@ struct RuntimeModeledStateRowReport {
     differing_keys: Vec<String>,
     runtime: RuntimeModeledStateRuntimeReport,
     schema: RuntimeModeledStateSchemaReport,
+    /// What the row's probe does and does not replay, where that needs
+    /// saying (`RUNTIME_PARITY_ROW_NOTES`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -54048,6 +54061,9 @@ struct RuntimeModeledStateAuditSummary {
     unprobed_rows: usize,
     /// Command inputs without a probe whose gap is recorded with its reason.
     probe_gap_rows: usize,
+    /// Cells of a probed command input the audit leaves out with a recorded
+    /// reason.
+    cell_gap_rows: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -54330,23 +54346,35 @@ fn runtime_parity_runtime_internal_inputs() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// Whether `input_variant` must have an executable probe: it is a command
-/// input, neither a read-only surface helper nor a runtime-internal input.
-/// The audit drives commands, and no command reaches a runtime-internal
-/// input on its own.
+/// The inputs the machine's commands stage, from the production command
+/// manifest: for every command, the catalog inputs its typed classification
+/// names.
+fn runtime_parity_command_inputs() -> BTreeSet<&'static str> {
+    crate::canonical_meerkat_machine_command_input_variant_manifest()
+        .into_iter()
+        .map(|variant| variant.as_str())
+        .collect()
+}
+
+/// Whether `input_variant` must have an executable probe: the command
+/// manifest names it and it is not a read-only surface helper. The typed
+/// command manifest is the fact: an input it names is one a caller's command
+/// reaches, also where the runtime-internal manifest lists the same input.
 fn runtime_parity_probe_required(
     input_variant: SchemaMeerkatMachineInputVariant,
     surface_only_inputs: &BTreeSet<&str>,
-    runtime_internal_inputs: &BTreeSet<&'static str>,
+    command_inputs: &BTreeSet<&'static str>,
 ) -> bool {
-    !surface_only_inputs.contains(input_variant.as_str())
-        && !runtime_internal_inputs.contains(input_variant.as_str())
+    command_inputs.contains(input_variant.as_str())
+        && !surface_only_inputs.contains(input_variant.as_str())
 }
 
 const RUNTIME_PARITY_SURFACE_ONLY_PROBE_NOT_REQUIRED: &str =
     "surface-only input: runtime probe not required";
 const RUNTIME_PARITY_RUNTIME_INTERNAL_PROBE_NOT_REQUIRED: &str =
     "runtime-internal input: runtime probe not required";
+const RUNTIME_PARITY_UNCLASSIFIED_INPUT: &str =
+    "input in neither production manifest: the audit cannot say whether it needs a probe";
 const RUNTIME_PARITY_REQUIRED_PROBE_MISSING: &str =
     "required runtime probe missing; command inputs without a probe fail closed";
 
@@ -54802,6 +54830,12 @@ fn runtime_modeled_kernel_value_from_json(ty: &TypeRef, value: &serde_json::Valu
                     .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default()),
             )),
         },
+        TypeRef::Named(name) if name.as_str() == "SessionLlmCapabilitySurface" => {
+            KernelValue::Named {
+                type_name: name.clone(),
+                value: Box::new(runtime_modeled_capability_surface_inner_from_json(value)),
+            }
+        }
         TypeRef::Named(name) if name.as_str() == "ToolVisibilityWitness" => KernelValue::Named {
             type_name: name.clone(),
             value: Box::new(runtime_modeled_tool_visibility_witness_inner_from_json(
@@ -55296,6 +55330,7 @@ fn runtime_modeled_kernel_state(
 }
 
 /// One argument a probe's command sends with its machine input.
+#[derive(Debug, Clone)]
 enum RuntimeModeledPin {
     /// Decoded by the declared type of the field it is pinned to.
     Json(serde_json::Value),
@@ -55313,6 +55348,323 @@ fn runtime_modeled_before_json(
         .get(field)
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or(serde_json::Value::Null)
+}
+
+/// The request the reconfigure probe sends: the target the fixture's host
+/// resolves.
+fn runtime_parity_reconfigure_request() -> SessionLlmReconfigureRequest {
+    SessionLlmReconfigureRequest {
+        model: Some("gpt-5.2".to_string()),
+        provider: Some("openai".to_string()),
+        self_hosted_server_id: None,
+        provider_params: None,
+        auth_binding: None,
+        reasoning_effort: None,
+    }
+}
+
+fn runtime_parity_named_type(name: &str) -> NamedTypeId {
+    NamedTypeId::parse(name).expect("named type slug")
+}
+
+/// A session LLM identity as the audit carries it: one opaque text. The
+/// machine only ever compares two identities for equality.
+fn runtime_parity_llm_identity_json(identity: &mm_dsl::SessionLlmIdentity) -> serde_json::Value {
+    serde_json::json!(format!("{identity:?}"))
+}
+
+/// A capability surface as the JSON object of its fields.
+fn runtime_parity_capability_surface_json(
+    surface: &mm_dsl::SessionLlmCapabilitySurface,
+) -> serde_json::Value {
+    serde_json::json!({
+        "supports_temperature": surface.supports_temperature,
+        "supports_thinking": surface.supports_thinking,
+        "supports_reasoning": surface.supports_reasoning,
+        "inline_video": surface.inline_video,
+        "vision": surface.vision,
+        "image_input": surface.image_input,
+        "image_tool_results": surface.image_tool_results,
+        "supports_web_search": surface.supports_web_search,
+        "supports_mid_conversation_system_messages":
+            surface.supports_mid_conversation_system_messages,
+        "image_generation": surface.image_generation,
+        "realtime": surface.realtime,
+        "call_timeout_secs": surface.call_timeout_secs,
+    })
+}
+
+fn runtime_parity_optional_capability_surface_json(
+    surface: Option<&mm_dsl::SessionLlmCapabilitySurface>,
+) -> serde_json::Value {
+    surface.map_or(
+        serde_json::Value::Null,
+        runtime_parity_capability_surface_json,
+    )
+}
+
+/// The oracle's shape of a capability surface: the map of its fields, the
+/// flags as booleans and the optional timeout as an option.
+fn runtime_modeled_capability_surface_inner_from_json(value: &serde_json::Value) -> KernelValue {
+    let mut fields = BTreeMap::new();
+    if let Some(object) = value.as_object() {
+        for (name, value) in object {
+            let value = match value {
+                serde_json::Value::Bool(flag) => KernelValue::Bool(*flag),
+                serde_json::Value::Number(number) => {
+                    runtime_modeled_option_some(KernelValue::U64(number.as_u64().unwrap_or(0)))
+                }
+                _ => KernelValue::None,
+            };
+            fields.insert(KernelValue::String(name.clone()), value);
+        }
+    }
+    KernelValue::Map(fields)
+}
+
+fn runtime_modeled_named_tool_filter(filter: &meerkat_core::ToolFilter) -> KernelValue {
+    KernelValue::Named {
+        type_name: runtime_parity_named_type("ToolFilter"),
+        value: Box::new(runtime_modeled_tool_filter_inner_from_domain(filter)),
+    }
+}
+
+fn runtime_modeled_named_tool_name(name: &meerkat_core::ToolName) -> KernelValue {
+    KernelValue::Named {
+        type_name: runtime_parity_named_type("ToolName"),
+        value: Box::new(KernelValue::String(name.as_str().to_string())),
+    }
+}
+
+fn runtime_modeled_named_witnesses(
+    witnesses: &BTreeMap<meerkat_core::ToolName, meerkat_core::ToolVisibilityWitness>,
+) -> KernelValue {
+    KernelValue::Map(
+        witnesses
+            .iter()
+            .map(|(name, witness)| {
+                (
+                    runtime_modeled_named_tool_name(name),
+                    KernelValue::Named {
+                        type_name: runtime_parity_named_type("ToolVisibilityWitness"),
+                        value: Box::new(runtime_modeled_tool_visibility_witness_inner_from_domain(
+                            witness,
+                        )),
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The oracle's shape of a tool visibility state: the map of its fields.
+fn runtime_modeled_visibility_state_value(
+    state: &meerkat_core::SessionToolVisibilityState,
+) -> KernelValue {
+    let field = |name: &str, value: KernelValue| (KernelValue::String(name.to_string()), value);
+    KernelValue::Named {
+        type_name: runtime_parity_named_type("SessionToolVisibilityState"),
+        value: Box::new(KernelValue::Map(BTreeMap::from([
+            field(
+                "capability_base_filter",
+                runtime_modeled_named_tool_filter(&state.capability_base_filter),
+            ),
+            field(
+                "inherited_base_filter",
+                runtime_modeled_named_tool_filter(&state.inherited_base_filter),
+            ),
+            field(
+                "policy_base_filter",
+                runtime_modeled_named_tool_filter(&state.policy_base_filter),
+            ),
+            field(
+                "active_filter",
+                runtime_modeled_named_tool_filter(&state.active_filter),
+            ),
+            field(
+                "staged_filter",
+                runtime_modeled_named_tool_filter(&state.staged_filter),
+            ),
+            field(
+                "active_requested_deferred_names",
+                KernelValue::Set(
+                    state
+                        .active_requested_deferred_names
+                        .iter()
+                        .map(runtime_modeled_named_tool_name)
+                        .collect(),
+                ),
+            ),
+            field(
+                "staged_requested_deferred_names",
+                KernelValue::Set(
+                    state
+                        .staged_requested_deferred_names
+                        .iter()
+                        .map(runtime_modeled_named_tool_name)
+                        .collect(),
+                ),
+            ),
+            field("active_revision", KernelValue::U64(state.active_revision)),
+            field("staged_revision", KernelValue::U64(state.staged_revision)),
+            field(
+                "requested_witnesses",
+                runtime_modeled_named_witnesses(&state.requested_witnesses),
+            ),
+            field(
+                "filter_witnesses",
+                runtime_modeled_named_witnesses(&state.filter_witnesses),
+            ),
+        ]))),
+    }
+}
+
+/// The oracle's shape of a tool visibility delta: the map of its fields.
+fn runtime_modeled_visibility_delta_value(
+    delta: &crate::meerkat_machine_types::SessionToolVisibilityDelta,
+) -> KernelValue {
+    let field = |name: &str, value: KernelValue| (KernelValue::String(name.to_string()), value);
+    KernelValue::Named {
+        type_name: runtime_parity_named_type("SessionToolVisibilityDelta"),
+        value: Box::new(KernelValue::Map(BTreeMap::from([
+            field(
+                "previous_capability_base_filter",
+                runtime_modeled_named_tool_filter(&delta.previous_capability_base_filter),
+            ),
+            field(
+                "current_capability_base_filter",
+                runtime_modeled_named_tool_filter(&delta.current_capability_base_filter),
+            ),
+            field(
+                "committed_visible_set_changed",
+                KernelValue::Bool(delta.committed_visible_set_changed),
+            ),
+            field("revision_bumped", KernelValue::Bool(delta.revision_bumped)),
+        ]))),
+    }
+}
+
+/// The arguments of the reconfigure input, read off the command the shell
+/// prepared for it: the plan the probed call then stages, field for field.
+fn runtime_parity_reconfigure_arguments(
+    command: &MeerkatMachineCommand,
+) -> Option<BTreeMap<&'static str, RuntimeModeledPin>> {
+    use RuntimeModeledPin::{Json, Kernel};
+    use serde_json::json;
+
+    let MeerkatMachineCommand::ReconfigureSessionLlmIdentity {
+        previous_identity,
+        previous_visibility_state,
+        previous_capability_surface,
+        previous_capability_surface_status,
+        view_image_tool_available,
+        previous_view_image_visible,
+        next_view_image_visible,
+        previous_active_visibility_revision,
+        previous_staged_visibility_revision,
+        target_identity,
+        target_capability_surface,
+        next_visibility_state,
+        next_capability_base_filter,
+        next_active_visibility_revision,
+        tool_visibility_delta,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(BTreeMap::from([
+        (
+            "previous_identity",
+            Json(runtime_parity_llm_identity_json(
+                &mm_dsl::SessionLlmIdentity::from_domain(previous_identity),
+            )),
+        ),
+        (
+            "previous_visibility_state",
+            Kernel(runtime_modeled_visibility_state_value(
+                previous_visibility_state,
+            )),
+        ),
+        (
+            "previous_capability_surface",
+            Json(runtime_parity_optional_capability_surface_json(
+                previous_capability_surface
+                    .as_ref()
+                    .map(mm_dsl::SessionLlmCapabilitySurface::from_domain)
+                    .as_ref(),
+            )),
+        ),
+        (
+            "previous_capability_surface_status",
+            Json(json!(format!(
+                "{:?}",
+                mm_dsl::SessionLlmCapabilitySurfaceStatus::from_domain(
+                    previous_capability_surface_status
+                )
+            ))),
+        ),
+        (
+            "previous_capability_base_filter",
+            Kernel(runtime_modeled_named_tool_filter(
+                &previous_visibility_state.capability_base_filter,
+            )),
+        ),
+        (
+            "view_image_tool_available",
+            Json(json!(view_image_tool_available)),
+        ),
+        (
+            "previous_view_image_visible",
+            Json(json!(previous_view_image_visible)),
+        ),
+        (
+            "next_view_image_visible",
+            Json(json!(next_view_image_visible)),
+        ),
+        (
+            "previous_active_visibility_revision",
+            Json(json!(previous_active_visibility_revision)),
+        ),
+        (
+            "previous_staged_visibility_revision",
+            Json(json!(previous_staged_visibility_revision)),
+        ),
+        (
+            "target_identity",
+            Json(runtime_parity_llm_identity_json(
+                &mm_dsl::SessionLlmIdentity::from_domain(target_identity),
+            )),
+        ),
+        (
+            "target_capability_surface",
+            Json(runtime_parity_capability_surface_json(
+                &mm_dsl::SessionLlmCapabilitySurface::from_domain(target_capability_surface),
+            )),
+        ),
+        (
+            "next_visibility_state",
+            Kernel(runtime_modeled_visibility_state_value(
+                next_visibility_state,
+            )),
+        ),
+        (
+            "next_capability_base_filter",
+            Kernel(runtime_modeled_named_tool_filter(
+                next_capability_base_filter,
+            )),
+        ),
+        (
+            "next_active_visibility_revision",
+            Json(json!(next_active_visibility_revision)),
+        ),
+        (
+            "tool_visibility_delta",
+            Kernel(runtime_modeled_visibility_delta_value(
+                tool_visibility_delta,
+            )),
+        ),
+    ]))
 }
 
 /// The session's logical runtime id as every snapshot shows it.
@@ -55336,11 +55688,6 @@ fn runtime_modeled_probe_arguments(
 
     let session = || Json(runtime_modeled_before_json(before, "session_id"));
     let observed = |field: &str| Json(runtime_modeled_before_json(before, field));
-    let json_text = |value: serde_json::Result<String>, fallback: &str| {
-        Kernel(runtime_modeled_named_string(
-            value.unwrap_or_else(|_| fallback.to_string()),
-        ))
-    };
     let mut pins = BTreeMap::new();
     match probe {
         RuntimeParityProbeInput::RegisterSession => {
@@ -55373,85 +55720,12 @@ fn runtime_modeled_probe_arguments(
             pins.insert("intents", Json(json!(runtime_parity_silent_intents())));
         }
         RuntimeParityProbeInput::ReconfigureSessionLlmIdentity => {
-            pins.insert(
-                "previous_identity",
-                json_text(
-                    serde_json::to_string(&meerkat_core::SessionLlmIdentity {
-                        model: "claude-sonnet-4-5".to_string(),
-                        provider: meerkat_core::Provider::Anthropic,
-                        self_hosted_server_id: None,
-                        provider_params: None,
-                        auth_binding: None,
-                    }),
-                    "\"<previous-identity>\"",
-                ),
-            );
-            pins.insert(
-                "previous_visibility_state",
-                json_text(
-                    serde_json::to_string(&meerkat_core::SessionToolVisibilityState::default()),
-                    "\"<previous-visibility-state>\"",
-                ),
-            );
-            pins.insert(
-                "previous_capability_surface",
-                Kernel(runtime_modeled_option_some(runtime_modeled_named_string(
-                    serde_json::to_string(&test_llm_capability_surface(true))
-                        .unwrap_or_else(|_| "\"<previous-capability-surface>\"".into()),
-                ))),
-            );
-            pins.insert(
-                "previous_capability_surface_status",
-                Json(json!("Resolved")),
-            );
-            pins.insert(
-                "target_identity",
-                json_text(
-                    serde_json::to_string(&meerkat_core::SessionLlmIdentity {
-                        model: "gpt-5.2".to_string(),
-                        provider: meerkat_core::Provider::OpenAI,
-                        self_hosted_server_id: None,
-                        provider_params: None,
-                        auth_binding: None,
-                    }),
-                    "\"<target-identity>\"",
-                ),
-            );
-            pins.insert(
-                "target_capability_surface",
-                json_text(
-                    serde_json::to_string(&test_llm_capability_surface(false)),
-                    "\"<target-capability-surface>\"",
-                ),
-            );
-            pins.insert(
-                "next_visibility_state",
-                json_text(
-                    serde_json::to_string(&meerkat_core::SessionToolVisibilityState {
-                        capability_base_filter: meerkat_core::ToolFilter::Deny(
-                            [meerkat_core::VIEW_IMAGE_TOOL_NAME.to_string()]
-                                .into_iter()
-                                .collect(),
-                        ),
-                        active_revision: 1,
-                        ..Default::default()
-                    }),
-                    "\"<next-visibility-state>\"",
-                ),
-            );
-            pins.insert(
-                "next_capability_base_filter",
-                Kernel(runtime_modeled_tool_filter_deny_inner(&[
-                    meerkat_core::VIEW_IMAGE_TOOL_NAME,
-                ])),
-            );
-            pins.insert("next_active_visibility_revision", Json(json!(1)));
-            pins.insert(
-                "tool_visibility_delta",
-                Kernel(runtime_modeled_named_string(
-                    "\"<tool-visibility-delta>\"".to_string(),
-                )),
-            );
+            // The plan the shell prepared for this call, where the phase let
+            // it prepare one. Where it prepared none the call is refused
+            // before the machine is asked, and the input has no arm there.
+            if let Some(captured) = runtime.and_then(|runtime| runtime.captured_arguments.clone()) {
+                pins = captured;
+            }
         }
         RuntimeParityProbeInput::PrepareBindings => {
             // A standalone placement: the session's logical runtime at fence
@@ -57714,6 +57988,73 @@ async fn runtime_parity_authority_fields(
     );
     plain!(runtime_stop_deferred, silent_intent_overrides);
 
+    // The session's LLM identity and capability surface, and the record the
+    // reconfigure arm keeps of the plan it took.
+    put(
+        "current_session_llm_identity",
+        state
+            .current_session_llm_identity
+            .as_ref()
+            .map_or(serde_json::Value::Null, runtime_parity_llm_identity_json),
+    );
+    put(
+        "current_session_capability_surface",
+        runtime_parity_optional_capability_surface_json(
+            state.current_session_capability_surface.as_ref(),
+        ),
+    );
+    put(
+        "current_session_capability_surface_status",
+        serde_json::json!(format!(
+            "{:?}",
+            state.current_session_capability_surface_status
+        )),
+    );
+    put(
+        "current_session_capability_base_filter",
+        serde_json::json!(meerkat_core::ToolFilter::from(
+            state.current_session_capability_base_filter.clone()
+        )),
+    );
+    put(
+        "session_llm_reconfigure_previous_capability_surface",
+        runtime_parity_optional_capability_surface_json(
+            state
+                .session_llm_reconfigure_previous_capability_surface
+                .as_ref(),
+        ),
+    );
+    put(
+        "session_llm_reconfigure_current_capability_surface",
+        runtime_parity_optional_capability_surface_json(
+            state
+                .session_llm_reconfigure_current_capability_surface
+                .as_ref(),
+        ),
+    );
+    put(
+        "session_llm_reconfigure_previous_capability_base_filter",
+        serde_json::json!(meerkat_core::ToolFilter::from(
+            state
+                .session_llm_reconfigure_previous_capability_base_filter
+                .clone()
+        )),
+    );
+    put(
+        "session_llm_reconfigure_current_capability_base_filter",
+        serde_json::json!(meerkat_core::ToolFilter::from(
+            state
+                .session_llm_reconfigure_current_capability_base_filter
+                .clone()
+        )),
+    );
+    plain!(
+        session_llm_reconfigure_capability_changed,
+        session_llm_reconfigure_committed_visible_set_changed,
+        session_llm_reconfigure_revision_bumped,
+        session_llm_reconfigure_active_visibility_revision,
+    );
+
     plain!(
         model_routing_baseline_model,
         model_routing_baseline_realtime,
@@ -58143,6 +58484,18 @@ async fn prepare_runtime_parity_routing_probe(
             },
         ));
     }
+    if matches!(
+        probe,
+        RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn
+    ) {
+        steps.push((
+            "finite_switch_pending",
+            MeerkatMachineCommand::RequestSwitchTurn {
+                session_id: session_id.clone(),
+                request: Box::new(runtime_parity_finite_switch_request()),
+            },
+        ));
+    }
     for (label, command) in steps {
         let outcome = fixture
             .adapter
@@ -58153,21 +58506,14 @@ async fn prepare_runtime_parity_routing_probe(
             if outcome.is_ok() { "ok" } else { "refused" }
         ));
     }
-    if matches!(
-        probe,
-        RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn
-    ) {
-        let outcome = SessionServiceRuntimeExt::request_switch_turn(
-            fixture.adapter.as_ref(),
-            &session_id,
-            runtime_parity_finite_switch_request(),
-        )
-        .await;
-        setup_tags.push(format!(
-            "finite_switch_pending:{}",
-            if outcome.is_ok() { "ok" } else { "refused" }
-        ));
-    }
+}
+
+/// What a probe's setup hands to the probed call: a command the shell
+/// prepared for it, and the arguments read off that command.
+#[derive(Default)]
+struct RuntimeParityPreparedCall {
+    command: Option<MeerkatMachineCommand>,
+    arguments: Option<BTreeMap<&'static str, RuntimeModeledPin>>,
 }
 
 async fn prepare_runtime_parity_probe(
@@ -58175,13 +58521,46 @@ async fn prepare_runtime_parity_probe(
     phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
     setup_tags: &mut Vec<String>,
-) {
+) -> RuntimeParityPreparedCall {
+    let mut prepared = RuntimeParityPreparedCall::default();
     if matches!(
         probe,
         RuntimeParityProbeInput::ReconfigureSessionLlmIdentity
     ) {
         install_runtime_parity_reconfigure_host(&fixture.adapter);
         setup_tags.push("llm_reconfigure_host".to_string());
+        // A caller's reconfigure is two steps: the shell prepares the
+        // command, which hydrates the session's LLM state into the machine
+        // (a runtime-internal input) and plans the change, and then runs it.
+        // The setup does the first step, so the probed call is the command
+        // alone and the oracle is asked with the plan the command carries.
+        let command = match fixture
+            .adapter
+            .lock_current_durability_ready_session_mutation_gate(&fixture.session_id)
+            .await
+        {
+            Ok(_gate) => {
+                fixture
+                    .adapter
+                    .prepare_reconfigure_session_llm_command(
+                        &fixture.session_id,
+                        runtime_parity_reconfigure_request(),
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match command {
+            Ok(command) => {
+                prepared.arguments = runtime_parity_reconfigure_arguments(&command);
+                prepared.command = Some(command);
+                setup_tags.push("llm_reconfigure_prepared".to_string());
+            }
+            Err(error) => setup_tags.push(format!(
+                "llm_reconfigure_not_prepared:{}",
+                summarize_runtime_parity_driver_error(&error)
+            )),
+        }
     }
 
     if matches!(probe, RuntimeParityProbeInput::NotifyDrainExited) {
@@ -58238,6 +58617,7 @@ async fn prepare_runtime_parity_probe(
     }
 
     prepare_runtime_parity_routing_probe(fixture, probe, setup_tags).await;
+    prepared
 }
 
 fn runtime_parity_probe_command(
@@ -58400,9 +58780,20 @@ fn runtime_parity_probe_command(
                 realtime_capable: true,
             }
         }
-        RuntimeParityProbeInput::RequestFiniteSwitchTurn
-        | RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
-            unreachable!("switch-turn parity probes use the public helper path")
+        // The command itself, not the public helper: the helper asks for a
+        // reconfigure host before an until-changed request, and with a host
+        // it hydrates the session's LLM state first, a second machine input.
+        RuntimeParityProbeInput::RequestFiniteSwitchTurn => {
+            MeerkatMachineCommand::RequestSwitchTurn {
+                session_id: fixture.session_id.clone(),
+                request: Box::new(runtime_parity_finite_switch_request()),
+            }
+        }
+        RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
+            MeerkatMachineCommand::RequestSwitchTurn {
+                session_id: fixture.session_id.clone(),
+                request: Box::new(runtime_parity_denied_until_changed_switch_request()),
+            }
         }
         RuntimeParityProbeInput::AdmitModelRoutingAssistantTurn => {
             MeerkatMachineCommand::AdmitModelRoutingAssistantTurn {
@@ -58774,29 +59165,33 @@ async fn execute_runtime_parity_probe(
             timed_out: true,
             admitted_wake_mode: None,
             identity_churn: None,
+            captured_arguments: None,
         },
     }
 }
 
-/// The probed call itself: the command of the probe's input, or the public
-/// helper where the input has no command of its own.
+/// The probed call itself: the command of the probe's input (the one the
+/// setup prepared, where it prepared one), or the public helper where the
+/// input has no command of its own.
 async fn runtime_parity_probed_call(
     fixture: &RuntimeParityFixture,
     probe: RuntimeParityProbeInput,
+    prepared_command: Option<MeerkatMachineCommand>,
 ) -> Result<MeerkatMachineCommandResult, MeerkatMachineCommandError> {
+    if let Some(command) = prepared_command {
+        return fixture
+            .adapter
+            .execute_meerkat_machine_command(Some(Arc::clone(&fixture.adapter)), command)
+            .await;
+    }
     match probe {
+        // No command was prepared: the phase refused the preparation. The
+        // caller's whole call then answers.
         RuntimeParityProbeInput::ReconfigureSessionLlmIdentity => {
             SessionServiceRuntimeExt::reconfigure_session_llm_identity(
                 fixture.adapter.as_ref(),
                 &fixture.session_id,
-                SessionLlmReconfigureRequest {
-                    model: Some("gpt-5.2".to_string()),
-                    provider: Some("openai".to_string()),
-                    self_hosted_server_id: None,
-                    provider_params: None,
-                    auth_binding: None,
-                    reasoning_effort: None,
-                },
+                runtime_parity_reconfigure_request(),
             )
             .await
             .map(MeerkatMachineCommandResult::LlmReconfigured)
@@ -58808,21 +59203,6 @@ async fn runtime_parity_probed_call(
             .await
             .map(|()| MeerkatMachineCommandResult::Unit)
             .map_err(MeerkatMachineCommandError::from),
-        RuntimeParityProbeInput::RequestFiniteSwitchTurn
-        | RuntimeParityProbeInput::RequestUntilChangedSwitchTurn => {
-            SessionServiceRuntimeExt::request_switch_turn(
-                fixture.adapter.as_ref(),
-                &fixture.session_id,
-                if matches!(probe, RuntimeParityProbeInput::RequestFiniteSwitchTurn) {
-                    runtime_parity_finite_switch_request()
-                } else {
-                    runtime_parity_denied_until_changed_switch_request()
-                },
-            )
-            .await
-            .map(MeerkatMachineCommandResult::SwitchTurnControlResult)
-            .map_err(MeerkatMachineCommandError::from)
-        }
         _ => {
             fixture
                 .adapter
@@ -58836,34 +59216,40 @@ async fn runtime_parity_probed_call(
 }
 
 /// Whether the runtime's "still in progress" answer to the probed call is
-/// its own deadline running out. The runtime keeps a caller grace on a stop
-/// and on an unregister, and answers that the work goes on once the grace is
-/// spent: a deadline like the probe's, never a refusal.
+/// its own deadline running out on work that should have finished: a
+/// deadline like the probe's, never a parity answer. The runtime keeps a
+/// caller grace on a stop and on an unregister. A stop of a session whose
+/// run is in flight is the one case that is no deadline: the machine defers
+/// the stop behind the run, and "in progress" is the answer to that call.
 fn runtime_parity_runtime_deadline_elapsed(
+    phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
     error: &MeerkatMachineCommandError,
 ) -> bool {
-    matches!(
-        (probe, error),
+    match (probe, error) {
         (
             RuntimeParityProbeInput::StopRuntimeExecutor,
-            MeerkatMachineCommandError::Driver(RuntimeDriverError::RuntimeStopInProgress { .. })
-        ) | (
+            MeerkatMachineCommandError::Driver(RuntimeDriverError::RuntimeStopInProgress {
+                ..
+            }),
+        ) => phase != RuntimeParityPhase::Running,
+        (
             RuntimeParityProbeInput::UnregisterSession,
-            MeerkatMachineCommandError::Driver(RuntimeDriverError::UnregisterInProgress { .. })
-        )
-    )
+            MeerkatMachineCommandError::Driver(RuntimeDriverError::UnregisterInProgress { .. }),
+        ) => true,
+        _ => false,
+    }
 }
 
 /// What the Running fixture's executor does with a hard cancel, per probe.
-/// Three calls reach the run in flight: the interrupt itself, and a stop and
-/// an unregister, which cancel the run and then wait for it to end. Every
-/// other probe keeps the executor nothing can cancel.
+/// Two calls reach the run in flight: the interrupt itself, and an
+/// unregister, which cancels the run and then waits for it to end. Every
+/// other probe keeps the executor nothing can cancel; a stop among them,
+/// which cancels no run and is deferred behind it.
 fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParityRunInterrupt {
     match probe {
         RuntimeParityProbeInput::InterruptCurrentRun => RuntimeParityRunInterrupt::Acknowledged,
-        RuntimeParityProbeInput::StopRuntimeExecutor
-        | RuntimeParityProbeInput::UnregisterSession => RuntimeParityRunInterrupt::EndsRun,
+        RuntimeParityProbeInput::UnregisterSession => RuntimeParityRunInterrupt::EndsRun,
         _ => RuntimeParityRunInterrupt::Unreachable,
     }
 }
@@ -58875,11 +59261,12 @@ async fn execute_runtime_parity_probe_inner(
     let mut fixture =
         build_runtime_parity_fixture_with(phase, runtime_parity_run_interrupt(probe)).await;
     let mut setup_tags = Vec::new();
-    prepare_runtime_parity_probe(&mut fixture, phase, probe, &mut setup_tags).await;
+    let prepared = prepare_runtime_parity_probe(&mut fixture, phase, probe, &mut setup_tags).await;
+    let captured_arguments = prepared.arguments;
     let before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
-        runtime_parity_probed_call(&fixture, probe),
+        runtime_parity_probed_call(&fixture, probe, prepared.command),
     )
     .await;
     let after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
@@ -58913,7 +59300,7 @@ async fn execute_runtime_parity_probe_inner(
         Ok(Err(error)) => (
             RuntimeParityOutcomeKind::Err,
             summarize_runtime_parity_command_error(error),
-            runtime_parity_runtime_deadline_elapsed(probe, error),
+            runtime_parity_runtime_deadline_elapsed(phase, probe, error),
             None,
         ),
         Err(_) => (
@@ -58923,6 +59310,11 @@ async fn execute_runtime_parity_probe_inner(
             None,
         ),
     };
+    // The fixture's ids are new on every run; a summary that quotes one must
+    // read the same from run to run.
+    let result_summary = result_summary
+        .replace(&fixture.runtime_id.to_string(), "<runtime-id>")
+        .replace(&fixture.session_id.to_string(), "<session-id>");
     fixture.cleanup().await;
 
     RuntimeParityInvocationReport {
@@ -58935,6 +59327,7 @@ async fn execute_runtime_parity_probe_inner(
         timed_out,
         admitted_wake_mode,
         identity_churn,
+        captured_arguments,
     }
 }
 
@@ -59248,8 +59641,9 @@ struct RuntimeParityCell {
 }
 
 /// Runs every cell of the audit once: each input that has a probe and is not
-/// a read-only surface helper, from each fixture phase. Both reports and the
-/// verdict read these cells, so no probe runs twice.
+/// a read-only surface helper, from each fixture phase, except the cells
+/// `RUNTIME_PARITY_CELL_GAPS` leaves out with their reason. Both reports and
+/// the verdict read these cells, so no probe runs twice.
 async fn execute_runtime_parity_cells() -> Vec<RuntimeParityCell> {
     let schema = runtime_parity_schema();
     let surface_only_inputs = runtime_parity_surface_only_inputs(schema);
@@ -59265,6 +59659,9 @@ async fn execute_runtime_parity_cells() -> Vec<RuntimeParityCell> {
             let Some(probe) = runtime_parity_probe_for_input_variant(input) else {
                 continue;
             };
+            if runtime_parity_cell_gap(phase, input).is_some() {
+                continue;
+            }
             let runtime = Box::pin(execute_runtime_parity_probe(phase, probe)).await;
             let schema_report = runtime_modeled_schema_report(schema, &runtime, probe);
             cells.push(RuntimeParityCell {
@@ -59495,17 +59892,80 @@ const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, 
 /// several of them in sequence, or picks one of them by its arguments, so no
 /// single call reaches the input alone. An entry for an input that has a
 /// probe, or that is no command input, is stale.
-const RUNTIME_PARITY_PROBE_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[];
+const RUNTIME_PARITY_PROBE_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[
+    (
+        SchemaMeerkatMachineInputVariant::ImportCommittedModelRoutingHandoff,
+        "first step of the committed model-routing handoff: \
+         RealizeCommittedModelRoutingHandoff stages it only once a store shows that the \
+         originating run's boundary committed, and in the same call goes on to claim the \
+         handoff, to run the until-changed switch and to realize or deny it; no call stages the \
+         import alone",
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::ClaimModelRoutingHandoff,
+        "second step of the committed model-routing handoff: staged right after the import, \
+         naming the record the import left; no call stages the claim alone",
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::RealizeModelRoutingHandoff,
+        "last step of the committed model-routing handoff when the switch was applied: staged \
+         after the until-changed switch and after the durable terminal record was appended; no \
+         call stages it alone",
+    ),
+    (
+        SchemaMeerkatMachineInputVariant::DenyModelRoutingHandoff,
+        "last step of the committed model-routing handoff when the switch was refused: staged \
+         after the durable terminal record was appended; no call stages it alone",
+    ),
+];
+
+/// Cells the audit does not probe although their input has a probe, and
+/// why: the machine has an arm for the input in the phase, and no caller
+/// reaches that arm through the call the probe makes. An entry whose input
+/// has no probe, or whose phase holds no arm for the input, is stale.
+const RUNTIME_PARITY_CELL_GAPS: &[(RuntimeParityPhase, SchemaMeerkatMachineInputVariant, &str)] = &[
+    (
+        RuntimeParityPhase::Attached,
+        SchemaMeerkatMachineInputVariant::InterruptCurrentRun,
+        "the public helper returns before the machine is asked when no run is current, so no caller \
+     reaches the Attached arm through it",
+    ),
+];
+
+/// Notes a row carries about what its probe does and does not replay.
+const RUNTIME_PARITY_ROW_NOTES: &[(SchemaMeerkatMachineInputVariant, &str)] = &[(
+    SchemaMeerkatMachineInputVariant::RequestUntilChangedSwitchTurn,
+    "the row sends a request the machine denies, which stages this one input; a granted request \
+     is a sequence of three inputs (this one, the reconfigure, \
+     CompleteUntilChangedSwitchTurnReconfigure) and no row replays it",
+)];
+
+fn runtime_parity_cell_gap(
+    phase: RuntimeParityPhase,
+    input: SchemaMeerkatMachineInputVariant,
+) -> Option<&'static str> {
+    RUNTIME_PARITY_CELL_GAPS
+        .iter()
+        .find(|(gap_phase, gap_input, _)| *gap_phase == phase && *gap_input == input)
+        .map(|(_, _, reason)| *reason)
+}
+
+fn runtime_parity_row_note(input: SchemaMeerkatMachineInputVariant) -> Option<&'static str> {
+    RUNTIME_PARITY_ROW_NOTES
+        .iter()
+        .find(|(note_input, _)| *note_input == input)
+        .map(|(_, note)| *note)
+}
 
 /// The command inputs of the machine: the inputs that must have a probe.
 fn runtime_parity_required_inputs(schema: &MachineSchema) -> Vec<SchemaMeerkatMachineInputVariant> {
     let surface_only_inputs = runtime_parity_surface_only_inputs(schema);
-    let runtime_internal_inputs = runtime_parity_runtime_internal_inputs();
+    let command_inputs = runtime_parity_command_inputs();
     SchemaMeerkatMachineInput::variant_manifest()
         .iter()
         .copied()
         .filter(|input| {
-            runtime_parity_probe_required(*input, &surface_only_inputs, &runtime_internal_inputs)
+            runtime_parity_probe_required(*input, &surface_only_inputs, &command_inputs)
         })
         .collect()
 }
@@ -59518,7 +59978,8 @@ fn runtime_parity_probe_gap(input: SchemaMeerkatMachineInputVariant) -> Option<&
 }
 
 /// One line per command input that has neither a probe nor a recorded gap,
-/// and per gap entry that is stale, listed twice or without a reason.
+/// per input neither production manifest classifies, and per gap or note
+/// entry that is stale, listed twice or without a reason.
 fn runtime_parity_probe_inventory_failures(schema: &MachineSchema) -> Vec<String> {
     let required = runtime_parity_required_inputs(schema);
     let mut failures = Vec::new();
@@ -59528,6 +59989,26 @@ fn runtime_parity_probe_inventory_failures(schema: &MachineSchema) -> Vec<String
         {
             failures.push(format!(
                 "command input {} has no probe, and RUNTIME_PARITY_PROBE_GAPS gives no reason",
+                input.as_str()
+            ));
+        }
+    }
+    // The required-probe rule reads the command manifest. An input that is
+    // in no manifest and is no surface helper would be left out unseen.
+    let surface_only_inputs = runtime_parity_surface_only_inputs(schema);
+    let command_inputs = runtime_parity_command_inputs();
+    let runtime_internal_inputs = runtime_parity_runtime_internal_inputs();
+    for input in SchemaMeerkatMachineInput::variant_manifest()
+        .iter()
+        .copied()
+    {
+        if !surface_only_inputs.contains(input.as_str())
+            && !command_inputs.contains(input.as_str())
+            && !runtime_internal_inputs.contains(input.as_str())
+        {
+            failures.push(format!(
+                "input {} is in neither production manifest and is no surface helper: the audit \
+                 cannot say whether it needs a probe",
                 input.as_str()
             ));
         }
@@ -59554,6 +60035,53 @@ fn runtime_parity_probe_inventory_failures(schema: &MachineSchema) -> Vec<String
         if runtime_parity_probe_for_input_variant(*input).is_some() {
             failures.push(format!(
                 "stale probe gap {}: the input has a probe",
+                input.as_str()
+            ));
+        }
+    }
+    for (index, (phase, input, reason)) in RUNTIME_PARITY_CELL_GAPS.iter().enumerate() {
+        let cell = format!("{} {}", phase.schema_name(), input.as_str());
+        if reason.trim().is_empty() {
+            failures.push(format!("cell gap {cell} has no written reason"));
+        }
+        if RUNTIME_PARITY_CELL_GAPS[..index]
+            .iter()
+            .any(|(earlier_phase, earlier_input, _)| {
+                earlier_phase == phase && earlier_input == input
+            })
+        {
+            failures.push(format!("cell gap {cell} is listed twice"));
+        }
+        if runtime_parity_probe_for_input_variant(*input).is_none() {
+            failures.push(format!(
+                "stale cell gap {cell}: the input has no probe, so it has no cell to leave out"
+            ));
+        }
+        if !RUNTIME_PARITY_PHASES.contains(phase) {
+            failures.push(format!(
+                "stale cell gap {cell}: the audit builds no fixture for the phase"
+            ));
+        }
+        if !runtime_parity_arm_exists(schema, phase.schema_name(), input.as_str(), None) {
+            failures.push(format!(
+                "stale cell gap {cell}: the machine has no arm for the input in the phase, so the \
+                 cell is an ordinary row"
+            ));
+        }
+    }
+    for (index, (input, note)) in RUNTIME_PARITY_ROW_NOTES.iter().enumerate() {
+        if note.trim().is_empty() {
+            failures.push(format!("row note {} is empty", input.as_str()));
+        }
+        if RUNTIME_PARITY_ROW_NOTES[..index]
+            .iter()
+            .any(|(earlier, _)| earlier == input)
+        {
+            failures.push(format!("row note {} is listed twice", input.as_str()));
+        }
+        if runtime_parity_probe_for_input_variant(*input).is_none() {
+            failures.push(format!(
+                "stale row note {}: the input has no probe, so it has no row",
                 input.as_str()
             ));
         }
@@ -59798,6 +60326,25 @@ fn runtime_parity_observation_table(observations: &[RuntimeParityObservation]) -
         .join("\n")
 }
 
+/// The recorded gaps and row notes, one line each, for the failure output.
+fn runtime_parity_gap_table() -> String {
+    let mut lines = Vec::new();
+    for (input, reason) in RUNTIME_PARITY_PROBE_GAPS {
+        lines.push(format!("probe gap {}: {reason}", input.as_str()));
+    }
+    for (phase, input, reason) in RUNTIME_PARITY_CELL_GAPS {
+        lines.push(format!(
+            "cell gap {} {}: {reason}",
+            phase.schema_name(),
+            input.as_str()
+        ));
+    }
+    for (input, note) in RUNTIME_PARITY_ROW_NOTES {
+        lines.push(format!("row note {}: {note}", input.as_str()));
+    }
+    lines.join("\n")
+}
+
 fn runtime_parity_schema_transition_summaries_for_phase_input(
     schema: &MachineSchema,
     phase: &str,
@@ -59929,6 +60476,7 @@ fn runtime_parity_pair_report(
     right_phase: RuntimeParityPhase,
 ) -> RuntimeParityPairReport {
     let surface_only_inputs = runtime_parity_surface_only_inputs(schema);
+    let command_inputs = runtime_parity_command_inputs();
     let runtime_internal_inputs = runtime_parity_runtime_internal_inputs();
     let cell = |phase: RuntimeParityPhase, input: SchemaMeerkatMachineInputVariant| {
         cells
@@ -59955,7 +60503,13 @@ fn runtime_parity_pair_report(
         }
         let static_classification = classify_runtime_parity_schema_row(&left, &right);
         let probe_required =
-            runtime_parity_probe_required(input, &surface_only_inputs, &runtime_internal_inputs);
+            runtime_parity_probe_required(input, &surface_only_inputs, &command_inputs);
+        // A pair row needs both cells. A cell the audit leaves out with its
+        // reason leaves the pair without a probe, and the row says so.
+        let cell_gap = [left_phase, right_phase].into_iter().find_map(|phase| {
+            runtime_parity_cell_gap(phase, input)
+                .map(|reason| format!("cell gap ({}): {reason}", phase.schema_name()))
+        });
         let probe = match (cell(left_phase, input), cell(right_phase, input)) {
             (Some(left_cell), Some(right_cell)) => {
                 let schema_classification =
@@ -59975,11 +60529,20 @@ fn runtime_parity_pair_report(
             _ => None,
         };
         let note = match &probe {
-            Some(probe) if probe.schema_classification != static_classification => Some(format!(
-                "static schema classified {:?}, simulated schema classified {:?}",
-                static_classification, probe.schema_classification
-            )),
-            Some(_) => None,
+            Some(probe) => {
+                let mut notes = Vec::new();
+                if probe.schema_classification != static_classification {
+                    notes.push(format!(
+                        "static schema classified {:?}, simulated schema classified {:?}",
+                        static_classification, probe.schema_classification
+                    ));
+                }
+                if let Some(note) = runtime_parity_row_note(input) {
+                    notes.push(note.to_string());
+                }
+                (!notes.is_empty()).then(|| notes.join("; "))
+            }
+            None if cell_gap.is_some() => cell_gap.clone(),
             None if probe_required => Some(match runtime_parity_probe_gap(input) {
                 Some(reason) => format!("probe gap: {reason}"),
                 None => RUNTIME_PARITY_REQUIRED_PROBE_MISSING.to_string(),
@@ -59987,7 +60550,10 @@ fn runtime_parity_pair_report(
             None if surface_only_inputs.contains(input.as_str()) => {
                 Some(RUNTIME_PARITY_SURFACE_ONLY_PROBE_NOT_REQUIRED.to_string())
             }
-            None => Some(RUNTIME_PARITY_RUNTIME_INTERNAL_PROBE_NOT_REQUIRED.to_string()),
+            None if runtime_internal_inputs.contains(input.as_str()) => {
+                Some(RUNTIME_PARITY_RUNTIME_INTERNAL_PROBE_NOT_REQUIRED.to_string())
+            }
+            None => Some(RUNTIME_PARITY_UNCLASSIFIED_INPUT.to_string()),
         };
 
         summary.interesting_rows += 1;
@@ -60000,6 +60566,7 @@ fn runtime_parity_pair_report(
                     summary.mismatched_rows += 1;
                 }
             }
+            None if cell_gap.is_some() => summary.cell_gap_rows += 1,
             None if probe_required && runtime_parity_probe_gap(input).is_some() => {
                 summary.probe_gap_rows += 1;
             }
@@ -60007,7 +60574,11 @@ fn runtime_parity_pair_report(
             None if surface_only_inputs.contains(input.as_str()) => {
                 summary.surface_only_unprobed_rows += 1;
             }
-            None => summary.runtime_internal_unprobed_rows += 1,
+            None if runtime_internal_inputs.contains(input.as_str()) => {
+                summary.runtime_internal_unprobed_rows += 1;
+            }
+            // In neither manifest: the inventory fails on it by name.
+            None => summary.unprobed_rows += 1,
         }
 
         rows.push(RuntimeParityRowReport {
@@ -60055,6 +60626,7 @@ fn write_runtime_parity_audit_report(
             summary.mismatched_rows += pair.summary.mismatched_rows;
             summary.unprobed_rows += pair.summary.unprobed_rows;
             summary.probe_gap_rows += pair.summary.probe_gap_rows;
+            summary.cell_gap_rows += pair.summary.cell_gap_rows;
             summary.surface_only_unprobed_rows += pair.summary.surface_only_unprobed_rows;
             summary.runtime_internal_unprobed_rows += pair.summary.runtime_internal_unprobed_rows;
             summary
@@ -60094,12 +60666,19 @@ fn write_runtime_modeled_state_audit_report(
                 .iter()
                 .find(|cell| cell.phase == phase && cell.input == input)
             else {
-                let detail = match runtime_parity_probe_gap(input) {
-                    Some(reason) => {
+                let detail = match (
+                    runtime_parity_cell_gap(phase, input),
+                    runtime_parity_probe_gap(input),
+                ) {
+                    (Some(reason), _) => {
+                        summary.cell_gap_rows += 1;
+                        format!("cell gap: {reason}")
+                    }
+                    (None, Some(reason)) => {
                         summary.probe_gap_rows += 1;
                         format!("probe gap: {reason}")
                     }
-                    None => {
+                    (None, None) => {
                         summary.unprobed_rows += 1;
                         RUNTIME_PARITY_REQUIRED_PROBE_MISSING.to_string()
                     }
@@ -60118,6 +60697,7 @@ fn write_runtime_modeled_state_audit_report(
                         surface_summary: None,
                     },
                     schema: runtime_modeled_unevaluated_schema_report(None, detail),
+                    note: None,
                 });
                 continue;
             };
@@ -60135,6 +60715,7 @@ fn write_runtime_modeled_state_audit_report(
                 differing_keys: observation.differing_keys,
                 runtime: runtime_modeled_runtime_report(&cell.runtime, cell.probe),
                 schema: cell.schema.clone(),
+                note: runtime_parity_row_note(input).map(str::to_owned),
             });
         }
     }
@@ -60154,9 +60735,10 @@ fn write_runtime_modeled_state_audit_report(
 }
 
 /// The number of command inputs of MeerkatMachine, as the parity audit's
-/// description states it. A new command input needs a probe (or a recorded
-/// gap) and moves this number with it.
-const RUNTIME_PARITY_COMMAND_INPUT_COUNT: usize = 36;
+/// description states it: the inputs the command manifest names, without
+/// the read-only surface helpers. A new command input needs a probe (or a
+/// recorded gap) and moves this number with it.
+const RUNTIME_PARITY_COMMAND_INPUT_COUNT: usize = 39;
 
 #[test]
 fn runtime_parity_probe_inventory_closes_required_executable_probes() {
@@ -60248,9 +60830,11 @@ async fn runtime_parity_audit_writers_execute_required_probe_inventory() {
     failures.extend(runtime_parity_audit_failures(schema, &observations));
     assert!(
         failures.is_empty(),
-        "MeerkatMachine kernel parity audit failed:\n{}\n\nkernel rows observed:\n{}",
+        "MeerkatMachine kernel parity audit failed:\n{}\n\nkernel rows observed:\n{}\n\nrecorded \
+         gaps and notes:\n{}",
         failures.join("\n"),
-        runtime_parity_observation_table(&observations)
+        runtime_parity_observation_table(&observations),
+        runtime_parity_gap_table()
     );
 }
 

@@ -128,6 +128,11 @@
 //! leaving 266. Neither two independent existentials nor two potentially
 //! empty universals imply that shared witness. No runtime guards change.
 //!
+//! Record-field congruence removes ten further checker gaps, leaving 256.
+//! Image admission then keeps released scoped-conflict priority and removes
+//! six real overlaps, leaving 250. A separate TLC witness still requires all
+//! twelve admission actions to produce successors across three phases.
+//!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
 //! gap, an undeclared invariant, or an overlap outside the explored bounds),
 //! and assert exclusivity in the generated dispatch chain in debug builds.
@@ -567,6 +572,11 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
         if let Some(index) = terms.iter().position(|known| *known == value) {
             return index;
         }
+        // Register each record projection's base, including nested fields.
+        // Do not descend into quantifiers or infer a record from its fields.
+        if let Expr::FieldAccess { base, .. } = value {
+            term(terms, parents, base);
+        }
         let index = terms.len();
         terms.push(value);
         parents.push(index);
@@ -581,6 +591,13 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
     }
     let mut terms = Vec::new();
     let mut parents = Vec::new();
+    // Include disequality-only projections before closing congruence.
+    for fact in facts {
+        if let Expr::Eq(a, b) | Expr::Neq(a, b) = fact {
+            term(&mut terms, &mut parents, a);
+            term(&mut terms, &mut parents, b);
+        }
+    }
     for fact in facts {
         if let Expr::Eq(a, b) = fact {
             let a = term(&mut terms, &mut parents, a);
@@ -588,6 +605,42 @@ fn equality_facts_conflict(facts: &[Expr]) -> bool {
             let a = root(&mut parents, a);
             let b = root(&mut parents, b);
             parents[a] = b;
+        }
+    }
+    let projections = terms
+        .iter()
+        .enumerate()
+        .filter_map(|(index, expr)| match expr {
+            Expr::FieldAccess { base, field } => Some((
+                index,
+                terms
+                    .iter()
+                    .position(|term| **term == **base)
+                    .expect("registered base"),
+                field,
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let mut changed = false;
+        for (i, (projection_a, base_a, field_a)) in projections.iter().enumerate() {
+            for (projection_b, base_b, field_b) in &projections[i + 1..] {
+                if field_a == field_b && root(&mut parents, *base_a) == root(&mut parents, *base_b)
+                {
+                    let a = root(&mut parents, *projection_a);
+                    let b = root(&mut parents, *projection_b);
+                    if a != b {
+                        parents[a] = b;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Each successful pass merges classes, so nested projections reach
+        // a finite fixed point. Equal fields never imply equal records.
+        if !changed {
+            break;
         }
     }
     for fact in facts {
@@ -1819,10 +1872,6 @@ MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextApp
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
-MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalDeniedAttached BeginImageOperationScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalUnavailableAttached BeginImageOperationScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffImportedAttached unproven-1811
-MeerkatMachine Attached input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedAttached DenyModelRoutingHandoffPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNextPublishPendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationNotFoundAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedAttached ObserveSupervisorRotationPreviousRevokePendingAttached unproven-1811
@@ -1831,7 +1880,6 @@ MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotatio
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundAttached ObserveSupervisorRotationPreviousRevokePendingAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundAttached ObserveSupervisorRotationRejectedAttached unproven-1811
 MeerkatMachine Attached input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingAttached ObserveSupervisorRotationRejectedAttached unproven-1811
-MeerkatMachine Attached input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedAttached RealizeModelRoutingHandoffClaimedAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableAttached RequestFiniteSwitchTurnScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundAttached ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedAttached unproven-1811
@@ -1869,10 +1917,6 @@ MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendD
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalDeniedIdle BeginImageOperationScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalUnavailableIdle BeginImageOperationScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffImportedIdle unproven-1811
-MeerkatMachine Idle input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedIdle DenyModelRoutingHandoffPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationPreviousRevokePendingIdle unproven-1811
@@ -1881,7 +1925,6 @@ MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNex
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundIdle ObserveSupervisorRotationPreviousRevokePendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundIdle ObserveSupervisorRotationRejectedIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingIdle ObserveSupervisorRotationRejectedIdle unproven-1811
-MeerkatMachine Idle input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedIdle RealizeModelRoutingHandoffClaimedIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableIdle RequestFiniteSwitchTurnScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundIdle ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedIdle unproven-1811
@@ -1898,7 +1941,6 @@ MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExist
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingIdle SubmitSupervisorRotationExistingRejectedIdle unproven-1811
 MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedIdle SubmitSupervisorRotationUnavailableIdle unproven-1811
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
-MeerkatMachine Retired input:ArchiveUnresolvedModelRoutingHandoff ArchiveUnresolvedModelRoutingHandoffAlreadyArchivedRetired ArchiveUnresolvedModelRoutingHandoffPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -1924,10 +1966,6 @@ MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppe
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalDeniedRunning BeginImageOperationScopedConflictRunning unproven-1811
-MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalUnavailableRunning BeginImageOperationScopedConflictRunning unproven-1811
-MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffImportedRunning unproven-1811
-MeerkatMachine Running input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedRunning DenyModelRoutingHandoffPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNextPublishPendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationNotFoundRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRunning ObserveSupervisorRotationPreviousRevokePendingRunning unproven-1811
@@ -1936,7 +1974,6 @@ MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotation
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRunning ObserveSupervisorRotationPreviousRevokePendingRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationNotFoundRunning ObserveSupervisorRotationRejectedRunning unproven-1811
 MeerkatMachine Running input:ObserveSupervisorRotation ObserveSupervisorRotationPreviousRevokePendingRunning ObserveSupervisorRotationRejectedRunning unproven-1811
-MeerkatMachine Running input:RealizeModelRoutingHandoff RealizeModelRoutingHandoffAlreadyRealizedRunning RealizeModelRoutingHandoffClaimedRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalDeniedRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:RequestFiniteSwitchTurn RequestFiniteSwitchTurnApprovalUnavailableRunning RequestFiniteSwitchTurnScopedConflictRunning unproven-1811
 MeerkatMachine Running input:ResolveLiveWebrtcAnswerAdmission ResolveLiveWebrtcAnswerAdmissionChannelNotBoundRunning ResolveLiveWebrtcAnswerAdmissionTokenAlreadyConsumedRunning unproven-1811
@@ -3075,5 +3112,254 @@ mod boolean_operand_contract {
             ),
             0
         ));
+    }
+}
+
+mod record_congruence_controls {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn binding(name: &str) -> Expr {
+        Expr::Binding(name.into())
+    }
+    fn field(base: Expr, name: &str) -> Expr {
+        Expr::FieldAccess {
+            base: Box::new(base),
+            field: FieldId::parse(name).expect("field"),
+        }
+    }
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Eq(Box::new(a), Box::new(b))
+    }
+    fn neq(a: Expr, b: Expr) -> Expr {
+        Expr::Neq(Box::new(a), Box::new(b))
+    }
+    fn refutes(a: &Expr, b: &Expr) -> bool {
+        let refuter = Refuter { helpers: &[] };
+        refuter.refutes(&refuter.facts(a), &refuter.facts(b))
+    }
+
+    #[test]
+    fn equal_records_have_equal_matching_fields_and_nested_projections() {
+        let same = eq(binding("a"), binding("b"));
+        assert!(refutes(
+            &same,
+            &neq(field(binding("a"), "phase"), field(binding("b"), "phase"))
+        ));
+        assert!(refutes(
+            &same,
+            &Expr::And(vec![
+                eq(field(binding("a"), "phase"), Expr::U64(0)),
+                eq(field(binding("b"), "phase"), Expr::U64(1)),
+            ])
+        ));
+        let nested = |name| field(field(binding(name), "inner"), "phase");
+        assert!(refutes(&same, &neq(nested("a"), nested("b"))));
+        assert!(!refutes(
+            &same,
+            &neq(field(binding("a"), "phase"), field(binding("b"), "rank"))
+        ));
+        // Equal projections do not make their parent records equal.
+        assert!(!refutes(
+            &eq(field(binding("a"), "phase"), field(binding("b"), "phase")),
+            &neq(binding("a"), binding("b")),
+        ));
+        assert!(!refutes(&Expr::Bool(true), &neq(nested("a"), nested("b"))));
+        let chained = Expr::And(vec![same, eq(binding("b"), binding("c"))]);
+        assert!(refutes(&chained, &neq(nested("a"), nested("c"))));
+    }
+
+    #[test]
+    fn routing_pairs_need_the_same_record_identity() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+        let refuter = Refuter {
+            helpers: &schema.helpers,
+        };
+        for (forward, replay, phases) in [
+            (
+                "ClaimModelRoutingHandoffImported",
+                "ClaimModelRoutingHandoffAlreadyClaimed",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "RealizeModelRoutingHandoffClaimed",
+                "RealizeModelRoutingHandoffAlreadyRealized",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "DenyModelRoutingHandoffPending",
+                "DenyModelRoutingHandoffAlreadyDenied",
+                &["Idle", "Attached", "Running"][..],
+            ),
+            (
+                "ArchiveUnresolvedModelRoutingHandoffPending",
+                "ArchiveUnresolvedModelRoutingHandoffAlreadyArchived",
+                &["Retired"][..],
+            ),
+        ] {
+            for phase in phases {
+                let arm = |family| {
+                    let name = format!("{family}{phase}");
+                    schema
+                        .transitions
+                        .iter()
+                        .find(|t| t.name.as_str() == name)
+                        .expect("handoff arm")
+                };
+                let forward = arm(forward);
+                let replay = arm(replay);
+                assert!(refuter.refutes(&refuter.arm_facts(forward), &refuter.arm_facts(replay)));
+                let mut unrelated = replay.clone();
+                let count = unrelated.guards.len();
+                unrelated
+                    .guards
+                    .retain(|guard| !mentions_field(&guard.expr, "model_routing_handoff"));
+                assert_eq!(unrelated.guards.len() + 1, count);
+                assert!(
+                    !refuter.refutes(&refuter.arm_facts(forward), &refuter.arm_facts(&unrelated)),
+                    "without stored-record identity distinct phase projections can overlap: {}",
+                    replay.name
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Value {
+        Bool(bool),
+        Number(u64),
+        Record(BTreeMap<String, Value>),
+    }
+    fn record(bits: u64) -> Value {
+        Value::Record(BTreeMap::from([
+            ("phase".into(), Value::Number(bits & 1)),
+            ("rank".into(), Value::Number(bits >> 1)),
+            (
+                "inner".into(),
+                Value::Record(BTreeMap::from([("phase".into(), Value::Number(bits >> 1))])),
+            ),
+        ]))
+    }
+    // Evaluate original records and projections independently of the refuter's
+    // equality classes. Missing fields are undefined, not invented equalities.
+    fn evaluate(expr: &Expr, env: &BTreeMap<String, Value>) -> Option<Value> {
+        let eval = |expr| evaluate(expr, env);
+        let truth = |expr| match eval(expr)? {
+            Value::Bool(v) => Some(v),
+            _ => None,
+        };
+        match expr {
+            Expr::Bool(value) => Some(Value::Bool(*value)),
+            Expr::U64(value) => Some(Value::Number(*value)),
+            Expr::Binding(name) => env.get(name).cloned(),
+            Expr::FieldAccess { base, field } => match eval(base)? {
+                Value::Record(fields) => fields.get(field.as_str()).cloned(),
+                _ => None,
+            },
+            Expr::Eq(a, b) => Some(Value::Bool(eval(a)? == eval(b)?)),
+            Expr::Neq(a, b) => Some(Value::Bool(eval(a)? != eval(b)?)),
+            Expr::Not(inner) => Some(Value::Bool(!truth(inner)?)),
+            Expr::And(terms) => {
+                for term in terms {
+                    if !truth(term)? {
+                        return Some(Value::Bool(false));
+                    }
+                }
+                Some(Value::Bool(true))
+            }
+            Expr::Or(terms) => {
+                for term in terms {
+                    if truth(term)? {
+                        return Some(Value::Bool(true));
+                    }
+                }
+                Some(Value::Bool(false))
+            }
+            other => panic!("unsupported record expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_rules_preserve_every_concrete_shared_witness() {
+        let mut expressions = vec![Expr::Bool(true), Expr::Bool(false)];
+        for a in ["a", "b", "c"] {
+            for b in ["a", "b", "c"] {
+                expressions.push(eq(binding(a), binding(b)));
+                expressions.push(neq(binding(a), binding(b)));
+                for name in ["phase", "rank"] {
+                    expressions.push(eq(field(binding(a), name), field(binding(b), name)));
+                    expressions.push(neq(field(binding(a), name), field(binding(b), name)));
+                }
+            }
+            for path in [
+                vec!["phase"],
+                vec!["rank"],
+                vec!["inner", "phase"],
+                vec!["absent"],
+            ] {
+                let projection = path.iter().fold(binding(a), |base, name| field(base, name));
+                for value in [0, 1] {
+                    expressions.push(eq(projection.clone(), Expr::U64(value)));
+                    expressions.push(neq(projection.clone(), Expr::U64(value)));
+                    expressions.push(Expr::And(vec![
+                        eq(binding(a), binding("b")),
+                        eq(projection.clone(), Expr::U64(value)),
+                    ]));
+                }
+            }
+        }
+        expressions.push(Expr::And(vec![
+            eq(binding("a"), binding("b")),
+            eq(binding("b"), binding("c")),
+        ]));
+        expressions.push(Expr::And(vec![
+            Expr::Or(vec![
+                eq(binding("a"), binding("b")),
+                eq(binding("c"), binding("b")),
+            ]),
+            eq(field(binding("a"), "phase"), Expr::U64(0)),
+            eq(field(binding("c"), "phase"), Expr::U64(0)),
+        ]));
+        let mut witnesses = vec![0_u64; expressions.len()];
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    let env = BTreeMap::from([
+                        ("a".into(), record(a)),
+                        ("b".into(), record(b)),
+                        ("c".into(), record(c)),
+                    ]);
+                    for (i, expr) in expressions.iter().enumerate() {
+                        if evaluate(expr, &env) == Some(Value::Bool(true)) {
+                            witnesses[i] |= 1_u64 << (a * 16 + b * 4 + c);
+                        }
+                    }
+                }
+            }
+        }
+        let refuter = Refuter { helpers: &[] };
+        let facts = expressions
+            .iter()
+            .map(|expr| refuter.facts(expr))
+            .collect::<Vec<_>>();
+        let mut shared = 0;
+        for i in 0..expressions.len() {
+            for j in 0..=i {
+                if witnesses[i] & witnesses[j] != 0 {
+                    shared += 1;
+                    assert!(
+                        !refuter.refutes(&facts[i], &facts[j]),
+                        "refuted jointly true record guards: {:?}, {:?}",
+                        expressions[i],
+                        expressions[j]
+                    );
+                }
+            }
+        }
+        assert!(shared > 1_000);
+        eprintln!(
+            "record congruence controls: {} expressions, 64 environments, {shared} jointly satisfiable pairs",
+            expressions.len()
+        );
     }
 }

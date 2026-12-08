@@ -81,8 +81,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the default, which makes the two calls the steward made before, the
   discard of the staged batch and then the promotion's settlement, and
   cannot tell an applied batch apart.
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
 ### Fixed
+
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent. The list can still name a method to a caller who
+  is given it on no agent of the mob a call names: where a `deny` rule
+  with a selector (which the list does not read) refuses every agent an
+  allow selects, where an allow names an agent no record holds, and where
+  an allow reaches another mob only (the Console has one list for all its
+  mobs). The gateway refuses such a call as before: every call is judged
+  on the agent it names, and no method is taken from a list. A Console
+  whose access rules are not enforced, or that has no access
+  configuration, lists what it listed. `meta/identity/list`, `directory`,
+  `operation` and `withdraw` name no agent and are still listed, and
+  served, only to an administrator and to a caller who views agents by a
+  rule with no selector. So in the stock Console a person whose rule gives
+  `agent.view` and the change's action on the agents it selects can now
+  archive and remove such an agent (those dialogs read the agent and the
+  plan of the change). The edit form still does not work for that person,
+  since it reads the directory first, and neither does the list of
+  archived agents (and with it the unarchive), nor the read and the
+  withdrawal of a change that waits for a decision.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
@@ -129,59 +208,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
-- **Memory stage prompts are made in one pass, and a distill call sends its
-  evidence once.** Two defects in how the distiller, the memory steward and
-  the hygienist made a prompt from their prompt bundle are fixed.
-  - The distiller's bundle opens with a comment for the people who maintain
-    it. The comment names the bundle's placeholders, and it was filled like
-    the rest of the bundle. Every extraction therefore sent the agent's
-    record list, the list of deleted records and the transcript window
-    twice, the first copy ahead of the instructions. A distill call now
-    sends each once, which is about half the input for a full transcript
-    window. The instructions, the three sections and the output contract
-    are sent as before; only the comment is no longer sent. The hygienist's
-    bundle has the same kind of comment and sent its transcript and its
-    protected spans twice.
-  - Each stage replaced one placeholder after another over the whole text
-    built so far, so text it had just put in was read again. A record whose
-    title held the name of a placeholder filled later, such as
-    `Release notes {{transcript}}`, had that name replaced by the section
-    it stands for: in the distiller by the deleted records or the
-    transcript window; in the steward's request for evidence, usage audit
-    and consolidation by the signals, the request budget, the evidence
-    windows, the usage verdicts or the gathered evidence; in the hygienist,
-    a transcript message that held `{{protected_ranges}}` by the protected
-    spans. Each placeholder is now replaced where it stands in the bundle,
-    and text from a record, a transcript or a proposal is never read as a
-    placeholder.
-
-  For text that holds no placeholder name, every request of a steward dream
-  is byte-identical to before. No bundle file changed. The calibration
-  scorecard was not rerun for this change (it needs live providers), so
-  what a model does with the shorter distiller request is not measured
-  here. The hygienist is parked: the gateway refuses every option that
-  would switch it on, so its part changes nothing for a deployment that has
-  not built that stage in through the Rust crate.
-- **A profile's own prompt bundle must hold each placeholder below the
-  comment it opens with.** This concerns a host that loads a distiller or
-  hygienist calibration profile from a file (`DistillerProfile::load`,
-  `HygienistProfile::load`, and the calibration tools when their input
-  names a `profile_path`). A gateway uses the embedded bundles and is not
-  affected. An HTML comment that such a bundle opens with, after its title,
-  is no longer sent, like the comment of the embedded bundles. The loader
-  refuses a bundle that lacks a placeholder, and that check now looks at
-  the bundle as it is sent. A bundle that names a placeholder in its
-  opening comment and nowhere else used to pass, and the comment was sent
-  filled. It is now refused at the moment the profile is loaded, with the
-  existing profile error, which names the bundle and the placeholder:
-
-  ```text
-  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
-  ```
-
-  The hygienist's error is the same text after `hygienist profile error:`.
-  To keep such a bundle, write the placeholder into the bundle's text below
-  the comment, at the place where its content belongs in the prompt.
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -263,6 +289,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shutdown, and a candidate launch writes none of it for an observer. The
   runtime does this for every observer of the ends of gates (see
   Breaking).
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
 
 ### Security
 

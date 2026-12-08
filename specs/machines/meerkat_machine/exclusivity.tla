@@ -2000,28 +2000,34 @@ GuardEnabled_BeginImageOperationScopedConflictRunning ==
 
 GuardEnabled_BeginImageOperationApprovalUnavailableIdle(requires_approval, approval_available) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableAttached(requires_approval, approval_available) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalUnavailableRunning(requires_approval, approval_available) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
 
 GuardEnabled_BeginImageOperationApprovalDeniedIdle(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedAttached(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 
 GuardEnabled_BeginImageOperationApprovalDeniedRunning(requires_approval, approval_available, approval_denied, approval_reason) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
 

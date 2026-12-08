@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn exclusivity_groups_cover_the_actual_canonical_registry_once() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = super::super::repo_root().expect("repository root");
         let registry = CanonicalRegistry::load();
         let canonical = registry
             .machines

@@ -156,12 +156,14 @@ entries of the deferred tool catalog: their definitions are part of every
 model request of a member that has them. As compact JSON (name, description
 and input schema) the nine definitions are 19,321 bytes in 0.9.21. The
 product also tells such a member how to use them, with the text of the
-built-in `work-orders` skill, about 2.4 KB. Each session is given it once
-and then carries it like any other text of its context: a new session in
-its first prompt or at its first run, a session that existed before the
-upgrade as one skill-context block at the head of its next fresh run. A
-compaction that folds that block away has it given once more (see
-[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders)).
+built-in `work-orders` skill, about 2.4 KB. A new session receives the text in its first prompt or
+at its first fresh run if the host can resolve the skill. On an ordinary
+runtime, an existing session receives it at its next fresh run; if compaction
+later removes that block, a subsequent fresh run can supply it again.
+A governed runtime does not add the block to an existing session, including
+after compaction. If the skill cannot be resolved, the run proceeds without
+it. Mounting the tools and receiving their guidance are separate. See
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
 
 **Keeping them from a profile's members.** To keep the other WorkGraph tools
 and leave the nine out, name them in the profile's `tools.deny`:

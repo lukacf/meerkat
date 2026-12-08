@@ -2716,6 +2716,7 @@ GuardEnabled_RecoverRosterMemberRetiredRunning(agent_identity, agent_runtime_id)
 
 GuardEnabled_RecoverRosterMemberRetiringRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id) ==
     /\ phase = "Running"
+    /\ ((IF (agent_runtime_id \in DOMAIN member_state_markers) THEN Some((IF agent_runtime_id \in DOMAIN member_state_markers THEN member_state_markers[agent_runtime_id] ELSE "None")) ELSE None) # Some("Retiring"))
     /\ ((agent_runtime_id \in live_runtime_ids) = TRUE)
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
     /\ ((IF (agent_identity \in DOMAIN identity_runtime_generations) THEN Some((IF agent_identity \in DOMAIN identity_runtime_generations THEN identity_runtime_generations[agent_identity] ELSE "None")) ELSE None) = Some(generation))

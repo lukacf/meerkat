@@ -156,6 +156,50 @@ fn mob_router_member_removal_has_one_arm_in_each_phase() {
     );
 }
 
+/// A reachable native-dispatch witness for the two formerly agreeing arms.
+/// Keep this path in the suite that enables debug exclusivity assertions.
+#[test]
+fn mob_unbound_destroyed_runtime_removal_preserves_state_and_authorizes_once() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineEffect, MobMachineInput, MobMachineMutator, MobMachineSignal,
+        SpawnPolicyRuntimeMode,
+    };
+
+    let identity = AgentIdentity::from("member");
+    let runtime = AgentRuntimeId::from("runtime");
+    let mut authority = MobMachineAuthority::new();
+    authority
+        .apply_signal(MobMachineSignal::RecoverRosterMember {
+            agent_identity: identity.clone(),
+            agent_runtime_id: runtime.clone(),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            profile_name: "worker".into(),
+            runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+            external_addressable: false,
+        })
+        .expect("recover unbound member");
+    authority
+        .apply_signal(MobMachineSignal::ObserveRuntimeDestroyed {
+            agent_runtime_id: runtime,
+            fence_token: FenceToken(1),
+        })
+        .expect("observe the recovered runtime ending");
+    let before = authority.state().clone();
+    let removal = authority
+        .apply(MobMachineInput::AuthorizeMobEventRouterMemberRemoval {
+            agent_identity: identity.clone(),
+        })
+        .expect("authorize removal of the unbound, nonlive member");
+    assert_eq!(authority.state(), &before);
+    assert!(matches!(
+        removal.effects(),
+        [MobMachineEffect::AuthorizeMobEventRouterMemberRemoval { agent_identity }]
+            if agent_identity == &identity
+    ));
+}
+
 /// TLC found that a duplicate delta on a discarded response enabled both
 /// InvalidOrDuplicate and Discarded. Check the entire finite classifier,
 /// including parity with the production mutator's existing first-arm priority.
@@ -339,9 +383,9 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
     let mut ambiguities = Vec::new();
     let mut checked = 0;
     for externally_addressable in [false, true] {
-        // A fresh peer-only member, one with a recovered session, and a
-        // retiring peer-only member are all reachable without fabricated state.
-        for (bound, retiring) in [(false, false), (true, false), (false, true)] {
+        // Peer-only and session-bound members, both live and retiring, are
+        // reachable through ordinary recovery and retirement signals.
+        for (bound, retiring) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut authority = MobMachineAuthority::new();
             let mut state = kernel.initial_state().expect("initial Mob state");
             let mut advance = |name: &str, fields, actual_signal| {
@@ -431,13 +475,20 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
                             named_string("AgentRuntimeId", "runtime"),
                         ),
                         (field("fence_token"), named_u64("FenceToken", 1)),
-                        (field("session_id"), KernelValue::None),
+                        (
+                            field("session_id"),
+                            if bound {
+                                option_some(named_string("SessionId", "current"))
+                            } else {
+                                KernelValue::None
+                            },
+                        ),
                     ]),
                     MobMachineSignal::RetireMember {
                         agent_identity: AgentIdentity::from("member"),
                         agent_runtime_id: AgentRuntimeId::from("runtime"),
                         fence_token: FenceToken(1),
-                        session_id: None,
+                        session_id: bound.then(|| SessionId::from("current")),
                     },
                 );
             }
@@ -545,7 +596,7 @@ fn mob_submit_rejection_has_one_arm_and_preserves_refusal_priority() {
             }
         }
     }
-    assert_eq!(checked, 108);
+    assert_eq!(checked, 144);
     assert!(
         ambiguities.is_empty(),
         "refusal guards overlap:\n{}",
@@ -1462,4 +1513,180 @@ mod auth_freshness_boundary {
         let at_expiry = observe(&kernel, &at_window_boundary.next_state, 1_000, 60);
         assert_expired(&at_expiry);
     }
+}
+
+/// Replaying retirement recovery must not invalidate an unchanged topology.
+/// The signal currently has no runtime caller, but the public machine API and
+/// TLC can reach it. Exercise both peer-only and session-bound live members.
+#[test]
+fn mob_retiring_recovery_replay_changes_no_state_and_emits_nothing() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::{
+        AgentIdentity, AgentRuntimeId, FenceToken, Generation, MobMachineAuthority,
+        MobMachineSignal, MobMemberState, SessionId, SpawnPolicyRuntimeMode,
+    };
+
+    let kernel = GeneratedMachineKernel::new(mob_machine());
+    let mut failures = Vec::new();
+    for bound in [false, true] {
+        let identity = AgentIdentity::from("member");
+        let runtime = AgentRuntimeId::from("runtime");
+        let mut authority = MobMachineAuthority::new();
+        let mut state = kernel.initial_state().expect("initial Mob state");
+        let roster = KernelSignal {
+            variant: signal("RecoverRosterMember"),
+            fields: BTreeMap::from([
+                (
+                    field("agent_identity"),
+                    named_string("AgentIdentity", "member"),
+                ),
+                (
+                    field("agent_runtime_id"),
+                    named_string("AgentRuntimeId", "runtime"),
+                ),
+                (field("fence_token"), named_u64("FenceToken", 1)),
+                (field("generation"), named_u64("Generation", 1)),
+                (field("profile_name"), KernelValue::String("worker".into())),
+                (
+                    field("runtime_mode"),
+                    named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                ),
+                (field("external_addressable"), KernelValue::Bool(false)),
+            ]),
+        };
+        state = kernel
+            .transition_signal(&state, &roster)
+            .expect("recover roster")
+            .next_state;
+        authority
+            .apply_signal(MobMachineSignal::RecoverRosterMember {
+                agent_identity: identity.clone(),
+                agent_runtime_id: runtime.clone(),
+                fence_token: FenceToken(1),
+                generation: Generation(1),
+                profile_name: "worker".into(),
+                runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                external_addressable: false,
+            })
+            .expect("recover typed roster");
+        if bound {
+            state = kernel
+                .transition_signal(
+                    &state,
+                    &KernelSignal {
+                        variant: signal("RecoverMemberSessionBinding"),
+                        fields: BTreeMap::from([
+                            (
+                                field("agent_identity"),
+                                named_string("AgentIdentity", "member"),
+                            ),
+                            (
+                                field("agent_runtime_id"),
+                                named_string("AgentRuntimeId", "runtime"),
+                            ),
+                            (
+                                field("bridge_session_id"),
+                                named_string("SessionId", "current"),
+                            ),
+                            (field("replacing"), KernelValue::None),
+                        ]),
+                    },
+                )
+                .expect("recover session binding")
+                .next_state;
+            authority
+                .apply_signal(MobMachineSignal::RecoverMemberSessionBinding {
+                    agent_identity: identity.clone(),
+                    agent_runtime_id: runtime.clone(),
+                    bridge_session_id: SessionId::from("current"),
+                    replacing: None,
+                })
+                .expect("recover typed session binding");
+        }
+        let recovery = KernelSignal {
+            variant: signal("RecoverRosterMemberRetiring"),
+            fields: BTreeMap::from([
+                (
+                    field("agent_identity"),
+                    named_string("AgentIdentity", "member"),
+                ),
+                (
+                    field("agent_runtime_id"),
+                    named_string("AgentRuntimeId", "runtime"),
+                ),
+                (field("fence_token"), named_u64("FenceToken", 1)),
+                (field("generation"), named_u64("Generation", 1)),
+                (
+                    field("session_id"),
+                    if bound {
+                        option_some(named_string("SessionId", "current"))
+                    } else {
+                        KernelValue::None
+                    },
+                ),
+                (field("host_id"), KernelValue::None),
+            ]),
+        };
+        let typed_recovery = MobMachineSignal::RecoverRosterMemberRetiring {
+            agent_identity: identity,
+            agent_runtime_id: runtime.clone(),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            session_id: bound.then(|| SessionId::from("current")),
+            host_id: None,
+        };
+        let epoch_before = authority.state().topology_epoch;
+        let first = kernel
+            .transition_signal(&state, &recovery)
+            .expect("fresh retirement recovery");
+        assert_eq!(
+            first.transition,
+            transition("RecoverRosterMemberRetiringRunning")
+        );
+        assert!(first.effects.is_empty());
+        let typed_first = authority
+            .apply_signal(typed_recovery.clone())
+            .expect("typed fresh retirement recovery");
+        assert!(typed_first.effects().is_empty());
+        assert_eq!(
+            authority.state().member_state_markers.get(&runtime),
+            Some(&MobMemberState::Retiring)
+        );
+        assert!(authority.state().live_runtime_ids.contains(&runtime));
+        assert_eq!(authority.state().topology_epoch, epoch_before + 1);
+        let after_first = authority.state().clone();
+
+        let second = kernel.transition_signal(&first.next_state, &recovery);
+        let typed_second = authority
+            .apply_signal(typed_recovery)
+            .expect("typed retirement replay");
+        assert!(typed_second.effects().is_empty(), "replay emits no effect");
+        if authority.state() != &after_first {
+            failures.push(format!(
+                "bound={bound}: typed replay changed state; epoch {} -> {}",
+                after_first.topology_epoch,
+                authority.state().topology_epoch
+            ));
+        }
+        match second {
+            Ok(second) => {
+                assert_eq!(
+                    second.transition,
+                    transition("RecoverRosterMemberRetiringReplay")
+                );
+                assert_eq!(
+                    second.next_state, first.next_state,
+                    "every kernel field stays unchanged"
+                );
+                assert!(second.effects.is_empty(), "kernel replay emits no effect");
+            }
+            Err(error) => {
+                failures.push(format!("bound={bound}: exhaustive replay refused: {error}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "retirement replay violated idempotence:\n{}",
+        failures.join("\n")
+    );
 }

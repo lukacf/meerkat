@@ -4856,7 +4856,7 @@ fn check_exclusivity_domain_ratchet(
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
         (VerifyProfile::Ci, "MeerkatMachine") => 198,
-        (VerifyProfile::Ci, "MobMachine") => 96,
+        (VerifyProfile::Ci, "MobMachine") => 95,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -4925,7 +4925,7 @@ fn check_exclusivity_action_ratchet(
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
         "MeerkatMachine" => 209,
-        "MobMachine" => 96,
+        "MobMachine" => 95,
         "WorkGraphLifecycleMachine" => 4,
         _ => 0,
     };

@@ -1221,13 +1221,16 @@ jobs:
             /usr/bin/codesign --force --sign - "target/${{ matrix.target }}/release-meta/${bin}"
           done
 
-      # Each archive depends on the binary's bytes alone: one packer on every
-      # platform (meta/scripts/package-release-archive.py) writes the member
-      # with the release commit's time, which the resolver read from the
-      # commit, and nothing of the file, the clock or the packing account. A
-      # rebuilt candidate whose binaries are the same bytes then has the same
-      # archives. The members are the ones collection expects: the bare name
-      # in a tar archive, the build-tree path in the Windows archive.
+      # Each archive depends on the binary's bytes, not on the build that made
+      # them: one packer on every platform
+      # (meta/scripts/package-release-archive.py) writes the member with the
+      # release commit's time, which the resolver read from the commit, and
+      # nothing of the file, the clock or the packing account. A rebuilt
+      # candidate whose binaries are the same bytes then has the same
+      # archives, as long as the same deflate library packs them (the
+      # interpreter's: two attempts on one runner image share it). The members
+      # are the ones collection expects: the bare name in a tar archive, the
+      # build-tree path in the Windows archive.
       - name: Package artifacts
         shell: bash
         env:

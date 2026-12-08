@@ -292,13 +292,18 @@ the supported target/binary inventory, never chosen by the manifest. Other neste
 paths, links, duplicate members, and extra files are refused.
 
 Every archive is packed by `scripts/package-release-archive.py` and depends
-on the binary's bytes alone. Its one time is the release commit's committer
-time, which the resolver reads from the commit and hands to the legs as
-`SOURCE_DATE_EPOCH`; the member has mode 0755 and no owner, and nothing of the
-build's clock or host is in it. A rebuilt candidate whose binaries are the
-same bytes therefore has the same archives. Two attempts of one candidate
-still differ in each leg's `provenance.jsonl`, which names the attempt, and
-in the archive of any binary that is not itself the same bytes.
+on the binary's bytes, not on the build that made them. Its one time is the
+release commit's committer time, which the resolver reads from the commit and
+hands to the legs as `SOURCE_DATE_EPOCH`; the member has mode 0755 and owner
+and group 0 with no names, and nothing of the build's clock, account or
+directory is in it. A rebuilt candidate whose binaries are the same bytes
+therefore has the same archives, as long as the same deflate library packs
+them: the compressed bytes are that library's, the interpreter's own, and
+another one (zlib-ng in place of zlib, say) can compress the same binary to
+other bytes around the same member. Two attempts of one candidate run on one
+runner image and share it. They still differ in each leg's
+`provenance.jsonl`, which names the attempt, and in the archive of any binary
+that is not itself the same bytes.
 
 The selection has this strict shape (use the actual values emitted by the run,
 not placeholders). IDs are integers; digests are 64 lowercase hex characters:

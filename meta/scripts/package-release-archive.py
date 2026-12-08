@@ -4,20 +4,29 @@
     package-release-archive.py --source FILE --member NAME --output ARCHIVE
 
 The archive depends on the binary's bytes, the member's name and the release
-commit's time, and on nothing else: not on the file's own time, permissions
-or owner, not on the clock, not on the account or the directory that packs
-it. Two builds that produce the same binary then produce the same archive.
-`tar -czf` and `7z a` did not: both write the file's modification time, which
-is the build's clock, bsdtar also writes the packing time into the gzip
-header and the packing account into the member, and 7z writes an access and
-a creation time as well.
+commit's time, and on nothing else of the build: not on the file's own time,
+permissions or owner, not on the clock, not on the account or the directory
+that packs it. Two builds that produce the same binary then produce the same
+archive. `tar -czf` and `7z a` did not: both write the file's modification
+time, which is the build's clock, bsdtar also writes the packing time into
+the gzip header and the packing account into the member, and 7z writes an
+access and a creation time as well.
+
+One thing of the packing host does reach the archive: the deflate library of
+the interpreter that runs this. The same library at the same level writes the
+same bytes; another one (zlib-ng in place of zlib, say) may compress the same
+binary to other bytes, with the same member inside. Two attempts of one
+candidate run on one runner image and share the library.
 
 The kind of archive is the output's ending, .tar.gz or .zip. The one time in
 it is SOURCE_DATE_EPOCH, in seconds since 1970: the release commit's
 committer time, which meta-release.yml's resolver reads from the commit. The
 member is a regular file of mode 0755 with owner and group 0 and no names.
-An archive that exists is never replaced, and an archive is given its name
-only after it was read back and held the binary.
+
+Nothing that is there is replaced or removed. The packer writes
+ARCHIVE.partial, which it creates itself and refuses to take over from anyone,
+reads it back, and gives it the archive's name with a hard link, which fails
+when the name is taken. It removes ARCHIVE.partial only when it created it.
 
 Standard library only, for Python 3.9 and later: the Linux release legs run
 it inside their build container.
@@ -64,7 +73,7 @@ def digest(stream):
     return hasher.hexdigest()
 
 
-def pack_tar(source, member, partial, when, size):
+def pack_tar(source, member, raw, when, size):
     info = tarfile.TarInfo(member)
     info.type = tarfile.REGTYPE
     info.size = size
@@ -72,12 +81,11 @@ def pack_tar(source, member, partial, when, size):
     info.mode = 0o755
     info.uid = info.gid = 0
     info.uname = info.gname = ""
-    with open(partial, "xb") as raw:
-        # No file name and no time in the gzip header.
-        with gzip.GzipFile(filename="", mode="wb", compresslevel=GZIP_LEVEL, fileobj=raw, mtime=0) as packed:
-            with tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as archive:
-                with open(source, "rb") as binary:
-                    archive.addfile(info, binary)
+    # No file name and no time in the gzip header.
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=GZIP_LEVEL, fileobj=raw, mtime=0) as packed:
+        with tarfile.open(fileobj=packed, mode="w", format=tarfile.GNU_FORMAT) as archive:
+            with open(source, "rb") as binary:
+                archive.addfile(info, binary)
 
 
 def read_tar(partial, member):
@@ -88,14 +96,14 @@ def read_tar(partial, member):
         return digest(archive.extractfile(members[0]))
 
 
-def pack_zip(source, member, partial, when, size):
+def pack_zip(source, member, raw, when, size):
     # The time as UTC, no extra field, no attribute of the packing host.
     info = zipfile.ZipInfo(member, date_time=time.gmtime(when)[:6])
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 0
     info.external_attr = 0x20
     info.file_size = size
-    with zipfile.ZipFile(partial, "x") as archive:
+    with zipfile.ZipFile(raw, "w") as archive:
         with open(source, "rb") as binary, archive.open(info, "w") as packed:
             shutil.copyfileobj(binary, packed, CHUNK)
 
@@ -128,17 +136,32 @@ def pack(source, member, output):
     if os.path.lexists(output):
         raise Refused(f"output {output} exists, and an archive is never replaced")
     partial = output + ".partial"
+    # The partial file is this call's own only when this call created it: a
+    # file that is there already is refused and left as it is.
+    created = False
     try:
-        write(source, member, partial, when, size)
+        try:
+            raw = open(partial, "x+b")
+        except FileExistsError as error:
+            raise Refused(f"{partial} exists: it is not this packing's file, so it is neither written nor "
+                          "removed") from error
+        created = True
+        with raw:
+            write(source, member, raw, when, size)
         with open(source, "rb") as binary:
             expected = digest(binary)
         if read(partial, member) != expected:
             raise Refused(f"{partial} does not hold the bytes of {source}")
-        os.rename(partial, output)
+        # A hard link is made only when the name is free. A rename would
+        # replace an archive that was given the name since the look above.
+        try:
+            os.link(partial, output)
+        except FileExistsError as error:
+            raise Refused(f"output {output} exists, and an archive is never replaced") from error
     except OSError as error:
         raise Refused(f"cannot pack {output}: {error}") from error
     finally:
-        if os.path.lexists(partial):
+        if created:
             os.remove(partial)
     print(f"packed {output}: member {member}, {size} bytes, sha256 {expected}, time {when}")
 

@@ -21,6 +21,12 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+- `agentMemory({ distiller: {...}, steward: {...} })` takes `guidance` in
+  both blocks: a deployment's text, at most 4096 bytes of UTF-8, on what
+  belongs in agent memory and what belongs in another system. The builder
+  sends the value as written; the gateway checks it at init and refuses a
+  text that is longer, empty, no string or holds a marker of its own
+  section. See the Meta changelog.
 - `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It resolves

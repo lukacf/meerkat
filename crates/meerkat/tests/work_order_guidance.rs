@@ -15,7 +15,11 @@
 //! - a session the build continues, whose tools now include the order tools,
 //!   is given it once, as one typed skill-context block at the head of the
 //!   input of its next fresh run, and never again;
-//! - a build whose tools do not include the order tools is given nothing.
+//! - a build whose tools do not include the order tools is given nothing;
+//! - a build that mounts the order tools and whose tool policy shows the
+//!   model none of the nine (a deny list that names them all, an allow list
+//!   that names none) is given nothing either; one that shows any of them
+//!   is given the text.
 
 use std::sync::Arc;
 
@@ -422,6 +426,262 @@ async fn a_build_that_loses_the_order_tools_owes_nothing() {
         guidance_blocks_per_user_message(without.session()),
         vec![0, 0]
     );
+}
+
+// ---------------------------------------------------------------------------
+// A build that mounts the order tools and shows the model none of them. A
+// mob profile's `tools.deny` reaches a build as a declared tool restriction:
+// the names it denies may not run and leave the tool list the model is sent.
+// The text tells an agent how to use the order tools, so a session that is
+// shown none of the nine is not given it; one that is shown any of them is.
+// ---------------------------------------------------------------------------
+
+/// `build` with a declared restriction that denies `names`, as a mob
+/// profile's `tools.deny` reaches a build.
+fn denying(build: AgentBuildConfig, names: &[&'static str]) -> AgentBuildConfig {
+    AgentBuildConfig {
+        declared_tool_restriction: Some(meerkat_core::ops::DeclaredToolRestriction {
+            declared_by: "profile 'worker'".to_string(),
+            enabled_families: vec!["workgraph".to_string()],
+            read_only: false,
+            deny: names.iter().copied().collect(),
+            vocabulary: std::collections::BTreeMap::new(),
+            deferred_mcp_servers: std::collections::BTreeSet::new(),
+        }),
+        ..build
+    }
+}
+
+/// The work order tools the agent's model is shown, in catalog order.
+fn shown_order_tools(agent: &meerkat::DynAgent) -> Vec<&'static str> {
+    let shown = agent.visible_tool_defs();
+    meerkat::work_order_tool_names()
+        .into_iter()
+        .filter(|name| shown.iter().any(|tool| tool.name == *name))
+        .collect()
+}
+
+/// Whether the agent's model is shown the WorkGraph item tools.
+fn shown_item_tools(agent: &meerkat::DynAgent) -> bool {
+    agent
+        .visible_tool_defs()
+        .iter()
+        .any(|tool| tool.name == "workgraph_get")
+}
+
+/// A new session whose build mounts the order tools and denies all nine is
+/// shown none of them and is not told how to use them: not in its first
+/// prompt, not at a run, and it holds no guidance state. The other WorkGraph
+/// tools are shown as before.
+#[tokio::test]
+async fn a_new_session_that_is_shown_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(
+            denying(build(None, true), &meerkat::work_order_tool_names()),
+            &Config::default(),
+        )
+        .await
+        .expect("a build that denies the nine order tools");
+    assert_eq!(shown_order_tools(&agent), Vec::<&str>::new());
+    assert!(shown_item_tools(&agent), "the item tools are not denied");
+    assert!(
+        !first_prompt(agent.session()).contains(GUIDANCE_SENTENCE),
+        "the first prompt does not hold the guidance"
+    );
+    assert_eq!(guidance_record(agent.session()), None);
+    assert!(
+        agent
+            .session()
+            .session_metadata()
+            .unwrap()
+            .tooling
+            .active_skills
+            .is_none_or(|skills| !skills.contains(&guidance_key())),
+        "the build does not record the guidance among the session's skills"
+    );
+
+    agent.run("one turn".to_string().into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(agent.session()),
+        vec![0],
+        "no guidance block reaches a session that is shown no order tool"
+    );
+    assert_eq!(guidance_record(agent.session()), None);
+}
+
+/// A spec-pinned build, as a mob builds its members, owes a new session the
+/// text at its first fresh run. Where the build shows the model none of the
+/// order tools, nothing is owed: the session holds no record and its first
+/// run carries no guidance block.
+#[tokio::test]
+async fn a_spec_pinned_new_session_that_is_shown_no_order_tool_is_owed_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(
+            denying(
+                AgentBuildConfig {
+                    host_prompt_sections: meerkat_core::service::HostPromptSections::SpecPinned,
+                    ..build(None, true)
+                },
+                &meerkat::work_order_tool_names(),
+            ),
+            &Config::default(),
+        )
+        .await
+        .expect("a spec-pinned build that denies the nine order tools");
+    assert_eq!(shown_order_tools(&agent), Vec::<&str>::new());
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_record(agent.session()), None);
+
+    agent.run("the first run".to_string().into()).await.unwrap();
+    assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![0]);
+    assert_eq!(guidance_record(agent.session()), None);
+}
+
+/// A session that ran before its host offered the order tools, continued by
+/// a build that mounts them and denies all nine: the session is owed nothing,
+/// a later build of it owes nothing either, and no fresh run carries a
+/// guidance block.
+#[tokio::test]
+async fn a_continued_session_that_is_shown_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let nine = meerkat::work_order_tool_names();
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let mut after = factory
+        .build_agent(denying(build(Some(session), true), &nine), &config)
+        .await
+        .expect("the build that continues the session and denies the nine");
+    assert_eq!(shown_order_tools(&after), Vec::<&str>::new());
+    assert_eq!(guidance_record(after.session()), None);
+    after
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0, 0],
+        "the first fresh run carries no guidance block"
+    );
+    assert_eq!(guidance_record(after.session()), None);
+
+    let mut later = factory
+        .build_agent(
+            denying(build(Some(after.session().clone()), true), &nine),
+            &config,
+        )
+        .await
+        .expect("a later build of the same session");
+    assert_eq!(guidance_record(later.session()), None);
+    later
+        .run("a run of a later build".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(later.session()),
+        vec![0, 0, 0]
+    );
+}
+
+/// A session that was owed the text and never given it is no longer owed it
+/// once a build shows it none of the order tools; nothing reaches its runs.
+#[tokio::test]
+async fn a_build_that_shows_no_order_tool_owes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let owed = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .unwrap();
+    assert_eq!(guidance_status(owed.session()), Some(AWAITING_RUN_START));
+
+    let mut hidden = factory
+        .build_agent(
+            denying(
+                build(Some(owed.session().clone()), true),
+                &meerkat::work_order_tool_names(),
+            ),
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_status(hidden.session()),
+        Some(SessionGuidanceStatus::NotApplicable)
+    );
+    hidden.run("a run".to_string().into()).await.unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(hidden.session()),
+        vec![0, 0]
+    );
+}
+
+/// An allow list hides what it does not name. A build whose launch policy
+/// admits the item tools by name and no order tool shows the model none of
+/// the nine, and its session is given nothing.
+#[tokio::test]
+async fn a_session_whose_allow_list_names_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut agent = factory(&temp)
+        .build_agent(
+            AgentBuildConfig {
+                tool_access_policy: Some(meerkat::ToolAccessPolicy::AllowList(
+                    ["workgraph_get", "workgraph_list"].into_iter().collect(),
+                )),
+                ..build(None, true)
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("a build whose allow list names two item tools");
+    assert_eq!(shown_order_tools(&agent), Vec::<&str>::new());
+    assert!(shown_item_tools(&agent));
+    assert!(!first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    agent.run("one turn".to_string().into()).await.unwrap();
+    assert_eq!(guidance_blocks_per_user_message(agent.session()), vec![0]);
+    assert_eq!(guidance_record(agent.session()), None);
+}
+
+/// A build that denies eight of the nine still shows the model one order
+/// tool, and its session is told how to use what it has: a new session in
+/// its first prompt, a continued one at its first fresh run.
+#[tokio::test]
+async fn a_session_that_is_shown_one_order_tool_is_given_the_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let nine = meerkat::work_order_tool_names();
+    let (shown, denied) = nine.split_last().expect("nine order tools");
+
+    let agent = factory
+        .build_agent(denying(build(None, true), denied), &config)
+        .await
+        .expect("a build that denies eight of the nine");
+    assert_eq!(shown_order_tools(&agent), vec![*shown]);
+    assert!(first_prompt(agent.session()).contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_status(agent.session()), Some(GIVEN_AT_BIRTH));
+
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let mut after = factory
+        .build_agent(denying(build(Some(session), true), denied), &config)
+        .await
+        .expect("the build that continues a session and denies eight");
+    assert_eq!(shown_order_tools(&after), vec![*shown]);
+    assert_eq!(guidance_status(after.session()), Some(AWAITING_RUN_START));
+    after
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0, 1],
+        "the first fresh run carries the guidance once"
+    );
+    assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
 }
 
 /// A spec-pinned build keeps its first prompt a function of the member's

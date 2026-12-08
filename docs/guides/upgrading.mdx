@@ -198,9 +198,11 @@ definition and is declared as one (see
 - A profile without the WorkGraph tools (`workgraph = false`, the default)
   has none of the nine and none of the item tools, and its members are not
   given the text.
-- The deny list hides the tools, not the `work-orders` text: that text
-  follows the tools a build mounts, so a member whose profile denies the
-  nine can still be given it once.
+- In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
+  text follows the tools a build mounts, so a member whose profile denies
+  the nine is still given it once. On main after 0.9.21, a member that is
+  shown none of the nine is not given the text; one whose profile denies
+  only some of them is.
 - A member without the tools cannot read, accept, decline or close an order.
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a

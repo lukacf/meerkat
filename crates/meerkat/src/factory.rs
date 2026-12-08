@@ -11801,7 +11801,8 @@ impl AgentFactory {
             skill_inventory_section;
 
         // 11a. Product guidance: a text the product owns, matched to this
-        // build by the tools it composed and never by a caller's word. A
+        // build by the tools it composed and the tools its own policy shows
+        // the model, and never by a caller's word. A
         // session this build creates reads it in its first prompt, as the
         // builtin skill it is, or, when that prompt is pinned to the
         // member's portable spec, at its first fresh run start on every
@@ -11829,7 +11830,29 @@ impl AgentFactory {
         };
         let mut product_guidance: Vec<meerkat_core::ProductGuidance> = Vec::new();
         if let Some(guidance) = meerkat_workgraph::work_order_product_guidance() {
-            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs);
+            // The text tells an agent how to use the order tools, so it is
+            // for a build that mounts the tools it names and shows the model
+            // at least one order tool. The names the execution policy makes
+            // unreachable (a declared deny list, a launch deny list, the
+            // complement of an allow list) leave the visible scope on every
+            // build, so a build whose policy hides all of them shows the
+            // model none at any run, and is not matched. A grant gate, a
+            // filter staged later and read-only intent are not read here:
+            // none of them is a fact of the build that hides a name for good.
+            let order_tools_hidden_by_policy = tool_execution_policy
+                .as_ref()
+                .map(meerkat_core::ToolExecutionPolicy::static_visibility_filter)
+                .is_some_and(|filter| {
+                    meerkat_workgraph::work_order_tool_names()
+                        .into_iter()
+                        .all(|name| match &filter {
+                            ToolFilter::All => false,
+                            ToolFilter::Allow(names) => !names.contains(name),
+                            ToolFilter::Deny(names) => names.contains(name),
+                        })
+                });
+            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs)
+                && !order_tools_hidden_by_policy;
             let key = guidance.skill_key();
             let mut born_with = false;
             // A spec-pinned build keeps its first prompt a pure function of

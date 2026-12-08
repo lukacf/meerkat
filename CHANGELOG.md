@@ -219,6 +219,20 @@ them.
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
 
+- An agent that is shown none of the work order tools is no longer given the
+  `work-orders` text. The text was matched to a build by the tools the build
+  mounts, so a mob member whose profile denies all nine order tools
+  (`tools.deny`), and a session whose launch policy denies them or admits
+  other tools only, was still told how to use tools it does not have: in its
+  first prompt, or as a skill-context block at its next fresh run. The match
+  now also reads the build's own tool policy. Where that policy leaves the
+  model none of the nine, the session is not given the text and holds no
+  record of it, and a session that was owed the text and not yet given it
+  reads `not_applicable`. A build that shows any of the nine is given the
+  text as before. A session that already holds the text keeps it: nothing is
+  taken out of a transcript. A tool grant gate, a filter staged after the
+  build and a read-only declaration do not change the match.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in

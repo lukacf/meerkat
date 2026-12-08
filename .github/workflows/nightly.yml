@@ -79,7 +79,8 @@ name: Nightly
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
-#          yet) > machine-verify-exclusivity (61 locally, 180-minute limit)
+#          yet) > machine-verify-exclusivity (five groups, at most two at once) >
+#          machine-verify-exclusivity-aggregate
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -850,12 +851,64 @@ jobs:
         run: make machine-verify MACHINE_VERIFY_PART=machine-verify
 
   machine-verify-exclusivity:
-    name: Transition exclusivity TLC and domain coverage
+    name: Transition exclusivity TLC (${{ matrix.group }})
     needs: nushell-rows
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      # This is the group registry. xtask checks that it partitions every
+      # canonical companion exactly once before it runs a selected group.
+      matrix:
+        include:
+          - group: meerkat
+            timeout_minutes: 40
+            machines:
+              - meerkat_machine
+          - group: mob
+            timeout_minutes: 40
+            machines:
+              - mob_machine
+          - group: workgraph
+            timeout_minutes: 85
+            machines:
+              - work_graph_lifecycle
+          - group: session_document
+            timeout_minutes: 80
+            machines:
+              - session_document
+          - group: remaining
+            timeout_minutes: 135
+            machines:
+              - approval_lifecycle
+              - auth
+              - detached_job
+              - durable_decision
+              - forked_participant_lifecycle
+              - grant_authority
+              - host_store_writer_fence
+              - mob_hosted_set_lifecycle
+              - mob_store_restore_lifecycle
+              - occurrence_lifecycle
+              - runtime_delivery
+              - schedule_lifecycle
+              - session_turn_admission
+              - temporary_council_lifecycle
+              - tool_grant_lifecycle
+              - work_attention_continuity_witness
+              - work_attention_lifecycle
+              - work_declared_rows_lifecycle
+              - work_exchange_lifecycle
+              - work_execution_lifecycle
+              - work_item_admission
+              - work_order_lifecycle
+              - work_responsibility_lifecycle
+              - work_ruling_lifecycle
+              - work_wait_lifecycle
     env:
+      MACHINE_EXCLUSIVITY_GROUP: ${{ matrix.group }}
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
       # the standard cached target root instead of the local /tmp isolation.
@@ -872,13 +925,13 @@ jobs:
       # versus 519.49 s original (1.760x). Scaling the earlier hosted 846 s
       # and slow-host 1180 s estimates projects 1489/2077 s, not measured
       # hosted timings. 1.5 * 2077 rounded up to 300 s gives this 3300 s cap.
-      # With the final heap/counter selection, all 29 sum to 3650.16 s;
-      # SessionDocument takes 709.41 s and the other 28 total 2940.75 s.
-      # On nine canonical models with identical state counts, hosted runners
-      # took 1.51x and 2.13x the local wall time on Dec 7 and Dec 6. Applying
-      # those factors to the companion sum projects 92/130 minutes; adding
-      # a 30-minute setup/control reserve gives 122/160. Allow 180 minutes.
-      # This remains a projection until this companion job runs hosted.
+      # Limits project the measured group sum at the slow hosted factor 2.13,
+      # add 30 minutes for setup, then reserve at least 1.3x that whole figure
+      # (rounded up to five minutes). SessionDocument includes 145 seconds
+      # for the generic semantic and OOM controls; they run only in that group.
+      # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
+      # SessionDocument 709.41, remaining 25 machines 2012.59.
+      # These remain projections until the grouped jobs run hosted.
       # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
       MEERKAT_EXCLUSIVITY_TLC: "1"
@@ -939,6 +992,18 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: ${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}
         run: make machine-verify-exclusivity
+
+  machine-verify-exclusivity-aggregate:
+    name: Transition exclusivity TLC gate
+    needs: machine-verify-exclusivity
+    if: ${{ !cancelled() && !inputs.graph_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every exclusivity group
+        env:
+          GROUPS_RESULT: ${{ needs.machine-verify-exclusivity.result }}
+        run: test "$GROUPS_RESULT" = success
 
   machine-verify-deep:
     name: Deep TLC composition verification

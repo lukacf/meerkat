@@ -661,6 +661,9 @@ machine-verify-exclusivity: xtask-build
 	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 		--lib exclusivity_tlc_oom_is_a_visible_failure -- --test-threads=1
+	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
+		$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+		--lib workgraph_claim_witness_tlc_controls -- --test-threads=1
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
 		--test transition_arm_exclusivity

@@ -877,6 +877,8 @@ jobs:
       # The controls' first local test build took 769 s; reserve 1800 s for
       # setup/controls. That + the other 28 + this cap is 134.01 minutes,
       # rounded up to 150. A timeout is INCOMPLETE, never a pass.
+      # The additional two-step WorkGraph claim witness measured 117 s and
+      # has a 900-s cap: including that full cap gives 149.01 minutes.
       TLC_RUN_CAP_SECS: "3300"
       MEERKAT_EXCLUSIVITY_TLC: "1"
     steps:

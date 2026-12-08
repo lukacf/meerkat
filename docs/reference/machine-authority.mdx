@@ -945,12 +945,28 @@ allowance. The Mob count includes 47 pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
 ratchet rejects increases; lower its ceiling when coverage improves.
 
-The action-firing ratchet separately starts at 209 pairs with neither arm
-firing for MeerkatMachine, 103 for MobMachine and 4 for WorkGraphLifecycleMachine
-(zero for every other machine): 316 of 383 in total. The independent review
-observed 67 pairs with at least one arm firing, including 33 with both. This
-is a different measurement from the 301 pairs blocked by empty domains.
-The nightly lane does not claim that all 383 pairs have been exercised.
+WorkGraph's CI companion also runs a supplemental claim profile. The ordinary
+CI owner domain is empty, so it cannot reach `InProgress` through `ClaimOpen`.
+The supplement selects one principal from the generated typed Deep domain and
+adds a two-step constraint to the existing CI constraint. It preserves the
+original initializer, guards, actions and invariants. It must generate checked
+successors for `ClaimOpen` and all five `InProgress` confirmation guards;
+successful TLC completion alone is insufficient. Its action evidence is merged
+only after these requirements pass, while its domain census remains separate
+from the baseline census. The supplement has a 900-second cap, further bounded
+by the caller's per-run cap, and uses the same worker and heap settings.
+
+This removes the four WorkGraph pairs for which neither action fired. The
+action-firing ratchet now allows 209 such pairs for MeerkatMachine and 103 for
+MobMachine, and zero for every other machine: 312 of 383 in total. This is a
+different measurement from the 301 pairs blocked by empty domains. The nightly
+lane does not claim that all 383 pairs have been exercised, or that one
+representative owner establishes coverage of every claim.
+
+The nightly also runs real TLC controls for the claim profile. Removing its
+owner sample or preventing exploration of `InProgress` leaves TLC green but
+must fail the action-coverage gate. These controls distinguish the absence of
+an invariant violation from evidence that the required guards were reached.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):

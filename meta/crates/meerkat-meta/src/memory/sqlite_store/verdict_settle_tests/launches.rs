@@ -128,6 +128,15 @@ async fn launched(
             .with_composition_authority(authority);
     let mut builder = crate::UnifiedRuntimeBuilder::default()
         .mob_spec(spec)
+        .module_config(crate::MetaConfig {
+            modules: Vec::new(),
+            discovery: crate::DiscoverySpec {
+                namespace: mob_id.to_string(),
+                modules: Vec::new(),
+            },
+            pre_spawn: Vec::new(),
+        })
+        .timeout(std::time::Duration::from_secs(5))
         .persistent_state(root);
     if let Some(memory) = memory {
         builder = builder.agent_memory(

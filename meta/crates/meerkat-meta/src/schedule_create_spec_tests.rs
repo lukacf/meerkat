@@ -234,9 +234,11 @@ async fn the_gateways_schedule_service_takes_no_create_spec_with_a_label_only_me
         .expect("a create spec with another label is taken");
 }
 
-/// A session host that counts the sessions it is asked to build.
+/// A session host that counts the sessions it is asked to build and keeps
+/// the realm each create spec it is handed names.
 struct CountingSessionHost {
     built: Arc<AtomicUsize>,
+    handed_realms: Arc<std::sync::Mutex<Vec<Option<String>>>>,
 }
 
 #[async_trait]
@@ -251,9 +253,13 @@ impl SurfaceScheduleSessionHost for CountingSessionHost {
     async fn materialize_session(
         &self,
         occurrence: &Occurrence,
-        _create: &SessionMaterializationSpec,
+        create: &SessionMaterializationSpec,
     ) -> Result<SessionId, ScheduleDomainError> {
         self.built.fetch_add(1, Ordering::SeqCst);
+        self.handed_realms
+            .lock()
+            .expect("handed realms")
+            .push(create.realm_id.clone());
         Ok(occurrence.materialized_session_id())
     }
 
@@ -284,10 +290,9 @@ impl SurfaceScheduleSessionHost for CountingSessionHost {
     }
 }
 
-/// A due schedule in `store` whose fire builds a session from `create`,
-/// written through a service that keeps no label, as a release before the
-/// labels were kept stored it: its one planned occurrence.
-async fn stored_earlier(store: &Arc<dyn ScheduleStore>, create: &Value) -> Occurrence {
+/// A create of a schedule that is due now, whose one fire builds a session
+/// from `create`.
+fn due_now(create: &Value) -> CreateScheduleRequest {
     let mut args = creating_a_session_from(create);
     args["trigger"] = serde_json::to_value(meerkat::TriggerSpec::Once {
         due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
@@ -295,18 +300,83 @@ async fn stored_earlier(store: &Arc<dyn ScheduleStore>, create: &Value) -> Occur
     .unwrap();
     args["planning_horizon_days"] = json!(1);
     args["planning_horizon_occurrences"] = json!(1);
-    let earlier = ScheduleService::new(Arc::clone(store));
-    let schedule = earlier
-        .create(serde_json::from_value(args).unwrap())
-        .await
-        .expect("a service that keeps no label stores the schedule");
-    earlier
+    serde_json::from_value(args).unwrap()
+}
+
+/// The one planned occurrence of the schedule `service` creates from
+/// `request`, or the refusal of the create.
+async fn planned_by(
+    service: &ScheduleService,
+    request: CreateScheduleRequest,
+) -> Result<Occurrence, ScheduleDomainError> {
+    let schedule = service.create(request).await?;
+    Ok(service
         .list_occurrences(&schedule.schedule_id)
         .await
         .unwrap()
         .into_iter()
         .next()
-        .expect("the create planned an occurrence")
+        .expect("the create planned an occurrence"))
+}
+
+/// A due schedule in `store` whose fire builds a session from `create`,
+/// written through a service that keeps no label, as a release before the
+/// labels were kept stored it: its one planned occurrence.
+async fn stored_earlier(store: &Arc<dyn ScheduleStore>, create: &Value) -> Occurrence {
+    stored_earlier_in(store, create, None).await
+}
+
+/// [`stored_earlier`] through a service that stood in `realm`, as a release
+/// before the realm rule stored a spec that names a realm.
+async fn stored_earlier_in(
+    store: &Arc<dyn ScheduleStore>,
+    create: &Value,
+    realm: Option<&meerkat_core::RealmId>,
+) -> Occurrence {
+    let earlier = ScheduleService::new(Arc::clone(store));
+    earlier.stand_in_realm(realm.cloned());
+    planned_by(&earlier, due_now(create))
+        .await
+        .expect("a service that keeps no label stores the schedule")
+}
+
+/// What a fire left: the terminal's phase, failure reason and detail, how
+/// many sessions were built, and the realm each create spec handed to the
+/// session host named.
+struct Fired {
+    phase: OccurrencePhase,
+    reason: Option<DeliveryFailureReason>,
+    detail: Option<String>,
+    built: usize,
+    handed_realms: Vec<Option<String>>,
+}
+
+/// The fire of `occurrence` through the schedule adapter over `service`
+/// and a session host that counts.
+async fn fired_through(service: ScheduleService, occurrence: &Occurrence) -> Fired {
+    let built = Arc::new(AtomicUsize::new(0));
+    let handed_realms = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(CountingSessionHost {
+        built: Arc::clone(&built),
+        handed_realms: Arc::clone(&handed_realms),
+    });
+    let mob_host: Arc<dyn SurfaceScheduleMobHost> =
+        Arc::new(NoopScheduleMobHost::new("no mob target in this row"));
+    let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+    let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
+    let dispatch = adapter
+        .deliver_occurrence(occurrence, &identity)
+        .await
+        .expect("the fire is answered");
+    let terminal = dispatch.completion.await.expect("the fire's terminal");
+    let handed_realms = handed_realms.lock().expect("handed realms").clone();
+    Fired {
+        phase: terminal.phase,
+        reason: terminal.delivery_failure_reason,
+        detail: terminal.detail,
+        built: built.load(Ordering::SeqCst),
+        handed_realms,
+    }
 }
 
 /// The fire of `occurrence` on a gateway over `store`: the terminal's
@@ -320,26 +390,8 @@ async fn fired_on_a_gateway(
     Option<String>,
     usize,
 ) {
-    let built = Arc::new(AtomicUsize::new(0));
-    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(CountingSessionHost {
-        built: Arc::clone(&built),
-    });
-    let mob_host: Arc<dyn SurfaceScheduleMobHost> =
-        Arc::new(NoopScheduleMobHost::new("no mob target in this row"));
-    let adapter =
-        SharedScheduleTargetAdapter::new(gateway_schedule_service(store), session_host, mob_host);
-    let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
-    let dispatch = adapter
-        .deliver_occurrence(occurrence, &identity)
-        .await
-        .expect("the fire is answered");
-    let terminal = dispatch.completion.await.expect("the fire's terminal");
-    (
-        terminal.phase,
-        terminal.delivery_failure_reason,
-        terminal.detail,
-        built.load(Ordering::SeqCst),
-    )
+    let fired = fired_through(gateway_schedule_service(store), occurrence).await;
+    (fired.phase, fired.reason, fired.detail, fired.built)
 }
 
 /// A schedule stored before the labels were kept builds no session when it
@@ -381,5 +433,135 @@ async fn a_fire_on_a_gateway_builds_no_session_from_a_stored_spec_with_a_label_o
         (phase, reason, built),
         (OccurrencePhase::Completed, None, 1),
         "a stored spec with another label builds: {detail:?}"
+    );
+}
+
+/// The schedule service of a gateway whose state directory is `state_dir`,
+/// attached as both gateways attach it
+/// ([`super::attach_schedule_tools_with_identity_targets_reporting`]), and
+/// the gateway's own realm: the meerkat-level realm of the installation in
+/// that directory, under which the gateway opens its stores.
+fn gateway_over(state_dir: &std::path::Path) -> (ScheduleService, meerkat_core::RealmId) {
+    let builder = FactoryAgentBuilder::new(AgentFactory::new(state_dir), Config::default());
+    let attached =
+        super::attach_schedule_tools_with_identity_targets_reporting(&builder, state_dir)
+            .expect("the gateway's schedule store opens");
+    let own = crate::storage_predecessor::resolve_installation(state_dir)
+        .expect("a fresh installation has its realm");
+    (attached.service, own)
+}
+
+/// A create spec that names `realm`, or none.
+fn naming(realm: Option<&str>) -> Value {
+    let mut create = json!({ "model": "claude-sonnet-4-5" });
+    if let Some(realm) = realm {
+        create["realm_id"] = json!(realm);
+    }
+    create
+}
+
+/// A SCHEDULE STORED BEFORE THE UPGRADE KEEPS FIRING ON A GATEWAY. A
+/// gateway's schedules stand in the gateway's own realm, the meerkat-level
+/// realm of its installation. A schedule stored by an earlier release whose
+/// create spec names that realm builds its session when it fires, and the
+/// session host is handed the spec as stored.
+#[tokio::test]
+async fn a_stored_spec_that_names_the_gateways_own_realm_fires_on_a_gateway() {
+    let state = tempfile::tempdir().expect("tempdir");
+    let (service, own) = gateway_over(state.path());
+    let occurrence =
+        stored_earlier_in(&service.store(), &naming(Some(own.as_str())), Some(&own)).await;
+
+    let fired = fired_through(service, &occurrence).await;
+
+    assert_eq!(
+        (fired.phase, fired.reason, fired.built),
+        (OccurrencePhase::Completed, None, 1),
+        "a stored spec that names the gateway's own realm builds: {:?}",
+        fired.detail
+    );
+    assert_eq!(
+        fired.handed_realms,
+        vec![Some(own.as_str().to_string())],
+        "the session host is handed the spec as stored"
+    );
+}
+
+/// ON A GATEWAY A CREATE SPEC NAMES THE GATEWAY'S OWN REALM OR NONE. A write
+/// through the gateway's schedule service takes a spec that names the
+/// gateway's own realm and one that names none. A spec that names another
+/// realm is refused when it is written, as an invalid schedule that names
+/// the member, and one stored by an earlier release builds no session when
+/// it fires: the occurrence ends `DeliveryFailed` as
+/// `target_materialization_failed` and its detail names the member.
+#[tokio::test]
+async fn a_gateway_takes_a_create_spec_that_names_its_own_realm_or_none_and_no_other() {
+    let state = tempfile::tempdir().expect("tempdir");
+    let (service, own) = gateway_over(state.path());
+
+    for named in [Some(own.as_str()), None] {
+        let taken = service.create(due_now(&naming(named))).await;
+        assert!(
+            taken.is_ok(),
+            "a spec that names {named:?} is taken: {taken:?}"
+        );
+    }
+    let refused = service.create(due_now(&naming(Some("another")))).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+        ),
+        "a spec that names another realm is refused when it is written: {refused:?}"
+    );
+
+    let another = meerkat_core::RealmId::parse("another").expect("realm id");
+    let occurrence =
+        stored_earlier_in(&service.store(), &naming(Some("another")), Some(&another)).await;
+    let fired = fired_through(service, &occurrence).await;
+    assert_eq!(
+        (fired.phase, fired.reason, fired.built),
+        (
+            OccurrencePhase::DeliveryFailed,
+            Some(DeliveryFailureReason::TargetMaterializationFailed),
+            0
+        ),
+        "a stored spec that names another realm builds no session: {:?}",
+        fired.detail
+    );
+    assert!(
+        fired
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("realm_id")),
+        "the detail names the member: {:?}",
+        fired.detail
+    );
+}
+
+/// A SPEC THAT NAMES NO REALM IS BUILT AS BEFORE. On a gateway the session
+/// host is handed a create spec that names no realm as it is stored, naming
+/// none: what such a session is built with is the session host's to say, as
+/// before, and the gateway's realm is not written into the spec.
+#[tokio::test]
+async fn a_spec_that_names_no_realm_reaches_a_gateways_session_host_naming_none() {
+    let state = tempfile::tempdir().expect("tempdir");
+    let (service, _own) = gateway_over(state.path());
+    let occurrence = planned_by(&service, due_now(&naming(None)))
+        .await
+        .expect("a spec that names no realm is taken");
+
+    let fired = fired_through(service, &occurrence).await;
+
+    assert_eq!(
+        (fired.phase, fired.reason, fired.built),
+        (OccurrencePhase::Completed, None, 1),
+        "a spec that names no realm builds: {:?}",
+        fired.detail
+    );
+    assert_eq!(
+        fired.handed_realms,
+        vec![None],
+        "the session host is handed the spec naming no realm"
     );
 }

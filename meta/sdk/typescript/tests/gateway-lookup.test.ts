@@ -102,3 +102,47 @@ it("a lookup that finds nothing says where it looked and how to build a gateway"
   for (const lane of lanes) assert.ok(reason.includes(lane), reason);
   assert.ok(reason.includes(BUILD_COMMAND), reason);
 });
+
+/** A file where a build would put the gateway, without leave to run it. */
+function unrunnable(path: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "not a program\n");
+  chmodSync(path, 0o644);
+  return path;
+}
+
+it("a file that cannot be run does not hide the other lane's gateway", (t) => {
+  const { env } = temporaryHome(t);
+  const blocked = unrunnable(laneGateway(metasWrapper, env));
+  const gateway = built(laneGateway(rootWrapper, env));
+  const found = findBuiltGateway(env);
+  assert.deepEqual([found.path, found.source], [gateway, "the repository's wrapper"]);
+  assert.deepEqual(found.lookedAt.map(([, path]) => path), [blocked, gateway]);
+});
+
+it("a lane whose only file cannot be run holds no gateway", (t) => {
+  const { env } = temporaryHome(t);
+  const blocked = unrunnable(laneGateway(metasWrapper, env));
+  const absent = laneGateway(rootWrapper, env);
+  const nothing = findBuiltGateway(env);
+  assert.equal(nothing.path, "");
+  const reason = missingReason(nothing);
+  assert.ok(
+    reason.includes(`there is no executable file at ${blocked} (Meta's wrapper) or ${absent} (the repository's wrapper)`),
+    reason,
+  );
+});
+
+it("with CARGO_TARGET_DIR set the one root is looked at once, under the variable's name", (t) => {
+  // Both wrappers build into CARGO_TARGET_DIR when it is set, so a gateway
+  // found there says nothing about which of them built it.
+  const { root, env } = temporaryHome(t);
+  env.CARGO_TARGET_DIR = join(root, "shared-target");
+  const place = join(root, "shared-target", "debug", "rpc_gateway");
+  const nothing = findBuiltGateway(env);
+  assert.deepEqual(nothing.lookedAt, [["CARGO_TARGET_DIR", place]]);
+  assert.ok(missingReason(nothing).includes(`there is no executable file at ${place} (CARGO_TARGET_DIR).`));
+  const gateway = built(place);
+  const found = findBuiltGateway(env);
+  assert.deepEqual([found.path, found.source], [gateway, "CARGO_TARGET_DIR"]);
+});

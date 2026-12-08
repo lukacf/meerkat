@@ -105,6 +105,10 @@ guides give the conditional wording for Connect 0.9.14.
   attributes (`src/forge.rs`, `src/paired_host.rs`,
   `src/paired_host_device.rs`).
 
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 (Core's changelog has the detail). Connect's crates take
+  `serde_json` through the workspace requirement, which is now 1.0.157.
+
 ## [0.9.17] - 2026-11-18
 
 ### Breaking

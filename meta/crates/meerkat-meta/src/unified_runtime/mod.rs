@@ -5916,17 +5916,20 @@ async fn run_mob_events_subscription_since(
         },
     };
 
-    // A launch that does not speak for its composition installs no follower
-    // of the ends of private members: once it has only held one, it writes
-    // the cursor no further, so the launch that does speak is shown that
-    // event again at its next start.
-    let mut cursor_kept_for_a_held_end = false;
+    // A launch that does not speak for its composition (a candidate) is
+    // shown the mob's events and moves nothing with them in the metadata
+    // store, which is the store of the launch that does. It writes its
+    // event cursor for none of them, so that launch is shown each of them
+    // at its next start: the end of a member private to a person, which a
+    // candidate only holds, among them. And it releases no idle-retire
+    // opt-in: that launch's own pump releases it when it is shown the event.
+    let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
         // destroy) releases the opt-in bound to exactly the retired session.
-        if let Some(overrides) = idle_retire_overrides.as_ref() {
+        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
         // The end of a member's seat asks the carrier of work orders
@@ -5937,20 +5940,20 @@ async fn run_mob_events_subscription_since(
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
         // between.
-        let held = private_owners
+        let _held = private_owners
             .observe_mob_event_since(&handle, &event, &admitted_at_start)
             .await;
-        if held && !speaks_for_composition && !cursor_kept_for_a_held_end {
-            cursor_kept_for_a_held_end = true;
-            tracing::info!(
-                mob_id = %mob_id,
-                cursor = envelope.cursor,
-                "mob_events subscription: this launch does not speak for its composition and \
-                 follows no end of a member private to a person; its cursor stays before the \
-                 first such end"
-            );
-        }
-        if cursor_kept_for_a_held_end {
+        if !speaks_for_composition {
+            if !cursor_left_logged {
+                cursor_left_logged = true;
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    cursor = envelope.cursor,
+                    "candidate launch census: the mob event cursor is not written; the events \
+                     this launch is shown, from this one on, are shown again to the \
+                     authoritative launch at its next start"
+                );
+            }
             continue;
         }
         if let Err(err) = persistent_metadata

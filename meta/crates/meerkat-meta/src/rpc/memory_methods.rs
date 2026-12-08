@@ -791,7 +791,9 @@ pub(crate) async fn agent_memory_manifest_answer(
 /// The record write is done by then and stays done, and what became of its
 /// time is never passed over in silence. The answer carries `review_by_ms`,
 /// the time the record holds now (`null` once cleared), or, where the time
-/// could not be stored, `review_by_not_stored` with the reason.
+/// could not be stored, `review_by_not_stored` with the reason in words and
+/// `review_by_not_stored_kind` with the reason as a token
+/// ([`ReviewByNotStored`]).
 pub(crate) async fn with_review_by_applied(
     identity_runtime: &crate::identity_first::IdentityRuntime,
     realm: &str,
@@ -801,7 +803,7 @@ pub(crate) async fn with_review_by_applied(
     author: crate::memory::records::MemoryAuthor,
     mut answer: Value,
 ) -> Value {
-    use crate::identity_first::ReviewByOutcome;
+    use crate::identity_first::{AgentMemoryError, ReviewByOutcome};
 
     let review_by_ms = match review_by {
         ReviewByParam::Keep => return answer,
@@ -811,17 +813,75 @@ pub(crate) async fn with_review_by_applied(
     let outcome = identity_runtime
         .set_agent_memory_review_by(realm, identity, memory_id, review_by_ms, author)
         .await;
-    let (member, value) = match outcome {
+    let not_stored = match outcome {
         Ok(ReviewByOutcome::Set { review_by_ms, .. }) => {
-            ("review_by_ms", serde_json::json!(review_by_ms))
+            if let Some(object) = answer.as_object_mut() {
+                object.insert("review_by_ms".to_string(), serde_json::json!(review_by_ms));
+            }
+            return answer;
         }
-        Ok(ReviewByOutcome::Held { reason }) => ("review_by_not_stored", serde_json::json!(reason)),
-        Err(err) => ("review_by_not_stored", serde_json::json!(err.to_string())),
+        Ok(ReviewByOutcome::Held { reason }) => (ReviewByNotStored::Held, reason),
+        Ok(ReviewByOutcome::LaterStorage {
+            stored_version,
+            known_version,
+        }) => (
+            ReviewByNotStored::StorageOfALaterVersion,
+            crate::identity_first::agent_memory::review_by_later_storage_sentence(
+                stored_version,
+                known_version,
+            ),
+        ),
+        Err(err @ AgentMemoryError::Unsupported(_)) => {
+            (ReviewByNotStored::NotSupported, err.to_string())
+        }
+        Err(err @ AgentMemoryError::InvalidRecord(_)) => {
+            (ReviewByNotStored::Refused, err.to_string())
+        }
+        Err(err) => (ReviewByNotStored::Failed, err.to_string()),
     };
     if let Some(object) = answer.as_object_mut() {
-        object.insert(member.to_string(), value);
+        let (kind, reason) = not_stored;
+        object.insert(
+            "review_by_not_stored".to_string(),
+            serde_json::json!(reason),
+        );
+        object.insert(
+            "review_by_not_stored_kind".to_string(),
+            serde_json::json!(kind.token()),
+        );
     }
     answer
+}
+
+/// Why a review-by time that a remember or an update named was not stored:
+/// the `review_by_not_stored_kind` of the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewByNotStored {
+    /// The write gate holds what the author writes for review.
+    Held,
+    /// The realm's storage of the times is of a later version than this
+    /// build knows.
+    StorageOfALaterVersion,
+    /// The memory provider keeps no review-by times.
+    NotSupported,
+    /// The store refused the time: the record takes none as it stands, or
+    /// the time is one the store does not keep.
+    Refused,
+    /// The store could not be read or written.
+    Failed,
+}
+
+impl ReviewByNotStored {
+    /// The token of the answer.
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::StorageOfALaterVersion => "storage_of_a_later_version",
+            Self::NotSupported => "not_supported",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// The answer of `meta/agent_memory/update`.

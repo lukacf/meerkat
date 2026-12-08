@@ -94,6 +94,28 @@ impl Rig {
         Ok(tables == 1)
     }
 
+    /// Leave the realm file as a later release leaves it: the side table
+    /// with a column this build does not know, and its ledger row at that
+    /// release's version.
+    fn plant_a_later_storage(&self) -> Result<(), Box<dyn Error>> {
+        let conn = rusqlite::Connection::open(self.store.path_for_realm("default"))?;
+        conn.execute_batch(
+            "ALTER TABLE memory_review_by ADD COLUMN reviewed_by TEXT; \
+             UPDATE meerkat_schema SET version = 2 WHERE domain = 'meta-memory-review-by';",
+        )?;
+        Ok(())
+    }
+
+    /// The number of rows the side table holds, read as they are stored.
+    fn stored_times(&self) -> Result<i64, Box<dyn Error>> {
+        let conn = rusqlite::Connection::open(self.store.path_for_realm("default"))?;
+        Ok(
+            conn.query_row("SELECT count(*) FROM memory_review_by", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
     /// A record the member remembered without a time: its id.
     async fn remembered(&self, title: &str, body: &str) -> Result<MemoryId, Box<dyn Error>> {
         let (text, is_error) = call_memory_tool(
@@ -122,6 +144,20 @@ fn own_scope() -> Result<MemoryScope, Box<dyn Error>> {
 /// The typed refusal of a call the tool refused with a tool error: its
 /// `kind` and its message.
 async fn refused(rig: &Rig, args: serde_json::Value) -> Result<(String, String), Box<dyn Error>> {
+    let (message, data) = refusal(rig, args).await?;
+    let kind = data
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("the refusal names no kind: {data}"))?;
+    Ok((kind.to_string(), message))
+}
+
+/// The typed refusal of a call the tool refused with a tool error: its
+/// message and its data.
+async fn refusal(
+    rig: &Rig,
+    args: serde_json::Value,
+) -> Result<(String, serde_json::Value), Box<dyn Error>> {
     let raw = serde_json::value::RawValue::from_string(args.to_string())?;
     let outcome = rig
         .dispatcher
@@ -133,11 +169,7 @@ async fn refused(rig: &Rig, args: serde_json::Value) -> Result<(String, String),
         .await;
     match outcome {
         Err(meerkat_core::ToolError::ExecutionFailedWithData { message, data }) => {
-            let kind = data
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("the refusal names no kind: {data}"))?;
-            Ok((kind.to_string(), message))
+            Ok((message, data))
         }
         other => Err(format!("the call must be refused with a typed tool error: {other:?}").into()),
     }
@@ -466,6 +498,105 @@ async fn a_session_whose_writes_are_held_changes_no_time() -> Result<(), Box<dyn
         rig.times().await?,
         vec![(id, END_OF_THE_DAY_MS)],
         "the one time that was set before, as it was"
+    );
+    Ok(())
+}
+
+/// Where the realm's storage of the times is of a later version than this
+/// build knows, as a step back from a later release leaves it, the member's
+/// memory goes on working without times. A recall shows its records and no
+/// time. A remember that names a time stores its record and says that the
+/// time was not changed and why. A call that names only a time is refused,
+/// typed, with both versions and nothing of the record, in one form
+/// whatever it names. The time the later release kept is not touched.
+#[tokio::test]
+async fn a_later_storage_of_the_times_leaves_the_tool_working_without_them()
+-> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let id = rig
+        .remembered("Harbour pilot", "The harbour pilot boards at the buoy.")
+        .await?;
+    let (text, is_error) = call_memory_tool(
+        &rig.dispatcher,
+        serde_json::json!({"action": "update", "memory_id": id, "review_by": "2031-05-06"}),
+    )
+    .await?;
+    assert!(!is_error, "{text}");
+    rig.plant_a_later_storage()?;
+
+    // A recall answers the record, without a time.
+    let (text, is_error) =
+        call_memory_tool(&rig.dispatcher, serde_json::json!({"action": "recall"})).await?;
+    assert!(!is_error, "{text}");
+    let recalled: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+    assert_eq!(recalled.len(), 1, "{text}");
+    assert_eq!(recalled[0]["memory_id"], id.as_str(), "{text}");
+    assert!(recalled[0].get("review_by").is_none(), "{text}");
+    assert_eq!(rig.times().await?, Vec::new());
+
+    // A remember that names a time: the record is stored, the time is not.
+    let (text, is_error) = call_memory_tool(
+        &rig.dispatcher,
+        serde_json::json!({
+            "action": "remember",
+            "title": "Harbour rota",
+            "body": "The harbour rota changes in May.",
+            "review_by": "2032-01-01T00:00:00Z",
+        }),
+    )
+    .await?;
+    assert!(!is_error, "the record is stored: {text}");
+    assert!(text.starts_with("Stored memory "), "{text}");
+    assert!(
+        text.contains("Its review-by time was NOT changed")
+            && text.contains("version 2")
+            && text.contains("version 1"),
+        "{text}"
+    );
+    assert_eq!(rig.records().await?.len(), 2);
+
+    // A call that names only a time: one typed refusal for every id.
+    let mut refusals = Vec::new();
+    for (memory_id, review_by) in [
+        (id.as_str(), "2032-01-01T00:00:00Z"),
+        (id.as_str(), "none"),
+        ("mem-no-such-record", "2032-01-01T00:00:00Z"),
+    ] {
+        let (message, data) = refusal(
+            &rig,
+            serde_json::json!({
+                "action": "update",
+                "memory_id": memory_id,
+                "review_by": review_by,
+            }),
+        )
+        .await?;
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "kind": "review_by_storage_later",
+                "retryable": false,
+                "stored_version": 2,
+                "known_version": 1,
+            })
+        );
+        assert!(
+            !message.contains(memory_id),
+            "the refusal says nothing of the record: {message}"
+        );
+        refusals.push(message);
+    }
+    refusals.dedup();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "one refusal for all of them: {refusals:?}"
+    );
+
+    assert_eq!(
+        rig.stored_times()?,
+        1,
+        "the time the later release kept is as it was"
     );
     Ok(())
 }

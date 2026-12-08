@@ -1043,40 +1043,141 @@ async fn a_record_held_for_review_takes_no_time() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// A side storage this build cannot read is an error, never "no times": a
-/// file whose times a later release rewrote is not recalled in an order
-/// that leaves them out.
+/// A side storage of a later version than this build knows is what a step
+/// back from a later release leaves. Memory goes on working: the times are
+/// not read, so a recall and a manifest (which the memory index is made
+/// from) answer the order they had before review-by times, as a release
+/// before them does with such a file. An open of the realm file says so
+/// once, with both versions. No time is written: a set, a move and a clear
+/// are answered, typed, that the storage is of a later version, whoever
+/// asks and whatever id they name. A forget and a purge do what that
+/// earlier release does: the record is forgotten and purged, and the side
+/// table is not touched.
 #[tokio::test]
-async fn a_side_storage_of_a_later_version_is_refused_not_read_as_none()
+async fn a_side_storage_of_a_later_version_is_read_as_no_times_and_takes_no_write()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let [newest, _, _] = three_records(&store).await?;
-    set(store
-        .set_review_by(&desk(), &newest, Some(PAST), MemoryAuthor::Application)
-        .await?)?;
-    store.with_realm_conn(REALM, |conn| {
-        conn.execute(
-            "UPDATE meerkat_schema SET version = 2 WHERE domain = 'meta-memory-review-by'",
-            [],
-        )
-        .map_err(sql_err)?;
-        Ok(())
-    })?;
+    let [newest, middle, oldest] = {
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let ids = three_records(&store).await?;
+        set(store
+            .set_review_by(&desk(), &ids[0], Some(PAST), MemoryAuthor::Application)
+            .await?)?;
+        assert_eq!(
+            recalled(&store, None, 8).await?,
+            vec![ids[1].clone(), ids[2].clone(), ids[0].clone()],
+            "while this build reads the time, the record past it comes last"
+        );
+        // The later release's step: a column this build does not know, and
+        // the ledger row at that release's version.
+        store.with_realm_conn(REALM, |conn| {
+            conn.execute_batch(
+                "ALTER TABLE memory_review_by ADD COLUMN reviewed_by TEXT; \
+                 UPDATE meerkat_schema SET version = 2 WHERE domain = 'meta-memory-review-by';",
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })?;
+        ids
+    };
 
-    assert!(store.review_by_of(&desk()).await.is_err());
-    assert!(
-        store
-            .recall_in_scope(&desk(), recall_request(None, 8)?)
-            .await
-            .is_err()
+    // A fresh store opens the realm file, and a second operation of the
+    // same store opens nothing. What the open says is read at the end.
+    let (opened, log) = crate::test_diagnostics::capture_warnings(async {
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        store.with_realm_conn(REALM, |_| Ok(()))?;
+        store.with_realm_conn(REALM, |_| Ok(()))?;
+        Ok::<_, AgentMemoryError>(store)
+    })
+    .await;
+    let store = opened?;
+
+    // Reads: no times, and the order from before review-by times.
+    let in_order = vec![newest.clone(), middle.clone(), oldest.clone()];
+    assert_eq!(
+        store.review_by_of(&desk()).await?,
+        Vec::<RecordReviewBy>::new()
     );
-    assert!(store.manifest(&[desk()], ManifestTier::Full).await.is_err());
+    assert_eq!(recalled(&store, None, 8).await?, in_order);
+    assert_eq!(
+        recalled(&store, Some("harbour ferry"), 8).await?,
+        vec![middle.clone(), newest.clone(), oldest.clone()]
+    );
+    assert_eq!(listed(&store, ManifestTier::Full).await?, in_order);
+    assert_eq!(
+        listed(&store, ManifestTier::WorkingSet(1)).await?,
+        vec![newest.clone(), middle.clone()]
+    );
+    let whole: Vec<MemoryId> = store
+        .recall_whole(&desk(), recall_request(None, 8)?)
+        .await?
+        .into_iter()
+        .map(|whole| whole.record.id)
+        .collect();
+    assert_eq!(whole, in_order);
+
+    // Writes of a time: one typed answer, for every author and every id.
+    let stored = side_rows(&store)?;
+    assert_eq!(stored.len(), 1, "the time the later release kept");
+    let no_record = "mem-no-such-record".to_string();
+    for author in [MemoryAuthor::Application, member()] {
+        for (id, time) in [
+            (&newest, Some(FUTURE)),
+            (&newest, None),
+            (&middle, Some(PAST)),
+            (&no_record, Some(PAST)),
+        ] {
+            assert_eq!(
+                store
+                    .set_review_by(&desk(), id, time, author.clone())
+                    .await?,
+                ReviewByOutcome::LaterStorage {
+                    stored_version: 2,
+                    known_version: 1,
+                },
+                "one answer, for '{id}' as for every other id"
+            );
+        }
+    }
+    assert_eq!(
+        side_rows(&store)?,
+        stored,
+        "nothing was set, moved or cleared"
+    );
+    assert_eq!(
+        catalog_and_ledger(&store)?.1,
+        vec![
+            ("meta-memory".to_string(), 3),
+            ("meta-memory-review-by".to_string(), 2),
+        ],
+        "the ledger row is as the later release left it"
+    );
+
+    // A forget and a purge: as a release before review-by times does them.
     assert!(
         store
-            .set_review_by(&desk(), &newest, Some(FUTURE), MemoryAuthor::Application)
-            .await
-            .is_err()
+            .forget_record_authored(&desk(), &newest, member())
+            .await?
+            .deleted
+    );
+    assert!(
+        store
+            .purge_authored(&desk(), &newest, MemoryAuthor::Application)
+            .await?
+            .purged
+    );
+    assert_eq!(side_rows(&store)?, stored, "the side table is not touched");
+    assert_eq!(recalled(&store, None, 8).await?, vec![middle, oldest]);
+
+    // The open said it once, with both versions.
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("review-by"))
+        .collect();
+    assert_eq!(said.len(), 1, "one line for the open: {log}");
+    assert!(
+        said[0].contains("stored_version=2") && said[0].contains("known_version=1"),
+        "the line names both versions: {log}"
     );
     Ok(())
 }

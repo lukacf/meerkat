@@ -387,6 +387,29 @@ pub enum ReviewByOutcome {
     /// is the gate's own reason. The answer says nothing of the record the
     /// call named, whether or not there is one.
     Held { reason: String },
+    /// Nothing was set, moved or cleared: the times of this realm are kept
+    /// in storage of a later version than this build knows, as a release
+    /// after this one leaves it. This build reads no time from such storage
+    /// and writes none to it. The answer says nothing of the record the
+    /// call named, whether or not there is one.
+    LaterStorage {
+        /// The version the realm's storage is at.
+        stored_version: i64,
+        /// The version this build reads and writes.
+        known_version: i64,
+    },
+}
+
+/// What a storage of review-by times of a later version means here, in one
+/// sentence: the words of the log line an open writes, of the storage
+/// doctor's finding and of the refusal of a write.
+pub(crate) fn review_by_later_storage_sentence(stored_version: i64, known_version: i64) -> String {
+    format!(
+        "the review-by times of this realm are kept in storage of version {stored_version}, \
+         later than version {known_version} this build knows: no time is read, so records are \
+         ordered as if none held a time, and no time is set, moved or cleared until a build \
+         that knows version {stored_version} runs here"
+    )
 }
 
 /// The review-by time one record holds
@@ -1826,11 +1849,43 @@ enum MemoryToolFailure {
     /// for review: nothing was changed. Carries the gate's reason. A typed
     /// tool error, as [`OperatorFactRefusal`] is.
     ReviewByHeld(String),
+    /// The call asked only for a review-by time to be set, moved or
+    /// cleared, and the realm's storage of the times is of a later version
+    /// than this build knows: nothing was changed. A typed tool error.
+    ReviewByStorageLater {
+        stored_version: i64,
+        known_version: i64,
+    },
     Failed(String),
 }
 
 /// The typed `kind` of the tool error for [`MemoryToolFailure::ReviewByHeld`].
 const REVIEW_BY_HELD_KIND: &str = "review_by_held";
+
+/// The typed `kind` of the tool error for
+/// [`MemoryToolFailure::ReviewByStorageLater`].
+const REVIEW_BY_STORAGE_LATER_KIND: &str = "review_by_storage_later";
+
+/// The typed tool error for a review-by time that the realm's storage, of
+/// a later version than this build knows, does not take. It names the two
+/// versions and nothing of the record the call named.
+fn review_by_storage_later_tool_error(
+    stored_version: i64,
+    known_version: i64,
+) -> meerkat_core::ToolError {
+    meerkat_core::ToolError::execution_failed_with_data(
+        format!(
+            "No review-by time was set, moved or cleared: {}. Nothing was changed.",
+            review_by_later_storage_sentence(stored_version, known_version)
+        ),
+        serde_json::json!({
+            "kind": REVIEW_BY_STORAGE_LATER_KIND,
+            "retryable": false,
+            "stored_version": stored_version,
+            "known_version": known_version,
+        }),
+    )
+}
 
 /// The typed tool error for a review-by time the write gate holds. The
 /// message names the gate's reason and nothing of the record the call
@@ -2292,6 +2347,15 @@ impl MemoryRecorder {
                      for review ({reason})."
                 ));
             }
+            Ok(ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            }) => {
+                message.push_str(&format!(
+                    " Its review-by time was NOT changed: {}.",
+                    review_by_later_storage_sentence(stored_version, known_version)
+                ));
+            }
             Err(err) => {
                 message.push_str(&format!(" Its review-by time was NOT stored: {err}."));
             }
@@ -2332,6 +2396,13 @@ impl MemoryRecorder {
                 review_by_ms: None,
             } => Ok(format!("Memory {record_id} has no review-by time now.")),
             ReviewByOutcome::Held { reason } => Err(MemoryToolFailure::ReviewByHeld(reason)),
+            ReviewByOutcome::LaterStorage {
+                stored_version,
+                known_version,
+            } => Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }),
         }
     }
 
@@ -3443,6 +3514,17 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
             // A review-by time the write gate holds: a typed tool error.
             Err(MemoryToolFailure::ReviewByHeld(reason)) => {
                 return Err(review_by_held_tool_error(&reason));
+            }
+            // A review-by time the realm's later storage does not take: a
+            // typed tool error.
+            Err(MemoryToolFailure::ReviewByStorageLater {
+                stored_version,
+                known_version,
+            }) => {
+                return Err(review_by_storage_later_tool_error(
+                    stored_version,
+                    known_version,
+                ));
             }
         };
         Ok(meerkat_core::ToolResult {

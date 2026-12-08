@@ -394,6 +394,118 @@ async fn a_review_by_ms_that_is_no_time_is_refused_and_writes_nothing() -> TestR
     Ok(())
 }
 
+/// Where the realm's storage of the times is of a later version than this
+/// build knows, as a step back from a later release leaves it, the host's
+/// writes go on. A remember and an update that name a time write their
+/// record and answer, typed, that the time was not stored, with both
+/// versions in the reason. A manifest row and a recalled record carry no
+/// time.
+#[tokio::test]
+async fn a_later_storage_of_the_times_is_answered_typed_and_reads_go_on() -> TestResult {
+    let temp_dir = tempfile::tempdir()?;
+    let (runtime, identity_ctx, _provider) =
+        agent_memory_rig(&temp_dir, "rpc-agent-memory-review-by-later", IDENTITY).await?;
+
+    let remembered = agent_memory_call(
+        &runtime,
+        &identity_ctx,
+        "meta/agent_memory/remember",
+        params(json!({
+            "title": "Harbour rota",
+            "body": "The harbour rota changes in May.",
+            "review_by_ms": FUTURE,
+        })),
+    )
+    .await?;
+    assert_eq!(
+        remembered["result"]["review_by_ms"],
+        json!(FUTURE),
+        "{remembered:#?}"
+    );
+    let record_id = result_text(&remembered, "record_id")?;
+
+    // The later release's step on the realm file: a column this build does
+    // not know, and the ledger row at that release's version.
+    let realm_file = temp_dir
+        .path()
+        .join("agent-memory")
+        .join(format!("{REALM}.sqlite3"));
+    let later_release = rusqlite::Connection::open(&realm_file)?;
+    later_release.execute_batch(
+        "ALTER TABLE memory_review_by ADD COLUMN reviewed_by TEXT; \
+         UPDATE meerkat_schema SET version = 2 WHERE domain = 'meta-memory-review-by';",
+    )?;
+    drop(later_release);
+
+    let moved = updated(
+        &runtime,
+        &identity_ctx,
+        &record_id,
+        "The harbour rota changes in June.",
+        json!({"review_by_ms": PAST}),
+    )
+    .await?;
+    let cleared = updated(
+        &runtime,
+        &identity_ctx,
+        &record_id,
+        "The harbour rota changes in July.",
+        json!({"review_by_ms": null}),
+    )
+    .await?;
+    let second = agent_memory_call(
+        &runtime,
+        &identity_ctx,
+        "meta/agent_memory/remember",
+        params(json!({
+            "title": "Harbour office",
+            "body": "The harbour office opens at nine.",
+            "review_by_ms": FUTURE,
+        })),
+    )
+    .await?;
+    for (name, answer) in [
+        ("an update that moves the time", &moved),
+        ("an update that clears the time", &cleared),
+        ("a remember that sets a time", &second),
+    ] {
+        assert!(
+            answer["error"].is_null(),
+            "{name} writes its record: {answer:#?}"
+        );
+        let result = &answer["result"];
+        assert!(
+            result.get("review_by_ms").is_none(),
+            "{name} answers no time: {answer:#?}"
+        );
+        assert_eq!(
+            result["review_by_not_stored_kind"],
+            json!("storage_of_a_later_version"),
+            "{name}: {answer:#?}"
+        );
+        let reason = result["review_by_not_stored"]
+            .as_str()
+            .ok_or_else(|| format!("{name} says why: {answer:#?}"))?;
+        assert!(
+            reason.contains("version 2") && reason.contains("version 1"),
+            "{name}: {reason}"
+        );
+    }
+
+    // Reads go on, without a time.
+    let rows = manifest_rows(&runtime, &identity_ctx).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, time)| time.is_null()), "{rows:?}");
+    assert!(
+        recalled_record(&runtime, &identity_ctx, &record_id)
+            .await?
+            .get("review_by_ms")
+            .is_none(),
+        "a recalled record carries no time"
+    );
+    Ok(())
+}
+
 /// A candidate launch refuses `remember` and `update` before anything is
 /// read or written, and a `review_by_ms` among their params changes nothing
 /// of that: the refusal is the one a request without a time gets. So no

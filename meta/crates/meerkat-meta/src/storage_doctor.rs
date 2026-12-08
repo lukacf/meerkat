@@ -293,6 +293,12 @@ pub const FINDING_IDENTITY_TOOL_CHOICES: &str =
 /// rollback census). Info, and its messages carry counts only. Core's mob
 /// store reader reads who created each mob.
 pub const FINDING_HOST_CREATED_MOBS: &str = "host-created-mobs";
+/// A realm's memory database whose storage of review-by times is of a later
+/// version than this build knows, as a step back from a later release
+/// leaves it. Warning: this build reads no time from such storage and
+/// writes none to it, and memory goes on working without times. The message
+/// names both versions.
+pub const FINDING_MEMORY_REVIEW_BY_LATER_VERSION: &str = "memory-review-by-later-version";
 /// Internal doctor failure (the sweep task itself failed).
 pub const FINDING_DOCTOR_INTERNAL: &str = "doctor-internal";
 

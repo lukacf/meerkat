@@ -807,12 +807,14 @@ pub struct HnswMemoryStore {
     /// exercised deterministically. Production builds never carry this field.
     #[cfg(test)]
     fail_hnsw_insert_after: Arc<std::sync::atomic::AtomicI64>,
-    /// One-shot deterministic cancellation windows used by crash-safety
-    /// tests. Production builds carry neither hook.
+    /// One-shot deterministic windows used by crash-safety and ordering
+    /// tests. Production builds carry none of these hooks.
     #[cfg(test)]
     stage_commit_pause: std::sync::Mutex<Option<Arc<BlockingMutationPause>>>,
     #[cfg(test)]
     finalize_publish_pause: std::sync::Mutex<Option<Arc<BlockingMutationPause>>>,
+    #[cfg(test)]
+    finalize_catch_up_pause: std::sync::Mutex<Option<Arc<BlockingMutationPause>>>,
 }
 
 impl std::fmt::Debug for HnswMemoryStore {
@@ -864,6 +866,8 @@ impl HnswMemoryStore {
             stage_commit_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             finalize_publish_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            finalize_catch_up_pause: std::sync::Mutex::new(None),
         })
     }
 
@@ -929,6 +933,18 @@ impl HnswMemoryStore {
         let pause = BlockingMutationPause::new();
         *self
             .finalize_publish_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    /// Test-only: hold the next finalization that extends a loaded index
+    /// just before it adds its stage's points.
+    #[cfg(test)]
+    fn arm_finalize_catch_up_pause(&self) -> Arc<BlockingMutationPause> {
+        let pause = BlockingMutationPause::new();
+        *self
+            .finalize_catch_up_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&pause));
         pause
@@ -1032,6 +1048,12 @@ impl HnswMemoryStore {
         #[cfg(test)]
         let finalize_publish_pause = self
             .finalize_publish_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        #[cfg(test)]
+        let finalize_catch_up_pause = self
+            .finalize_catch_up_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -1208,6 +1230,13 @@ impl HnswMemoryStore {
                 };
                 #[cfg(test)]
                 if let Some(pause) = finalize_publish_pause {
+                    pause.reached.wait();
+                    pause.release.wait();
+                }
+                #[cfg(test)]
+                if let (Some(pause), Ok(LiveIndexUpdate::Extend { .. })) =
+                    (finalize_catch_up_pause, &update)
+                {
                     pause.reached.wait();
                     pause.release.wait();
                 }
@@ -3829,6 +3858,97 @@ mod tests {
             assert_eq!(nearest(&store, &scope, text).await, text);
         }
         assert_eq!(store.hnsw_point_count(), 2);
+    }
+
+    /// A finalization answers once its rows are committed. The points of its
+    /// stage reach the loaded index after that, under the publication lock,
+    /// and until they have a search of that scope waits for them instead of
+    /// answering without them. A search of another scope is not held.
+    #[tokio::test]
+    async fn a_finalization_answers_once_its_rows_are_committed_and_a_search_waits_for_the_index() {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let other_session = SessionId::new();
+        let other_scope = MemorySearchScope::for_session(other_session.clone());
+        let projection = compaction_projection(&session_id, "parent-answer", "revision-answer");
+        let store = Arc::new(HnswMemoryStore::open(&memory_dir).unwrap());
+        store
+            .index_scoped_batch(entry_batch(&session_id, "earlier", 30))
+            .await
+            .unwrap();
+        store
+            .index_scoped_batch(entry_batch(&other_session, "other", 5))
+            .await
+            .unwrap();
+        store
+            .stage_compaction_batch(projection.clone(), entry_batch(&session_id, "staged", 12))
+            .await
+            .unwrap();
+
+        let pause = store.arm_finalize_catch_up_pause();
+        let finalizing = Arc::clone(&store);
+        let finalize_projection = projection.clone();
+        let mut finalize = tokio::spawn(async move {
+            finalizing
+                .finalize_compaction_batch(&finalize_projection)
+                .await
+        });
+        wait_for_pause(&pause).await;
+
+        // The stage's rows are committed and its points are not in the index
+        // yet. What happens now is read here and judged after the pause is
+        // released, so a failed expectation cannot leave it held.
+        let answered = tokio::time::timeout(Duration::from_secs(2), &mut finalize).await;
+        let durable_rows = store
+            .enumerate_scoped(&scope, enumeration(100, 0))
+            .await
+            .map(|page| page.records.len());
+        let searching = Arc::clone(&store);
+        let searched_scope = scope.clone();
+        let mut search = tokio::spawn(async move {
+            searching
+                .search(&searched_scope, &entry_text("staged", 7), 1)
+                .await
+        });
+        let search_waited = tokio::time::timeout(Duration::from_millis(200), &mut search)
+            .await
+            .is_err();
+        let other_search = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.search(&other_scope, &entry_text("other", 2), 1),
+        )
+        .await;
+
+        release_pause(&pause).await;
+        let answered = match answered {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => finalize.await.unwrap().and_then(|_| {
+                Err(MemoryStoreError::Storage(
+                    "the finalization did not answer while its index update was held".to_string(),
+                ))
+            }),
+        };
+        assert_eq!(answered.unwrap().indexed_entries, 12);
+        assert_eq!(durable_rows.unwrap(), 42);
+        assert!(
+            search_waited,
+            "a search of the scope waits for the stage's points instead of answering without them"
+        );
+        let found = search.await.unwrap().unwrap();
+        assert_eq!(
+            found.first().map(|hit| hit.content.clone()),
+            Some(entry_text("staged", 7))
+        );
+        let other_found = other_search
+            .expect("a search of another scope is not held")
+            .unwrap();
+        assert_eq!(
+            other_found.first().map(|hit| hit.content.clone()),
+            Some(entry_text("other", 2))
+        );
+        assert_eq!(store.hnsw_point_count(), 47);
     }
 
     #[tokio::test]

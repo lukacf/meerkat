@@ -69,6 +69,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
         true,
         UnknownMob::Foreign,
     ),
+    (
+        "meta/agent_memory/pending_promotions",
+        true,
+        false,
+        UnknownMob::Foreign,
+    ),
     ("meta/agent_memory/purge", true, true, UnknownMob::Foreign),
     ("meta/agent_memory/recall", true, true, UnknownMob::Foreign),
     (
@@ -2780,6 +2786,7 @@ const AGENT_MEMORY_METHODS: &[&str] = &[
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/pending_promotions",
     "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",
@@ -3054,6 +3061,7 @@ pub(super) const STDIO_METHODS_WORKING_WITH_AN_IDENTITY_CONTEXT: &[&str] = &[
     "meta/agent_memory/forget",
     "meta/agent_memory/forget_in_scope",
     "meta/agent_memory/manifest",
+    "meta/agent_memory/pending_promotions",
     "meta/agent_memory/purge",
     "meta/agent_memory/recall",
     "meta/agent_memory/remember",

@@ -1475,6 +1475,10 @@ serializes them to the gateway wire contract. Automatic injection defaults to a
 write limit is `.agent_memory(steward={"enabled": True, "write_scopes": "identity"})`
 (`"all"`, `"identity"` or `"own_identity"`); see
 [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
+Who decides the steward's promotion gates and how long one stays open is
+`.agent_memory(steward={"promotion_gate": {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}})`;
+`handle.pending_agent_memory_promotions()` lists the promotions that wait with
+their sources. See [Promotion gates](/concepts/memory#promotion-gates).
 
 `recall_agent_memory` selects records and does not list them (see
 [Reading agent memory](/concepts/memory#reading-agent-memory)). To see
@@ -2636,6 +2640,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `forget_agent_memory(identity, memory_id)` | `AgentMemoryForgetResult` | Withdraw a record from the agent: it is no longer recalled, injected or listed. Not an erasure: the bundled store keeps the record's text until it is purged with `purge_agent_memory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/api/rpc#meta%2Fagent_memory%2Fforget)) |
 | `forget_agent_memory_in_scope(scope_kind, memory_id, scope_key=...)` | `AgentMemoryForgetResult` | Retire a record of a shared scope (`"mob"` with the mob id as `scope_key`, or `"realm"`) |
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
+| `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
 
@@ -2643,7 +2648,10 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
 fields leave them as `None`; an absent or unrecognized outcome must not be treated
 as permission. Escalation returns `pending_approval` with a successor
-`next_pending_id`. The SDK makes no automatic follow-up request.
+`next_pending_id`. The SDK makes no automatic follow-up request. A decision
+made as another approver than the one the request names raises `RpcError` with
+`data == {"kind": "approver_mismatch"}`: tell it apart by that kind, not by
+the message.
 `gating_decide()` reads the result of a gated action. From 0.9.15
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a

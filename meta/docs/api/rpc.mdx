@@ -4827,6 +4827,15 @@ association `sid`, or of the token's digest when it carries none), never the
 token or the login itself. HTTP additionally accepts `"deny"` as an alias for
 `"reject"`; stdio does not.
 
+A request that names an approver (`requested_approver`) takes that approver's
+decision only, whatever the decision. On the stdio gateway a decision made as
+another `approver_id` is refused `-32602` with `data`
+`{"kind": "approver_mismatch"}` and nothing is decided. The message names both
+ids, as before; a client tells the refusal apart by the kind. The other
+`-32602` refusals of a gated action's decision (a `pending_id` that is not
+pending, the actor approving its own action, no escalation route) carry no
+`data`.
+
 #### Answering a question set
 
 From 0.9.15. A `pending_id` that
@@ -5875,6 +5884,34 @@ Blank the content of one retired (tombstoned) record, for good. The record must 
 | `purged` | `boolean` | `true` when content was blanked; `false` for an unknown id, a record of another scope, or a record purged before |
 | `purged_ids` | `string[]` | Every record whose content was blanked: the record and the earlier versions it replaced |
 </Accordion>
+
+### `meta/agent_memory/pending_promotions`
+
+List the promotions into shared memory that wait on a gating decision, oldest first, each with the gate it waits on and the source it would publish (see [Promotion gates](/concepts/memory#promotion-gates)). A gate's own text names little more than a note's title; this read gives the host that decides the steward's promotion gates what it takes to judge one. It is served over SDK/stdin and through `UnifiedRuntime::pending_agent_memory_promotions`, not on `POST /console/rpc` (the Console reviews the same queue in its Memory panel), and no agent reaches it. Advertised in `meta/capabilities`, after the methods earlier releases named, when the memory provider keeps gated promotions (the bundled SQLite store does).
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `realm` | `string` | no | Memory realm, default `"default"`. A request that names another mob of the host with `mob_id` and no `realm` reads that mob's own memory realm |
+</Accordion>
+
+<Accordion title="Result">
+| Field | Type | Description |
+|-------|------|-------------|
+| `realm` | `string` | The realm that was read |
+| `promotions` | `object[]` | The promotions that wait, oldest first |
+| `promotions[].pending_id` | `string` | The gate's id: what `meta/gating/decide` names |
+| `promotions[].record_id` | `string` | Id of the source: the record, or the proposal, that would be published |
+| `promotions[].scope_kind`, `scope_key` | `string` | The scope the promotion would publish into: `mob` and the mob's id |
+| `promotions[].rationale` | `string` or `null` | Why the steward asked the promotion, in its model's words |
+| `promotions[].created_at_ms` | `u64` | When the promotion was staged |
+| `promotions[].gate` | `object` or `null` | The open gate: `requested_approver` (the one approver whose decision the gate takes, `null` when it names none) and `deadline_at_ms` (when the gate ends undecided). `null` once the gate has ended and the promotion is not settled: nothing decides such a promotion. The steward settles it as soon as it hears of the gate's end, and a promotion whose gate ended unheard is settled when the gateway next starts (see [Promotion gates](/concepts/memory#promotion-gates)) |
+| `promotions[].source` | `object` or `null` | The source as the store holds it now: `form` (`record` or `proposal`), `scope_kind` and `scope_key` (the scope a record is in, or a proposal was filed for), `owner` (the agent it belongs to: the identity whose own memory holds a record, else the agent that wrote it or filed the proposal; `null` where neither names an agent), `kind`, `title`, `description`, `body` and `quarantine_reason` (why it was set aside, or `null`). `null` when the store holds neither a record nor an open proposal under `record_id` |
+</Accordion>
+
+The title, description, body and rationale are untrusted content: they come from sessions that read untrusted material. A host that shows them to a member must do it through a path that marks that member's session, and must not paste them into an ordinary dispatch.
+
+Later gateways may add fields to the result, to a promotion, to its gate and to its source, and values to `form`; a client ignores what it does not know.
 
 ---
 

@@ -182,6 +182,58 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.list_gating_pending()
     }
 
+    /// See [`crate::runtime::MetaRuntimeHandle::gating_request_standing`].
+    pub(crate) async fn gating_request_standing(
+        &self,
+        pending_id: &str,
+    ) -> crate::runtime::GatingRequestStanding {
+        self.module_runtime
+            .lock()
+            .await
+            .gating_request_standing(pending_id)
+    }
+
+    /// The promotions into shared memory that wait on a gating decision in
+    /// `realm` of the launch mob's agent memory, oldest first: each with the
+    /// gate it waits on (the approver the gate names and its deadline) and
+    /// the source it would publish, whole. For a host that decides the
+    /// steward's promotion gates: a gate's own text names little more than
+    /// a note's title.
+    ///
+    /// What the sources and the rationales hold is content agents wrote,
+    /// some of it from sessions that read untrusted material: data to show,
+    /// never instructions to follow.
+    pub async fn pending_agent_memory_promotions(
+        &self,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        let identities = self.identity_runtime_ref().ok_or_else(|| {
+            crate::identity_first::AgentMemoryError::InvalidConfig(
+                "identity-first runtime is not configured".to_string(),
+            )
+        })?;
+        self.pending_agent_memory_promotions_of(identities, realm)
+            .await
+    }
+
+    /// [`Self::pending_agent_memory_promotions`] over the memory
+    /// `identities` serves: the identity runtime of the mob a request
+    /// names. The gating owner is the host's, one for all its mobs.
+    pub(crate) async fn pending_agent_memory_promotions_of(
+        &self,
+        identities: &crate::identity_first::IdentityRuntime,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        // The promotions first, the gates after: a gate is raised before
+        // its promotion is recorded, so a promotion read here whose gate is
+        // not among the gates read next waits on a gate that ended.
+        let waiting = identities.waiting_memory_promotions(realm).await?;
+        let gates = self.list_gating_pending().await;
+        Ok(waiting.with_gates(realm, &gates))
+    }
+
     pub async fn gating_state_snapshot(&self) -> crate::runtime::GatingStateSnapshot {
         self.module_runtime.lock().await.gating_state_snapshot()
     }

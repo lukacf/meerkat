@@ -201,6 +201,17 @@ if let Some(record) = records.first() {
 }
 ```
 
+A host that decides the memory steward's promotion gates reads what waits
+with `runtime.pending_agent_memory_promotions("default")`. Each
+`PendingMemoryPromotion` carries the gate's `pending_id`, the open `gate`
+(its `requested_approver` and `deadline_at_ms`), the steward's `rationale`
+and the `source` whole; decide one with `decide_gating_action`, as the
+approver the gate names. The stock gateway's steward raises these gates (see
+[Promotion gates](/concepts/memory#promotion-gates)); a Rust host that wires
+its own `MemoryGatingBridge` names the approver and the window in the gating
+request it makes. The source's text and the rationale are untrusted content:
+show them as data.
+
 ### Bootstrap completion
 
 A host that starts its own work once the runtime is up (a first recovery

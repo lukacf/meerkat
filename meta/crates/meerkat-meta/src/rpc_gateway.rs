@@ -392,6 +392,9 @@ struct GatewayAgentMemoryOptions {
     /// Meta, policy from the app).
     steward: crate::memory::steward::StewardConfig,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// `agent_memory.steward.promotion_gate`: who decides the steward's
+    /// promotion gates and how long one stays open. Neither, by default.
+    steward_promotion_gate: GatewayPromotionGate,
     /// `agent_memory.own_memory_only_profiles`: the profiles whose agents
     /// are listed their own memory only
     /// ([`crate::memory::own_memory_only`]), as the host wrote them. None
@@ -12923,6 +12926,7 @@ fn parse_gateway_agent_memory_config(
             distiller: crate::memory::distiller::DistillerConfig::default(),
             steward: crate::memory::steward::StewardConfig::default(),
             steward_write_scopes: crate::memory::StewardWriteScopes::All,
+            steward_promotion_gate: GatewayPromotionGate::default(),
             own_memory_only_profiles: Vec::new(),
         }));
     }
@@ -13226,6 +13230,7 @@ fn parse_gateway_agent_memory_config(
         ),
         Some(value) => parse_gateway_steward_config(value)?,
     };
+    let steward_promotion_gate = parse_gateway_promotion_gate(object.get("steward"))?;
     // §8.6 Hygienist is parked. Keep only the disabled compatibility forms;
     // any activation intent is a typed invalid-params refusal.
     if let Some(value) = object.get("hygienist") {
@@ -13320,6 +13325,7 @@ fn parse_gateway_agent_memory_config(
         distiller,
         steward,
         steward_write_scopes,
+        steward_promotion_gate,
         own_memory_only_profiles,
     }))
 }
@@ -13450,6 +13456,8 @@ fn parse_gateway_steward_config(
         "min_signals",
         "max_output_tokens",
         "write_scopes",
+        // Read by `parse_gateway_promotion_gate`.
+        "promotion_gate",
     ];
     let unsupported = object
         .keys()
@@ -13556,6 +13564,110 @@ fn parse_gateway_steward_config(
     }
     Ok((config, write_scopes))
 }
+
+/// What a launch says of the gates its steward raises for a promotion into
+/// shared memory (`runtime_options.agent_memory.steward.promotion_gate`).
+/// A launch that says nothing raises them as every release before did: no
+/// approver named, open for the gating default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GatewayPromotionGate {
+    /// The approver each gate names: the one id whose decision the gate
+    /// takes. `None` names none, and any id but the steward's own decides.
+    requested_approver: Option<String>,
+    /// How long each gate stays open, in milliseconds. `None` is the gating
+    /// default.
+    approval_timeout_ms: Option<u64>,
+}
+
+/// The prefix of the actor id a steward raises its gates under
+/// (`memory-steward:<realm>`).
+const STEWARD_GATE_ACTOR_PREFIX: &str = "memory-steward:";
+
+/// Fail-loud parse of `runtime_options.agent_memory.steward.promotion_gate`
+/// out of the steward block `steward` (absent, or a boolean, names no gate
+/// options): `{requested_approver, approval_timeout_ms}`, each optional.
+/// What the gateway cannot honour is refused here, with the steward enabled
+/// or not, and is never read as "no approver" or clamped: an unknown key, an
+/// approver that is empty, padded or a steward's own actor id (the actor of
+/// a gate approves none of its own, so such a gate could only run out), and
+/// a window outside the bounds the gating owner keeps.
+fn parse_gateway_promotion_gate(steward: Option<&Value>) -> Result<GatewayPromotionGate, String> {
+    const GATE: &str = "runtime_options.agent_memory.steward.promotion_gate";
+    let Some(value) = steward
+        .and_then(Value::as_object)
+        .and_then(|steward| steward.get("promotion_gate"))
+    else {
+        return Ok(GatewayPromotionGate::default());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{GATE} must be an object"))?;
+    let mut unsupported = object
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "requested_approver" | "approval_timeout_ms"))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        unsupported.sort_unstable();
+        return Err(format!(
+            "unsupported {GATE} fields: {}",
+            unsupported.join(", ")
+        ));
+    }
+    let requested_approver = match object.get("requested_approver") {
+        None => None,
+        Some(value) => {
+            let approver = value
+                .as_str()
+                .filter(|approver| !approver.is_empty() && approver.trim() == *approver)
+                .ok_or_else(|| {
+                    format!(
+                        "{GATE}.requested_approver must be a non-empty string with no \
+                         surrounding whitespace"
+                    )
+                })?;
+            if approver.starts_with(STEWARD_GATE_ACTOR_PREFIX) {
+                return Err(format!(
+                    "{GATE}.requested_approver must not be the steward's own actor id \
+                     ('{STEWARD_GATE_ACTOR_PREFIX}<realm>'): the steward raises these gates and \
+                     approves none of them"
+                ));
+            }
+            Some(approver.to_string())
+        }
+    };
+    let approval_timeout_ms = match object.get("approval_timeout_ms") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|window| {
+                    (crate::runtime::GATING_APPROVAL_TIMEOUT_MIN_MS
+                        ..=crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS)
+                        .contains(window)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{GATE}.approval_timeout_ms must be an integer between {} and {}",
+                        crate::runtime::GATING_APPROVAL_TIMEOUT_MIN_MS,
+                        crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS
+                    )
+                })?,
+        ),
+    };
+    Ok(GatewayPromotionGate {
+        requested_approver,
+        approval_timeout_ms,
+    })
+}
+
+// A promotion gate's window never outlasts the store's backstop for a
+// promotion nobody settled: a gate still open would otherwise decide a
+// promotion the store had already expired.
+const _: () = assert!(
+    crate::runtime::GATING_APPROVAL_TIMEOUT_MAX_MS
+        <= crate::memory::capabilities::GATED_PROMOTION_EXPIRY_MS
+);
 
 /// Compatibility parser for a parked public surface. Missing is handled by
 /// the caller; `false` and `{enabled:false}` remain accepted so upgrades do
@@ -23156,9 +23268,10 @@ external_addressable = true
                                 identities: Arc::downgrade(&irt),
                             })),
                             private_members: Some(runtime.mob_runtime().private_member_source()),
-                            steward_gating: Some(Arc::new(GatewayMemoryGatingBridge {
-                                runtime: steward_late_runtime.clone(),
-                            })),
+                            steward_gating: Some(Arc::new(GatewayMemoryGatingBridge::of_launch(
+                                steward_late_runtime.clone(),
+                                agent_memory,
+                            ))),
                             steward_conflicts: Some(Arc::new(GatewayMemoryConflictBridge {
                                 runtime: steward_late_runtime.clone(),
                                 handle: tokio::runtime::Handle::current(),
@@ -23959,13 +24072,8 @@ external_addressable = true
     runtime
         .set_gating_escalation_routes(gateway_options.gating.escalation.clone())
         .await;
-    if let Some(steward) = agent_memory_steward.clone() {
-        runtime
-            .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
-                steward,
-                tokio::runtime::Handle::current(),
-            )))
-            .await;
+    if let Some(steward) = agent_memory_steward.as_ref() {
+        serve_steward_promotion_gates(&runtime, steward).await;
     }
     init_progress.enter(InitPhase::Serve);
     if shutdown_requested.load(Ordering::Acquire) {
@@ -24976,9 +25084,22 @@ impl crate::MobPurposeSource for GatewayMobPurposeSource {
 
 /// Quarantine-promotion gate enqueue over the runtime's gating engine
 /// (§10.2): risk tier R3, so the evaluation mints a pending entry the
-/// operator decides through the existing console/RPC gating flow.
+/// operator decides through the existing console/RPC gating flow. The gate
+/// names the approver and stays open for the window the launch configured
+/// ([`GatewayPromotionGate`]), and neither where it configured none.
 struct GatewayMemoryGatingBridge {
     runtime: StewardLateRuntime,
+    gate: GatewayPromotionGate,
+}
+
+impl GatewayMemoryGatingBridge {
+    /// The bridge of a launch whose agent memory options are `memory`.
+    fn of_launch(runtime: StewardLateRuntime, memory: &GatewayAgentMemoryOptions) -> Self {
+        Self {
+            runtime,
+            gate: memory.steward_promotion_gate.clone(),
+        }
+    }
 }
 
 #[async_trait]
@@ -24996,15 +25117,15 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
         let result = runtime
             .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
                 action: description.to_string(),
-                actor_id: format!("memory-steward:{realm}"),
+                actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
                 risk_tier: crate::runtime::GatingRiskTier::R3,
                 rationale: Some(
                     "memory steward quarantine promotion (agent-memory §10.2)".to_string(),
                 ),
-                requested_approver: None,
+                requested_approver: self.gate.requested_approver.clone(),
                 approval_recipient: None,
                 approval_channel: None,
-                approval_timeout_ms: None,
+                approval_timeout_ms: self.gate.approval_timeout_ms,
                 entity: Some(entity.to_string()),
                 topic: Some(topic.to_string()),
             })
@@ -25020,6 +25141,193 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
                     .unwrap_or_default()
             )
         })
+    }
+}
+
+/// What a gateway does for its steward once its runtime stands: from here
+/// on the steward hears of the end of each gate
+/// ([`crate::PromotionGateResolver`]), and the promotions whose gate ended
+/// before it listened are settled ([`settle_promotions_whose_gate_ended`]).
+/// A candidate launch settles nothing: it acts on no store of the launch it
+/// stands beside. Returns the number of promotions settled.
+async fn serve_steward_promotion_gates(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+) -> usize {
+    runtime
+        .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
+            Arc::clone(steward),
+            tokio::runtime::Handle::current(),
+        )))
+        .await;
+    if !runtime.speaks_for_composition() {
+        return 0;
+    }
+    let settled = settle_promotions_whose_gate_ended(runtime, steward).await;
+    if settled > 0 {
+        tracing::info!(
+            settled,
+            "agent memory steward: settled the promotions whose gate ended while no steward \
+             listened"
+        );
+    }
+    settled
+}
+
+/// The longest chain of escalations a start follows for one promotion. Each
+/// hop is one decision to escalate; a longer chain is followed further at
+/// the next start.
+const PROMOTION_GATE_HOPS_FOLLOWED: usize = 64;
+
+/// Settle the promotions of `steward`'s realm whose gate ended while no
+/// steward listened.
+///
+/// The gating owner tells of a gate's end the observers registered when it
+/// ends. A gate that ends before a gateway has wired its steward (one whose
+/// deadline passed while the gateway was down ends when the stored gating
+/// state is restored) is told to nobody, and its promotion would wait on a
+/// gate nobody can decide, until the store's own expiry. So once the
+/// steward listens, each promotion that waits on a gate the owner no longer
+/// holds is settled by the end the owner's audit kept, through
+/// [`crate::memory::StewardEngine::resolve_gating_notice`], exactly as the
+/// notice of that end would have settled it:
+///
+/// - a timeout or a withdrawal expires it, and a rejection denies it;
+/// - an escalation re-keys it to its successor, whose standing is read in
+///   turn;
+/// - a gate the owner neither holds nor kept an end of can never be decided
+///   (the owner dropped it at its bound on pending requests, or its end has
+///   left the bounded audit), and its promotion is expired
+///   ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]);
+/// - an approval is applied. No door of a gateway decides a gate before its
+///   steward listens, so an approval the audit kept with a promotion that
+///   still waits is one of a process that ended between the decision and
+///   its settlement: the staged batch is committed now, or the promotion is
+///   expired where the live function expires an approved one (the steward's
+///   write limit excludes the target scope now, or the batch no longer
+///   commits). It is applied only where the audit shows it was made as the
+///   approver the gate named, or of a gate that named none
+///   ([`crate::runtime::GatingRecordedApproval`]): an approval the audit
+///   shows as another approver's, or of a gate whose creation row the audit
+///   no longer holds, commits nothing and is logged, and the promotion
+///   waits for the store's own expiry.
+///
+/// An approval is applied at most once. A batch's stage token is burnt in
+/// the transaction that commits it, and the promotion is settled right
+/// after; a later start reads the promotions that still wait and finds it
+/// settled. Where a process ended between that commit and the settlement,
+/// the next start finds the token burnt and commits nothing, and the live
+/// function settles the promotion by what the store's records tell:
+/// committed where they show the batch was applied (a promotion made from
+/// a record), expired where they cannot tell (one made from a proposal).
+///
+/// A promotion under a pre-epoch sequential pending id is left as it is, as
+/// a notice under one is. Returns how many promotions this call settled; a
+/// later call finds them settled.
+async fn settle_promotions_whose_gate_ended(
+    runtime: &UnifiedRuntime,
+    steward: &crate::memory::StewardEngine,
+) -> usize {
+    use crate::runtime::{GatingRecordedApproval, GatingRequestStanding, GatingResolutionNotice};
+
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; none is \
+                 settled at this start"
+            );
+            return 0;
+        }
+    };
+    let mut replayed = false;
+    for promotion in &waiting {
+        let mut pending_id = promotion.pending_id.clone();
+        if crate::runtime::is_legacy_sequential_pending_id(&pending_id) {
+            continue;
+        }
+        for _ in 0..PROMOTION_GATE_HOPS_FOLLOWED {
+            let notice = match runtime.gating_request_standing(&pending_id).await {
+                GatingRequestStanding::Held => break,
+                GatingRequestStanding::Ended {
+                    notice,
+                    approval: None | Some(GatingRecordedApproval::AsRequested),
+                } => notice,
+                GatingRequestStanding::Ended {
+                    approval: Some(GatingRecordedApproval::NotAsRequested),
+                    ..
+                } => {
+                    tracing::error!(
+                        pending_id = %pending_id,
+                        record_id = %promotion.record_id,
+                        "agent memory steward: the gating audit shows this promotion's gate \
+                         approved as another approver than the gate named; the approval is \
+                         not applied, and the promotion is left pending for its own expiry"
+                    );
+                    break;
+                }
+                GatingRequestStanding::Ended {
+                    approval: Some(GatingRecordedApproval::RequestNotOnRecord),
+                    ..
+                } => {
+                    tracing::warn!(
+                        pending_id = %pending_id,
+                        record_id = %promotion.record_id,
+                        "agent memory steward: this promotion's gate was approved, and the \
+                         gating audit no longer tells which approver the gate named; the \
+                         approval is not applied, and the promotion is left pending for its \
+                         own expiry"
+                    );
+                    break;
+                }
+                GatingRequestStanding::NotKnown => GatingResolutionNotice {
+                    pending_id: pending_id.clone(),
+                    action_id: String::new(),
+                    approved: false,
+                    next_pending_id: None,
+                    cause: crate::memory::steward::GATE_NOT_KNOWN_CAUSE.to_string(),
+                },
+            };
+            let successor = notice.next_pending_id.clone();
+            tracing::info!(
+                pending_id = %pending_id,
+                record_id = %promotion.record_id,
+                cause = %notice.cause,
+                "agent memory steward: replaying the end of a gate no steward heard"
+            );
+            steward.resolve_gating_notice(notice).await;
+            replayed = true;
+            match successor {
+                Some(successor) => pending_id = successor,
+                None => break,
+            }
+        }
+    }
+    if !replayed {
+        return 0;
+    }
+    // What this call settled: the promotions that waited and no longer do.
+    // A promotion re-keyed to a successor it still waits on is not one.
+    match steward.waiting_promotions().await {
+        Ok(still_waiting) => {
+            let still_waiting: BTreeSet<&str> = still_waiting
+                .iter()
+                .map(|promotion| promotion.stage_token.as_str())
+                .collect();
+            waiting
+                .iter()
+                .filter(|promotion| !still_waiting.contains(promotion.stage_token.as_str()))
+                .count()
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read again; the \
+                 promotions settled at this start are not counted"
+            );
+            0
+        }
     }
 }
 
@@ -32988,31 +33296,6 @@ mod steward_promotion_gate_tests {
         }
     }
 
-    /// The gating bridge of a launch whose agent memory options are
-    /// `memory`, as the gateway's init builds it.
-    fn gating_bridge(
-        runtime: StewardLateRuntime,
-        _memory: &GatewayAgentMemoryOptions,
-    ) -> GatewayMemoryGatingBridge {
-        GatewayMemoryGatingBridge { runtime }
-    }
-
-    /// What the gateway's init does for its steward once its runtime
-    /// stands: from here on the steward hears of the end of each gate. The
-    /// number of promotions the start settled.
-    async fn serve_promotion_gates(
-        runtime: &Arc<UnifiedRuntime>,
-        steward: &Arc<StewardEngine>,
-    ) -> usize {
-        runtime
-            .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
-                Arc::clone(steward),
-                tokio::runtime::Handle::current(),
-            )))
-            .await;
-        0
-    }
-
     /// What a launch keeps while its gateway is down: the state directory,
     /// which holds the launch's memory store, and the metadata store the
     /// gating owner's state is kept in.
@@ -33230,7 +33513,9 @@ mod steward_promotion_gate_tests {
                     memory.config.realm.clone(),
                 )
                 .with_write_scopes(memory.steward_write_scopes)
-                .with_gating(Arc::new(gating_bridge(late, &memory)))
+                .with_gating(Arc::new(GatewayMemoryGatingBridge::of_launch(
+                    late, &memory,
+                )))
                 .with_mob_context(Arc::new(OneMob)),
             );
 
@@ -33275,7 +33560,7 @@ mod steward_promotion_gate_tests {
             };
 
             let settled_at_start = match wired {
-                Steward::Listening => serve_promotion_gates(&runtime, &steward).await,
+                Steward::Listening => serve_steward_promotion_gates(&runtime, &steward).await,
                 Steward::NotListening => 0,
             };
             Self {

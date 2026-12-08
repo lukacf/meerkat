@@ -1033,6 +1033,72 @@ impl MetaRuntimeHandle {
             .collect()
     }
 
+    /// How this owner stands on the request `pending_id`: pending, ended
+    /// (with the notice its end delivered, rebuilt from the newest audit row
+    /// of an end of that request), or not known. For an approval the
+    /// standing also says what the audit shows of who made it, against the
+    /// approver the row of the request's creation names. A plain read: it
+    /// applies no deadline and delivers no notice, so a request past its
+    /// deadline that no call has ended yet reads as held, and its end is
+    /// told to the observers registered when a later call applies it.
+    pub(crate) fn gating_request_standing(&self, pending_id: &str) -> GatingRequestStanding {
+        if self.gating_pending.contains_key(pending_id) {
+            return GatingRequestStanding::Held;
+        }
+        let rows_of_the_request = || {
+            self.gating_audit
+                .iter()
+                .rev()
+                .filter(|entry| entry.pending_id.as_deref() == Some(pending_id))
+        };
+        let end = rows_of_the_request().find_map(|entry| {
+            // The cause each end names in the notice it delivers.
+            let (approved, cause) = match entry.event_type.as_str() {
+                "approval_decided" => (true, "approval_decided"),
+                "rejection_decided" => (false, "rejection_decided"),
+                "escalation_decided" => (false, "escalation_decided"),
+                "timeout_fallback" => (false, "timeout_fallback"),
+                "request_withdrawn" => (false, "withdrawn"),
+                _ => return None,
+            };
+            Some((entry, approved, cause))
+        });
+        let Some((end, approved, cause)) = end else {
+            return GatingRequestStanding::NotKnown;
+        };
+        let approval = approved.then(|| {
+            let Some(created) =
+                rows_of_the_request().find(|entry| entry.event_type == "pending_created")
+            else {
+                return GatingRecordedApproval::RequestNotOnRecord;
+            };
+            let named = created
+                .detail
+                .get("requested_approver")
+                .and_then(Value::as_str);
+            let approved_as = end.detail.get("approver_id").and_then(Value::as_str);
+            if named.is_none_or(|named| approved_as == Some(named)) {
+                GatingRecordedApproval::AsRequested
+            } else {
+                GatingRecordedApproval::NotAsRequested
+            }
+        });
+        GatingRequestStanding::Ended {
+            notice: GatingResolutionNotice {
+                pending_id: pending_id.to_string(),
+                action_id: end.action_id.clone(),
+                approved,
+                next_pending_id: end
+                    .detail
+                    .get("next_pending_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                cause: cause.to_string(),
+            },
+            approval,
+        }
+    }
+
     /// Configure where escalated gates go. Without a route for an entry,
     /// escalation is refused and the entry stays pending.
     pub fn set_gating_escalation_routes(&mut self, routes: GatingEscalationRoutes) {
@@ -1952,6 +2018,191 @@ mod gating_identity_tests {
                 reason: None,
             }),
             Err(GatingDecideError::UnknownPendingId(pending_id))
+        );
+    }
+
+    /// The owner's word on a pending id is what a listener that came late
+    /// missed. While a request waits it is held; once it ended, the
+    /// standing holds the notice its end delivered, for each kind of end
+    /// (an approval, a rejection, an escalation with its successor, a
+    /// timeout and a withdrawal); an id the owner never held is not known.
+    /// The read applies no deadline and delivers nothing.
+    #[test]
+    fn the_standing_of_an_ended_request_is_the_notice_its_end_delivered() {
+        #[derive(Default)]
+        struct Notices(std::sync::Mutex<Vec<GatingResolutionNotice>>);
+        impl Notices {
+            fn delivered(&self) -> Vec<GatingResolutionNotice> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        }
+        impl GatingResolutionObserver for Notices {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice.clone());
+            }
+        }
+        fn pend(owner: &mut MetaRuntimeHandle) -> String {
+            owner
+                .evaluate_gating_action(r3())
+                .pending_id
+                .expect("pends")
+        }
+        fn decide(pending_id: &str, decision: GatingDecision) -> GatingDecideRequest {
+            GatingDecideRequest {
+                pending_id: pending_id.to_string(),
+                approver_id: "operator".to_string(),
+                decision,
+                reason: None,
+            }
+        }
+
+        let mut owner = owner();
+        let notices = Arc::new(Notices::default());
+        owner.register_gating_resolution_observer(notices.clone());
+        owner.set_gating_escalation_routes(GatingEscalationRoutes {
+            default: Some("second-approver".to_string()),
+            ..GatingEscalationRoutes::default()
+        });
+        assert_eq!(
+            owner.gating_request_standing("gate-pending-v2-none-000001"),
+            GatingRequestStanding::NotKnown
+        );
+
+        let approved = pend(&mut owner);
+        let rejected = pend(&mut owner);
+        let escalated = pend(&mut owner);
+        let timed_out = pend(&mut owner);
+        let withdrawn = pend(&mut owner);
+        for pending_id in [&approved, &rejected, &escalated, &timed_out, &withdrawn] {
+            assert_eq!(
+                owner.gating_request_standing(pending_id),
+                GatingRequestStanding::Held
+            );
+        }
+
+        owner
+            .decide_gating_action(decide(&approved, GatingDecision::Approve))
+            .expect("approves");
+        owner
+            .decide_gating_action(decide(&rejected, GatingDecision::Reject))
+            .expect("rejects");
+        let successor = owner
+            .decide_gating_action(decide(&escalated, GatingDecision::Escalate))
+            .expect("escalates")
+            .next_pending_id
+            .expect("an escalation names its successor");
+        owner
+            .withdraw_gating_action(GatingWithdrawRequest {
+                pending_id: withdrawn.clone(),
+                reason: None,
+            })
+            .expect("withdraws");
+        assert_eq!(
+            owner.gating_request_standing(&successor),
+            GatingRequestStanding::Held
+        );
+        // A request past its deadline that no call has ended yet reads as
+        // held: the read applies no deadline.
+        let entry = owner
+            .gating_pending
+            .get_mut(&timed_out)
+            .expect("the owner holds the request");
+        entry.deadline_at_ms = entry.created_at_ms;
+        assert_eq!(
+            owner.gating_request_standing(&timed_out),
+            GatingRequestStanding::Held
+        );
+        // The next call that asks the owner applies the deadline.
+        assert_eq!(
+            owner
+                .list_gating_pending()
+                .into_iter()
+                .map(|entry| entry.pending_id)
+                .collect::<Vec<_>>(),
+            vec![successor.clone()]
+        );
+
+        let delivered = notices.delivered();
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|notice| notice.cause.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "approval_decided",
+                "rejection_decided",
+                "escalation_decided",
+                "withdrawn",
+                "timeout_fallback",
+            ]
+        );
+        for (pending_id, notice) in [&approved, &rejected, &escalated, &withdrawn, &timed_out]
+            .into_iter()
+            .zip(&delivered)
+        {
+            assert_eq!(&notice.pending_id, pending_id);
+            assert_eq!(
+                owner.gating_request_standing(pending_id),
+                GatingRequestStanding::Ended {
+                    notice: notice.clone(),
+                    // The request named no approver, so whoever approved it
+                    // was eligible; no other end is an approval.
+                    approval: notice
+                        .approved
+                        .then_some(GatingRecordedApproval::AsRequested),
+                },
+                "{}",
+                notice.cause
+            );
+        }
+        assert_eq!(
+            delivered[2].next_pending_id.as_deref(),
+            Some(successor.as_str())
+        );
+        assert_eq!(
+            notices.delivered(),
+            delivered,
+            "the read delivers no notice"
+        );
+
+        // What the audit shows of who approved, against the approver the
+        // row of the request's creation names. The owner refuses a decision
+        // made as another approver, so the rows are changed by hand here.
+        let approval_on_record =
+            |owner: &MetaRuntimeHandle| match owner.gating_request_standing(&approved) {
+                GatingRequestStanding::Ended { approval, .. } => approval,
+                other => panic!("the approved request ended: {other:?}"),
+            };
+        let created = owner
+            .gating_audit
+            .iter()
+            .position(|entry| {
+                entry.event_type == "pending_created"
+                    && entry.pending_id.as_deref() == Some(approved.as_str())
+            })
+            .expect("the audit holds the row of the request's creation");
+        owner.gating_audit[created].detail["requested_approver"] = serde_json::json!("operator");
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::AsRequested),
+            "approved as the approver the request named"
+        );
+        owner.gating_audit[created].detail["requested_approver"] =
+            serde_json::json!("second-approver");
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::NotAsRequested)
+        );
+        owner.gating_audit.remove(created);
+        assert_eq!(
+            approval_on_record(&owner),
+            Some(GatingRecordedApproval::RequestNotOnRecord)
         );
     }
 

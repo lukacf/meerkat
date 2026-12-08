@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The memory steward's promotion gates can name who decides them and how
+  long they stay open. `agent_memory.steward.promotion_gate` takes
+  `requested_approver`, the one approver id whose decision a promotion gate
+  takes, and `approval_timeout_ms`, the gate's window (1000 to 604800000
+  milliseconds). Each is optional, and a launch that sets neither raises
+  its gates as before: no approver named, the 60-second gating default. A
+  value the gateway cannot honour is refused at init, with the steward
+  enabled or not, and never clamped: an unknown key, an approver that is
+  empty, padded or a steward actor id, a window outside the range. A
+  timeout approves nothing: the promotion is expired and its source may be
+  proposed again. The gate names an approver id: on the host door the
+  embedding host vouches for the id it passes, and on the Console the
+  signed-in person must be that approver or hold its id. No agent reaches
+  either door. Both SDK builders pass the option through (`promotion_gate`,
+  `promotionGate`). See
+  [Promotion gates](docs/concepts/memory.mdx#promotion-gates).
+- `meta/agent_memory/pending_promotions` lists the promotions into shared
+  memory that wait on a gate, each with the gate's id, the approver it
+  names and its deadline, the steward's rationale and the source whole, so
+  a host that decides the steward's gates can judge them. It is the host's
+  read (stdio, `UnifiedRuntime::pending_agent_memory_promotions`,
+  `pending_agent_memory_promotions()` and `pendingAgentMemoryPromotions()`
+  in the SDKs), not on the Console, and advertised in `meta/capabilities`
+  after the methods earlier releases named. The texts it returns are
+  untrusted content: show them as data.
+- `meta/gating/decide` over stdio tells a decision made as another
+  approver than the one the request names apart by a kind: the `-32602`
+  refusal carries `data` `{"kind": "approver_mismatch"}`. Its code and
+  message are as before, and a client of an earlier release ignores the
+  data.
+
+### Fixed
+
+- A promotion whose gate ended while the gateway was down is settled when
+  the gateway starts. A gate whose deadline had passed ended at the start,
+  before the steward listened, so the promotion stayed pending until the
+  store's seven-day expiry, and until then its source could be neither
+  released nor proposed again. A gateway now settles, at its start, each
+  promotion whose gate ended unheard, by what the gating audit kept: a
+  timeout or a withdrawal expires it, a rejection denies it, an escalation
+  is followed to its successor, and a gate the gating owner no longer
+  knows (one dropped at its bound of 512 pending requests) expires it. An
+  approval that was recorded and never applied (the process ended between
+  the decision and the commit) is applied, once, where the gating audit
+  shows it was made as the approver the gate named. Each promotion is
+  settled once, and a candidate launch settles nothing.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

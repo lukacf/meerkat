@@ -88,6 +88,12 @@ const STEWARD_KEYS = new Set([
   "maxOutputTokens",
   "max_output_tokens",
   "writeScopes",
+  "promotionGate",
+]);
+
+const PROMOTION_GATE_KEYS = new Set([
+  "requestedApprover",
+  "approvalTimeoutMs",
 ]);
 
 const HYGIENIST_KEYS = new Set([
@@ -985,6 +991,19 @@ export class MetaBuilder {
          * records of every identity it covers.
          */
         writeScopes?: "all" | "identity" | "own_identity";
+        /**
+         * Who decides the steward's promotion gates and how long one stays
+         * open. `requestedApprover` is the approver id the gate names: only
+         * a decision made as that approver is accepted. `approvalTimeoutMs`
+         * is the gate's window, from 1000 to 604800000 (seven days); a gate
+         * nobody decides in time expires and commits nothing. Each is
+         * optional: without one the gate names no approver, or stays open
+         * for the gating default of sixty seconds, as before.
+         */
+        promotionGate?: {
+          requestedApprover?: string;
+          approvalTimeoutMs?: number;
+        };
       };
       /**
        * PARKED. Only disabled compatibility forms are accepted. The internal
@@ -1126,6 +1145,22 @@ export class MetaBuilder {
         }
         if (config.steward.writeScopes !== undefined) {
           steward.write_scopes = config.steward.writeScopes;
+        }
+        if (config.steward.promotionGate !== undefined) {
+          const gate = config.steward.promotionGate;
+          rejectUnknownKeys(
+            gate,
+            PROMOTION_GATE_KEYS,
+            "agentMemory steward promotionGate",
+          );
+          const promotionGate: Record<string, unknown> = {};
+          if (gate.requestedApprover !== undefined) {
+            promotionGate.requested_approver = gate.requestedApprover;
+          }
+          if (gate.approvalTimeoutMs !== undefined) {
+            promotionGate.approval_timeout_ms = gate.approvalTimeoutMs;
+          }
+          steward.promotion_gate = promotionGate;
         }
         wire.steward = steward;
       }

@@ -16913,6 +16913,7 @@ AuthorizeMobEventRouterMemberRemovalUnboundDestroyed(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(agent_identity) ==
     /\ phase = "Running"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -16922,6 +16923,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(agent_identity) ==
     /\ phase = "Stopped"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -16931,6 +16933,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(agent_identity) ==
     /\ phase = "Completed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
@@ -16940,6 +16943,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed(agent_identity) ==
     /\ phase = "Destroyed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1

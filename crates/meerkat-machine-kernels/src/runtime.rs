@@ -37,6 +37,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("meerkat_machine_run_contributor_count", 3),
     ("meerkat_machine_run_contributor_limit", 0),
     ("mob_machine_external_peer_identity_absent", 2),
+    ("mob_machine_identity_has_session_binding", 2),
     ("mob_machine_next_respawn_generation", 2),
     ("mob_machine_next_minted_generation", 3),
     ("mob_machine_u64_is_exact_successor", 2),
@@ -122,11 +123,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
     (
         "mob_machine_external_peer_edge_peer_id",
         "peer id projection in the WireExternalPeer and UnwireExternalPeer trust effects",
-    ),
-    (
-        "mob_machine_identity_has_session_binding",
-        "SubscribeAgentEvents guard behind identity_present, which the audit's projected \
-         pre-state (no identity_to_runtime) fails first",
     ),
     (
         "mob_machine_member_peer_endpoint_peer_id",
@@ -1706,6 +1702,15 @@ impl GeneratedMachineKernel {
             }
             "mob_machine_external_peer_identity_absent" => {
                 self.eval_mob_machine_external_peer_identity_absent(args, transition_name)
+            }
+            "mob_machine_identity_has_session_binding" => {
+                let [KernelValue::Map(bindings), identity] = args.as_slice() else {
+                    return Err(self.eval_error(
+                        transition_name,
+                        "mob_machine_identity_has_session_binding expected a map and an identity",
+                    ));
+                };
+                Ok(KernelValue::Bool(bindings.contains_key(identity)))
             }
             "mob_machine_next_respawn_generation" => {
                 self.eval_mob_machine_next_respawn_generation(args, transition_name)

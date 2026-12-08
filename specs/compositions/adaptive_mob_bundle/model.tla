@@ -34451,6 +34451,7 @@ control_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(arg_agent_
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Running"
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)
+       /\ (control_mob__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE))
        /\ control_mob_phase' = "Running"
        /\ UnchangedFrame_a77b000626af477a
@@ -34472,6 +34473,7 @@ control_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(arg_agent_
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Stopped"
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)
+       /\ (control_mob__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE))
        /\ control_mob_phase' = "Stopped"
        /\ UnchangedFrame_a77b000626af477a
@@ -34493,6 +34495,7 @@ control_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(arg_agen
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Completed"
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)
+       /\ (control_mob__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE))
        /\ control_mob_phase' = "Completed"
        /\ UnchangedFrame_a77b000626af477a
@@ -34514,6 +34517,7 @@ control_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed(arg_agen
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Destroyed"
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)
+       /\ (control_mob__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE))
        /\ control_mob_phase' = "Destroyed"
        /\ UnchangedFrame_a77b000626af477a
@@ -93933,6 +93937,7 @@ layer_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(arg_agent_id
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Running"
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)
+       /\ (layer_mob__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE))
        /\ layer_mob_phase' = "Running"
        /\ UnchangedFrame_fa189f6d6886be26
@@ -93954,6 +93959,7 @@ layer_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(arg_agent_id
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Stopped"
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)
+       /\ (layer_mob__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE))
        /\ layer_mob_phase' = "Stopped"
        /\ UnchangedFrame_fa189f6d6886be26
@@ -93975,6 +93981,7 @@ layer_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(arg_agent_
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Completed"
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)
+       /\ (layer_mob__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE))
        /\ layer_mob_phase' = "Completed"
        /\ UnchangedFrame_fa189f6d6886be26
@@ -93996,6 +94003,7 @@ layer_mob_AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed(arg_agent_
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Destroyed"
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)
+       /\ (layer_mob__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)
        /\ ((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE))
        /\ layer_mob_phase' = "Destroyed"
        /\ UnchangedFrame_fa189f6d6886be26
@@ -122185,10 +122193,10 @@ EntryPacketAdmissible_control_mob(packet) ==
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Running") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Running") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (control_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) = TRUE)) /\ ((control_mob__entry_packet__mob_machine_identity_has_session_binding(control_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) /\ (((control_mob_identity_to_runtime)[packet.payload.agent_identity] \in control_mob_live_runtime_ids) = FALSE)))
     \/ /\ (packet.variant = "Shutdown") /\ (control_mob_phase = "Running") /\ ((control_mob_explicit_resume_attempt = None)) /\ (control_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(control_mob_adaptive_active_run, control_mob_adaptive_active_layer, control_mob_adaptive_active_members, control_mob_adaptive_layer_phase, control_mob_adaptive_layer_disposition))
     \/ /\ (packet.variant = "Shutdown") /\ (control_mob_phase = "Stopped") /\ ((control_mob_explicit_resume_attempt = None)) /\ (control_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(control_mob_adaptive_active_run, control_mob_adaptive_active_layer, control_mob_adaptive_active_members, control_mob_adaptive_layer_phase, control_mob_adaptive_layer_disposition))
     \/ /\ (packet.variant = "Shutdown") /\ (control_mob_phase = "Completed") /\ ((control_mob_explicit_resume_attempt = None)) /\ (control_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(control_mob_adaptive_active_run, control_mob_adaptive_active_layer, control_mob_adaptive_active_members, control_mob_adaptive_layer_phase, control_mob_adaptive_layer_disposition))
@@ -124698,10 +124706,10 @@ EntryPacketAdmissible_layer_mob(packet) ==
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
     \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = FALSE))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Running") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
-    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Running") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Stopped") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Completed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
+    \/ /\ (packet.variant = "AuthorizeMobEventRouterMemberRemoval") /\ (layer_mob_phase = "Destroyed") /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) = TRUE)) /\ ((layer_mob__entry_packet__mob_machine_identity_has_session_binding(layer_mob_member_session_bindings, packet.payload.agent_identity) = TRUE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) /\ (((layer_mob_identity_to_runtime)[packet.payload.agent_identity] \in layer_mob_live_runtime_ids) = FALSE)))
     \/ /\ (packet.variant = "Shutdown") /\ (layer_mob_phase = "Running") /\ ((layer_mob_explicit_resume_attempt = None)) /\ (layer_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(layer_mob_adaptive_active_run, layer_mob_adaptive_active_layer, layer_mob_adaptive_active_members, layer_mob_adaptive_layer_phase, layer_mob_adaptive_layer_disposition))
     \/ /\ (packet.variant = "Shutdown") /\ (layer_mob_phase = "Stopped") /\ ((layer_mob_explicit_resume_attempt = None)) /\ (layer_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(layer_mob_adaptive_active_run, layer_mob_adaptive_active_layer, layer_mob_adaptive_active_members, layer_mob_adaptive_layer_phase, layer_mob_adaptive_layer_disposition))
     \/ /\ (packet.variant = "Shutdown") /\ (layer_mob_phase = "Completed") /\ ((layer_mob_explicit_resume_attempt = None)) /\ (layer_mob__entry_packet__mob_machine_adaptive_lifecycle_drained(layer_mob_adaptive_active_run, layer_mob_adaptive_active_layer, layer_mob_adaptive_active_members, layer_mob_adaptive_layer_phase, layer_mob_adaptive_layer_disposition))

@@ -22970,10 +22970,13 @@ macro_rules! mob_catalog_machine_dsl {
             to Destroyed
             emit AuthorizeMobEventRouterMemberRemoval { agent_identity: agent_identity }
         }
+        // An unbound identity is handled by the preceding arms even when its
+        // runtime is gone. Keep that priority and its identical authorization.
         transition AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Running }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Running
@@ -22983,6 +22986,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Stopped
@@ -22992,6 +22996,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Completed }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Completed
@@ -23001,6 +23006,7 @@ macro_rules! mob_catalog_machine_dsl {
             on input AuthorizeMobEventRouterMemberRemoval { agent_identity }
             guard { self.lifecycle_phase == Phase::Destroyed }
             guard "identity_present" { self.identity_to_runtime.contains_key(agent_identity) == true }
+            guard "session_bound" { mob_machine_identity_has_session_binding(self.member_session_bindings, agent_identity) == true }
             guard "runtime_not_live" { self.live_runtime_ids.contains(self.identity_to_runtime.get_cloned(agent_identity).get("value")) == false }
             update {}
             to Destroyed

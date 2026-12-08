@@ -4027,7 +4027,13 @@ may view and may not change answers `access_denied`. What the caller may
 view is decided on the agent's own record, its profile as its role and its
 labels, so a rule about a role or a label holds for an agent no member is
 seated for as it holds for a seated one. A read-only Console refuses the
-changes.
+changes. `meta/capabilities` lists a method that names one agent (`get`,
+`tools`, `update`, `archive`, `unarchive`, `remove`, `adopt`) to a caller
+who holds its action on some agent (an administrator, or a caller an allow
+rule gives the action, whatever agents, roles, labels or mobs the rule
+selects, unless a deny rule with no resource selector takes it); it also
+lists `plan` where it lists a create or one of those changes, and each call
+is still judged on the agent it names.
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console

@@ -565,6 +565,10 @@ async fn a_rule_that_lists_a_mob_lists_its_holder_the_reads_of_one_agent() {
 /// access check lets a caller pass whose every action is given by a rule
 /// that names that agent, the caller is listed the method. (A plan names
 /// its change beside its agent: the family's rows ask it.)
+///
+/// And the rule adds nothing else to a list: beyond what a caller no rule
+/// names is listed, that caller is listed exactly the methods that act on
+/// one agent and the methods that make a member.
 #[tokio::test]
 async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -573,6 +577,7 @@ async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller
     let created = scout_and_ledger_created(&app).await;
     let to_the_administrator = listed_to(&app, ADMIN).await;
     let to_the_caller = listed_to(&app, ALL_OF_THE_SCOUT).await;
+    let to_the_stranger = listed_to(&app, STRANGER).await;
     let view = controller.view_for_subject(Some(ALL_OF_THE_SCOUT));
     let mut served = Vec::new();
     let mut not_listed = Vec::new();
@@ -613,6 +618,24 @@ async fn a_method_the_door_serves_a_caller_for_an_agent_is_listed_to_that_caller
         not_listed,
         Vec::<String>::new(),
         "a method the door serves the caller for an agent is not in the caller's list"
+    );
+    let beyond_a_strangers: BTreeSet<&str> = to_the_caller
+        .difference(&to_the_stranger)
+        .map(String::as_str)
+        .collect();
+    let of_one_agent_or_a_new_member: BTreeSet<&str> = OF_ONE_AGENT
+        .iter()
+        .chain(&OF_A_NEW_MEMBER)
+        .copied()
+        .collect();
+    assert_eq!(
+        beyond_a_strangers, of_one_agent_or_a_new_member,
+        "a rule that names an agent adds the methods that act on one agent and the methods \
+         that make a member to a list, and no other method"
+    );
+    assert!(
+        to_the_stranger.is_subset(&to_the_caller),
+        "and takes no method from one: {to_the_stranger:?}"
     );
 }
 
@@ -823,4 +846,39 @@ async fn rules_that_are_not_enforced_narrow_no_callers_list() {
     for (person, listed) in listed {
         assert_eq!(of_the_family(&listed), whole, "{person}: {listed:?}");
     }
+}
+
+/// A Console with no access configuration lists every caller the same
+/// methods, the whole family and the methods that make a member among
+/// them: where nothing is configured there is no rule to cut a list by.
+#[tokio::test]
+async fn a_console_with_no_access_configuration_lists_every_caller_the_same_methods() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let host = launch_of_the_rows(&temp).await;
+    let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
+        "shared_secret": SIGNING_SECRET,
+        "accounts": "personal",
+        "email_allowlist": [STRANGER, READER],
+    }))
+    .expect("console sign-in configuration");
+    let app = host.build_reference_app_router(decisions);
+    let to_the_stranger = listed_to(&app, STRANGER).await;
+    let to_the_reader = listed_to(&app, READER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(to_the_stranger, to_the_reader);
+    let whole: Vec<&str> = IDENTITY_FAMILY_METHODS
+        .iter()
+        .copied()
+        .filter(|method| *method != IDENTITY_SETTLE_PREPARATION)
+        .collect();
+    assert_eq!(
+        of_the_family(&to_the_stranger),
+        whole,
+        "{to_the_stranger:?}"
+    );
+    assert_eq!(
+        among(&to_the_stranger, &OF_A_NEW_MEMBER),
+        OF_A_NEW_MEMBER,
+        "{to_the_stranger:?}"
+    );
 }

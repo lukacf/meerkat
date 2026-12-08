@@ -554,6 +554,9 @@ enum OldToken {
     /// `Unavailable` while no higher token is granted, and what the store
     /// answers once one is.
     UnavailableUntilGranted,
+    /// The same, with the renew written before it is refused: its caller is
+    /// given no lease, and other processes count the lease it wrote.
+    UnavailableAfterRecording,
     /// `Unavailable` for as long as the handle keeps anything of the
     /// acquire, a grant included.
     UnavailableWhileKept,
@@ -604,6 +607,10 @@ struct Seen {
     /// Commits and renews of a token below an unfinished acquire that a
     /// handle answered `FencedOut` naming a token nobody was granted.
     named_ungranted: AtomicU64,
+    /// Renews a handle answered `Unavailable` after it recorded them.
+    recorded_refused: AtomicU64,
+    /// How often the chapter let every lease lapse.
+    lapses: AtomicU64,
 }
 
 impl Seen {
@@ -612,6 +619,8 @@ impl Seen {
     fn old_token_answer(&self) -> &'static str {
         if self.named_ungranted.load(Ordering::SeqCst) > 0 {
             "fenced out naming no grant"
+        } else if self.recorded_refused.load(Ordering::SeqCst) > 0 {
+            "unavailable, a lease recorded"
         } else if self.unavailable.load(Ordering::SeqCst) > 0 {
             "unavailable"
         } else if self.dropped_after_grant.load(Ordering::SeqCst) > 0 {
@@ -695,7 +704,9 @@ impl SteppedAcquire {
         };
         let answer = match self.shape.old_token {
             OldToken::AsTheStore => None,
-            OldToken::UnavailableUntilGranted => ungranted.then(unavailable),
+            OldToken::UnavailableUntilGranted | OldToken::UnavailableAfterRecording => {
+                ungranted.then(unavailable)
+            }
             OldToken::UnavailableWhileKept => Some(unavailable()),
             OldToken::NamesAnUngrantedToken => ungranted.then(|| HostStoreError::FencedOut {
                 current: FenceToken::new(token.get() + 1),
@@ -741,6 +752,7 @@ impl HostStoreFactory for SteppedAcquireFactory {
     }
 
     async fn lapse_fence_leases(&self) -> Result<(), ConformanceFailure> {
+        self.seen.lapses.fetch_add(1, Ordering::SeqCst);
         self.memory.lapse_fence_leases();
         Ok(())
     }
@@ -829,6 +841,13 @@ impl HostStore for SteppedAcquire {
 
     async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
         if let Some(answer) = self.old_token_answer(token) {
+            if self.shape.old_token == OldToken::UnavailableAfterRecording {
+                // The renew is written before the store reads what stands
+                // above the token: the lease it wrote counts for other
+                // processes, and the caller is refused.
+                self.inner.renew_fence(token).await?;
+                self.seen.recorded_refused.fetch_add(1, Ordering::SeqCst);
+            }
             return Err(answer);
         }
         self.inner.renew_fence(token).await
@@ -869,9 +888,9 @@ impl HostStore for SteppedAcquire {
 }
 
 /// The chapter passes the reference store behind handles of `shape`, drops
-/// one acquire where the shape stops, and answers the dropped acquire's
-/// holder `old_token` for its own token.
-async fn passes_with_a_dropped_acquire(shape: Shape, old_token: &str) -> Arc<Seen> {
+/// one acquire where the shape stops, answers the dropped acquire's holder
+/// `old_token` for its own token, and lets every lease lapse `lapses` times.
+async fn passes_with_a_dropped_acquire(shape: Shape, old_token: &str, lapses: u64) -> Arc<Seen> {
     let factory = SteppedAcquireFactory::new(shape);
     chapters::host_store(&factory)
         .await
@@ -880,6 +899,11 @@ async fn passes_with_a_dropped_acquire(shape: Shape, old_token: &str) -> Arc<See
         + factory.seen.dropped_after_grant.load(Ordering::SeqCst);
     assert_eq!(dropped, 1, "{shape:?}: the chapter drops one acquire");
     assert_eq!(factory.seen.old_token_answer(), old_token, "{shape:?}");
+    assert_eq!(
+        factory.seen.lapses.load(Ordering::SeqCst),
+        lapses,
+        "{shape:?}: how often the chapter lets every lease lapse"
+    );
     factory.seen
 }
 
@@ -907,7 +931,7 @@ async fn fails_the_dropped_acquire_row(shape: Shape, old_token: &str, why: &str)
 // own token is served as before, and the store passes.
 #[tokio::test]
 async fn reference_host_store_passes_with_an_acquire_dropped_before_it_is_decided() {
-    let seen = passes_with_a_dropped_acquire(Shape::leaving(Leaves::Nothing), "ok").await;
+    let seen = passes_with_a_dropped_acquire(Shape::leaving(Leaves::Nothing), "ok", 4).await;
     assert_eq!(seen.dropped_before_grant.load(Ordering::SeqCst), 1);
 }
 
@@ -918,7 +942,7 @@ async fn reference_host_store_passes_with_an_acquire_dropped_before_it_is_decide
 // that grant, and the store passes.
 #[tokio::test]
 async fn reference_host_store_passes_with_an_acquire_dropped_after_its_grant() {
-    let seen = passes_with_a_dropped_acquire(Shape::leaving(Leaves::Grant), "fenced out").await;
+    let seen = passes_with_a_dropped_acquire(Shape::leaving(Leaves::Grant), "fenced out", 4).await;
     assert_eq!(seen.dropped_after_grant.load(Ordering::SeqCst), 1);
 }
 
@@ -929,12 +953,28 @@ async fn reference_host_store_passes_with_an_acquire_dropped_after_its_grant() {
 #[tokio::test]
 async fn store_answering_unavailable_below_an_unfinished_acquire_passes_the_host_store_chapter() {
     let shape = Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableUntilGranted);
-    let seen = passes_with_a_dropped_acquire(shape, "unavailable").await;
+    let seen = passes_with_a_dropped_acquire(shape, "unavailable", 4).await;
     assert_eq!(
         seen.unavailable.load(Ordering::SeqCst),
         2,
         "the commit and the renew of the holder's token"
     );
+}
+
+// The same store writing a renew before it refuses it: the caller is given
+// no lease, but other processes count the one the renew wrote, so the new
+// process that acquires next is first held by the holder's own token. The
+// chapter lets every lease lapse once more, and the store passes.
+#[tokio::test]
+async fn store_recording_a_renew_it_refuses_passes_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableAfterRecording);
+    let seen = passes_with_a_dropped_acquire(shape, "unavailable, a lease recorded", 5).await;
+    assert_eq!(
+        seen.unavailable.load(Ordering::SeqCst),
+        2,
+        "the commit and the renew of the holder's token"
+    );
+    assert_eq!(seen.recorded_refused.load(Ordering::SeqCst), 1);
 }
 
 // The same store answering `FencedOut` instead, naming the token its
@@ -953,7 +993,9 @@ async fn store_naming_an_ungranted_token_below_an_unfinished_acquire_fails_the_h
 
 // A handle that answers, in a later call, the grant a dropped call was
 // given: whether the store fenced the holder's token out naming that grant,
-// or the handle answered `Unavailable` for it.
+// or the handle answered `Unavailable` for it. (A renew cannot be recorded
+// and refused beside a kept grant: the grant is a higher token, so the
+// store fences the holder's token out.)
 #[tokio::test]
 async fn store_answering_a_kept_grant_in_a_later_call_fails_the_host_store_chapter() {
     let kept = Shape::leaving(Leaves::Grant).keeping(Keeps::Grant);
@@ -968,19 +1010,29 @@ async fn store_answering_a_kept_grant_in_a_later_call_fails_the_host_store_chapt
     }
 }
 
-// A handle that finishes a dropped acquire in a later call without reading
-// the fence again, whatever mode that call is in: after each of the three
-// answers to the holder's own token.
-#[tokio::test]
-async fn store_finishing_a_kept_acquire_in_another_calls_mode_fails_the_host_store_chapter() {
-    for (shape, old_token) in [
+/// The shapes a handle that keeps a decision or a lease reading can have,
+/// one for each answer to the holder's own token, with that answer.
+fn every_answer_to_the_holders_token() -> [(Shape, &'static str); 4] {
+    [
         (Shape::leaving(Leaves::Nothing), "ok"),
         (Shape::leaving(Leaves::Grant), "fenced out"),
         (
             Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableUntilGranted),
             "unavailable",
         ),
-    ] {
+        (
+            Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableAfterRecording),
+            "unavailable, a lease recorded",
+        ),
+    ]
+}
+
+// A handle that finishes a dropped acquire in a later call without reading
+// the fence again, whatever mode that call is in: after each answer to the
+// holder's own token.
+#[tokio::test]
+async fn store_finishing_a_kept_acquire_in_another_calls_mode_fails_the_host_store_chapter() {
+    for (shape, old_token) in every_answer_to_the_holders_token() {
         fails_the_dropped_acquire_row(
             shape.keeping(Keeps::Decision),
             old_token,
@@ -991,17 +1043,10 @@ async fn store_finishing_a_kept_acquire_in_another_calls_mode_fails_the_host_sto
 }
 
 // A handle whose later grant carries the lease a dropped acquire read: after
-// each of the three answers to the holder's own token.
+// each answer to the holder's own token.
 #[tokio::test]
 async fn store_answering_a_kept_lease_reading_fails_the_host_store_chapter() {
-    for (shape, old_token) in [
-        (Shape::leaving(Leaves::Nothing), "ok"),
-        (Shape::leaving(Leaves::Grant), "fenced out"),
-        (
-            Shape::leaving(Leaves::Mark).answering(OldToken::UnavailableUntilGranted),
-            "unavailable",
-        ),
-    ] {
+    for (shape, old_token) in every_answer_to_the_holders_token() {
         fails_the_dropped_acquire_row(shape.keeping(Keeps::Lease), old_token, "remaining lease")
             .await;
     }

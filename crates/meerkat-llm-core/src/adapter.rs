@@ -1575,6 +1575,59 @@ mod tests {
         Ok(())
     }
 
+    /// Arguments the adapter cannot carry into a tool-use block (here: an
+    /// object that uses a key the JSON layer reserves for itself) are never
+    /// replaced by an empty argument object, which a tool would accept as a
+    /// call without arguments.
+    #[tokio::test]
+    async fn arguments_the_adapter_cannot_carry_are_not_replaced_by_an_empty_object()
+    -> Result<(), String> {
+        let adapter = LlmClientAdapter::new(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: "call-1".to_string(),
+                        name: "probe".to_string(),
+                        args: serde_json::json!({
+                            "path": "notes.txt",
+                            "$serde_json::private::RawValue": "{}"
+                        }),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+        );
+
+        let result = adapter
+            .stream_response(
+                &[Message::User(UserMessage::text("call the tool"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))?;
+
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            return Err(format!(
+                "one tool-use block is assembled: {:?}",
+                result.blocks()
+            ));
+        };
+        assert_eq!(id, "call-1");
+        assert_ne!(
+            args.get(),
+            "{}",
+            "the call does not carry an empty argument object in place of its arguments"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn adapter_counts_every_raw_stream_event_as_activity() -> Result<(), String> {
         let adapter = LlmClientAdapter::new(

@@ -26,6 +26,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
 mod no_action_rows;
+mod refused_arguments_rows;
 
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(

@@ -1941,17 +1941,32 @@ mod tests {
         for method in [
             "meta/identity/warm",
             "meta/identity/guidance_status",
+            "meta/identity/launch_preview",
             "meta/identity/resolved_tools",
             "meta/identity/routing_status",
         ] {
             assert!(!is_identity_family_method(method), "{method}");
         }
+        assert_eq!(IDENTITY_LAUNCH_PREVIEW, "meta/identity/launch_preview");
     }
 
     /// A candidate launch refuses every writer of the family and serves
-    /// every read.
+    /// every read, the preview of the mob's next start among them: a
+    /// candidate is where that preview is read before the authoritative
+    /// launch starts.
     #[test]
     fn a_candidate_launch_refuses_the_writers_and_serves_the_reads() {
+        assert!(
+            crate::rpc::candidate_launch_refusal(
+                false,
+                None,
+                IDENTITY_LAUNCH_PREVIEW,
+                &json!({}),
+                json!(7)
+            )
+            .is_none(),
+            "a candidate launch serves the launch preview"
+        );
         for method in IDENTITY_FAMILY_METHODS {
             let refusal =
                 crate::rpc::candidate_launch_refusal(false, None, method, &json!({}), json!(7));

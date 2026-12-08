@@ -209,6 +209,7 @@
       "identity_first::build_preparer::tests",
       "identity_first::delivery_scope::tests",
       "identity_first::first_boot_manifest::tests",
+      "identity_first::runtime::launch_preview_tests",
       "identity_first::runtime::retire_held_name_tests",
       "identity_first::runtime::seat_tests",
       "identity_first::runtime::wake_refusal_classifier_tests",

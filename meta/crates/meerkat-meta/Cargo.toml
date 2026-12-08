@@ -396,6 +396,13 @@ async-trait = "0.1"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The memory recall reads words by Unicode's rules: canonical composition
+# (NFC) from icu_normalizer, the Word_Break and Script properties from
+# icu_properties. Both are in the graph already, through `url`'s IDNA
+# support, at this version and with these features; compiled data is the only
+# feature either needs here.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipe readiness and non-reaping child-exit observation.

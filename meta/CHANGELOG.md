@@ -49,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- A candidate launch (`mob_composition.authority = "candidate"`) refuses
+  `meta/gating/evaluate` in every risk tier with `-32047`
+  `candidate_launch`, before its params are read. It refused only an R3
+  action that named an approval route, and answered every other
+  evaluation: an R0 to R2 action got its answer and an audit row, and an
+  R3 action became a pending approval, both in the gating state the
+  candidate shares with the authoritative launch, where nothing on the
+  candidate could decide it. A tool that evaluates a gating action
+  against a candidate now gets the typed refusal; `meta/gating/pending`
+  and `meta/gating/audit` still answer.
 
 ### Security
 

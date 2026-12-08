@@ -4789,6 +4789,11 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
+A candidate launch (`mob_composition.authority = "candidate"`) refuses this
+method in every risk tier, before its params are read, with `-32047`
+`candidate_launch`: the record of an evaluation is the authoritative
+launch's to make, so a candidate gives none.
+
 ### `meta/gating/decide`
 
 Approve, reject, or escalate a pending gated action.

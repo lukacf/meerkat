@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { CORE, loadProducts, productOfPath } from "./ci-products.mjs";
 import {
   crateName,
   gitLines,
@@ -66,16 +65,22 @@ function changedFiles() {
 
 const metadata = readMetadata();
 
-// Core's members only. The other products (ci/products.json) build with
-// Cargo: scripts/generate-bazel-rust-builds.mjs gives their members a BUILD
-// file that exports the manifest and declares no rule, so a label derived
-// from their Cargo targets names nothing (the workspace build and clippy
-// lanes failed to load `//meta/crates/meerkat-meta:meerkat_meta` and the
-// like). A change under a product root therefore selects no label of its own.
-const products = loadProducts();
-const packages = workspacePackages(metadata).filter(
-  (pkg) => productOfPath(packageDir(pkg), products) === CORE,
-);
+// Only the members the Bazel graph builds. A member that builds with Cargo
+// alone carries a BUILD file that exports its manifest and declares no Rust
+// rule, so a label derived from its Cargo targets names nothing: the
+// workspace build and clippy lanes, which take their labels from here, failed
+// to load 29 such labels. A change inside such a member therefore selects no
+// label of its own. This reads the BUILD files and nothing else, so that what
+// this script reaches stays what a Bazel build reads.
+function declaresRustRule(pkg) {
+  const buildFile = resolve(root, packageDir(pkg), "BUILD.bazel");
+  return (
+    existsSync(buildFile) &&
+    /^rust_(?:library|binary|test|proc_macro)\(/m.test(readFileSync(buildFile, "utf8"))
+  );
+}
+
+const packages = workspacePackages(metadata).filter(declaresRustRule);
 const byId = new Map(packages.map((pkg) => [pkg.id, pkg]));
 const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
 const dirs = packageDirs(packages);

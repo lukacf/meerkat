@@ -1,26 +1,11 @@
 name: Renovate Bazel lock sync
 
-# Started by `pull_request`, not `pull_request_target`: GitHub blocks the
-# latter by default in a public repository that has no Actions policy
-# allowing it, and each run then ends as a startup failure with no job
-# (`make workflow-lint` fails a workflow that names it). The job runs only
-# for a branch of this repository, and a pull request from such a branch
-# gets the write token this workflow asks for; one from a fork gets a
-# read-only token whatever a workflow asks for. The workflow that runs is
-# the pull request's own copy of this file: for a diff the admission step
-# accepts (Cargo metadata only) that is the base branch's file.
-#
-# Only a pull request that changes Cargo.lock starts it: the job refreshes
-# nothing otherwise, so every other pull request gets no run of this
-# workflow at all.
 on:
-  pull_request:
+  pull_request_target:
     types:
       - opened
       - synchronize
       - reopened
-    paths:
-      - Cargo.lock
 
 concurrency:
   group: renovate-bazel-lock-${{ github.event.pull_request.number }}

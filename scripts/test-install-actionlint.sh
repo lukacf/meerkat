@@ -629,8 +629,8 @@ mkdir -p "$TEST_ROOT/repo-unused-action/.github/actions/used"
 cp "$TEST_ROOT/repo-unused-action/.github/actions/used-more/action.yml" "$TEST_ROOT/repo-unused-action/.github/actions/used/action.yml"
 run_lint lint-unused-action unused-action "$STANDINS/pinned"
 check "lint-unused-action: a local action no workflow uses is exit 1" exit_is 1
-check "lint-unused-action: the action is named" has_line stdout \
-  ".github/actions/used/action.yml: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs"
+check "lint-unused-action: the action is named, in the form of every finding" has_line stdout \
+  ".github/actions/used/action.yml:1:1: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs [unused-local-action]"
 check "lint-unused-action: the action a workflow uses is not" test "$(grep -c 'no workflow under' "$case_dir/stdout")" = 1
 
 # A workflow started by `pull_request_target`, which GitHub blocks by default
@@ -897,7 +897,7 @@ check "lint-ignore-files: named files are held to the same configuration" exit_i
 # `uses:` is in flow style, has its value on the next line or a quoted key
 # is a finding, not a step the checks pass over. A line of a script that
 # looks like a step is no step.
-unread_uses='this `uses` is not written as `uses: <target>` on one line, the only form this check reads [unread-uses]'
+unread_uses="this \`uses\` is not written as \`uses: <target>\` on one line, the only form this check reads [unread-uses]"
 make_repo unread-uses
 cat > "$TEST_ROOT/repo-unread-uses/.github/workflows/forms.yml" <<'EOF'
 name: Forms
@@ -937,7 +937,7 @@ check "lint-unread-uses: a line of a script is no missing action either" \
 # escape in the key or the name, an alias, an anchor, a tag, a block scalar,
 # a merge key) is a finding. Without that a workflow could name the blocked
 # event in a spelling the reader passes.
-unread_on='`on:` is written in a form this check does not read: each event is a plain name [unread-on]'
+unread_on="\`on:\` is written in a form this check does not read: each event is a plain name [unread-on]"
 make_repo unread-on
 unread_on_workflows="$TEST_ROOT/repo-unread-on/.github/workflows"
 cat > "$unread_on_workflows/escaped-key.yml" <<'EOF'

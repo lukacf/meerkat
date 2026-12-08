@@ -3,7 +3,8 @@
 # scripts/install-actionlint.sh pins, over every file under .github/workflows
 # with this file. The lint ignores no finding, and it fails when this file
 # holds a `paths` entry or an `ignore` list: a finding is settled in the
-# workflow file it names.
+# workflow file it names. It also fails on a line here that is not a plain
+# key or a plain list item, so no key is quoted or written with an escape.
 
 # Every configuration variable (`vars.<NAME>`) a workflow reads. With this
 # list a name that is not on it is a finding. Without it a misspelled name

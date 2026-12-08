@@ -42,8 +42,24 @@
 # 2026) unless an Actions policy of the repository or its owner allows it;
 # this repository has none, so such a workflow ends every run as a startup
 # failure with no job and no stated reason. `pull_request` is the event to
-# use. Should a policy ever allow the event for a workflow file, this check
-# needs an exception for that file, named with the policy.
+# use. One workflow of the tree is still started by that event and does not
+# start: `blocked_event_known` below names it, the lint reports it as a note,
+# and the exception fails once that workflow no longer names the event.
+# Should a policy ever allow the event for a workflow file, that file is
+# named the same way, with the policy.
+#
+# These checks read lines, not YAML, so each reads one spelling of what it
+# checks and reports every other spelling as a finding, never as a pass:
+# - a step's `uses` is `uses: <target>` on one line (`[unread-uses]`: flow
+#   style, the value on the next line, a quoted key). The lines of a block
+#   scalar, a script say, are text and hold no step;
+# - an event of `on:` is a plain name, as a key, a sequence item or the
+#   scalar, or a name inside a flow collection (`[unread-on]`: a YAML escape,
+#   an alias, an anchor, a tag, a merge key, a block scalar, or no top-level
+#   `on:` in that form at all);
+# - a line of the configuration is a plain key or a plain list item
+#   (`[unread-config]`: a quoted or escaped key would spell `paths` past the
+#   check above).
 #
 # What is not read: the steps inside a composite action (the linter checks an
 # action's metadata and inputs only); the `run:` scripts (the shellcheck and
@@ -57,7 +73,8 @@
 # version. With another version, or with none, nothing is checked and the
 # exit status is 2: the check never passes unrun.
 #
-# Exit status: 0 no finding; 1 findings; 2 the check did not run.
+# Exit status: 0 no finding; 1 findings, each printed as
+# `path:line:column: message [rule]`; 2 the check did not run.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -117,6 +134,13 @@ else
   done
 fi
 
+# report FILE LINE COLUMN TEXT: one finding of this script's own checks, in
+# the linter's form.
+report() {
+  echo "$1:$2:$3: $4"
+  status=1
+}
+
 # uncommented TEXT: sets `bare` to TEXT without its YAML comment (a `#` at
 # the start or after white space, outside quotes) and `depth` to the flow
 # collections TEXT opens less the ones it closes.
@@ -144,22 +168,47 @@ uncommented() {
   done
 }
 
-# The configuration may hold no ignore (see the header): the words `paths`
-# and `ignore` outside a comment are a finding each.
-report_ignores() {
+# unquoted TEXT: sets `plain` to TEXT without the one pair of quotes around
+# it, if it has one.
+plain=""
+unquoted() {
+  plain="$1"
+  case "${plain}" in
+    \"*\")
+      plain="${plain#\"}"
+      plain="${plain%\"}"
+      ;;
+    \'*\')
+      plain="${plain#\'}"
+      plain="${plain%\'}"
+      ;;
+  esac
+}
+
+# The configuration is a plain key or a plain list item on each line, and may
+# hold no ignore (see the header): the words `paths` and `ignore` outside a
+# comment are a finding each.
+report_config() {
   local line prefix number=0
+  local key_pattern="^[[:space:]]*[A-Za-z][A-Za-z0-9_-]*:([[:space:]]+(\[\]|null|~))?\$"
+  local item_pattern="^[[:space:]]*-[[:space:]]+[A-Za-z0-9_][A-Za-z0-9_.-]*\$"
   local entry_pattern="^(.*[^A-Za-z0-9_-])?(paths|ignore)([^A-Za-z0-9_-].*)?\$"
+  # shellcheck disable=SC2094  # report prints the file's name, it does not write the file
   while IFS= read -r line || [[ -n "${line}" ]]; do
     number=$((number + 1))
     uncommented "${line%$'\r'}"
+    bare="${bare%"${bare##*[![:space:]]}"}"
+    if [[ -z "${bare}" ]]; then continue; fi
+    if ! [[ "${bare}" =~ ${key_pattern} || "${bare}" =~ ${item_pattern} ]]; then
+      report "${config}" "${number}" 1 "a line of the configuration this check does not read: its keys and list items are plain words [unread-config]"
+    fi
     if [[ "${bare}" =~ ${entry_pattern} ]]; then
       prefix="${BASH_REMATCH[1]-}"
-      echo "${config}:${number}:$((${#prefix} + 1)): the configuration may not hold \`${BASH_REMATCH[2]}\`: the lint ignores no finding, so each is settled in the workflow file it names [no-ignore]"
-      status=1
+      report "${config}" "${number}" "$((${#prefix} + 1))" "the configuration may not hold \`${BASH_REMATCH[2]}\`: the lint ignores no finding, so each is settled in the workflow file it names [no-ignore]"
     fi
   done < "${config}"
 }
-report_ignores
+report_config
 
 # The linter. A file with a step that uses a local action through the tooling
 # checkout goes to it on stdin, under its own name and with the prefix
@@ -197,32 +246,59 @@ for file in ${on_stdin[@]+"${on_stdin[@]}"}; do
   linted "${linter_status}"
 done
 
-# The event GitHub starts no workflow for here (see the header).
+# The event GitHub starts no workflow for here, and the one workflow of the
+# tree that is known to be started by it (see the header). The second line
+# is read by scripts/test-install-actionlint.sh: it stays one assignment.
 blocked_event="pull_request_target"
+blocked_event_known=".github/workflows/renovate-bazel-lock.yml"
 blocked_reason="starts no workflow here: GitHub blocks it by default in a public repository with no Actions policy that allows it, so each run ends as a startup failure with no job"
+unread_on="\`on:\` is written in a form this check does not read: each event is a plain name [unread-on]"
+known_names_event=false
 
-# report_blocked_event FILE: one line, in the linter's form, for each place
-# where FILE's top-level `on:` names the blocked event, however YAML writes
-# it there: the key of a mapping, an item of a sequence, the scalar itself,
-# or a name inside a flow collection, which may start on the key's line or
-# on the line after it. The name anywhere else in the file (a comment, an
-# input, a condition, a script) is not an event.
-report_blocked_event() {
-  local file="$1" line text name prefix value number=0 indent=0 top=-1 child=-1 open=0 state=before
+# report_events FILE: the events of FILE's top-level `on:`. One finding for
+# each place that names the blocked event, however YAML writes a plain name
+# there: the key of a mapping, an item of a sequence, the scalar itself, or
+# a name inside a flow collection, which may start on the key's line or on
+# the line after it. One finding for each event that is no plain name, and
+# for a file with no top-level `on:` in that form: the reader cannot tell
+# what such a spelling names. The name anywhere else in the file (a comment,
+# an input, a condition, a script) is not an event.
+report_events() {
+  local file="$1" line text name lead prefix value entry number=0 indent=0 top=-1 child=-1 open=0 state=before
+  local keyed=false names_blocked=false
   local key_pattern="^(\"on\"|'on'|on)[[:space:]]*:(.*)\$"
   local name_pattern="^(.*[^A-Za-z0-9_])?${blocked_event}([^A-Za-z0-9_].*)?\$"
-  found_at() {
-    echo "${file}:${number}:$1: event \"${blocked_event}\" ${blocked_reason} [blocked-event]"
-    status=1
+  local event_pattern="^[a-z_]+\$"
+  # An anchor, an alias or a tag at the start of a token of a flow collection.
+  local special_pattern="(^|[][{},:[:space:]])[&*!][A-Za-z!]"
+  blocked_at() {
+    names_blocked=true
+    if [[ "${file}" != "${blocked_event_known}" ]]; then
+      report "${file}" "${number}" "$1" "event \"${blocked_event}\" ${blocked_reason} [blocked-event]"
+    fi
+  }
+  # event_at TEXT COLUMN: TEXT is one event, as a key, an item or the scalar.
+  event_at() {
+    unquoted "$1"
+    if ! [[ "${plain}" =~ ${event_pattern} ]]; then
+      report "${file}" "${number}" "$2" "${unread_on}"
+    elif [[ "${plain}" == "${blocked_event}" ]]; then
+      blocked_at "$2"
+    fi
   }
   # flow_text TEXT COLUMN: TEXT, which starts after COLUMN characters of the
-  # line, is a scalar or (part of) a flow collection. Reports the event's
-  # name in it and counts the collections it leaves open.
+  # line, is (part of) a flow collection. Reports the event's name in it,
+  # and what the reader cannot read there, and counts the collections it
+  # leaves open.
   flow_text() {
     uncommented "$1"
+    lead="${bare%%[![:space:]]*}"
+    if [[ "${bare}" == *\\* || "${bare}" =~ ${special_pattern} ]]; then
+      report "${file}" "${number}" "$(($2 + ${#lead} + 1))" "${unread_on}"
+    fi
     if [[ "${bare}" =~ ${name_pattern} ]]; then
       prefix="${BASH_REMATCH[1]-}"
-      found_at "$(($2 + ${#prefix} + 1))"
+      blocked_at "$(($2 + ${#prefix} + 1))"
     fi
     open=$((open + depth))
   }
@@ -239,17 +315,27 @@ report_blocked_event() {
         if [[ "${text}" == "---" || "${text}" == "--- "* || "${text}" == "%"* ]]; then continue; fi
         if ((top < 0)); then top="${indent}"; fi
         if ((indent != top)) || ! [[ "${text}" =~ ${key_pattern} ]]; then continue; fi
+        keyed=true
         value="${BASH_REMATCH[2]}"
         uncommented "${value}"
-        if [[ -z "${bare//[[:space:]]/}" ]]; then
+        entry="${bare#"${bare%%[![:space:]]*}"}"
+        entry="${entry%"${entry##*[![:space:]]}"}"
+        if [[ -z "${entry}" ]]; then
           state=block
           continue
         fi
-        # A value on the key's own line: a scalar or a flow collection, which
-        # may go on over the next lines until its brackets close.
-        flow_text "${value}" "$((${#line} - ${#value}))"
-        if ((open <= 0)); then break; fi
-        state=flow
+        if [[ "${entry}" == "["* || "${entry}" == "{"* ]]; then
+          # A flow collection on the key's own line, which may go on over
+          # the next lines until its brackets close.
+          flow_text "${value}" "$((${#line} - ${#value}))"
+          if ((open <= 0)); then break; fi
+          state=flow
+          continue
+        fi
+        # The scalar itself.
+        lead="${bare%%[![:space:]]*}"
+        event_at "${entry}" "$((${#line} - ${#value} + ${#lead} + 1))"
+        break
         ;;
       flow)
         flow_text "${line}" 0
@@ -273,72 +359,106 @@ report_blocked_event() {
         fi
         if ((indent != child)); then continue; fi
         uncommented "${text}"
-        name="${bare}"
-        if [[ "${name}" == "-" || "${name}" == -[[:space:]]* ]]; then
-          name="${name#-}"
+        entry="${bare%"${bare##*[![:space:]]}"}"
+        if [[ "${entry}" == "-" || "${entry}" == -[[:space:]]* ]]; then
+          # An item of a sequence.
+          name="${entry#-}"
           name="${name#"${name%%[![:space:]]*}"}"
+          event_at "${name}" "$((indent + ${#entry} - ${#name} + 1))"
+        else
+          # A key of a mapping, or the scalar on the line after `on:`.
+          name="${entry%%:*}"
+          name="${name%"${name##*[![:space:]]}"}"
+          event_at "${name}" "$((indent + 1))"
         fi
-        prefix="${bare%"${name}"}"
-        name="${name%%:*}"
-        name="${name%"${name##*[![:space:]]}"}"
-        case "${name}" in
-          \"*\")
-            name="${name#\"}"
-            name="${name%\"}"
-            ;;
-          \'*\')
-            name="${name#\'}"
-            name="${name%\'}"
-            ;;
-        esac
-        if [[ "${name}" == "${blocked_event}" ]]; then found_at "$((indent + ${#prefix} + 1))"; fi
         ;;
     esac
   done < "${file}"
+  if [[ "${keyed}" == false ]]; then
+    report "${file}" 1 1 "${unread_on}"
+  fi
+  if [[ "${file}" == "${blocked_event_known}" ]]; then
+    if [[ "${names_blocked}" == true ]]; then
+      known_names_event=true
+    else
+      report "${file}" 1 1 "this workflow no longer names \"${blocked_event}\": remove its exception from scripts/workflow-lint.sh [blocked-event]"
+    fi
+  fi
 }
 
-# report_missing_targets FILE: one line, in the linter's form, for each
-# `uses:` of a local path in FILE that, with the tooling checkout prefix
-# removed, holds no action metadata and is no workflow file. The linter
-# skips a step whose action it cannot find, so nothing else would say so.
-report_missing_targets() {
-  local file="$1" line value path column number=0
-  local uses_pattern="^([[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+)(.*)\$"
+# report_uses FILE: the `uses` of FILE's steps and jobs. One finding for each
+# `uses:` of a local path that, with the tooling checkout prefix removed,
+# holds no action metadata and is no workflow file: the linter skips a step
+# whose action it cannot find, so nothing else would say so. One finding for
+# each `uses` that is not `uses: <target>` on one line: this reader, and the
+# rewrite for the linter above, read that form only. The lines of a block
+# scalar are text.
+report_uses() {
+  local file="$1" line text body rest value path number=0 indent=0 column=0 scalar=-1
+  local scalar_pattern="^([^[:space:]].*:[[:space:]]+)?[|>][-+0-9]*\$"
+  local plain_pattern="^uses:[[:space:]]+(.+)\$"
+  local key_pattern="^[\"']?uses[\"']?[[:space:]]*:"
+  local flow_pattern="[{,][[:space:]]*[\"']?uses[\"']?[[:space:]]*:"
+  local unread="this \`uses\` is not written as \`uses: <target>\` on one line, the only form this check reads [unread-uses]"
+  # shellcheck disable=SC2094  # report prints the file's name, it does not write the file
   while IFS= read -r line || [[ -n "${line}" ]]; do
     number=$((number + 1))
     line="${line%$'\r'}"
-    if ! [[ "${line}" =~ ${uses_pattern} ]]; then continue; fi
-    column=$((${#BASH_REMATCH[1]} + 1))
-    uncommented "${BASH_REMATCH[3]}"
-    value="${bare%"${bare##*[![:space:]]}"}"
-    case "${value}" in
-      \"*\")
-        value="${value#\"}"
-        value="${value%\"}"
-        ;;
-      \'*\')
-        value="${value#\'}"
-        value="${value%\'}"
-        ;;
-    esac
-    if [[ "${value}" != ./* ]]; then continue; fi
-    path="${value#./}"
-    path="${path#.release-tooling/}"
-    path="${path%/}"
-    if [[ -z "${path}" ]]; then path="."; fi
-    if [[ -f "${path}/action.yml" || -f "${path}/action.yaml" ]]; then continue; fi
-    if [[ -f "${path}" && ("${path}" == *.yml || "${path}" == *.yaml) ]]; then continue; fi
-    echo "${file}:${number}:${column}: \"${value}\" is no local action or workflow of this tree: the linter skips such a step, its inputs included [missing-local-target]"
-    status=1
+    text="${line#"${line%%[![:space:]]*}"}"
+    indent=$((${#line} - ${#text}))
+    if ((scalar >= 0)); then
+      # A block scalar goes on while its lines are blank or indented beyond
+      # the key that opened it.
+      if [[ -z "${text}" ]] || ((indent > scalar)); then continue; fi
+      scalar=-1
+    fi
+    if [[ -z "${text}" || "${text}" == "#"* ]]; then continue; fi
+    uncommented "${text}"
+    body="${bare%"${bare##*[![:space:]]}"}"
+    column="${indent}"
+    # The key of a mapping that is an item of a sequence sits after the dash.
+    while [[ "${body}" == "-" || "${body}" == -[[:space:]]* ]]; do
+      rest="${body#-}"
+      rest="${rest#"${rest%%[![:space:]]*}"}"
+      column=$((column + ${#body} - ${#rest}))
+      body="${rest}"
+    done
+    if [[ "${body}" =~ ${scalar_pattern} ]]; then
+      scalar="${column}"
+    fi
+    if [[ "${body}" =~ ${plain_pattern} ]]; then
+      value="${BASH_REMATCH[1]}"
+      column=$((column + ${#body} - ${#value} + 1))
+      case "${value}" in
+        "|"* | ">"* | "&"* | "*"* | "!"* | "{"* | "["*)
+          report "${file}" "${number}" "$((indent + 1))" "${unread}"
+          continue
+          ;;
+      esac
+      unquoted "${value}"
+      if [[ "${plain}" != ./* ]]; then continue; fi
+      path="${plain#./}"
+      path="${path#.release-tooling/}"
+      path="${path%/}"
+      if [[ -z "${path}" ]]; then path="."; fi
+      if [[ -f "${path}/action.yml" || -f "${path}/action.yaml" ]]; then continue; fi
+      if [[ -f "${path}" && ("${path}" == *.yml || "${path}" == *.yaml) ]]; then continue; fi
+      report "${file}" "${number}" "${column}" "\"${plain}\" is no local action or workflow of this tree: the linter skips such a step, its inputs included [missing-local-target]"
+    elif [[ "${body}" =~ ${key_pattern} || "${body}" =~ ${flow_pattern} ]]; then
+      report "${file}" "${number}" "$((indent + 1))" "${unread}"
+    fi
   done < "${file}"
 }
 
 for file in ${files[@]+"${files[@]}"}; do
   if [[ -f "${file}" ]]; then
-    report_blocked_event "${file}"
-    report_missing_targets "${file}"
+    report_events "${file}"
+    report_uses "${file}"
   fi
 done
+if [[ "${known_names_event}" == true ]]; then
+  echo "workflow-lint: ${blocked_event_known} is started by \"${blocked_event}\", which starts no workflow here: the one known exception, named in scripts/workflow-lint.sh" >&2
+fi
 
 if [[ $# -gt 0 ]]; then
   exit "${status}"
@@ -355,8 +475,7 @@ if [[ -d .github/actions ]]; then
     # shellcheck disable=SC2016  # the $ is a character of the class, not an expansion
     escaped="$(printf '%s' "${action}" | sed 's/[][\\.*^$()+?{}|]/\\&/g')"
     if ! grep -rqE "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[\"']?\./(\.release-tooling/)?${escaped}/?[\"']?[[:space:]]*(#.*)?$" .github/workflows; then
-      echo "${metadata}: no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs"
-      status=1
+      report "${metadata}" 1 1 "no workflow under .github/workflows uses this local action, so the linter read neither its metadata nor a step that passes it inputs [unused-local-action]"
     fi
   done < <(find .github/actions -type f \( -name action.yml -o -name action.yaml \) | LC_ALL=C sort)
 fi

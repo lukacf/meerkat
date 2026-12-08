@@ -282,6 +282,7 @@
       "storage_migrate_native::offline_identities::tests",
       "topology_control::coordinator::tests",
       "unified_runtime::bootstrap_completion_tests",
+      "unified_runtime::console_log_retention_tests",
       "unified_runtime::continuity_mirror_bigquery::tests",
       "unified_runtime::cross_mob::control_listener_mobs_tests",
       "unified_runtime::cross_mob::tests",

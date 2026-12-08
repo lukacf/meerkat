@@ -1,19 +1,120 @@
-//! Retention of the console log by age: the declarations.
+//! Retention of the console log by age.
 //!
 //! A host may declare how long its console log keeps the frames retention
-//! removes ([`ConsoleLogRetention`]). This module holds what such a
-//! declaration is made of and what a run answers. Nothing here removes a
-//! frame yet: a console declares nothing and runs nothing, and no bundled
-//! store removes frames by age.
+//! removes ([`ConsoleLogRetention`]). A log whose host declares nothing keeps
+//! every frame, as it always did.
+//!
+//! # What goes, and when
+//!
+//! One rule says what a run never removes ([`retention_keeps`]): the frames
+//! a person looks back for stay (a send record, a private reply, an agent
+//! lifecycle record, an app locator and the record of each earlier run).
+//! Every other frame is removable.
+//!
+//! A run removes from the old end of the log. It walks the frames in the
+//! order they were stored, steps over the kept ones, removes each removable
+//! frame that is older than the retention, and stops at the first removable
+//! frame that is not. So a frame is removed once it, and every removable
+//! frame stored before it, is older than the retention. A frame's time is
+//! never later than the moment it was stored, so every frame is gone at the
+//! latest one retention after it was stored, and never earlier than one
+//! retention after its own time. A transcript row stored late with an older
+//! time stays up to one retention after it was stored.
+//!
+//! The walk needs no index on the frames' time and reads nothing of what
+//! stays: a run's work is in proportion to what it removes. A frame stamped
+//! later than the run's time does not hold the walk: it is stepped over and
+//! looked at again by the next run. That is no guard on the host's clock,
+//! which is what the retention reads.
+//!
+//! The session-history projection holds itself to the same cutoff
+//! ([`history_cutoff_ms`]), so a transcript row a run removed is not stored
+//! again.
+//!
+//! # The record of a run
+//!
+//! A run that removes anything leaves one frame of the kind
+//! [`CONSOLE_LOG_PRUNED_FRAME_KIND`] under the console's own identity, with
+//! how many frames of which kind went, up to which time, and the cursor the
+//! next run walks on after. It is written in the transaction that removes,
+//! so its counts are exact. The next start reads the newest record and
+//! walks on from its cursor instead of from the old end.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use super::MetaConsoleAggregator;
-use super::store::ConsoleLogResult;
-use super::types::{ConsoleCursor, ConsoleFrame};
+use serde_json::{Value, json};
+
+use super::store::{ConsoleLogResult, ConsoleLogStore};
+use super::thread::PRIVATE_REPLY_FRAME_KIND;
+use super::types::{
+    ConsoleCursor, ConsoleFrame, ConsoleFrameSourceKind, ConsoleTimelineEvent, ConsoleTimelineMode,
+    ConsoleTimelineWindowQuery,
+};
+use super::{AggregatorInner, MetaConsoleAggregator};
 
 /// The frame kind of the record a retention run leaves in the log.
 pub const CONSOLE_LOG_PRUNED_FRAME_KIND: &str = "console_log_pruned";
+
+/// The frame kind of a console send's record. A transcript row of what a
+/// person wrote has the same kind and is no send record: the record is the
+/// frame the send wrote ([`ConsoleFrameSourceKind::Send`]).
+pub(super) const SEND_RECORD_FRAME_KIND: &str = "user_input";
+
+/// The frame kind of an app locator.
+const APP_LOCATOR_FRAME_KIND: &str = "mcp_app";
+
+/// The live event kinds that record an agent's lifecycle: respawned,
+/// retired, reset, deleted.
+const AGENT_LIFECYCLE_EVENT_KINDS: [&str; 4] = [
+    "identity_respawned",
+    "identity_retired",
+    "identity_reset",
+    "identity_deleted",
+];
+
+/// The frame kinds retention keeps whatever wrote the frame. A frame of the
+/// send record's kind ([`SEND_RECORD_FRAME_KIND`]) is the one frame decided
+/// by what wrote it; a frame of any other kind is removable
+/// ([`retention_keeps_kind`]).
+const KEPT_FRAME_KINDS: [&str; 7] = [
+    APP_LOCATOR_FRAME_KIND,
+    PRIVATE_REPLY_FRAME_KIND,
+    CONSOLE_LOG_PRUNED_FRAME_KIND,
+    AGENT_LIFECYCLE_EVENT_KINDS[0],
+    AGENT_LIFECYCLE_EVENT_KINDS[1],
+    AGENT_LIFECYCLE_EVENT_KINDS[2],
+    AGENT_LIFECYCLE_EVENT_KINDS[3],
+];
+
+/// The version of the rule that says what retention keeps
+/// ([`retention_keeps`]). A run's record names the rule its walk kept by:
+/// a start walks on from a record's cursor only when the record names this
+/// rule, so a release that keeps other frames walks the old end again.
+const KEEP_RULE: u64 = 1;
+
+/// The most frames one step of a run removes: one transaction of the log.
+const RETENTION_STEP_FRAMES: usize = 1_000;
+
+/// How many frames a step walks for each frame it may remove: a step over a
+/// long run of kept frames ends and says that more remains.
+const WALKED_PER_REMOVED: usize = 16;
+
+/// The pause between two steps of one run: the log is free for every other
+/// writer and reader in between.
+const RETENTION_STEP_PAUSE: Duration = Duration::from_millis(10);
+
+/// How often a launch that removes runs its retention.
+const RETENTION_RUN_INTERVAL: Duration = Duration::from_hours(1);
+
+/// The runtime key of a run's record on a console with no registered
+/// runtime.
+const UNREGISTERED_RUNTIME_KEY: &str = "console-log";
+
+/// How many of the console's own newest frames a start reads to find the
+/// newest record of a run.
+const RECORD_SEARCH_FRAMES: usize = 200;
 
 /// How long a console log keeps the frames retention removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,9 +127,52 @@ impl ConsoleLogRetention {
     /// The shortest retention a host may declare: one hour.
     pub const MIN_RETENTION_MS: u64 = 60 * 60 * 1_000;
 
-    /// A retention of `retention_ms` milliseconds.
+    /// A retention of `retention_ms` milliseconds. One below
+    /// [`Self::MIN_RETENTION_MS`] is refused.
     pub fn from_millis(retention_ms: u64) -> Result<Self, ConsoleLogRetentionError> {
+        if retention_ms < Self::MIN_RETENTION_MS {
+            return Err(ConsoleLogRetentionError::BelowMinimum {
+                retention_ms,
+                minimum_ms: Self::MIN_RETENTION_MS,
+            });
+        }
         Ok(Self { retention_ms })
+    }
+
+    /// The retention a launch declares with its `console_log` object, the
+    /// one a gateway takes under the name `path`
+    /// (`runtime_options.console_log` of `rpc_gateway`, `console_log` of
+    /// `meta_gateway`): `{"retention_ms": N}`. An object that names no
+    /// retention declares none. A value that is no object, a member the
+    /// gateway does not know, a retention that is no whole number of
+    /// milliseconds and one below [`Self::MIN_RETENTION_MS`] are refused,
+    /// each in words that name `path`.
+    pub fn from_launch_options(value: &Value, path: &str) -> Result<Option<Self>, String> {
+        let Some(options) = value.as_object() else {
+            return Err(format!("{path} must be a JSON object"));
+        };
+        let unknown: Vec<&str> = options
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "retention_ms")
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!("unsupported {path} fields: {}", unknown.join(", ")));
+        }
+        let Some(retention_ms) = options.get("retention_ms") else {
+            return Ok(None);
+        };
+        let Some(retention_ms) = retention_ms.as_u64() else {
+            return Err(format!(
+                "{path}.retention_ms must be a whole number of milliseconds"
+            ));
+        };
+        Self::from_millis(retention_ms).map(Some).map_err(|_| {
+            format!(
+                "{path}.retention_ms must be at least {} (one hour)",
+                Self::MIN_RETENTION_MS
+            )
+        })
     }
 
     /// The retention in milliseconds.
@@ -117,7 +261,7 @@ impl ConsoleLogPruneMarker {
 }
 
 /// One step of a retention run over a console log
-/// ([`ConsoleLogStore::remove_frames_older_than`](super::ConsoleLogStore::remove_frames_older_than)).
+/// ([`ConsoleLogStore::remove_frames_older_than`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConsoleLogPrune {
@@ -196,6 +340,11 @@ impl ConsoleLogPrune {
         self.after = after;
         self
     }
+
+    /// The most frames the step walks.
+    pub(super) fn walk_limit(&self) -> usize {
+        self.limit.saturating_mul(WALKED_PER_REMOVED).max(1)
+    }
 }
 
 /// What one step of a retention run did.
@@ -243,31 +392,484 @@ pub struct ConsoleLogRetentionRun {
     pub would_remove: Option<u64>,
 }
 
+/// Whether retention keeps `frame` however old it is: a send record, a
+/// private reply, an agent lifecycle record, an app locator and the record
+/// of a retention run. Every other frame is removable.
+#[must_use]
+pub fn retention_keeps(frame: &ConsoleFrame) -> bool {
+    retention_keeps_kind(&frame.kind, Some(&frame.source.kind))
+}
+
+/// [`retention_keeps`] by a frame's kind and what wrote it. Only a frame of
+/// the send record's kind is decided by what wrote it, so a store reads the
+/// source of no other frame and passes None for it. A frame of the send
+/// record's kind whose source is not given is kept.
+pub(super) fn retention_keeps_kind(kind: &str, source: Option<&ConsoleFrameSourceKind>) -> bool {
+    if kind == SEND_RECORD_FRAME_KIND {
+        return source.is_none_or(|source| *source == ConsoleFrameSourceKind::Send);
+    }
+    KEPT_FRAME_KINDS.contains(&kind)
+}
+
+/// One frame as the walk of a step sees it.
+pub(super) struct WalkedFrame<'a> {
+    pub(super) seq: u64,
+    pub(super) timestamp_ms: u64,
+    pub(super) kind: &'a str,
+    pub(super) kept: bool,
+}
+
+/// What the walk of one step decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Walk {
+    /// The cursor and the kind of each frame the step removes, oldest first.
+    pub(super) remove: Vec<(u64, String)>,
+    /// The cursor of the last frame the walk looked at
+    /// ([`ConsoleLogPruned::walked_to`]).
+    pub(super) walked_to: Option<u64>,
+    /// The cursor before the first frame stamped later than the run's time
+    /// that the walk stepped over.
+    pub(super) held_before: Option<u64>,
+    /// The walk ended on a limit ([`ConsoleLogPruned::more`]).
+    pub(super) more: bool,
+}
+
+impl Walk {
+    /// The cursor the next run walks on after, and whether it is held
+    /// ([`ConsoleLogPruned::walked_through`], [`ConsoleLogPruned::held`]).
+    pub(super) fn walked_through(&self, prune: &ConsoleLogPrune) -> (Option<ConsoleCursor>, bool) {
+        if let Some(held_at) = &prune.held_at {
+            return (Some(held_at.clone()), true);
+        }
+        if let Some(held_before) = self.held_before {
+            return (Some(ConsoleCursor::from_seq(held_before)), true);
+        }
+        (
+            self.walked_to
+                .map(ConsoleCursor::from_seq)
+                .or_else(|| prune.after.clone()),
+            false,
+        )
+    }
+
+    /// What the step answers, before its record is known.
+    pub(super) fn pruned(&self, prune: &ConsoleLogPrune) -> ConsoleLogPruned {
+        let (walked_through, held) = self.walked_through(prune);
+        let mut removed_by_kind: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, kind) in &self.remove {
+            *removed_by_kind.entry(kind.clone()).or_default() += 1;
+        }
+        ConsoleLogPruned {
+            removed: self.remove.len() as u64,
+            removed_by_kind,
+            more: self.more,
+            walked_to: self.walked_to.map(ConsoleCursor::from_seq),
+            walked_through,
+            held,
+            marker: None,
+        }
+    }
+}
+
+/// Walk `frames`, the log's frames after the step's cursor in the order they
+/// were stored, and decide the step. Both bundled stores decide by this one
+/// walk.
+pub(super) fn walk_old_end(
+    frames: impl Iterator<Item = WalkedFrame<'_>>,
+    prune: &ConsoleLogPrune,
+) -> Walk {
+    let mut walk = Walk::default();
+    let mut walked = 0_usize;
+    for frame in frames {
+        if walked == prune.walk_limit() {
+            walk.more = true;
+            break;
+        }
+        if !frame.kept {
+            if frame.timestamp_ms > prune.now_ms {
+                // Stepped over: the next run begins before it and looks at
+                // it again.
+                walk.held_before.get_or_insert(frame.seq.saturating_sub(1));
+            } else if frame.timestamp_ms >= prune.cutoff_ms {
+                // The first removable frame that is not yet old: the walk
+                // ends before it, whatever lies behind it.
+                break;
+            } else if walk.remove.len() == prune.limit {
+                walk.more = true;
+                break;
+            } else {
+                walk.remove.push((frame.seq, frame.kind.to_string()));
+            }
+        }
+        walked += 1;
+        walk.walked_to = Some(frame.seq);
+    }
+    walk
+}
+
+/// The payload of a run's record after the step `walk` decided, added to
+/// what `earlier` steps of the run wrote.
+pub(super) fn marker_payload(
+    earlier: Option<&Value>,
+    prune: &ConsoleLogPrune,
+    retention_ms: u64,
+    walk: &Walk,
+) -> Value {
+    let mut removed = earlier
+        .and_then(|payload| payload.get("removed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut by_kind: BTreeMap<String, u64> = earlier
+        .and_then(|payload| payload.get("removed_by_kind"))
+        .and_then(Value::as_object)
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter_map(|(kind, count)| Some((kind.clone(), count.as_u64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (_, kind) in &walk.remove {
+        removed = removed.saturating_add(1);
+        *by_kind.entry(kind.clone()).or_default() += 1;
+    }
+    let (walked_through, _) = walk.walked_through(prune);
+    json!({
+        "removed": removed,
+        "removed_by_kind": by_kind,
+        "through_ms": prune.cutoff_ms,
+        "retention_ms": retention_ms,
+        "more": walk.more,
+        "walked_through": walked_through,
+        "keep_rule": KEEP_RULE,
+    })
+}
+
+/// A console's declared retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Declared {
+    retention: ConsoleLogRetention,
+    mode: ConsoleLogRetentionMode,
+}
+
+/// Where the next run of a process begins its walk.
+#[derive(Debug, Clone, Default)]
+enum WalkStart {
+    /// No run of this process has walked yet: the newest record in the log
+    /// says where ([`recorded_walk`]).
+    #[default]
+    Recorded,
+    /// After this cursor, as the last run of this process left it. None:
+    /// from the old end.
+    After(Option<ConsoleCursor>),
+}
+
+/// The retention state of one console log, shared by the canonical
+/// projector and its policy views.
+#[derive(Debug, Default)]
+pub(super) struct LogRetentionState {
+    declared: std::sync::RwLock<Option<Declared>>,
+    walk_start: std::sync::Mutex<WalkStart>,
+    /// One run at a time.
+    run: tokio::sync::Mutex<()>,
+    /// The runs of this console log were spawned
+    /// ([`MetaConsoleAggregator::spawn_log_retention_runs`]).
+    runs_spawned: std::sync::atomic::AtomicBool,
+}
+
+impl LogRetentionState {
+    fn declared(&self) -> Option<Declared> {
+        *self
+            .declared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn walk_start(&self) -> WalkStart {
+        self.walk_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_walk_start(&self, after: Option<ConsoleCursor>) {
+        *self
+            .walk_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WalkStart::After(after);
+    }
+}
+
+/// The time before which the session-history projection stores no removable
+/// transcript row at `now_ms`: the cutoff of the declared retention, on a
+/// launch that removes and on a candidate launch alike. None when the log
+/// declares no retention.
+pub(super) fn history_cutoff_ms(inner: &AggregatorInner, now_ms: u64) -> Option<u64> {
+    inner
+        .log_retention
+        .declared()
+        .map(|declared| declared.retention.cutoff_ms(now_ms))
+}
+
+/// The cursor the newest record of a run says the next run walks on after,
+/// when the record was written under this release's rule of what is kept
+/// and the log still holds frames up to that cursor. None when the log
+/// holds no such record, or one whose cursor lies past the log's newest
+/// frame (a log that was replaced): the walk then begins at the old end.
+async fn recorded_walk(store: &dyn ConsoleLogStore) -> Option<ConsoleCursor> {
+    let page = store
+        .query_windowed_frames(ConsoleTimelineWindowQuery {
+            identity: Some(crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string()),
+            mode: ConsoleTimelineMode::Recent,
+            limit: RECORD_SEARCH_FRAMES,
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    let walked_through = page
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.kind == CONSOLE_LOG_PRUNED_FRAME_KIND
+                && frame.payload.get("keep_rule").and_then(Value::as_u64) == Some(KEEP_RULE)
+        })
+        .filter_map(|frame| {
+            let cursor = frame.payload.get("walked_through")?.as_str()?;
+            ConsoleCursor::from(cursor).seq()
+        })
+        .max()?;
+    let newest = store.latest_cursor().await.ok()??.seq()?;
+    (walked_through <= newest).then(|| ConsoleCursor::from_seq(walked_through))
+}
+
 impl MetaConsoleAggregator {
-    /// Declare the retention of this console's log. Nothing is declared
-    /// yet.
+    /// Declare the retention of this console's log: a host fact, given once
+    /// when the runtime is composed. `mode` says whether this launch removes
+    /// ([`ConsoleLogRetentionMode::Remove`]) or only counts
+    /// ([`ConsoleLogRetentionMode::CensusOnly`], a candidate launch). A log
+    /// store that cannot remove frames by age
+    /// ([`ConsoleLogStore::supports_removal_by_age`]) refuses the
+    /// declaration, and so does a second declaration that differs from the
+    /// first.
     pub fn declare_log_retention(
         &self,
         retention: ConsoleLogRetention,
         mode: ConsoleLogRetentionMode,
     ) -> ConsoleLogResult<()> {
-        let _ = (retention, mode);
+        let declared = Declared { retention, mode };
+        let mut slot = self
+            .inner
+            .log_retention
+            .declared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(earlier) = *slot {
+            if earlier == declared {
+                return Ok(());
+            }
+            return Err(std::io::Error::other(
+                "this console log already declares another retention",
+            )
+            .into());
+        }
+        // A host does not run with a retention that removes nothing.
+        if !self.inner.store.supports_removal_by_age() {
+            return Err(std::io::Error::other(
+                "this console log store does not remove frames by age: a retention cannot be \
+                 declared over it",
+            )
+            .into());
+        }
+        *slot = Some(declared);
         Ok(())
     }
 
     /// The retention this console's log was declared with, if any.
     #[must_use]
     pub fn log_retention(&self) -> Option<ConsoleLogRetention> {
-        None
+        self.inner
+            .log_retention
+            .declared()
+            .map(|declared| declared.retention)
     }
 
-    /// One retention run at `now_ms`. None when the log declares no
-    /// retention.
+    /// One retention run at `now_ms`: every step, until the walk stops at a
+    /// frame that is not yet old or at the end of the log. None when the log
+    /// declares no retention.
     pub async fn run_log_retention(
         &self,
         now_ms: u64,
     ) -> ConsoleLogResult<Option<ConsoleLogRetentionRun>> {
-        let _ = now_ms;
-        Ok(None)
+        let state = Arc::clone(&self.inner.log_retention);
+        let Some(declared) = state.declared() else {
+            return Ok(None);
+        };
+        let _one_run = state.run.lock().await;
+        let store = self.inner.store.as_ref();
+        let cutoff_ms = declared.retention.cutoff_ms(now_ms);
+        let start = match state.walk_start() {
+            WalkStart::After(after) => after,
+            WalkStart::Recorded => recorded_walk(store).await,
+        };
+        let mut run = ConsoleLogRetentionRun {
+            cutoff_ms,
+            removed: 0,
+            removed_by_kind: BTreeMap::new(),
+            marker: None,
+            would_remove: None,
+        };
+        let removes = declared.mode == ConsoleLogRetentionMode::Remove;
+        let first = if removes {
+            let runtime_key = self.retention_record_runtime_key();
+            // One record per run: the key holds the run's time and a value
+            // of its own, so two runs never write into one record.
+            ConsoleLogPrune::removal(
+                cutoff_ms,
+                now_ms,
+                RETENTION_STEP_FRAMES,
+                ConsoleLogPruneMarker::new(
+                    format!(
+                        "console-log-pruned:{runtime_key}:{now_ms}:{}",
+                        uuid::Uuid::new_v4()
+                    ),
+                    runtime_key,
+                    now_ms,
+                    declared.retention.retention_ms(),
+                ),
+            )
+        } else {
+            ConsoleLogPrune::census(cutoff_ms, now_ms, RETENTION_STEP_FRAMES)
+        };
+        let mut step = first.after(start);
+        let mut counted = 0_u64;
+        loop {
+            let done = store.remove_frames_older_than(&step).await?;
+            if removes {
+                run.removed = run.removed.saturating_add(done.removed);
+                for (kind, count) in &done.removed_by_kind {
+                    *run.removed_by_kind.entry(kind.clone()).or_default() += count;
+                }
+                if done.marker.is_some() {
+                    run.marker.clone_from(&done.marker);
+                }
+                // A candidate's walk removes nothing, so what it walked
+                // through is not what a removing walk may begin after.
+                state.set_walk_start(done.walked_through.clone());
+            } else {
+                counted = counted.saturating_add(done.removed);
+            }
+            if !done.more {
+                break;
+            }
+            if done.walked_to.is_none() {
+                // A step that says more remains and looked at no frame
+                // would be asked the same again.
+                tracing::warn!(
+                    "console log retention: a step ended on its limit without looking at a \
+                     frame; the run ends here"
+                );
+                break;
+            }
+            step = step.following(&done);
+            tokio::time::sleep(RETENTION_STEP_PAUSE).await;
+        }
+        if removes {
+            if let Some(record) = &run.marker {
+                tracing::info!(
+                    removed = run.removed,
+                    through_ms = cutoff_ms,
+                    retention_ms = declared.retention.retention_ms(),
+                    "console log retention removed frames older than the retention"
+                );
+                let _ = self
+                    .inner
+                    .projection_owner
+                    .as_deref()
+                    .unwrap_or(&self.inner)
+                    .event_tx
+                    .send(ConsoleTimelineEvent::ConsoleFrame {
+                        frame: record.clone(),
+                    });
+            }
+        } else {
+            run.would_remove = Some(counted);
+            // One line, at the level of the other censuses of a candidate
+            // launch.
+            tracing::warn!(
+                would_remove = counted,
+                through_ms = cutoff_ms,
+                retention_ms = declared.retention.retention_ms(),
+                "candidate launch census: the console log retention removes nothing here; the \
+                 authoritative launch will remove these frames"
+            );
+        }
+        Ok(Some(run))
+    }
+
+    /// The runtime key a run's record is stored under: the first runtime
+    /// registered for the default mob, so the record is read where that
+    /// runtime's own frames are.
+    fn retention_record_runtime_key(&self) -> String {
+        let owner = self
+            .inner
+            .projection_owner
+            .as_deref()
+            .unwrap_or(&self.inner);
+        owner
+            .runtimes
+            .read()
+            .ok()
+            .and_then(|runtimes| runtimes.keys().next().cloned())
+            .unwrap_or_else(|| UNREGISTERED_RUNTIME_KEY.to_string())
+    }
+
+    /// Run the declared retention now and then every hour, until this
+    /// console is dropped. A candidate launch takes its census once and
+    /// ends. A console that declares no retention spawns nothing, and the
+    /// runs of one console log are spawned once, however often this is
+    /// called. Called outside an async runtime it spawns nothing and says
+    /// so; a later call from inside one spawns the runs.
+    pub fn spawn_log_retention_runs(&self) {
+        let Some(declared) = self.inner.log_retention.declared() else {
+            return;
+        };
+        let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(
+                retention_ms = declared.retention.retention_ms(),
+                "console log retention: no async runtime to run on here; nothing is removed \
+                 from the console log until the runs are spawned from one"
+            );
+            return;
+        };
+        if self
+            .inner
+            .log_retention
+            .runs_spawned
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        // The runs are the log's, so they live as long as the console that
+        // owns the projection, not as long as a view of it.
+        let console = Arc::downgrade(self.inner.projection_owner.as_ref().unwrap_or(&self.inner));
+        runtime_handle.spawn(async move {
+            loop {
+                let Some(inner) = console.upgrade() else {
+                    return;
+                };
+                let console = MetaConsoleAggregator {
+                    inner,
+                    member_scope: None,
+                };
+                if let Err(error) = console.run_log_retention(super::current_time_ms()).await {
+                    tracing::warn!(error = %error, "console log retention run failed");
+                }
+                drop(console);
+                if declared.mode == ConsoleLogRetentionMode::CensusOnly {
+                    return;
+                }
+                tokio::time::sleep(RETENTION_RUN_INTERVAL).await;
+            }
+        });
     }
 }

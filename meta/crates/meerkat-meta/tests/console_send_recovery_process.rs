@@ -583,6 +583,22 @@ fn boot_as(
     fault: Option<&str>,
     candidate: bool,
 ) -> Gateway {
+    let more = if candidate {
+        json!({ "mob_composition": { "authority": "candidate" } })
+    } else {
+        json!({})
+    };
+    boot_with(label, state, host_config, fault, &more)
+}
+
+/// [`boot`], with the runtime options of `more` beside the launch's own.
+fn boot_with(
+    label: &str,
+    state: &Path,
+    host_config: &Path,
+    fault: Option<&str>,
+    more: &Value,
+) -> Gateway {
     let mut gateway = Gateway::start(label, fault);
     let mut runtime_options = json!({
         "meerkat_config_path": host_config,
@@ -594,8 +610,8 @@ fn boot_as(
             "email_allowlist": [U1_EMAIL, U2_EMAIL]
         }
     });
-    if candidate {
-        runtime_options["mob_composition"] = json!({ "authority": "candidate" });
+    for (option, value) in more.as_object().into_iter().flatten() {
+        runtime_options[option.as_str()] = value.clone();
     }
     let response = gateway.request(
         "meta/init",
@@ -750,6 +766,191 @@ fn a_candidate_startup_leaves_an_interrupted_console_send_for_the_authoritative_
         "{recovered}"
     );
     boot_c.shutdown_and_reap();
+}
+
+/// The frames retention keeps however old they are, as a condition on a
+/// row of the Console store.
+const KEPT_BY_RETENTION: &str = "((kind = 'user_input' AND source_kind = 'send') \
+     OR kind IN ('mcp_app', 'private_reply', 'console_log_pruned', 'identity_respawned', \
+                 'identity_retired', 'identity_reset', 'identity_deleted'))";
+
+/// One number read from the Console store under `state`. None while the
+/// store cannot be read.
+fn console_store_number(state: &Path, sql: &str) -> Option<i64> {
+    let connection = rusqlite::Connection::open_with_flags(
+        state.join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    connection.query_row(sql, [], |row| row.get(0)).ok()
+}
+
+/// The keys of the frames the Console store under `state` holds, read once
+/// the gateway exited.
+fn console_frame_keys(state: &Path) -> Vec<String> {
+    let connection = rusqlite::Connection::open_with_flags(
+        state.join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the Console store read-only");
+    let mut statement = connection
+        .prepare("SELECT dedupe_key FROM console_frames ORDER BY cursor_seq")
+        .expect("prepare the key query");
+    statement
+        .query_map([], |row| row.get(0))
+        .expect("query the keys")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("read the keys")
+}
+
+/// A launch that declares a console log retention removes the frames older
+/// than it and keeps the send's record. A candidate launch over the same
+/// state, with the same retention, removes none: its startup census counts
+/// what the authoritative launch will remove, and every frame the store
+/// held is still there when it exits.
+#[test]
+fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_none() {
+    const HOUR_MS: i64 = 60 * 60 * 1_000;
+    const KEY: &str = "retention-key-1";
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let u1 = token("user-one-subject", U1_EMAIL);
+
+    // Boot A declares no retention: a send runs a turn, and the log holds
+    // the send's record and the turn's rows.
+    let mut boot_a = boot("retention-a", state.path(), &host_config, None);
+    let (status, sent) = boot_a
+        .http("/console/send", &u1, &send_body(U1_TEXT, KEY))
+        .expect("the send answers");
+    assert_eq!(status, 200, "{sent}");
+    assert!(
+        eventually(SETTLE_TIMEOUT, || {
+            boot_a
+                .console_rpc(&u1, "meta/console/recover_send", recover_params(KEY))
+                .is_some_and(|response| response["result"]["status"] == "delivered")
+        }),
+        "the send is delivered\n{}",
+        boot_a.stderr_tail()
+    );
+    assert!(
+        eventually(SETTLE_TIMEOUT, || model_saw(&log, "U1-ALPHA")),
+        "the member's turn ran\n{}",
+        boot_a.stderr_tail()
+    );
+    boot_a.shutdown_and_reap();
+    drop(boot_a);
+
+    // With the gateway stopped, every frame of the log is made two hours
+    // older: older than the retention the next launches declare.
+    let aged_before_ms = {
+        let connection = rusqlite::Connection::open(state.path().join("meta_console.sqlite3"))
+            .expect("open the Console store");
+        connection
+            .execute(
+                "UPDATE console_frames SET timestamp_ms = timestamp_ms - ?1",
+                [2 * HOUR_MS],
+            )
+            .expect("age the frames");
+        connection
+            .query_row(
+                "SELECT MAX(timestamp_ms) + 1 FROM console_frames",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("the newest aged frame")
+    };
+    let old_removable = format!(
+        "SELECT COUNT(*) FROM console_frames \
+         WHERE timestamp_ms < {aged_before_ms} AND NOT {KEPT_BY_RETENTION}"
+    );
+    let removable = console_store_number(state.path(), &old_removable).expect("read the store");
+    assert!(removable > 0, "the turn left rows retention removes");
+    let sends = send_frame_statuses(state.path());
+    assert_eq!(
+        sends.len(),
+        1,
+        "the store holds the send's record: {sends:?}"
+    );
+    let held = console_frame_keys(state.path());
+
+    // Boot B, a candidate with a retention of one hour: it counts and
+    // removes nothing.
+    let retention = json!({ "retention_ms": HOUR_MS });
+    let mut candidate = boot_with(
+        "retention-b",
+        state.path(),
+        &host_config,
+        None,
+        &json!({
+            "mob_composition": { "authority": "candidate" },
+            "console_log": retention
+        }),
+    );
+    let census = eventually(SETTLE_TIMEOUT, || {
+        candidate.stderr.lock().is_ok_and(|lines| {
+            lines.iter().any(|line| {
+                line.contains("candidate launch census")
+                    && line.contains(&format!("would_remove={removable}"))
+            })
+        })
+    });
+    assert!(
+        census,
+        "the candidate's census counts the {removable} frames\n{}",
+        candidate.stderr_tail()
+    );
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let after_candidate = console_frame_keys(state.path());
+    for key in &held {
+        assert!(
+            after_candidate.contains(key),
+            "the candidate removed the frame {key}"
+        );
+    }
+
+    // Boot C, authoritative with the same retention: its first run removes
+    // the old rows and leaves its record.
+    let mut boot_c = boot_with(
+        "retention-c",
+        state.path(),
+        &host_config,
+        None,
+        &json!({ "console_log": retention }),
+    );
+    let recorded = "SELECT COUNT(*) FROM console_frames WHERE kind = 'console_log_pruned'";
+    assert!(
+        eventually(SETTLE_TIMEOUT, || {
+            console_store_number(state.path(), recorded).is_some_and(|records| records > 0)
+        }),
+        "the launch's first run leaves its record\n{}",
+        boot_c.stderr_tail()
+    );
+    boot_c.shutdown_and_reap();
+    drop(boot_c);
+    assert_eq!(
+        console_store_number(state.path(), &old_removable),
+        Some(0),
+        "no row older than the retention is left but what retention keeps"
+    );
+    assert_eq!(
+        console_store_number(
+            state.path(),
+            "SELECT json_extract(payload_json, '$.removed') FROM console_frames \
+             WHERE kind = 'console_log_pruned' ORDER BY cursor_seq LIMIT 1",
+        ),
+        Some(removable),
+        "the record counts what the run removed"
+    );
+    assert_eq!(
+        send_frame_statuses(state.path()),
+        sends,
+        "the send's record is kept as it was"
+    );
 }
 
 #[test]

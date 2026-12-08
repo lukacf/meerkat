@@ -201,6 +201,7 @@ pub struct UnifiedRuntimeBuilder {
     /// store: the realm and the per-host cache the build composes over.
     host_store: Option<HostStoreComposition>,
     console_log_store: Option<Arc<dyn ConsoleLogStore>>,
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
 
     // --- Common fields ---
     module_config: Option<MetaConfig>,
@@ -1145,6 +1146,26 @@ impl UnifiedRuntimeBuilder {
     /// cursor-based history replay) with otherwise ephemeral mob state.
     pub fn with_console_log_store(mut self, store: Arc<dyn ConsoleLogStore>) -> Self {
         self.console_log_store = Some(store);
+        self
+    }
+
+    /// Declare how long the console log keeps the frames retention removes:
+    /// the builder-path equivalent of the gateway's
+    /// `runtime_options.console_log.retention_ms`. Without it the log keeps
+    /// every frame.
+    ///
+    /// `build()` fails with
+    /// [`UnifiedRuntimeBuilderError::ConflictingConfiguration`] when the
+    /// console log store the runtime is built over cannot remove frames by
+    /// age ([`ConsoleLogStore::supports_removal_by_age`]): a custom store
+    /// that keeps the trait's provided form. See
+    /// [`UnifiedRuntime::set_console_log_retention`] for what a declared
+    /// retention does.
+    pub fn with_console_log_retention(
+        mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> Self {
+        self.console_log_retention = Some(retention);
         self
     }
 
@@ -2338,6 +2359,15 @@ impl UnifiedRuntimeBuilder {
             } else {
                 Arc::new(InMemoryConsoleLogStore::new())
             };
+        // A host does not run with a retention that removes nothing: the
+        // store the runtime is built over must remove frames by age.
+        if self.console_log_retention.is_some() && !console_log_store.supports_removal_by_age() {
+            return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
+                "with_console_log_retention(): the console log store does not remove frames by \
+                 age, so a retention cannot be declared over it"
+                    .to_string(),
+            ));
+        }
         // §10.1 dispatch-time taint join: keep the spec's late-bound slot so
         // the full-stack path below can bind the stack's tracker into every
         // member build (including bootstrap members built before the stack
@@ -2761,6 +2791,7 @@ impl UnifiedRuntimeBuilder {
                 drain_timeout: self.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT),
                 contact_directory: self.contact_directory,
                 console_log_store,
+                console_log_retention: self.console_log_retention,
                 ..core
             },
             public_owner,

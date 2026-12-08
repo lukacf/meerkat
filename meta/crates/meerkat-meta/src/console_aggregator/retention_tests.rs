@@ -999,7 +999,7 @@ fn dump_every_table(path: &Path) -> BTreeMap<String, Vec<Vec<rusqlite::types::Va
 #[tokio::test]
 async fn a_candidate_launch_removes_nothing_and_counts_what_will_go() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("meta_console.sqlite3");
+    let path = dir.path().join("console-log-under-test.sqlite3");
     let store: Arc<dyn ConsoleLogStore> = Arc::new(SqliteConsoleLogStore::open(&path)?);
     let seeded = seed(store.as_ref()).await?;
     store
@@ -1206,9 +1206,13 @@ async fn a_transcript_row_a_run_removed_is_not_stored_again_by_a_later_history_p
     let store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
     let aggregator = MetaConsoleAggregator::new(store.clone());
     session.register_with(&aggregator)?;
+    // The run below is told a time two hours after the passes, so that
+    // every frame the first pass stores at the head of the log is old by
+    // then. The second message is stamped inside the retention at that time.
     let now = current_time_ms();
-    let old = assistant_message(OLD_MESSAGE, OLD_ANSWER, now - 2 * HOUR_MS);
-    let recent = assistant_message(RECENT_MESSAGE, RECENT_ANSWER, now - 60_000);
+    let run_time = now + 2 * HOUR_MS;
+    let old = assistant_message(OLD_MESSAGE, OLD_ANSWER, now - 3 * HOUR_MS);
+    let recent = assistant_message(RECENT_MESSAGE, RECENT_ANSWER, run_time - HOUR_MS / 2);
     let transcript = [old, recent];
 
     // No retention is declared yet: the pass stores the whole transcript.
@@ -1221,7 +1225,7 @@ async fn a_transcript_row_a_run_removed_is_not_stored_again_by_a_later_history_p
 
     // The host declares a retention, and a run removes the old row.
     aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove)?;
-    let run = run_at(&aggregator, now).await?;
+    let run = run_at(&aggregator, run_time).await?;
     assert!(run.removed > 0, "the run removed the old row: {run:?}");
     assert_eq!(
         transcript_texts(store.as_ref(), &session.record.identity).await?,
@@ -1291,6 +1295,84 @@ async fn a_transcript_row_older_than_the_retention_is_not_stored() -> TestResult
         transcript_texts(store.as_ref(), &session.record.identity).await?,
         [RECENT_ANSWER, LATER_ANSWER],
         "a later pass does not store the older row either"
+    );
+    session.stop().await
+}
+
+const REPLACEMENT_MESSAGE: &str = "00000000-0000-4000-8000-000000000a04";
+const REPLACEMENT_ANSWER: &str = "0 A summary in place of the older answers";
+
+/// A retention run leaves the log's prefix witness as it was, so a console
+/// goes on from what it read of a member's frames before the run, and that
+/// reading still names the removed row. The row stays out all the same:
+/// over the same transcript, over a transcript that grew, and over one the
+/// session rewrote at the removed row's place.
+#[tokio::test]
+async fn a_console_that_read_a_row_before_a_run_removed_it_does_not_store_it_again() -> TestResult {
+    let session = LiveSession::start().await?;
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    session.register_with(&aggregator)?;
+    // The run is told a time two hours after the passes before it, and the
+    // messages that stay are stamped inside the retention at that time.
+    let now = current_time_ms();
+    let run_time = now + 2 * HOUR_MS;
+    let old = assistant_message(OLD_MESSAGE, OLD_ANSWER, now - 3 * HOUR_MS);
+    let recent = assistant_message(RECENT_MESSAGE, RECENT_ANSWER, run_time - HOUR_MS / 2);
+    let transcript = [old.clone(), recent.clone()];
+
+    // The first pass stores the rows; the second reads them from the log
+    // into what the console keeps of the member's frames.
+    session.pass(&aggregator, &transcript).await?;
+    session.pass(&aggregator, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [OLD_ANSWER, RECENT_ANSWER]
+    );
+    let witness = store.history_prefix_revision().await?;
+
+    aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove)?;
+    let run = run_at(&aggregator, run_time).await?;
+    assert!(run.removed > 0, "the run removed the old row: {run:?}");
+    assert_eq!(
+        store.history_prefix_revision().await?,
+        witness,
+        "a retention run leaves the prefix witness as it was"
+    );
+
+    session.pass(&aggregator, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER],
+        "the same transcript: the removed row stays out"
+    );
+
+    let later = assistant_message(LATER_MESSAGE, LATER_ANSWER, run_time - HOUR_MS / 3);
+    session
+        .pass(&aggregator, &[old, recent, later.clone()])
+        .await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER, LATER_ANSWER],
+        "a transcript that grew: the new row is stored, the removed one stays out"
+    );
+
+    // The session rewrites its transcript: another message stands where the
+    // two older ones stood.
+    let replacement = assistant_message(
+        REPLACEMENT_MESSAGE,
+        REPLACEMENT_ANSWER,
+        run_time - HOUR_MS / 4,
+    );
+    session.pass(&aggregator, &[replacement, later]).await?;
+    let texts = transcript_texts(store.as_ref(), &session.record.identity).await?;
+    assert!(
+        texts.iter().any(|text| text == REPLACEMENT_ANSWER),
+        "the message that took the place is stored: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| text != OLD_ANSWER),
+        "the removed row stays out of a rewritten transcript too: {texts:?}"
     );
     session.stop().await
 }

@@ -128,6 +128,16 @@ struct InitParams {
     /// its own mob, with the name and meaning of `rpc_gateway`'s
     /// `runtime_options.console_list_nested_mobs`. Absent, it does.
     console_list_nested_mobs: Option<bool>,
+    /// How long the console log keeps the frames retention removes: the
+    /// object `rpc_gateway` takes as `runtime_options.console_log`
+    /// (`{retention_ms?}`), through the same parser and the same refusals.
+    /// Absent, or an object without `retention_ms`, the log keeps every
+    /// frame. It is this launch's own choice and joins no resume key: a
+    /// launch that is answered from the registry (`--resume-from-registry`)
+    /// starts nothing, and the runtime that answers it keeps the retention
+    /// its own launch declared.
+    #[serde(default)]
+    console_log: Option<Value>,
     /// Run this gateway identity-first (downstream ask K0): durable
     /// identities with continuity records, lease-fenced embodiment, and the
     /// tolerant identity lifecycle paths — instead of the session-owned
@@ -1494,6 +1504,13 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
     if let Some(rows) = params.get("identity_roster") {
         meerkat_meta::identity_first::refuse_roster_rows_naming_tool_overrides(rows)
             .map_err(|refusal| anyhow!("identity_roster: {refusal}"))?;
+    }
+    // The same parser and refusals as rpc_gateway's
+    // runtime_options.console_log, on the value as it was sent: a null is
+    // refused there, and is refused here.
+    if let Some(value) = params.get("console_log") {
+        meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log")
+            .map_err(|refusal| anyhow!("{refusal}"))?;
     }
     let parsed: InitParams = serde_json::from_value(params).context("invalid init params")?;
     if parsed.runtime_options.is_some() {
@@ -3533,6 +3550,15 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         "tool_grants",
     )
     .map_err(|error| refuse_init_with_data(&request_id, -32602, error.to_string(), error.data()))?;
+    // The console log's retention, checked at parse; the runtime takes it
+    // once its console log store is installed.
+    let console_log_retention = params
+        .console_log
+        .as_ref()
+        .map(|value| meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log"))
+        .transpose()
+        .map_err(|refusal| refuse_init(&request_id, -32602, format!("init params: {refusal}")))?
+        .flatten();
     // Doctrine default: the identity substrate is ON. `identity_first: false`
     // remains as a one-release opt-out for deployments that need the pure
     // mob-plane console back (changelog-flagged).
@@ -4340,6 +4366,19 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // right after the bootstrap, as rpc_gateway installs it.
     if let Some(stores) = console_stores {
         runtime.set_console_log_store(stores.console_log);
+    }
+    // The console log's retention, declared over the store the runtime
+    // holds now.
+    if let Some(retention) = console_log_retention {
+        runtime
+            .set_console_log_retention(retention)
+            .map_err(|error| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("init params: console_log.retention_ms: {error}"),
+                )
+            })?;
     }
 
     // Load contacts.toml if present. This enables meta/cross_mob/directory
@@ -5632,6 +5671,69 @@ command = "files-server"
             .is_err(),
             "a value that is no boolean refuses the init"
         );
+        Ok(())
+    }
+
+    /// `console_log` is an init param of this gateway, with the name and
+    /// meaning of `rpc_gateway`'s `runtime_options.console_log`: the object
+    /// goes through the same parser, and what that parser refuses refuses
+    /// the init on its id, in words that name this gateway's parameter.
+    /// Absent, the launch declares no retention.
+    #[test]
+    fn init_params_take_console_log_through_the_shared_parser() -> anyhow::Result<()> {
+        let init = |params: serde_json::Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string()
+        };
+        let (_id, declared) = parse_init_request(&init(serde_json::json!({
+            "console_log": { "retention_ms": 2_592_000_000_u64 }
+        })))?;
+        assert_eq!(
+            declared.console_log,
+            Some(serde_json::json!({ "retention_ms": 2_592_000_000_u64 }))
+        );
+        let (_id, absent) = parse_init_request(&init(serde_json::json!({})))?;
+        assert_eq!(absent.console_log, None);
+        for (console_log, words) in [
+            (
+                serde_json::json!({ "retention_ms": 3_599_999 }),
+                "console_log.retention_ms must be at least 3600000",
+            ),
+            (
+                serde_json::json!({ "retention_ms": "30d" }),
+                "console_log.retention_ms must be a whole number of milliseconds",
+            ),
+            (
+                serde_json::json!(2_592_000_000_u64),
+                "console_log must be a JSON object",
+            ),
+            (serde_json::Value::Null, "console_log must be a JSON object"),
+            (
+                serde_json::json!({ "retention_ms": 3_600_000, "max_frames": 100 }),
+                "unsupported console_log fields: max_frames",
+            ),
+        ] {
+            let refused = parse_init_request(&init(serde_json::json!({
+                "console_log": console_log
+            })))
+            .err();
+            assert_eq!(
+                refused.as_ref().map(|refusal| refusal.request_id.clone()),
+                Some(serde_json::json!(9)),
+                "{console_log} refuses the init on its id"
+            );
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.to_string().contains(words)),
+                "{console_log}: {refused:?}"
+            );
+        }
         Ok(())
     }
 

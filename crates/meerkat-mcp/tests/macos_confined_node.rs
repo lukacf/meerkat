@@ -16,7 +16,7 @@ use meerkat_mcp::{McpConnection, McpStdioLaunchProfile};
 // Node must load a real script and its built-in modules, read/write the granted
 // directory, and fail actual reads/writes outside it before it serves any tool.
 // A trusted/unconfined launch therefore cannot satisfy this fixture.
-const SERVER: &str = r#"
+const SERVER: &str = r"
 const fs = require('node:fs');
 const readline = require('node:readline');
 const outside = process.argv[2];
@@ -46,7 +46,7 @@ lines.on('line', line => {
   }
   process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: request.id, result}) + '\n');
 });
-"#;
+";
 
 #[tokio::test]
 #[ignore = "macOS Node acceptance; run make test-macos-confinement"]

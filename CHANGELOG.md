@@ -43,6 +43,11 @@ them.
   the realtime sidecar. A pre-fix 0.9.21 reader rejects them during replay;
   once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
+  `KernelValue::None` now sorts before `KernelValue::Some`, matching Rust
+  `Option` ordering and generated TLA+ comparisons. This changes comparisons
+  and serialized set/map entry order for oracle values containing options;
+  the value encoding is unchanged. The feature remains off by default.
 
 ## [0.9.21] - 2026-12-07
 

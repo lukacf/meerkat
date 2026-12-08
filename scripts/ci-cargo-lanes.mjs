@@ -296,7 +296,8 @@
 // evidence a release projection reuses. It only ever adds lanes.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -333,6 +334,7 @@ import {
   packagesForFile,
   readMetadata,
   root,
+  selectorCacheDir,
   testSourcePaths,
   workspacePackages,
 } from "./rust-test-selector.mjs";
@@ -1869,8 +1871,11 @@ function runClassifier(script, paths) {
   );
 }
 
-function rustLineCount(dir) {
-  let lines = 0;
+// The `.rs` files under `dir`, in no particular order: `target`,
+// `node_modules` and dot entries are skipped, and a directory that cannot be
+// listed holds none.
+function rustSourceFiles(dir) {
+  const files = [];
   const stack = [dir];
   while (stack.length) {
     const current = stack.pop();
@@ -1886,16 +1891,105 @@ function rustLineCount(dir) {
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile() && entry.name.endsWith(".rs")) {
-        try {
-          const text = readFileSync(full, "utf8");
-          lines += text.split("\n").length;
-        } catch {
-          // Unreadable sources are reported by rustc, not by the planner.
-        }
+        files.push(full);
       }
     }
   }
-  return lines;
+  return files;
+}
+
+// The lines of one file: one more than its line feeds, counted in its bytes.
+// That is the number of pieces its text splits into at "\n" (a line feed is
+// one byte in UTF-8 and part of no other character), without decoding the
+// file. Null for a file that cannot be read: rustc reports an unreadable
+// source, not the planner.
+function rustFileLines(path) {
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    return null;
+  }
+  let count = 1;
+  for (let at = bytes.indexOf(10); at !== -1; at = bytes.indexOf(10, at + 1)) count += 1;
+  return count;
+}
+
+const LINE_COUNT_CACHE_VERSION = 1;
+
+// The file that keeps this checkout's line counts between plans.
+function lineCountCachePath() {
+  return resolve(selectorCacheDir("rust-line-counts"), `${createHash("sha256").update(root).digest("hex")}.json`);
+}
+
+// The Rust lines under each directory of `dirs` (pairs of a name and an
+// absolute directory), by name. A count reads every Rust source under its
+// directory, 252 MB over the combined workspace, and was half of a plan's
+// time when every plan counted afresh. The counts are therefore kept in
+// `cachePath` (the selectors' cache directory, one file per checkout), each
+// under the listing it was taken from: every `.rs` file's path, size and
+// modification and change times. A directory whose listing is unchanged is
+// not read again; any other is counted and stored. Like the metadata cache,
+// an entry is trusted by those file attributes. A count feeds the cost
+// estimate that packs shards, never the selection of a lane. A directory
+// with a file whose attributes or bytes cannot be read is counted every
+// time, and a cache that cannot be read or written costs only the counting.
+export function rustLineCounts(dirs, cachePath = lineCountCachePath()) {
+  let stored = {};
+  try {
+    const cache = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (cache?.version === LINE_COUNT_CACHE_VERSION && cache.directories && typeof cache.directories === "object") {
+      stored = cache.directories;
+    }
+  } catch {
+    // No cache yet, or one that does not parse: every directory is counted.
+  }
+  const counts = new Map();
+  const kept = {};
+  let changed = false;
+  for (const [name, dir] of dirs) {
+    const files = rustSourceFiles(dir).sort();
+    const listing = createHash("sha256");
+    let listed = true;
+    for (const file of files) {
+      let stat;
+      try {
+        stat = statSync(file);
+      } catch {
+        listed = false;
+        break;
+      }
+      listing.update(`${relative(dir, file)}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
+    }
+    const key = listed ? listing.digest("hex") : null;
+    const entry = Object.hasOwn(stored, dir) ? stored[dir] : undefined;
+    if (key !== null && entry?.listing === key && Number.isInteger(entry.lines)) {
+      counts.set(name, entry.lines);
+      kept[dir] = entry;
+      continue;
+    }
+    let lines = 0;
+    let complete = key !== null;
+    for (const file of files) {
+      const count = rustFileLines(file);
+      if (count === null) complete = false;
+      else lines += count;
+    }
+    counts.set(name, lines);
+    if (complete) kept[dir] = { listing: key, lines };
+    changed = true;
+  }
+  if (changed || Object.keys(kept).length !== Object.keys(stored).length) {
+    try {
+      mkdirSync(resolve(cachePath, ".."), { recursive: true });
+      const tmpPath = `${cachePath}.${process.pid}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify({ version: LINE_COUNT_CACHE_VERSION, directories: kept }));
+      renameSync(tmpPath, cachePath);
+    } catch {
+      // The counts stand without the cache.
+    }
+  }
+  return counts;
 }
 
 function shortName(name) {
@@ -3196,7 +3290,7 @@ function plan(args) {
   // Estimated lane cost per package: Rust lines (the lib-test binary
   // compiles every inline test) plus a link term per compiled workspace crate.
   const closures = new Map(packages.map((pkg) => [pkg.name, buildClosure(pkg)]));
-  const lineCounts = new Map(packages.map((pkg) => [pkg.name, rustLineCount(resolve(root, packageDir(pkg)))]));
+  const lineCounts = rustLineCounts(packages.map((pkg) => [pkg.name, resolve(root, packageDir(pkg))]));
   const weights = new Map(
     packages.map((pkg) => [pkg.name, lineCounts.get(pkg.name) + LINK_COST_PER_DEP * closures.get(pkg.name).size]),
   );

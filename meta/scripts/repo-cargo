@@ -34,8 +34,9 @@ fi
 export CARGO_HOME="${CARGO_HOME:-${cache_root}/${repo_key}/cargo-home}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${cache_root}/${repo_key}/targets/${lane_key}}"
 
-mkdir -p "${CARGO_HOME}" "${CARGO_TARGET_DIR}"
-
+# Printing the environment makes nothing: a caller that only looks for a
+# built binary must not leave an empty lane behind. The doctor and every
+# Cargo call create both roots, below.
 if [[ "${1-}" == "--print-env" ]]; then
   cat <<EOF
 repo_root=${repo_root}
@@ -47,6 +48,8 @@ CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
 EOF
   exit 0
 fi
+
+mkdir -p "${CARGO_HOME}" "${CARGO_TARGET_DIR}"
 
 if [[ "${1-}" == "--doctor" ]]; then
   if [[ "${CARGO_HOME}" == "${repo_root}"* || "${CARGO_TARGET_DIR}" == "${repo_root}"* ]]; then

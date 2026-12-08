@@ -73,6 +73,12 @@ them.
   with a bound that doubles, up to four times that value. The read itself
   still waits until the calls inside have returned.
 
+- A host store call that waits for a scope another call holds no longer
+  waits without a word. After two seconds, and then every five seconds while
+  it waits, it logs a warning that names the scope and how long it has
+  waited. When the scope is held by a call of the runtime store, the line
+  also names that call's method and how long it has held the scope.
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

@@ -59709,16 +59709,6 @@ fn runtime_parity_staged_inputs(
     }
 }
 
-/// Whether the staged inputs of the cell are stated: anything but the one
-/// input of the probe's own command. A stated list must be proven by the
-/// fork.
-fn runtime_parity_staged_inputs_are_stated(
-    phase: RuntimeParityPhase,
-    probe: RuntimeParityProbeInput,
-) -> bool {
-    runtime_parity_staged_inputs(phase, probe) != [RuntimeParityStagedInput::Own]
-}
-
 /// The typed input of one staged step, built the way the shell builds it
 /// from the State the step meets. `state` is the fork's State before the
 /// step. `left` is the State the real call left, read for the values the

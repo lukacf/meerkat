@@ -1385,8 +1385,46 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
     }
 }
 
-/// Source reading for the gate guard: code with comments and literals
-/// blanked, the functions it defines, and the gate's exclusive takes.
+// A store call of the runtime adapter locks its scopes through `call`,
+// `mutate` or `mob_host_scopes` and gives them the name of its own method:
+// a call that waits for one of those scopes is told that name
+// (`handoff.rs`). A method that passes another method's name, or none,
+// fails here.
+#[test]
+fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
+    let source = include_str!("runtime.rs");
+    let code = source_guard::code_only(source);
+    let calls = source_guard::store_calls(&code);
+    let mut misnamed = Vec::new();
+    for &(arguments, _) in &calls {
+        let method = source_guard::enclosing_fn(&code, arguments);
+        let named = source_guard::first_string_argument(source, arguments);
+        if method.is_none() || named != method {
+            misnamed.push(format!(
+                "runtime.rs:{} in fn {} names {}",
+                source_guard::line(&code, arguments),
+                method.unwrap_or("<none>"),
+                named.map_or_else(|| "no method".to_owned(), |name| format!("{name:?}")),
+            ));
+        }
+    }
+    assert!(
+        misnamed.is_empty(),
+        "{} of {} store calls do not name their own method: {misnamed:?}",
+        misnamed.len(),
+        calls.len()
+    );
+    for helper in source_guard::STORE_CALL_HELPERS {
+        assert!(
+            calls.iter().any(|&(_, called)| called == helper),
+            "no store call goes through `{helper}` any more: update this guard with the code"
+        );
+    }
+}
+
+/// Source reading for the two guards above: code with comments and literals
+/// blanked, the functions it defines, the gate's exclusive takes, and the
+/// store calls with the name each gives.
 mod source_guard {
     /// Where the comment or the string or character literal starting at
     /// `at` ends (exclusive), or `None` when none starts there.
@@ -1521,6 +1559,43 @@ mod source_guard {
             })
             .map(|at| origin[at])
             .collect()
+    }
+
+    /// The helpers through which a store call locks its scopes.
+    pub(super) const STORE_CALL_HELPERS: [&str; 3] = ["call", "mutate", "mob_host_scopes"];
+
+    /// Every call of such a helper on `self` in `code` (`self.<helper>(`,
+    /// whitespace between the tokens allowed): where its arguments start,
+    /// and the helper.
+    pub(super) fn store_calls(code: &[u8]) -> Vec<(usize, &'static str)> {
+        let (compact, origin): (Vec<u8>, Vec<usize>) = code
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| !byte.is_ascii_whitespace())
+            .map(|(at, &byte)| (byte, at))
+            .unzip();
+        let patterns = STORE_CALL_HELPERS.map(|helper| (format!("self.{helper}("), helper));
+        let mut calls = Vec::new();
+        for at in 0..compact.len() {
+            if at > 0 && is_identifier(compact[at - 1]) {
+                continue;
+            }
+            for (pattern, helper) in &patterns {
+                if compact[at..].starts_with(pattern.as_bytes()) {
+                    calls.push((origin[at + pattern.len() - 1] + 1, *helper));
+                }
+            }
+        }
+        calls
+    }
+
+    /// The string literal that is the first argument of a call whose
+    /// arguments start at `arguments`. Read from the source itself: the
+    /// code has its literals blanked.
+    pub(super) fn first_string_argument(source: &str, arguments: usize) -> Option<&str> {
+        let literal = source.get(arguments..)?.trim_start().strip_prefix('"')?;
+        let (name, after) = literal.split_once('"')?;
+        after.trim_start().starts_with(',').then_some(name)
     }
 
     /// Just past the brace that closes the one at `open`.

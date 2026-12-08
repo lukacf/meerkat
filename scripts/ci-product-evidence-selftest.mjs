@@ -176,8 +176,18 @@ assert.match(
   "validation_result is success only when the lane check and the budget step succeeded",
 );
 // The record lists the attempt's jobs 30 a page, retrying a server error as
-// the budget step does.
-assert.ok(gateBlock.includes("          API_RETRY_DELAYS: 5 10 20\n"), "the record retries a server error");
+// the budget step does. What the record command reads is read from the
+// record step's own block: the budget step of the same job names the delays
+// too, so the job as a whole holding the line says nothing about this step.
+const recordStep = (() => {
+  const start = gateBlock.indexOf("      - name: Record each job's product\n");
+  assert.ok(start >= 0, "the gate has the step that records each job's product");
+  const next = gateBlock.indexOf("\n      - name: ", start + 1);
+  return gateBlock.slice(start, next < 0 ? undefined : next);
+})();
+assert.ok(recordStep.includes("          node scripts/ci-product-evidence.mjs record --output "), "the step runs the record command");
+assert.ok(recordStep.includes("          API_RETRY_DELAYS: 5 10 20\n"), "the record retries a server error");
+assert.ok(recordStep.includes("          GH_TOKEN: ${{ github.token }}\n"), "the record can list the attempt's jobs");
 
 // --- The rule --------------------------------------------------------------
 
@@ -758,9 +768,12 @@ assert.match(
   }
 }
 
-// The record step gives the record the plan's rows, and no count of them.
-assert.ok(gateBlock.includes("          ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}\n"), "the record reads the plan's rows");
+// The record step gives the record the plan's rows, and no count of them,
+// and what the lane check said.
+assert.ok(recordStep.includes("          ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}\n"), "the record reads the plan's rows");
 assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wave's rows");
+assert.ok(recordStep.includes("          FAILED_LANES: ${{ steps.lanes.outputs.failed_lanes }}\n"), "the record reads the flagged lanes");
+assert.ok(recordStep.includes("          PLAN_ERRORS: ${{ steps.lanes.outputs.plan_errors }}\n"), "the record reads the plan errors");
 
 // --- The job listing -----------------------------------------------------------
 
@@ -800,6 +813,20 @@ assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wa
       }),
     /HTTP 502/,
     "a server error after the last retry fails",
+  );
+  // A call that failed after it had printed some of the jobs (the pages
+  // before the error) is no listing: nothing of it is taken, as the answer
+  // or as a part of the next call's.
+  const partly = (stderr) => ({ status: 1, stdout: '{"name":"Rustdoc (core)","conclusion":"failure"}\n', stderr });
+  assert.throws(
+    () => listAttemptJobs({ repository: "o/r", runId: 42, attempt: 2, delays: [5], run: answers([partly("HTTP 404: Not Found")]), sleep: () => {} }),
+    /HTTP 404/,
+    "a call that failed is not the listing, whatever it printed",
+  );
+  assert.deepEqual(
+    listAttemptJobs({ repository: "o/r", runId: 42, attempt: 2, delays: [5], run: answers([partly("HTTP 502"), ok]), sleep: () => {} }),
+    listed,
+    "what a failed call printed is not joined to the listing of the call after it",
   );
 }
 
@@ -918,13 +945,15 @@ assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wa
 
     // A server error is retried once for each delay API_RETRY_DELAYS names,
     // and not at all without the variable: the gate names three. The stand-in
-    // answers its first two calls with a server error and its third with the
-    // listing, and counts its calls.
+    // answers its first two calls with a server error, after one line of a
+    // job as a call that failed midway through the pages leaves it, and its
+    // third with the listing, and counts its calls.
     const tally = join(scratch, "gh-calls");
     writeFileSync(
       gh,
       `#!/bin/sh\ncount=$(cat "${tally}" 2>/dev/null || echo 0)\ncount=$((count + 1))\necho "$count" > "${tally}"\n` +
-        `if [ "$count" -le 2 ]; then\n  echo 'gh: HTTP 502: Bad Gateway' >&2\n  exit 1\nfi\ncat "${scratch}/gh-answer"\n`,
+        `if [ "$count" -le 2 ]; then\n  echo '{"name":"Rustdoc (core)","conclusion":"failure"}'\n` +
+        `  echo 'gh: HTTP 502: Bad Gateway' >&2\n  exit 1\nfi\ncat "${scratch}/gh-answer"\n`,
     );
     const called = () => Number(readFileSync(tally, "utf8"));
     const unretried = record(run, ["--output", output]);

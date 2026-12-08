@@ -44,6 +44,9 @@ pub trait HostStore: Send + Sync {
     fn fence_timing(&self) -> FenceTiming {
         FenceTiming::default()
     }
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        SessionDocumentLayout::Whole
+    }
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError>;
     async fn list_heads(
         &self,
@@ -66,6 +69,7 @@ pub trait HostStore: Send + Sync {
 | `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live) |
 | `renew_fence(token)` | Confirms that no token higher than `token` exists, and records a new lease for its holder from now, also when that holder's last lease has lapsed. Answers `FencedOut` when a higher token exists |
 | `fence_timing()` | The renew interval and the lease this store records (see [Fence Leases](#fence-leases)). Defaults to `FenceTiming::default()` |
+| `session_document_layout()` | How Core keeps session documents in this store (see [Session Documents](#session-documents)). Defaults to `SessionDocumentLayout::Whole`. A declaration, not an obligation: the store keeps the same opaque heads and rows either way |
 | `load_head(scope)` | The scope's visible head as a `VersionedHead { version, commit_id, head }`, or `None` when the scope was never created or was deleted |
 | `list_heads(kind, after, limit)` | Visible scopes of `kind` whose names sort after `after` (from the first when `None`), in name order by the bytes of their names, at most `limit` across the page's two lists: each scope with its visible head in `HeadPage::heads`, or, when its load answers a typed conflict (obligation 4 met at load), in `HeadPage::conflicts`, never both and never by failing the page. `HeadPage::next` names where to read on, and is `None` when the listing has ended. It serves listings and Core's bulk load at open |
 | `read_rows(scope, from, limit)` | The scope's visible rows from index `from`, in index order, at most `limit`, ending early at the scope's end. A `from` below the first visible row is `Invalid`. A scope that does not exist has no rows |
@@ -132,6 +136,93 @@ deletes such chunks when it opens the realm and in a background sweep. A
 change that cannot be written this way, or that your store refuses for size
 with `Invalid`, fails as a whole with a typed size error: Core never
 truncates a value and never commits part of a change.
+
+## Session Documents
+
+A session's document is everything Core keeps of the session: its messages
+and its metadata. A running session has two: the committed one, and the
+candidate its run writes at every round commit. How Core keeps them in your
+store is yours to declare:
+
+```rust
+fn session_document_layout(&self) -> SessionDocumentLayout {
+    SessionDocumentLayout::Segmented
+}
+```
+
+| Layout | What a save writes | Releases that read it |
+|--------|--------------------|-----------------------|
+| `Whole` (the default) | The document as one value: inline up to 256 KiB, as chunks above (see [Limits](#limits)), all of it at every save | Every release with a host store |
+| `Segmented` (from 0.9.22) | The segments the session's scope does not hold yet, and a manifest that names the document's segments in order, in the one batch of the call | 0.9.22 and later |
+
+With whole documents, a run of N rounds on a document of S bytes writes about
+N x S bytes, and each round's chunk batches come before its commit batch: a
+16 MiB session takes three chunk batches of up to 7 MiB before the commit of
+every round.
+
+With segmented documents, Core cuts a document into segments of about 24 KiB
+(at most 60 KiB) at points the document's own content decides, so text is cut
+the same way wherever it sits. Each segment is a row entry of the session's
+scope under its SHA-256, written once however many documents name it and
+removed in the batch after which none does. A round that appended a message
+writes the segments around it, the manifest (36 bytes per segment, about
+25 KiB for a 16 MiB document) and the round's other entries, as one batch
+with no chunk batch before it. The candidate and the committed document
+share their segments, so the boundary that makes the candidate the committed
+document writes a manifest and no segment. The first save of a document in
+this form writes all of it.
+
+The declaration decides only what a save writes:
+
+- Core reads both forms whatever you declare, and an open or a read rewrites
+  nothing.
+- Each document takes the declared form at its own next save: the candidate
+  at the run's next round commit, the committed document at the run's
+  boundary. A re-base of the session's scope (see [Retention](#retention))
+  writes every entry, so it writes both in the declared form too. A session
+  nobody runs keeps the form it has.
+- The store's obligations do not change, and no conformance row depends on
+  the layout. The large-document check (see [Conformance](#conformance))
+  runs under the layout your store declares.
+
+**Declare it once you no longer go back.** A release that does not know the
+segmented form (0.9.21 and earlier) refuses a session saved in it: a read of
+that session fails naming the entry group `sg`, and when recovery must act on
+that session at open (a run was in flight, or inputs were queued; see
+[What Core Reads](#what-core-reads)) the open of the realm fails.
+
+Before you go back to such a release:
+
+1. Withdraw the declaration (answer `Whole` again) and restart on the release
+   that reads segments.
+2. Let every session that was saved under the declaration be saved once more.
+   A turn does it: the candidate goes back to the whole form at the turn's
+   first round commit, the committed document at its boundary, and the
+   segments leave the session's scope with them. Let the runs that recovery
+   resumes at that restart finish, so that no session with work at open still
+   holds segments.
+3. A session not saved since the withdrawal keeps its segments. The older
+   release refuses it, as above, until a release that reads segments has
+   saved it again; nothing of it is lost meanwhile. Core has no listing of
+   the sessions that still hold segments.
+
+What the segmented form costs:
+
+- Segments are row entries like any other (see [Retention](#retention)): a
+  superseded segment stays visible until its scope's next re-base, so a load
+  of a long session can read several times its document, and a re-base
+  writes every live segment again.
+- A load checks every segment against its digest and its length before it
+  hands the document on. A manifest that names a segment the scope does not
+  hold, a segment that differs from its digest, a manifest whose length does
+  not match its segments, and a manifest of a form the release does not know
+  each refuse the session as corrupt, typed, with nothing put together.
+
+What it does not change: a call that names a session waits for that
+session's scope, and a save holds the scope until its batch settled. A read
+of a session's state therefore still queues behind a save in flight. With
+segmented documents that save is one small batch, where a whole document
+takes its chunk batches and then the commit batch.
 
 ## Errors
 
@@ -590,6 +681,9 @@ depend on it.
   are the audit rows; it is read on its first use in a process, never at open.
   A grant's lifecycle change and its audit row commit in one batch.
 - Chunks of large values are scopes of their own.
+- The segments and manifests of segmented session documents (see
+  [Session Documents](#session-documents)) are row entries of the session's
+  own scope: they add no scope.
 - Durable decisions are not kept in the host store: a host that supplies its
   own stores keeps them in `approval_decisions.sqlite3` under its store path,
   as it keeps `approvals.json`.
@@ -719,6 +813,13 @@ larger. The re-base is one batch: a reset row, every live entry, and
 the new one. A scope's visible rows therefore stay within that bound plus its
 last commit's rows, and re-bases add at most about a third to the row bytes
 Core writes.
+
+The segments of a segmented session document (see
+[Session Documents](#session-documents)) are live entries of the session's
+scope, so they count in that bound: before a re-base the scope's visible rows
+can reach about four times the document, most of it superseded segments, and
+the re-base writes the document's segments again, through chunk batches when
+they do not fit one batch.
 
 Core re-bases only a scope it has opened. A dormant member's scope keeps its
 rows until the member is woken and commits again; Core does not read them

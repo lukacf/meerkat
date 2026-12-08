@@ -35,6 +35,29 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- Host stores: a store can declare segmented session documents, so that a
+  save of a long session writes what the save changed instead of the whole
+  session document. `HostStore::session_document_layout` is a provided method
+  that answers `SessionDocumentLayout::Whole`: a store that does not override
+  it compiles and behaves as before. A store that answers
+  `SessionDocumentLayout::Segmented` gets each session document as segments
+  cut at points its content decides, kept as row entries of the session's own
+  scope under their SHA-256, with a small manifest that names them in order.
+  A round commit then writes the segments the scope does not hold yet and the
+  manifest, in one batch with no chunk batch before it, however long the
+  session is; the committed document and a run's candidate share their
+  segments, and a load checks every segment against its digest before the
+  session is used. **Store compatibility:** a release without this change
+  refuses a session saved in the segmented form, and fails to open the realm
+  when recovery must act on such a session at open. Declare it once you no
+  longer go back to such a release. Core reads both forms whatever a store
+  declares, an open or a read rewrites nothing, and each document takes the
+  declared form at its own next save, so withdrawing the declaration returns
+  sessions to the whole form as they are saved. See "Session Documents" in
+  `docs/reference/host-store-spi.mdx`.
+
 ### Fixed
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the

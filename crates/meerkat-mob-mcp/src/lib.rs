@@ -59731,6 +59731,23 @@ mod tests {
             Shared,
         }
 
+        impl StateShape {
+            /// `name` as a mob id of the row that runs this shape. One
+            /// helper runs both shapes of a row, and each shape is a row of
+            /// its own: a seated mob's supervisor holds
+            /// `<mob_id>/__mob_supervisor__` in the process-global
+            /// in-process comms registry, so two rows that seat one id
+            /// while both run collide with `ParticipantNameOccupied`. A row
+            /// asks once per mob, before its predecessors are made, and
+            /// its restart reads the same ids from the stores they left.
+            fn mob_id(self, name: &str) -> String {
+                match self {
+                    Self::Inline => format!("{name}-inline"),
+                    Self::Shared => format!("{name}-shared"),
+                }
+            }
+        }
+
         fn lazy_state_of(
             shape: StateShape,
             svc: &Arc<MockSessionSvc>,
@@ -59766,8 +59783,9 @@ mod tests {
         async fn dropped_first_verb_leaves_the_start_loads_to_the_next(shape: StateShape) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
+            let [first, second] = [shape.mob_id("owed-load-a"), shape.mob_id("owed-load-b")];
             let mobs = sorted(
-                mobs_of_an_earlier_process(&svc, root.path(), &["owed-load-a", "owed-load-b"])
+                mobs_of_an_earlier_process(&svc, root.path(), &[first.as_str(), second.as_str()])
                     .await,
             );
             let lazy = lazy_state_of(shape, &svc, root.path());
@@ -59822,10 +59840,11 @@ mod tests {
         async fn the_next_verb_loads_the_named_mobs_and_lists_the_rest(shape: StateShape) {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
+            let [first, second] = [shape.mob_id("named-by-the-scan"), shape.mob_id("not-named")];
             let staffed = staffed_mobs_of_an_earlier_process(
                 &svc,
                 root.path(),
-                &["named-by-the-scan", "not-named"],
+                &[first.as_str(), second.as_str()],
             )
             .await;
             let svc = Arc::new(svc.cold_restart().await);

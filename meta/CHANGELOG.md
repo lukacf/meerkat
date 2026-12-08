@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- Behaviour only, for a Rust host that registers its own observer of the
+  ends of gating requests
+  (`UnifiedRuntime::register_gating_resolution_observer`) on a runtime
+  that keeps its gating state across restarts (the stock gateways, or
+  `UnifiedRuntimeBuilder::keep_gating_state`). The observer is told of an
+  end from a task of the runtime, after the gating state that records the
+  end is written, and no longer inside the call that ended the request.
+  While that write fails the observer is not told; the write is tried
+  again, and the observer is told once, with the same end, after the write
+  that succeeds. A host that expects to have been told when
+  `decide_gating_action`, `withdraw_gating_action` or a read that applies
+  a deadline returns must wait for the observer's call, or read the
+  request's state (`list_gating_pending`, the gating audit). On a runtime
+  that keeps its gating state in memory only nothing changes, and nothing
+  changes for an observer registered on a `MetaRuntimeHandle`. The defect
+  this closes is under Fixed (the record of the end of a gate).
+
 ### Added
 
 - The memory steward's promotion gates can name who decides them and how
@@ -225,18 +244,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway runs and before a start settles anything: a gateway that ends
   after the write applies the approval at its next start, and one that
   ends before it starts again with the gate waiting and nothing applied.
-  Where the state cannot be written at that moment, the steward is not
-  told and the promotion waits; nothing retries in that process, and the
-  next start whose stored state holds the end settles it.
-  - For a Rust host: the runtime does this for every observer of the ends
-    of gates. On a runtime that keeps its gating state across restarts
-    (the stock gateways, or `UnifiedRuntimeBuilder::keep_gating_state`),
-    an observer registered through
-    `UnifiedRuntime::register_gating_resolution_observer` is told of an
-    end from a task of the runtime once the state is written, no longer
-    inside the call that ended the gate, and it is not told while the
-    write fails. A runtime that keeps its gating state in memory only
-    tells its observers inside that call, as before.
+  While the state cannot be written, the steward is not told and the
+  promotion waits; the gateway tries the write again, at intervals of up
+  to half a minute, and settles the promotion once it succeeds, and a
+  gateway that ends before that leaves the promotion to the next start
+  whose stored state holds the end. The runtime does this for every
+  observer of the ends of gates (see Breaking).
 
 ### Security
 

@@ -25174,10 +25174,11 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 /// it is, a process that ends after the write starts again with the end on
 /// record, and its start settles the promotion; one that ends before it
 /// starts again with the gate as it was, and nothing of the promotion
-/// applied. Where the state cannot be written the steward is not told and
-/// the promotion waits with its staged batch: nothing tells the steward
-/// again in that process, and a start whose stored state holds the end
-/// settles the promotion.
+/// applied. While the state cannot be written the steward is not told and
+/// the promotion waits with its staged batch: the runtime tries the write
+/// again and tells the steward once it succeeds, and a process that ends
+/// before that leaves the promotion to a start whose stored state holds
+/// the end.
 ///
 /// A candidate launch does neither. It stands beside the launch that speaks
 /// for the composition, over that launch's stores or a copy of them, and

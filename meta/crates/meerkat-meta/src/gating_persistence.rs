@@ -46,6 +46,12 @@ pub(crate) enum GatingStateStored {
 /// keeps its gating state in memory only.
 pub(crate) type GatingStateWriter = Arc<OnceLock<Arc<GatingStatePersistence>>>;
 
+/// How long an observer's write is left before it is tried again, after the
+/// first failure, and the longest it is left between two tries
+/// ([`ToldOnceStored`]).
+const WRITE_TRIED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+const WRITE_TRIED_AGAIN_AT_MOST_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// An observer of the ends of gates that is told of an end once the store
 /// holds the record of it.
 ///
@@ -62,12 +68,15 @@ pub(crate) type GatingStateWriter = Arc<OnceLock<Arc<GatingStatePersistence>>>;
 /// record; one that ends before it starts again with the gate as it was,
 /// and nothing done.
 ///
-/// Where the state as it is now is not stored (the write failed, or the
-/// owner is gone) the observer is not told, whatever the end, and nothing
-/// tells it again in this process: what waits on that end waits for a
-/// start whose stored state holds it. A runtime that keeps its gating state
-/// in memory only has no stored state to write, and its observers are told
-/// inside the call that ends the gate, as they always were.
+/// While the state as it is now is not stored (the write fails) the
+/// observer is not told, whatever the end. The write is tried again, after
+/// a second at first and then at longer intervals up to half a minute,
+/// for as long as the owner lives, and the observer is told once, with the
+/// same end, after the write that succeeds. An end whose write never
+/// succeeds in this process is told to nobody here: what waits on it waits
+/// for a start whose stored state holds it. A runtime that keeps its gating
+/// state in memory only has no stored state to write, and its observers are
+/// told inside the call that ends the gate, as they always were.
 pub(crate) struct ToldOnceStored {
     observer: Arc<dyn GatingResolutionObserver>,
     /// Held weakly: the owner holds this observer.
@@ -110,29 +119,49 @@ impl GatingResolutionObserver for ToldOnceStored {
         let owner = Weak::clone(&self.owner);
         let notice = notice.clone();
         handle.spawn(async move {
-            let stored = match owner.upgrade() {
-                Some(owner) => writer.persist(&owner).await,
-                None => false,
-            };
-            if stored {
-                observer.on_gating_resolution(&notice);
-            } else if notice.approved {
-                tracing::error!(
-                    pending_id = %notice.pending_id,
-                    "this gating request was approved, and the gating state that records the \
-                     approval is not stored (its write failed); no observer is told of the \
-                     approval in this process, and what waits on it waits for a start whose \
-                     stored gating state holds it"
-                );
-            } else {
-                tracing::warn!(
-                    pending_id = %notice.pending_id,
-                    cause = %notice.cause,
-                    "this gating request ended, and the gating state that records its end is \
-                     not stored (its write failed); no observer is told of the end in this \
-                     process, and what waits on it waits for a start whose stored gating state \
-                     holds it"
-                );
+            let mut tried_again_after = WRITE_TRIED_AGAIN_AFTER;
+            let mut failed_before = false;
+            loop {
+                let Some(owner_now) = owner.upgrade() else {
+                    // The owner is gone, and with it the state this end
+                    // was read from: nobody is told here.
+                    tracing::warn!(
+                        pending_id = %notice.pending_id,
+                        cause = %notice.cause,
+                        "this gating request ended, and its gating owner is gone before the \
+                         state that records the end was written; no observer is told of it in \
+                         this process"
+                    );
+                    return;
+                };
+                let stored = writer.persist(&owner_now).await;
+                drop(owner_now);
+                if stored {
+                    observer.on_gating_resolution(&notice);
+                    return;
+                }
+                if !failed_before {
+                    failed_before = true;
+                    if notice.approved {
+                        tracing::error!(
+                            pending_id = %notice.pending_id,
+                            "this gating request was approved, and the gating state that \
+                             records the approval is not stored (its write failed); no observer \
+                             is told of the approval until a write succeeds, and the write is \
+                             tried again"
+                        );
+                    } else {
+                        tracing::warn!(
+                            pending_id = %notice.pending_id,
+                            cause = %notice.cause,
+                            "this gating request ended, and the gating state that records its \
+                             end is not stored (its write failed); no observer is told of the \
+                             end until a write succeeds, and the write is tried again"
+                        );
+                    }
+                }
+                tokio::time::sleep(tried_again_after).await;
+                tried_again_after = (tried_again_after * 2).min(WRITE_TRIED_AGAIN_AT_MOST_AFTER);
             }
         });
     }

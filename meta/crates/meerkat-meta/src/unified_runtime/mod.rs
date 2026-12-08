@@ -1842,10 +1842,12 @@ impl UnifiedRuntime {
     /// Where this runtime keeps its gating state across restarts, the
     /// observer is told of the end of a gate once that state, which holds
     /// the record of the end, is written: from a task of the runtime, after
-    /// the call that ended the gate, and not while the write fails. So no
-    /// observer acts on an end, an approval included, whose record a
-    /// restart would not find. A runtime that keeps its gating state in
-    /// memory only tells the observer inside the call that ends the gate.
+    /// the call that ended the gate. While the write fails the observer is
+    /// not told; the write is tried again, and the observer is told once,
+    /// with the same end, after the write that succeeds. So no observer
+    /// acts on an end, an approval included, whose record a restart would
+    /// not find. A runtime that keeps its gating state in memory only tells
+    /// the observer inside the call that ends the gate.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,

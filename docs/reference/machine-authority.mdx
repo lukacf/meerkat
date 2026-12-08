@@ -970,33 +970,37 @@ from the baseline census. The supplement has a 900-second cap, further bounded
 by the caller's per-run cap, and uses the same worker and heap settings.
 
 Meerkat's CI companion also runs a supplemental supervisor-rotation profile.
-It schedules the original initialization, supervisor binding, rotation and
-observation actions in `Idle`, using one session-id string sample from the
-generated typed domain. It retains every sibling guard and checked action
-body, including competitors absent from the supplement's `Next`, and all
-original invariants. Its state constraint combines the original Deep bounds
-with a four-step limit. This reaches the pending publication phase through
-initialization, binding, submission and acknowledgement of the prior
-revocation, then examines the outgoing actions there.
+It enters `Idle`, `Attached`, `Running`, `Retired`, `Stopped` and `Destroyed`
+through the original initialization, registration, preparation, retirement,
+destruction and executor-exit actions. It supplies singleton string, session-id
+and run-id samples represented in the generated Deep domains. It retains every
+sibling guard and checked action body, including competitors absent from the
+supplement's `Next`, and all original invariants. Its state constraint combines
+the original Deep bounds with a six-step limit. Initialization, registration,
+preparation, supervisor binding, rotation submission and acknowledgement of the
+prior revocation reach the pending-publication state in `Running` at step six;
+TLC then examines its outgoing actions.
 
-The rotation supplement requires checked successors from all 19 named actions.
-It exercises both arms of 14 previously unobserved rotation pairs, with evidence
-merged only after successful model checking and successor validation. Its
-payload-domain census stays separate from the canonical CI census. Real TLC
-controls remove the string sample or shorten the path: both invariant searches
-complete but fail the successor gate. Only the empty-string control disables
-deadlock checking, since its intentionally starved `Idle` state has no enabled
-actions; the production witness keeps that check. Another control makes a sibling guard overlap
-while excluding its action from `Next`; `NoAmbiguousTransition` must still fail.
-The supplement has a 180-second cap, bounded further by the caller's cap, and
-uses the same worker and heap settings. It supplements the unchanged full CI
-sweep; it does not establish coverage in other phases or for arbitrary strings.
+The rotation supplement requires checked successors from all 102 named actions,
+independently of the static baseline. It exercises both arms of all 78 unresolved
+supervisor-rotation pairs across those six phases, with evidence merged only
+after successful model checking and successor validation. Its payload-domain
+census stays separate from the canonical CI census. Real TLC controls remove
+each added payload domain or shorten the path: their invariant searches complete
+but fail the successor gate. Only the empty-string control disables deadlock
+checking, since it intentionally starves the scheduled rotation actions; the
+production witness keeps that check. Another control makes a Running sibling
+guard overlap while excluding its action from `Next`; `NoAmbiguousTransition`
+must still fail. The supplement has a 180-second cap, bounded further by the
+caller's cap, and uses the same worker and heap settings. It supplements the
+unchanged full CI sweep; its representative samples do not establish coverage
+for arbitrary runtime states or payloads.
 
 The structural checker proves another 76 pairs exclusive, leaving 307
 unresolved pairs. Those static proofs shrink the baseline without adding
 reachable-state coverage. The action-firing
-ratchet allows 174 unresolved pairs with neither action firing for
-MeerkatMachine and 85 for MobMachine, and zero for every other machine: 259 of
+ratchet allows 110 unresolved pairs with neither action firing for
+MeerkatMachine and 85 for MobMachine, and zero for every other machine: 195 of
 307 in total. This is a different measurement from the 241 pairs blocked by
 empty domains. The nightly lane does not claim that all 307 pairs have been
 exercised, or that one representative owner covers every claim.

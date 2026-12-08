@@ -79,7 +79,7 @@ name: Nightly
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
 #          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
-#          yet) > machine-verify-exclusivity (61 locally, 180-minute limit)
+#          yet) > machine-verify-exclusivity (61 locally, 190-minute limit)
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -854,7 +854,7 @@ jobs:
     needs: nushell-rows
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 190
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -879,10 +879,11 @@ jobs:
       # rounded up to 150. A timeout is INCOMPLETE, never a pass.
       # The additional two-step WorkGraph claim witness measured 117 s and
       # has a 900-s cap: including that full cap gives 149.01 minutes.
-      # Reserve all three Mob controls (3 x 180 s), all four rotation
-      # controls (4 x 180 s) and the rotation supplement (180 s) beyond
-      # that earlier envelope: 173.01 minutes, rounded up to 180. These
-      # are caps/headroom, not additional measured hosted runtime.
+      # Reserve all three Mob controls (3 x 180 s), all six rotation
+      # controls (6 x 180 s) and the rotation supplement (180 s) beyond
+      # that earlier envelope: 179.01 minutes before driver overhead,
+      # rounded up to 190. These are caps/headroom, not additional
+      # measured hosted runtime.
       TLC_RUN_CAP_SECS: "3300"
       MEERKAT_EXCLUSIVITY_TLC: "1"
     steps:

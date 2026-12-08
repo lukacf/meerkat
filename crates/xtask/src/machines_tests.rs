@@ -2318,6 +2318,11 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
     let restored = witness_config
         .replace("StringValues = {\"sessionid_1\"}", "StringValues = {}")
         .replace(
+            "SessionIdValues = {\"sessionid_1\"}",
+            "SessionIdValues = {}",
+        )
+        .replace("RunIdValues = {\"runid_1\"}", "RunIdValues = {}")
+        .replace(
             "ExclusivityRotationWitnessStateConstraint",
             "CiStateConstraint",
         );
@@ -2325,19 +2330,26 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
         restored, config,
         "original invariants and all other config survive"
     );
-    assert!(witness.contains("DeepStateConstraint /\\ model_step_count <= 4"));
+    assert!(witness.contains("DeepStateConstraint /\\ model_step_count <= 6"));
     let deep = render_machine_exclusivity_cfg(&schema, true).expect("Deep config");
-    assert!(
-        deep.lines()
-            .find(|line| line.starts_with("  StringValues = "))
-            .expect("Deep strings")
-            .contains("\"sessionid_1\""),
-        "sample belongs to the generated Deep string domain"
-    );
+    for (domain, sample) in [
+        ("StringValues", "sessionid_1"),
+        ("SessionIdValues", "sessionid_1"),
+        ("RunIdValues", "runid_1"),
+    ] {
+        assert!(
+            deep.lines()
+                .find(|line| line.starts_with(&format!("  {domain} = ")))
+                .expect("Deep domain")
+                .contains(&format!("\"{sample}\"")),
+            "sample belongs to the generated Deep domain"
+        );
+    }
+    assert_eq!(meerkat_rotation_witness_actions().len(), 102);
     let next = witness_next.split_once("\n\n").expect("Next end").0;
     assert_eq!(
         next.lines().count(),
-        MEERKAT_ROTATION_WITNESS_ACTIONS.len() + 1
+        meerkat_rotation_witness_actions().len() + 1
     );
     for line in next.lines() {
         assert!(
@@ -2345,7 +2357,12 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
             "never rewrite a selected disjunct"
         );
     }
-    for anchor in ["  StringValues = {}\n", "  CiStateConstraint\n"] {
+    for anchor in [
+        "  StringValues = {}\n",
+        "  SessionIdValues = {}\n",
+        "  RunIdValues = {}\n",
+        "  CiStateConstraint\n",
+    ] {
         assert!(
             meerkat_rotation_profile(&schema, &model, &companion, &config.replace(anchor, ""))
                 .is_err()
@@ -2365,9 +2382,9 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
         .is_err()
     );
     let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
-    let selected = MEERKAT_ROTATION_WITNESS_ACTIONS
+    let selected = meerkat_rotation_witness_actions()
         .iter()
-        .map(|action| wrappers[*action].clone())
+        .map(|action| wrappers[action].clone())
         .collect();
     for invalid in [
         companion.replace("\nExclusivityNext ==\n", "\nWrongNext ==\n"),
@@ -2382,18 +2399,18 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
     }
     for missing in &[
         "Initialize",
-        "SupervisorRotationNextPublishedIdle",
-        "SupervisorTrustEdgePublishedIdle",
+        "SupervisorRotationNextPublishedDestroyed",
+        "SupervisorTrustEdgePublishedStopped",
     ] {
         let coverage = TlcCoverageSummary {
-            counts_by_operator: MEERKAT_ROTATION_WITNESS_ACTIONS
+            counts_by_operator: meerkat_rotation_witness_actions()
                 .iter()
                 .map(|action| {
                     (
-                        wrappers[*action].clone(),
+                        wrappers[action].clone(),
                         TlcCoverageCounts {
                             truth_hits: 99,
-                            evaluations: u64::from(action != missing),
+                            evaluations: u64::from(action.as_str() != *missing),
                         },
                     )
                 })
@@ -2405,7 +2422,7 @@ fn meerkat_rotation_profile_preserves_guards_and_rejects_drift() {
     }
 }
 
-/// Actual TLC controls: missing strings and a too-short path are green models
+/// Actual TLC controls: missing payload domains and a too-short path are green models
 /// but fail successor requirements. An ambiguous sibling excluded from Next
 /// must still violate NoAmbiguousTransition through a selected action.
 #[cfg(feature = "machine-authority")]
@@ -2437,9 +2454,9 @@ fn meerkat_rotation_witness_tlc_controls() {
         .expect("counters");
     credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
-    assert_eq!(census.both, 14);
+    assert_eq!(census.both, 78);
     assert_eq!(
-        census.neither, 176,
+        census.neither, 112,
         "canonical sweep supplies two additional pairs"
     );
     eprintln!("Meerkat rotation positive: {census:?}");
@@ -2460,10 +2477,23 @@ fn meerkat_rotation_witness_tlc_controls() {
             ),
         ),
         (
+            "empty_session_ids",
+            witness.clone(),
+            witness_config.replace(
+                "SessionIdValues = {\"sessionid_1\"}",
+                "SessionIdValues = {}",
+            ),
+        ),
+        (
+            "empty_run_ids",
+            witness.clone(),
+            witness_config.replace("RunIdValues = {\"runid_1\"}", "RunIdValues = {}"),
+        ),
+        (
             "short_path",
             witness.replace(
+                "DeepStateConstraint /\\ model_step_count <= 6",
                 "DeepStateConstraint /\\ model_step_count <= 4",
-                "DeepStateConstraint /\\ model_step_count <= 2",
             ),
             witness_config.clone(),
         ),
@@ -2495,14 +2525,14 @@ fn meerkat_rotation_witness_tlc_controls() {
         eprintln!("Meerkat rotation {name}: rejected missing successors: {error:#}");
     }
     let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
-    let selected = MEERKAT_ROTATION_WITNESS_ACTIONS
+    let selected = meerkat_rotation_witness_actions()
         .iter()
-        .filter(|action| **action != "SubmitSupervisorRotationConflictIdle")
-        .map(|action| wrappers[*action].clone())
+        .filter(|action| action.as_str() != "SubmitSupervisorRotationConflictRunning")
+        .map(|action| wrappers[action].clone())
         .collect();
     let projected = project_exclusivity_next(&witness, &selected)
         .expect("omit conflicting action from scheduling");
-    let header = "GuardEnabled_SubmitSupervisorRotationConflictIdle(";
+    let header = "GuardEnabled_SubmitSupervisorRotationConflictRunning(";
     let start = projected.find(header).expect("retained sibling guard");
     let end = start + projected[start..].find("\n\n").expect("guard end");
     let declaration_end = start + projected[start..].find(" ==\n").expect("guard body") + 4;

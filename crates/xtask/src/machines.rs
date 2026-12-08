@@ -1016,28 +1016,62 @@ fn run_workgraph_claim_witness(
     TlcCapture { output, result }
 }
 
-// Named successor requirements remain even if the static baseline shrinks.
-const MEERKAT_ROTATION_WITNESS_ACTIONS: &[&str] = &[
-    "Initialize",
-    "BindSupervisorIdle",
-    "SubmitSupervisorRotationNewIdle",
-    "SubmitSupervisorRotationAdoptCurrentIdle",
-    "SubmitSupervisorRotationPersistPreflightRejectedIdle",
-    "SubmitSupervisorRotationPersistRejectedIdle",
-    "SubmitSupervisorRotationExistingPendingIdle",
-    "SubmitSupervisorRotationExistingCompletedIdle",
-    "SubmitSupervisorRotationExistingRejectedIdle",
-    "SubmitSupervisorRotationConflictIdle",
-    "SubmitSupervisorRotationUnavailableIdle",
-    "SupervisorRotationPreviousRevokedIdle",
-    "SupervisorRotationNextPublishedIdle",
-    "ObserveSupervisorRotationPreviousRevokePendingIdle",
-    "ObserveSupervisorRotationNextPublishPendingIdle",
-    "ObserveSupervisorRotationCompletedIdle",
-    "ObserveSupervisorRotationRejectedIdle",
-    "ObserveSupervisorRotationNotFoundIdle",
-    "SupervisorTrustEdgePublishedIdle",
-];
+// These named successor requirements are independent of the static baseline.
+// Every phase is entered through original actions from the original Init.
+fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
+    let mut actions = [
+        "Initialize",
+        "RegisterSessionIdle",
+        "EnsureSessionWithExecutorIdle",
+        "PrepareIdle",
+        "RuntimeExecutorExitedFromIdle",
+        "RetireRequestedFromIdleUnbound",
+        "Destroy",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<BTreeSet<_>>();
+    for phase in [
+        "Idle",
+        "Attached",
+        "Running",
+        "Retired",
+        "Stopped",
+        "Destroyed",
+    ] {
+        for stem in [
+            "SubmitSupervisorRotationExistingPending",
+            "SubmitSupervisorRotationExistingCompleted",
+            "SubmitSupervisorRotationExistingRejected",
+            "SubmitSupervisorRotationConflict",
+            "SubmitSupervisorRotationUnavailable",
+            "SupervisorRotationPreviousRevoked",
+            "SupervisorRotationNextPublished",
+            "ObserveSupervisorRotationPreviousRevokePending",
+            "ObserveSupervisorRotationNextPublishPending",
+            "ObserveSupervisorRotationCompleted",
+            "ObserveSupervisorRotationRejected",
+            "ObserveSupervisorRotationNotFound",
+            "SupervisorTrustEdgePublished",
+        ] {
+            actions.insert(format!("{stem}{phase}"));
+        }
+        if phase != "Destroyed" {
+            actions.insert(format!("BindSupervisor{phase}"));
+        }
+        if matches!(phase, "Idle" | "Attached" | "Running") {
+            for stem in [
+                "SubmitSupervisorRotationNew",
+                "SubmitSupervisorRotationAdoptCurrent",
+                "SubmitSupervisorRotationPersistPreflightRejected",
+                "SubmitSupervisorRotationPersistRejected",
+            ] {
+                actions.insert(format!("{stem}{phase}"));
+            }
+        }
+    }
+    actions
+}
 
 /// Restrict scheduling only. In particular, retain every sibling's guard and
 /// every checked action body, including competitors absent from this Next.
@@ -1084,11 +1118,12 @@ fn project_exclusivity_next(companion: &str, actions: &BTreeSet<String>) -> Resu
     ))
 }
 
-/// A four-step supplement to the unchanged full CI sweep. Initialize, bind,
-/// submit and acknowledge the previous revocation reach NextPublishPending;
-/// TLC then examines its outgoing actions. The original Deep bounds are also
-/// enforced. The singleton string is a typed session-id sample already used by
-/// the generated model (and represented in its Deep StringValues domain).
+/// A six-step supplement to the unchanged full CI sweep. Original lifecycle
+/// actions reach every phase; in Running, initialization/registration/preparation
+/// followed by binding/submission/revocation acknowledgement reaches the pending
+/// publication state at step six, whose outgoing actions TLC then examines.
+/// The original Deep bounds still apply. The three singleton payload samples
+/// are represented in the generated Deep domains.
 fn meerkat_rotation_profile(
     schema: &MachineSchema,
     model: &str,
@@ -1109,6 +1144,14 @@ fn meerkat_rotation_profile(
             "  StringValues = {}\n",
             "  StringValues = {\"sessionid_1\"}\n".to_owned(),
         ),
+        (
+            "  SessionIdValues = {}\n",
+            "  SessionIdValues = {\"sessionid_1\"}\n".to_owned(),
+        ),
+        (
+            "  RunIdValues = {}\n",
+            "  RunIdValues = {\"runid_1\"}\n".to_owned(),
+        ),
         ("  CiStateConstraint\n", format!("  {BOUND}\n")),
     ] {
         if config.matches(from).count() != 1 {
@@ -1117,10 +1160,10 @@ fn meerkat_rotation_profile(
         config = config.replacen(from, &to, 1);
     }
     let wrappers = machine_exclusivity_transition_names(schema)?;
-    let actions = MEERKAT_ROTATION_WITNESS_ACTIONS
+    let actions = meerkat_rotation_witness_actions()
         .iter()
         .map(|action| {
-            wrappers.get(*action).cloned().with_context(|| {
+            wrappers.get(action).cloned().with_context(|| {
                 format!("rotation witness action {action} missing from the catalog")
             })
         })
@@ -1134,7 +1177,7 @@ fn meerkat_rotation_profile(
         bail!("rotation witness companion has an invalid module footer");
     }
     Ok((
-        format!("{body}\n\n{BOUND} == DeepStateConstraint /\\ model_step_count <= 4\n{footer}\n"),
+        format!("{body}\n\n{BOUND} == DeepStateConstraint /\\ model_step_count <= 6\n{footer}\n"),
         config,
     ))
 }
@@ -1144,8 +1187,8 @@ fn ensure_meerkat_rotation_witness_coverage(
     coverage: &TlcCoverageSummary,
 ) -> Result<()> {
     let wrappers = machine_exclusivity_transition_names(schema)?;
-    for action in MEERKAT_ROTATION_WITNESS_ACTIONS {
-        let wrapper = wrappers.get(*action).with_context(|| {
+    for action in meerkat_rotation_witness_actions() {
+        let wrapper = wrappers.get(&action).with_context(|| {
             format!("rotation witness action {action} missing from the catalog")
         })?;
         if coverage
@@ -1199,7 +1242,10 @@ fn run_meerkat_rotation_witness(
             .result?
             .context("rotation witness TLC counters missing")?;
         ensure_meerkat_rotation_witness_coverage(schema, &coverage)?;
-        output.push_str("rotation witness: all 19 required checked actions generated successors\n");
+        output.push_str(&format!(
+            "rotation witness: all {} required checked actions generated successors\n",
+            meerkat_rotation_witness_actions().len()
+        ));
         Ok(Some(coverage))
     })();
     if dir.exists()
@@ -5333,7 +5379,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 174,
+        "MeerkatMachine" => 110,
         "MobMachine" => 85,
         _ => 0,
     };

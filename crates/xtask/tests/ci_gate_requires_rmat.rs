@@ -1150,7 +1150,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let job = doc["jobs"]["machine-verify-exclusivity"]
         .as_object()
         .expect("dedicated transition-exclusivity job");
-    assert_eq!(job["timeout-minutes"].as_u64(), Some(180));
+    assert_eq!(job["timeout-minutes"].as_u64(), Some(190));
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),

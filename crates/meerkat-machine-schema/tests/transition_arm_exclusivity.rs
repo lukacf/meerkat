@@ -110,6 +110,36 @@ const UNPROVEN: &str = "unproven-1811";
 const INVARIANT_PREFIX: &str = "invariant:";
 const MAX_INLINE_DEPTH: usize = 8;
 
+/// A last unguarded Rust arm has no implicit "else" guard in the schema.
+/// Until the DSL has an explicit fallback form, canonical multi-arm groups
+/// must express their partition with guards, including phase guards.
+#[test]
+fn canonical_groups_do_not_use_unguarded_arms_as_implicit_fallbacks() {
+    for machine in canonical_machine_schemas() {
+        for unconditional in machine.transitions.iter().filter(|arm| {
+            arm.guards.is_empty() && arm.from.len() == machine.state.phase.variants.len()
+        }) {
+            let siblings: Vec<_> = machine
+                .transitions
+                .iter()
+                .filter(|arm| {
+                    arm.name != unconditional.name
+                        && arm.on.kind() == unconditional.on.kind()
+                        && arm.on.variant_str() == unconditional.on.variant_str()
+                })
+                .map(|arm| arm.name.as_str())
+                .collect();
+            assert!(
+                siblings.is_empty(),
+                "{} {}: unguarded arm {} overlaps siblings {siblings:?}; use explicit complementary guards",
+                machine.machine,
+                trigger_name(unconditional),
+                unconditional.name,
+            );
+        }
+    }
+}
+
 /// One same-trigger arm pair, with its arms in name order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ArmPair {

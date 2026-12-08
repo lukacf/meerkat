@@ -1030,6 +1030,43 @@ runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
 100 local seconds for the witness and controls under the existing slow-runner
 projection and setup margin.
 
+The non-default `transition-exclusivity-checks` Cargo feature also checks
+generated Rust dispatch when debug assertions are enabled. It is forwarded by
+`meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
+`meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL
+generator. The switch is build-wide per Cargo invocation: if one selected
+package enables it, every machine expanded by that emitter is checked.
+
+Core's metadata-driven unit, feature, integration and closure-test selections,
+and the nightly workspace tests, enable it for these packages. In particular,
+the runtime's own unit rows check `MeerkatMachine` and `AuthMachine`, the mob
+row checks `MobMachine`, and the authorization row checks `GrantAuthority`.
+Their `standalone-tests` metadata requests the feature explicitly, so coverage
+does not depend on another package sharing the invocation. Kernels' standalone
+test features also include `test-oracle`; its ordinary unit row runs those
+library tests, without a duplicate feature-suite row.
+
+Meta's and Connect's own lanes do not request the switch. Ordinary downstream
+builds leave it off, and every release build retains the original dispatch:
+builds with debug assertions disabled omit the checks even when the feature is
+enabled. An emitter change also selects two dedicated CI fixture rows: feature
+off, and feature on with debug assertions disabled in the consuming crate.
+Both require the lazy-guard no-op control to be present in the test binary and
+run it, independently of the ordinary feature-enabled fixture row.
+
+In this verification mode, dispatch evaluates each arm's guard against the
+same pre-state before selecting an arm. Multiple enabled arms panic with the
+machine, source phase, input or signal, and enabled transition names before any
+state update or effect emission. Strict map reads keep their definedness checks:
+an absent key makes that arm unavailable, and a valid sibling can still run.
+Without a matching arm, the existing absent-key or guard refusal is preserved.
+
+An unguarded arm is always enabled in the schema and TLC model. It therefore
+overlaps a guarded sibling whenever that sibling is enabled, even if ordinary
+Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
+complementary guard when the arms must be exclusive. This verification feature
+supplements bounded TLC exploration with checks of concrete Rust executions.
+
 ### What the models do not check
 
 The exclusivity check does not verify the values an effect carries. A

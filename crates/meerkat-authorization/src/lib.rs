@@ -26,7 +26,10 @@
 // generate no code, are not stopped by it.
 // `.cargo/config.toml` [env] sets MEERKAT_WORKSPACE_TEST_FEATURES for this
 // repository's builds only; the published package builds without it.
-#[cfg(all(test, not(feature = "workspace-tests")))]
+#[cfg(all(
+    test,
+    not(all(feature = "workspace-tests", feature = "transition-exclusivity-checks"))
+))]
 mod test_features_canary {
     fn require<T>() {
         const {
@@ -34,7 +37,7 @@ mod test_features_canary {
             assert!(
                 option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
                 "meerkat-authorization: this repository's test builds need the crate's test features: \
-                 `cargo test -p meerkat-authorization --features workspace-tests` \
+                 `cargo test -p meerkat-authorization --features transition-exclusivity-checks,workspace-tests` \
                  (core-workspace-args.mjs --tests prints the flags for any selection)"
             );
         }

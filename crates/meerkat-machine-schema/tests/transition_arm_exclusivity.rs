@@ -32,8 +32,8 @@
 //!
 //! A pair these rules cannot refute must be listed in [`BASELINE`] with its
 //! reason:
-//! - `invariant:<name>`: disjoint by an invariant the machine declares, which
-//!   TLC checks;
+//! - `invariant:<name>[+<name>...]`: disjoint by the conjunction of the named
+//!   invariants the machine declares, which TLC checks;
 //! - `unproven-1811`: not yet classified.
 //!
 //! The contract fails on a new unrefuted pair, on a stale entry (now
@@ -51,7 +51,7 @@
 //! machine declares, or an `unproven-1811` the reviewer accepts. A renamed
 //! arm reprints as a new `unproven-1811` pair and loses its reason, so
 //! re-attach the `invariant:` reasons of renamed arms. The contract checks
-//! only that an `invariant:<name>` is declared, not that it separates the
+//! only that every named invariant is declared, not that they separate the
 //! pair; that argument belongs to the review.
 //!
 //! At introduction (base `d7916d84`) there were 1,045 groups with more than
@@ -70,6 +70,18 @@
 //! is an `invariant:` entry too: a refused delivery is at or below the applied
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
+//!
+//! Finishing a recipient group needs its delivery sequence above the cursor
+//! and an existing recipient binding. Observing its completed summary needs
+//! a group outcome. `recipient_groups_pass_only_after_every_recipient_settles`
+//! equates that outcome's presence with a sequence at or below the cursor
+//! for every bound delivery, so those two arms are disjoint too.
+//!
+//! Consent's missing-record arm needs an id absent from `approval_ids`; its
+//! linked arms need a key in `approval_consent_review`. The link-bijection
+//! invariant gives that key an entry in `approval_consent`, and the consent
+//! domain invariant puts that entry in `approval_ids`. Both invariants are
+//! needed for this argument; naming the link invariant alone is insufficient.
 //!
 //! Context append deferred by a provider turn requires a turn bound to the
 //! channel; deferral by conversation requires that channel's conversation not
@@ -1268,6 +1280,22 @@ struct Drift {
     unjustified: Vec<String>,
 }
 
+fn declares_invariant_reason(machine: &MachineSchema, reason: &str) -> bool {
+    let Some(names) = reason.strip_prefix(INVARIANT_PREFIX) else {
+        return false;
+    };
+    let names = names.split('+').collect::<Vec<_>>();
+    let distinct = names.iter().copied().collect::<BTreeSet<_>>();
+    names.len() == distinct.len()
+        && names.iter().all(|name| {
+            !name.is_empty()
+                && machine
+                    .invariants
+                    .iter()
+                    .any(|invariant| invariant.name == *name)
+        })
+}
+
 fn exclusivity_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
     let unrefuted = census(machines).unrefuted;
     let entries = parse_baseline(baseline);
@@ -1285,17 +1313,10 @@ fn exclusivity_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
             drift.stale.push(pair.to_string());
         }
         let justified = reason == UNPROVEN
-            || reason.strip_prefix(INVARIANT_PREFIX).is_some_and(|name| {
-                machines
-                    .iter()
-                    .find(|machine| machine.machine.as_str() == pair.machine)
-                    .is_some_and(|machine| {
-                        machine
-                            .invariants
-                            .iter()
-                            .any(|invariant| invariant.name == name)
-                    })
-            });
+            || machines
+                .iter()
+                .find(|machine| machine.machine.as_str() == pair.machine)
+                .is_some_and(|machine| declares_invariant_reason(machine, reason));
         if !justified {
             drift.unjustified.push(format!("{pair} {reason}"));
         }
@@ -1569,6 +1590,52 @@ fn an_undeclared_baseline_invariant_is_refused() {
     assert!(drift.new.is_empty() && drift.stale.is_empty());
 }
 
+#[test]
+fn conjunctive_invariant_reasons_require_every_distinct_declared_member() {
+    let mut machine = meerkat_machine_schema::catalog::dsl::dsl_approval_lifecycle_machine();
+    let domain = "approval_consent_covers_exactly_the_approval_ids";
+    let link = "consent_link_is_a_bijection_over_live_attempts";
+    let reason = format!("{INVARIANT_PREFIX}{domain}+{link}");
+    assert!(declares_invariant_reason(&machine, &reason));
+    assert!(declares_invariant_reason(
+        &machine,
+        &format!("{INVARIANT_PREFIX}{domain}")
+    ));
+    for invalid in [
+        String::new(),
+        format!("+{domain}"),
+        format!("{domain}+"),
+        format!("{domain}++{link}"),
+        format!("{domain}+{domain}"),
+        format!("{domain}+no_such_invariant"),
+        format!("no_such_invariant+{link}"),
+    ] {
+        assert!(
+            !declares_invariant_reason(&machine, &format!("{INVARIANT_PREFIX}{invalid}")),
+            "accepted malformed or undeclared conjunction: {invalid}"
+        );
+    }
+    let invariants = machine.invariants.clone();
+    for missing in [domain, link] {
+        machine.invariants = invariants.clone();
+        machine
+            .invariants
+            .retain(|invariant| invariant.name != missing);
+        assert!(!declares_invariant_reason(&machine, &reason));
+        let drift = exclusivity_drift(&[machine.clone()], BASELINE);
+        let consent = drift
+            .unjustified
+            .iter()
+            .filter(|entry| entry.starts_with("ApprovalLifecycleMachine "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            consent.len(),
+            8,
+            "every attributed consent pair needs {missing}"
+        );
+    }
+}
+
 /// A baseline entry for a refutable pair is stale and refused.
 #[test]
 fn a_stale_baseline_entry_is_refused() {
@@ -1582,14 +1649,14 @@ fn a_stale_baseline_entry_is_refused() {
 /// `machine phase trigger first second reason`. A line that starts with `#`
 /// is a comment on the entries below it.
 const BASELINE: &str = r"
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentApprove DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentDeny DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAlreadyDecided DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAuthenticationRequired DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedExpired DecideConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedMissing DecideConsentRejectedNotAllowed unproven-1811
-ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentPending WithdrawConsentRejectedMissing unproven-1811
-ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentRejectedMissing WithdrawConsentSettled unproven-1811
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentApprove DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentDeny DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAlreadyDecided DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedAuthenticationRequired DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedExpired DecideConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:DecideConsent DecideConsentRejectedMissing DecideConsentRejectedNotAllowed invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentPending WithdrawConsentRejectedMissing invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
+ApprovalLifecycleMachine Ready input:WithdrawConsent WithdrawConsentRejectedMissing WithdrawConsentSettled invariant:approval_consent_covers_exactly_the_approval_ids+consent_link_is_a_bijection_over_live_attempts
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ApplyCancelledNotificationDelivery invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledDelivery ObserveCancelledNotificationDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
 DetachedJobMachine Cancelled input:MarkDeliveryApplied ApplyCancelledNotificationDelivery ObserveCancelledDeliveryAlreadyApplied invariant:terminal_delivery_follows_every_notification
@@ -1869,7 +1936,7 @@ MobMachine Stopped input:ResolveRemoteTurnObligation ResolveRemoteTurnObligation
 MobMachine Stopped input:Retire RetireRemoteConfirmedRevokedStopped RetireRemoteReleasingStopped unproven-1811
 MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopped StartPlacedKickoffResolvedReplayStopped unproven-1811
 MobMachine Stopped signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedStopped AdmitDestroyMemberRetireRemoteStopped unproven-1811
-RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients unproven-1811
+RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients invariant:recipient_groups_pass_only_after_every_recipient_settles
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
 # One declared-rows release pair remains. The structural rules do not yet refute
 # it and no separating invariant is named here. Its bounded TLC companion checks

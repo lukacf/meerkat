@@ -32839,6 +32839,7 @@ mod steward_promotion_gate_tests {
         ManifestTier, MemoryAuthor, MemoryKind, MemoryRecord, MemoryScope, NewMemoryRecord,
         RecordStatus,
     };
+    use crate::memory::staged::{StageToken, StagedMemoryStore as _};
     use crate::memory::steward::{DreamRun, MobContext};
     use crate::memory::{
         DistillerError, DreamOutcome, StewardClientHandle, StewardEngine, StewardError,
@@ -33115,13 +33116,18 @@ mod steward_promotion_gate_tests {
     impl Launch {
         /// A first launch that says nothing of its promotion gates.
         async fn first() -> Self {
-            Self::start(State::new(), None, Steward::Listening).await
+            Self::start(State::new(), json!({}), Steward::Listening).await
         }
 
         /// A first launch whose steward options name `gate` as their
         /// `promotion_gate`.
         async fn with_gate(gate: Value) -> Self {
-            Self::start(State::new(), Some(gate), Steward::Listening).await
+            Self::start(
+                State::new(),
+                json!({ "promotion_gate": gate }),
+                Steward::Listening,
+            )
+            .await
         }
 
         /// Start a gateway over `state`: parse the launch's options as the
@@ -33129,13 +33135,15 @@ mod steward_promotion_gate_tests {
         /// restores the gating owner's stored state), open the launch's
         /// memory store and wire its steward: the gating bridge bound to the
         /// runtime, and the steward served the end of each gate. Agents' own
-        /// writes wait for a review in this launch.
-        async fn start(state: State, gate: Option<Value>, wired: Steward) -> Self {
+        /// writes wait for a review in this launch. `steward` names the
+        /// steward options this launch sets beside the ones every launch of
+        /// these rows sets.
+        async fn start(state: State, steward: Value, wired: Steward) -> Self {
             let mut steward_options = json!({
                 "enabled": true, "min_signals": 1, "runs_per_day": 16,
             });
-            if let Some(gate) = gate {
-                steward_options["promotion_gate"] = gate;
+            for (option, value) in steward.as_object().expect("steward options") {
+                steward_options[option.as_str()] = value.clone();
             }
             let options = parse_gateway_runtime_options(
                 &json!({
@@ -33291,7 +33299,7 @@ mod steward_promotion_gate_tests {
         /// promotion gate options.
         async fn restart(self) -> Self {
             let state = self.shut_down().await;
-            Self::start(state, None, Steward::Listening).await
+            Self::start(state, json!({}), Steward::Listening).await
         }
 
         /// A note of [`AUTHOR`]'s that waits for a review: its id.
@@ -33318,6 +33326,43 @@ mod steward_promotion_gate_tests {
                 "the note waits for a review"
             );
             receipt.memory_id
+        }
+
+        /// A proposal [`AUTHOR`] files for the mob's shared memory: its id.
+        async fn propose(&self, title: &str, body: &str) -> String {
+            self.store
+                .propose(
+                    &MemoryScope::Mob {
+                        realm: REALM.to_string(),
+                        mob: MOB.to_string(),
+                    },
+                    note_of(title, body),
+                    MemoryAuthor::Agent {
+                        identity: AUTHOR.to_string(),
+                    },
+                )
+                .await
+                .expect("the agent's proposal")
+        }
+
+        /// Commit the staged batch of the promotion that waits on
+        /// `pending_id`, as a steward does on an approval, and settle
+        /// nothing: what a gateway leaves that ends between the commit and
+        /// the settlement that follows it.
+        async fn commit_staged_batch_of(&self, pending_id: &str) {
+            let promotion = self
+                .store
+                .pending_promotion_by_id(REALM, pending_id)
+                .await
+                .expect("the promotions that wait")
+                .unwrap_or_else(|| panic!("a promotion waits on {pending_id}"));
+            self.store
+                .commit(StageToken {
+                    realm: REALM.to_string(),
+                    token: promotion.stage_token,
+                })
+                .await
+                .expect("the staged batch commits");
         }
 
         /// One dream of the steward.
@@ -33851,7 +33896,7 @@ mod steward_promotion_gate_tests {
         request.deadline_at_ms = request.created_at_ms;
         state.store_gating_state(Some(&stored)).await;
 
-        let launch = Launch::start(state, None, Steward::Listening).await;
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
         assert_eq!(
             launch.promotion(&pending_id),
             "expired",
@@ -33894,7 +33939,7 @@ mod steward_promotion_gate_tests {
         // of its end.
         state.store_gating_state(None).await;
 
-        let launch = Launch::start(state, None, Steward::Listening).await;
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
         assert_eq!(
             launch.promotion(&pending_id),
             "expired",
@@ -33934,7 +33979,7 @@ mod steward_promotion_gate_tests {
         }
         state.store_gating_state(Some(&stored)).await;
 
-        let launch = Launch::start(state, None, Steward::Listening).await;
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
         assert_eq!(launch.promotion(&ended), "expired");
         assert_eq!(launch.settled_at_start, 1);
         let second_title = "Parcels are signed for at the side door";
@@ -33963,23 +34008,188 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
-    /// An approval that the gating owner recorded and that the steward
-    /// never applied (the gateway ended in between) is not guessed at when
-    /// the gateway starts: nothing is committed and nothing is discarded,
-    /// and the promotion keeps waiting for its own expiry.
+    /// A gateway that ended between an approval and its settlement: a
+    /// launch whose steward does not listen raises a gate, the host
+    /// approves it as `approver`, and the gateway stops. What it kept, the
+    /// note and the gate's id.
+    async fn ended_after_an_approval(approver: &str) -> (State, String, String) {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let decided = launch.decide(&pending_id, approver, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        assert_eq!(decided["result"]["outcome"], json!("allowed"), "{decided}");
+        launch.nothing_applied(&pending_id, &note).await;
+        (launch.shut_down().await, note, pending_id)
+    }
+
+    /// A gateway that ended between an approval and its settlement left an
+    /// approval nobody applied. The next start applies it: the staged batch
+    /// is committed, as the notice of the approval would have committed it,
+    /// and once. A later start finds the promotion committed and commits
+    /// nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_approval_recorded_and_never_applied_is_left_as_it_is_at_the_next_start() {
-        let launch = Launch::start(State::new(), None, Steward::NotListening).await;
+    async fn an_approval_no_steward_applied_is_committed_at_the_next_start_once() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+
+        let launch = Launch::start(state, json!({}), Steward::Listening).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start applies the approval"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        assert!(launch.pending().await.is_empty());
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.settled_at_start, 0,
+            "a second start commits nothing more"
+        );
+        assert_eq!(launch.promotion(&pending_id), "committed");
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "the note is in the mob's shared memory once"
+        );
+        let _ = launch.shut_down().await;
+    }
+
+    /// An approval is applied under the write limit the steward has when it
+    /// is applied. An approval nobody applied, of a promotion into a scope
+    /// the steward may no longer write, publishes nothing at the next
+    /// start: the promotion is expired, as the notice of an approval
+    /// expires one under that limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_whose_write_scope_was_removed_is_expired_at_the_next_start() {
+        let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+
+        let launch = Launch::start(
+            state,
+            json!({ "write_scopes": "identity" }),
+            Steward::Listening,
+        )
+        .await;
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "nothing is published into a scope the steward may not write"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
+        let _ = launch.shut_down().await;
+    }
+
+    /// The start applies an approval only where the gating audit shows it
+    /// was made as the approver the gate named. The gating owner refuses
+    /// any other, so its audit shows none: the stored audit is changed by
+    /// hand here. An approval the audit shows as another approver's, and an
+    /// approval of a gate whose creation row the audit no longer holds,
+    /// commit nothing: the promotion is left as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_the_audit_does_not_show_as_the_named_approvers_commits_nothing() {
+        #[derive(Debug, Clone, Copy)]
+        enum Audit {
+            NamesAnotherApprover,
+            HoldsNoCreationRow,
+        }
+        for audit in [Audit::NamesAnotherApprover, Audit::HoldsNoCreationRow] {
+            let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
+            let mut stored = state.gating_state().await;
+            let created = stored
+                .audit
+                .iter()
+                .position(|row| {
+                    row.event_type == "pending_created"
+                        && row.pending_id.as_deref() == Some(pending_id.as_str())
+                })
+                .expect("the stored audit holds the row of the gate's creation");
+            match audit {
+                Audit::NamesAnotherApprover => {
+                    stored.audit[created].detail["requested_approver"] = json!(APPROVER);
+                }
+                Audit::HoldsNoCreationRow => {
+                    stored.audit.remove(created);
+                }
+            }
+            state.store_gating_state(Some(&stored)).await;
+
+            let launch = Launch::start(state, json!({}), Steward::Listening).await;
+            assert_eq!(launch.settled_at_start, 0, "{audit:?}");
+            assert!(launch.pending().await.is_empty(), "{audit:?}");
+            launch.nothing_applied(&pending_id, &note).await;
+            let _ = launch.shut_down().await;
+        }
+    }
+
+    /// A commit and the settlement that follows it are two writes. A
+    /// gateway that ended between them left a published batch behind a
+    /// promotion that still waits. The next start replays the approval,
+    /// finds the batch's token burnt and publishes nothing twice. For a
+    /// promotion made from a note the store's records tell that the batch
+    /// was applied (the note is tombstoned, and a record of the mob's
+    /// shared memory names it as its source), so the promotion is settled
+    /// committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_published_before_its_promotion_was_settled_is_settled_committed_at_the_next_start()
+     {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
         let (note, gate) = launch.raise(TITLE, BODY).await;
         let pending_id = id_of(&gate);
         let decided = launch.decide(&pending_id, OTHER, "approve").await;
         assert!(decided["error"].is_null(), "{decided}");
-        launch.nothing_applied(&pending_id, &note).await;
+        launch.commit_staged_batch_of(&pending_id).await;
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
 
         let launch = launch.restart().await;
-        assert_eq!(launch.settled_at_start, 0);
-        assert!(launch.pending().await.is_empty(), "the gate was decided");
-        launch.nothing_applied(&pending_id, &note).await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "committed",
+            "the start settles the promotion as what its batch did"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The same window for a promotion made from a proposal. The record its
+    /// batch creates names no source, so nothing the steward reads tells
+    /// that the batch was applied: the next start publishes nothing twice,
+    /// and settles that promotion expired.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_published_before_its_promotion_was_settled_is_settled_expired_at_the_next_start()
+     {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let pending_id = id_of(&launch.gate_of(&proposal).await);
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.commit_staged_batch_of(&pending_id).await;
+        assert_eq!(launch.promotion(&pending_id), "pending");
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+
+        let launch = launch.restart().await;
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        assert_eq!(launch.settled_at_start, 1);
+        assert_eq!(
+            launch.shared_titles().await,
+            vec![TITLE.to_string()],
+            "nothing is published twice"
+        );
         let _ = launch.shut_down().await;
     }
 
@@ -33989,7 +34199,7 @@ mod steward_promotion_gate_tests {
     /// approver commits it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_escalation_the_steward_did_not_hear_is_followed_at_the_next_start() {
-        let launch = Launch::start(State::new(), None, Steward::NotListening).await;
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
         launch
             .runtime
             .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
@@ -34044,20 +34254,7 @@ mod steward_promotion_gate_tests {
         let (note, gate) = launch.raise(TITLE, BODY).await;
         let proposed_title = "Parcels are signed for at the side door";
         let proposed_body = "The front door takes no deliveries.";
-        let proposal = launch
-            .store
-            .propose(
-                &MemoryScope::Mob {
-                    realm: REALM.to_string(),
-                    mob: MOB.to_string(),
-                },
-                note_of(proposed_title, proposed_body),
-                MemoryAuthor::Agent {
-                    identity: AUTHOR.to_string(),
-                },
-            )
-            .await
-            .expect("the agent's proposal");
+        let proposal = launch.propose(proposed_title, proposed_body).await;
         let taint = launch
             .store
             .pending_proposals(REALM, 8)
@@ -34228,6 +34425,43 @@ mod steward_promotion_gate_tests {
         let launch = launch.restart().await;
         assert_eq!(launch.settled_at_start, 0);
         assert_eq!(launch.waiting_promotions().await, before);
+        let _ = launch.shut_down().await;
+    }
+
+    /// A promotion whose gate has ended and that nobody has settled still
+    /// waits: the read lists it with no gate, so the host sees that nothing
+    /// decides it. The next start settles it (here as the rejection it
+    /// missed), and the read lists it no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_read_lists_a_promotion_whose_gate_ended_unsettled_with_no_gate() {
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+
+        let waiting = launch.waiting_promotions().await;
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0]["pending_id"], json!(pending_id), "{waiting:?}");
+        assert_eq!(
+            waiting[0]["gate"],
+            Value::Null,
+            "no gate is open for it: {waiting:?}"
+        );
+        assert_eq!(waiting[0]["source"]["title"], json!(TITLE), "{waiting:?}");
+
+        let launch = launch.restart().await;
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "denied",
+            "the start settles it as the rejection it missed"
+        );
+        assert_eq!(launch.settled_at_start, 1);
+        assert!(launch.waiting_promotions().await.is_empty());
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
         let _ = launch.shut_down().await;
     }
 }

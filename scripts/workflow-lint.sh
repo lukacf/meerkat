@@ -129,17 +129,28 @@ uncommented() {
 # report_blocked_event FILE: one line, in the linter's form, for each place
 # where FILE's top-level `on:` names the blocked event, however YAML writes
 # it there: the key of a mapping, an item of a sequence, the scalar itself,
-# or a name inside a flow collection. The name anywhere else in the file (a
-# comment, an input, a condition, a script) is not an event. Sets
-# `blocked_found`.
+# or a name inside a flow collection, which may start on the key's line or
+# on the line after it. The name anywhere else in the file (a comment, an
+# input, a condition, a script) is not an event. Sets `blocked_found`.
 blocked_found=false
 report_blocked_event() {
-  local file="$1" line text name prefix number=0 indent=0 top=-1 child=-1 open=0 base=0 state=before
+  local file="$1" line text name prefix value number=0 indent=0 top=-1 child=-1 open=0 state=before
   local key_pattern="^(\"on\"|'on'|on)[[:space:]]*:(.*)\$"
   local name_pattern="^(.*[^A-Za-z0-9_])?${blocked_event}([^A-Za-z0-9_].*)?\$"
   found_at() {
     echo "${file}:${number}:$1: event \"${blocked_event}\" ${blocked_reason} [blocked-event]"
     blocked_found=true
+  }
+  # flow_text TEXT COLUMN: TEXT, which starts after COLUMN characters of the
+  # line, is a scalar or (part of) a flow collection. Reports the event's
+  # name in it and counts the collections it leaves open.
+  flow_text() {
+    uncommented "$1"
+    if [[ "${bare}" =~ ${name_pattern} ]]; then
+      prefix="${BASH_REMATCH[1]-}"
+      found_at "$(($2 + ${#prefix} + 1))"
+    fi
+    open=$((open + depth))
   }
   while IFS= read -r line || [[ -n "${line}" ]]; do
     number=$((number + 1))
@@ -154,29 +165,20 @@ report_blocked_event() {
         if [[ "${text}" == "---" || "${text}" == "--- "* || "${text}" == "%"* ]]; then continue; fi
         if ((top < 0)); then top="${indent}"; fi
         if ((indent != top)) || ! [[ "${text}" =~ ${key_pattern} ]]; then continue; fi
-        base=$((${#line} - ${#BASH_REMATCH[2]}))
-        uncommented "${BASH_REMATCH[2]}"
+        value="${BASH_REMATCH[2]}"
+        uncommented "${value}"
         if [[ -z "${bare//[[:space:]]/}" ]]; then
           state=block
           continue
         fi
         # A value on the key's own line: a scalar or a flow collection, which
         # may go on over the next lines until its brackets close.
-        if [[ "${bare}" =~ ${name_pattern} ]]; then
-          prefix="${BASH_REMATCH[1]-}"
-          found_at "$((base + ${#prefix} + 1))"
-        fi
-        open="${depth}"
+        flow_text "${value}" "$((${#line} - ${#value}))"
         if ((open <= 0)); then break; fi
         state=flow
         ;;
       flow)
-        uncommented "${line}"
-        if [[ "${bare}" =~ ${name_pattern} ]]; then
-          prefix="${BASH_REMATCH[1]-}"
-          found_at "$((${#prefix} + 1))"
-        fi
-        open=$((open + depth))
+        flow_text "${line}" 0
         if ((open <= 0)); then break; fi
         ;;
       block)
@@ -184,7 +186,17 @@ report_blocked_event() {
         # its key's own indentation.
         if ((indent < top)); then break; fi
         if ((indent == top)) && [[ "${text}" != "-" && "${text}" != -[[:space:]]* ]]; then break; fi
-        if ((child < 0)); then child="${indent}"; fi
+        if ((child < 0)); then
+          child="${indent}"
+          # The value may also be a flow collection that starts on the line
+          # after the key.
+          if [[ "${text}" == "["* || "${text}" == "{"* ]]; then
+            flow_text "${line}" 0
+            if ((open <= 0)); then break; fi
+            state=flow
+            continue
+          fi
+        fi
         if ((indent != child)); then continue; fi
         uncommented "${text}"
         name="${bare}"
@@ -192,7 +204,7 @@ report_blocked_event() {
           name="${name#-}"
           name="${name#"${name%%[![:space:]]*}"}"
         fi
-        base=$((indent + ${#bare} - ${#name}))
+        prefix="${bare%"${name}"}"
         name="${name%%:*}"
         name="${name%"${name##*[![:space:]]}"}"
         case "${name}" in
@@ -205,7 +217,7 @@ report_blocked_event() {
             name="${name%\'}"
             ;;
         esac
-        if [[ "${name}" == "${blocked_event}" ]]; then found_at "$((base + 1))"; fi
+        if [[ "${name}" == "${blocked_event}" ]]; then found_at "$((indent + ${#prefix} + 1))"; fi
         ;;
     esac
   done < "${file}"

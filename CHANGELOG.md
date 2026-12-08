@@ -37,6 +37,13 @@ them.
 
 ### Added
 
+- Machine verification exercises 43 placed-completion custody and replay
+  actions through the original lifecycle and recovery paths. Seven real TLC
+  controls detect missing replay/recovery coverage, broken partition or
+  sequence updates, and overlapping replay guards. Eleven remaining guard
+  pairs receive conditional proofs from the existing invariants, with native
+  assumption-removal controls and an independent finite oracle.
+
 - Remote-turn TLC coverage now requires 29 original actions across Running,
   Stopped and Completed, with separate committed/resolved replay paths and
   controls for missing coverage, broken custody partitions and guard overlap.
@@ -232,6 +239,14 @@ them.
   approval refusals, so no caller is answered differently. The fix removes
   six overlapping transition pairs across Idle, Attached and Running.
 
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which
@@ -294,7 +309,7 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
-- A compaction no longer keeps a session idle after its run. With a memory
+- Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
   built the session's whole semantic memory index again from the database,
@@ -346,6 +361,89 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- A wait's deadline now wakes the holder of the item when the holder's claim
+  names it by its name alone. A member that claims an item as itself writes
+  an agent owner key that holds its name and no mob
+  (`{"kind": "agent", "id": "<its name>"}`), and the wake a timed-out wait
+  owes such a holder stayed owed with no end: nobody was woken, a restart
+  changed nothing, and the waiter was not told. The guide said so ("A bare
+  agent name does not tell the host which member to wake"); that sentence is
+  replaced, and a deployment now sees wakes for holders named by a name that
+  it did not get before. This applies without configuration.
+  - **Who is woken.** The members of a mob write to the WorkGraph realm of
+    their mob and to no other, so the host resolves such a key in the mob
+    whose realm the wait is in. That mob's host says which member the name
+    names: the member whose id it is, or whose id is the name written as a
+    member id, so a member named `team:alice`, seated as `mk--team_calice`,
+    is named by either spelling. Where exactly one member is named it is
+    woken once, inside the fired occurrence that carries the wake, exactly
+    as a member named by its member owner key
+    (`mob/<mob_id>/agent/<agent_identity>`) is. The member the claim names
+    is woken, not the member that made the call. A namesake in another mob
+    is not woken.
+  - **Where a holder is woken.** In a mob's realm a holder is woken only
+    when its key names a member of that mob: by its member owner key, or by
+    a name alone that is the member's roster id or its name. A holder named
+    by a member owner key is not woken in any other realm: the wait is told,
+    and the wake ends as undeliverable seven days after the deadline. A
+    holder that is a session is woken in every realm, as before.
+  - **Until when.** A holder named by a name alone is woken only if the host
+    can name it within seven days after the wait's deadline. A member of a
+    mob that is stopped, or cannot be read, keeps its wake owed and gets it
+    when the mob runs again within that time; after it the wake ends as
+    undeliverable and nobody is woken. A member named by its member owner
+    key has no such limit.
+  - **What the wake says.** The name decides who is woken and nothing of
+    what the wake says. On a store that keeps named audiences, the wake of
+    a member a name names is judged for the key the claim wrote, as every
+    wake is, and once more for that member under its member owner key, as
+    its own tool calls are bound: the member is told why the wait ended
+    only where the host gives the item to both, and otherwise only that a
+    wait on the item ended.
+  - **Wakes that are already owed.** A host that starts treats the wakes it
+    already owes to holders named by a name alone by the same rule, in its
+    first pass: where the wait's deadline is no more than seven days past,
+    the member the name names is woken once; an older wake ends as
+    undeliverable and wakes nobody. So an upgrade can deliver wakes for the
+    deadlines of the last seven days, and for no older ones. The end of such
+    an old wake is a write a host makes when it starts; it ends no other
+    wake then.
+  - **A name that wakes nobody has an end.** A name that names no member of
+    the realm's mob, or two; a name alone in a realm that is no mob's; a
+    name alone once the seven days have passed: the wait is told, and the
+    wake ends as undeliverable at the wait's deadline plus seven days.
+    `workgraph_wait_status` and `workgraph/waits` read it as `owed` until
+    then and as `undeliverable` from then on. A waiter that a raw call names
+    by a name alone is resolved, woken and ended as a holder is. An owner
+    of kind `principal`, `label` or `mob` is not woken, as before, and its
+    wake stays owed and listed.
+  - **For a host.** `SurfaceScheduleMobHost` has a new provided method,
+    `member_named`, answered with the new `MobMemberNamed`. A mob host that
+    wraps another forwards it; one that does not leaves a holder named by a
+    name owed until the seven days have passed, when its wake ends as
+    undeliverable. `meerkat-mob-mcp` exports `member_named_in`, the stock
+    answer over one mob's handle, for a host that serves a mob through a
+    lane of its own, and `meerkat-core` exports `mob_id_of_realm`, the
+    inverse of `mob_realm_id`. `WorkWaitHost` in `meerkat-workgraph` gains
+    `owed_wake_as_also_given_to`, which judges what an owed wake says for a
+    second reader and only ever withholds more. The description of the
+    `workgraph_wait` tool, the `workgraph-workflow` skill and the WorkGraph
+    guide and reference say which holders are woken.
+- The words of a wait's deadline wake say how the item stood when the
+  deadline passed. A wake is delivered after its deadline, sometimes long
+  after (a member of a stopped mob gets it when the mob runs again), and
+  nothing reads the item again then, so words in the present tense could be
+  untrue when they were read. A deadline wake now ends `its deadline passed
+  and the item was still open then` (it read `and the item is still open`),
+  and the holder's wake begins `A wait on work item <id>, which you held
+  then, ended:` (it read `which you hold`). The endings of a wait for
+  evidence and of a wait on a checklist follow: `the item had no new
+  evidence then`, `the checklist was not complete then`, `no entry had
+  gained evidence then`. The other endings, the wake's typed facts and what
+  ends a wait are unchanged. A host, a prompt or a test that matches the
+  earlier words needs the new ones; the reference says that a wake reports
+  the state at the deadline and that its reader reads the item before it
+  acts.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

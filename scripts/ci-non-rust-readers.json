@@ -2997,6 +2997,13 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
           "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
           "mob_remote_turn_custody_tlc_covers_every_required_action",
           "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
@@ -3012,7 +3019,8 @@
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
-          "crates/xtask/src/machines/submit_rejection.rs"
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs"
         ]
       }
     ],
@@ -3024,6 +3032,13 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
           "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
           "mob_remote_turn_custody_tlc_covers_every_required_action",
           "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
@@ -3039,7 +3054,8 @@
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
-          "crates/xtask/src/machines/submit_rejection.rs"
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs"
         ]
       }
     ],
@@ -3051,6 +3067,13 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
           "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
           "mob_remote_turn_custody_tlc_covers_every_required_action",
           "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
@@ -3066,7 +3089,8 @@
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
-          "crates/xtask/src/machines/submit_rejection.rs"
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs"
         ]
       }
     ],
@@ -3089,6 +3113,13 @@
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
           "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
           "mob_remote_turn_custody_tlc_covers_every_required_action",
           "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
@@ -3104,7 +3135,8 @@
         "sources": [
           "crates/xtask/src/machines/mob_member_removal.rs",
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
-          "crates/xtask/src/machines/submit_rejection.rs"
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs"
         ]
       }
     ],

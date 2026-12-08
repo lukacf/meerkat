@@ -2769,7 +2769,7 @@ fn exclusivity_action_ratchet_checks_each_machine_boundary() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
             "MeerkatMachine" => 21,
-            "MobMachine" => 55,
+            "MobMachine" => 44,
             _ => 0,
         };
         let at_limit = ExclusivityActionCensus {

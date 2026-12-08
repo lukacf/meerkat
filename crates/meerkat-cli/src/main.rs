@@ -19220,6 +19220,29 @@ impl SurfaceScheduleMobHost for CliScheduleMobHost {
         }
     }
 
+    /// Which member of a mob a name names is the stock mob host's to say,
+    /// over the hydrated mob state. The question is put for a delivery,
+    /// inside a fired occurrence, so the mob state is hydrated for it as a
+    /// delivery hydrates it. A mob state that cannot be hydrated now is no
+    /// statement about the name: the question is put again.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        match get_or_hydrate_cli_mob_state(
+            &self.scope,
+            Arc::clone(&self.service),
+            Arc::clone(&self.runtime_adapter),
+            Arc::clone(&self.mob_state_cache),
+        )
+        .await
+        {
+            Ok(state) => {
+                meerkat_mob_mcp::MobMcpScheduleHost::new(state)
+                    .member_named(mob_id, name)
+                    .await
+            }
+            Err(_) => meerkat::surface::MobMemberNamed::NotNow,
+        }
+    }
+
     /// A redelivery is the mob host's to decide: its existing-only answer
     /// reads the mob's durable external-delivery record, where the trait
     /// default answers an unproven late one not admitted unread. A mob state

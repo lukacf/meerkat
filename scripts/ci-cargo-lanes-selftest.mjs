@@ -2661,11 +2661,14 @@ if (section()) {
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
-  // caps sized from the cold runs (the comments beside each job).
+  // caps sized from the cold runs (the comments beside each job). The
+  // published floor compiles cold on the first push after a Core release,
+  // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
     ["integration", 30, 110],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
+    ["published-floor", 60, 180],
   ]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: /.test(line));
     assert.equal(

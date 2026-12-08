@@ -11970,11 +11970,24 @@ impl MobActor {
     }
 
     /// Whether an authenticated `BindHost` rejection proves that the host
-    /// could not have installed the offered binding. Only causes emitted
-    /// strictly before host persistence belong here. `AlreadyBound` and
-    /// `Internal` are deliberately excluded: either can arrive after an
-    /// earlier exact bind committed (including a lost ACK or post-persist
-    /// trust-install failure).
+    /// installed nothing for this request. Every cause the host answers
+    /// before or instead of persistence belongs here: the causes that are
+    /// facts of the request alone, and the rejections of the host's binding
+    /// machine, which answers each of them without an update.
+    ///
+    /// `AlreadyBound` is one of those. The host holds a binding for this mob
+    /// id that is not this request's (another supervisor's, for one), and
+    /// the request changed nothing there. It does not say whose binding that
+    /// is, and for a bind with no earlier attempt unfinished it need not:
+    /// the controller then holds no bind of its own that could have
+    /// committed at the host. Over an unfinished bind the caller keeps the
+    /// stop for every rejection, since the binding the host holds may be
+    /// that earlier attempt's own.
+    ///
+    /// `Internal` is deliberately excluded: it can follow a durable write
+    /// whose outcome the host could not prove, a supervisor-trust install
+    /// that failed after the binding became durable, or a host that already
+    /// fail-stopped on such a write.
     fn bind_rejection_certifies_no_remote_effect(
         rejection: &super::bridge_protocol::BridgeRejectionReply,
     ) -> bool {
@@ -11989,6 +12002,7 @@ impl MobActor {
                     | super::bridge_protocol::BridgeRejectionCause::AddressMismatch
                     | super::bridge_protocol::BridgeRejectionCause::StaleFence
                     | super::bridge_protocol::BridgeRejectionCause::Unsupported
+                    | super::bridge_protocol::BridgeRejectionCause::AlreadyBound
             )
         )
     }
@@ -62096,6 +62110,10 @@ impl MobActor {
             let rejection_error = Self::bridge_rejection_error(rejection.clone());
             if Self::bind_rejection_certifies_no_remote_effect(&rejection) {
                 if bind_anchor_is_new {
+                    // The host refused this bind and changed nothing, and no
+                    // earlier attempt of it is unfinished: a definite
+                    // refusal. Its record is closed as no effect and the
+                    // actor goes on.
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
                     {
@@ -62105,6 +62123,10 @@ impl MobActor {
                         .rollback_supervisor_recipient_trust(&peer, install, rejection_error)
                         .await);
                 }
+                // An earlier attempt of this bind is unfinished. The host's
+                // refusal of this one does not say what became of that one
+                // (the binding the host holds may be its own), so the
+                // outcome stays uncertain.
                 return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));
             }
             return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));

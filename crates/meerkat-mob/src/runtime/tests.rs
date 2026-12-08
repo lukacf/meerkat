@@ -105442,22 +105442,25 @@ async fn test_bind_host_surfaces_typed_rejection_and_retries() {
     assert_eq!(report.host_id, stub.peer_id.to_string());
 }
 
-/// `AlreadyBound` and `Internal` do not certify non-acceptance: both can be
-/// returned after the exact binding became durable (lost prior ACK or
-/// post-persist supervisor-trust installation failure). The controller must
-/// retain its trust/pending obligation and fail-stop for cold exact replay.
+/// `Internal` does not certify non-acceptance: it can be returned after the
+/// exact binding became durable (a durable write the host could not prove, or
+/// a post-persist supervisor-trust installation failure). `Unavailable` is no
+/// answer of a host of this tree to a bind, so it proves nothing either. The
+/// controller must retain its trust/pending obligation and fail-stop for cold
+/// exact replay. `AlreadyBound` on a first bind is a definite refusal, pinned
+/// by `test_bind_host_already_bound_on_a_first_bind_is_refused_and_the_mob_keeps_running`.
 #[tokio::test]
 async fn test_bind_host_ambiguous_rejections_quarantine_instead_of_rolling_back() {
     let _serial = lock_real_comms_tests();
 
     for (label, cause) in [
         (
-            "already-bound",
-            super::bridge_protocol::BridgeRejectionCause::AlreadyBound,
-        ),
-        (
             "internal",
             super::bridge_protocol::BridgeRejectionCause::Internal,
+        ),
+        (
+            "unavailable",
+            super::bridge_protocol::BridgeRejectionCause::Unavailable,
         ),
     ] {
         let (handle, mob_id, runtime_metadata) =

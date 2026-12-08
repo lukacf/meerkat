@@ -5159,8 +5159,12 @@ fn build_tool_defs_with_profile_support(
              Each fact is {\"state\": \"observed\", \"value\": ...} or {\"state\": \
              \"not_observed\", \"cause\": \"never_observed\"}. An observed 0 is a zero; a \
              fact that was not read is never a zero. `in_flight` and `health` are as of the \
-             member's last status read: call mob_check_member on the member to read them \
-             again. `parked` is read as this call is answered.\n\n\
+             last mob_check_member call that observed the member: call mob_check_member on \
+             the member to read them again. A call that meets the member in a turn may \
+             answer without observing it. These two facts then stay as they were, or \
+             never_observed if no call has observed the member, and that call's own \
+             `progress.run_state` says whether a run is open. `parked` is read as this \
+             call is answered.\n\n\
              WHEN TO USE:\n\
              Before you send a member more work, or to see whether a member is backed up or \
              wedged. It reads local state, sends nothing to the member and does not wake it.",

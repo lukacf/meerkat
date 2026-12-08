@@ -112,7 +112,32 @@ them.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
 
+### Changed
+
+- **The self-tests that run on every CI event fit a pull request's budget
+  again.** The two jobs that run the planner's self-tests on every event
+  (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
+  15 to 23 minutes each on a hosted runner, past the gate's 18 minutes of
+  lane execution, so the `CI gate` failed pull requests whose every job had
+  passed. Nothing they check was dropped. Each Make target runs its
+  independent groups of scripts at once; the lane classifier's contracts
+  are shared out over worker processes (`scripts/ci-selftest-sections.mjs`,
+  each block run by exactly one worker); the planner counts a package's Rust
+  lines in bytes and keeps the count between plans, under the listing of the
+  directory's `.rs` files; the reader guard scans the sources in about half
+  the time and memory, and its contract test runs two scans at a time; and
+  the gate rows that run the TLC lane over a stand-in tlc start their
+  independent runs at once, in two groups
+  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
+  classifier target runs side by side. CI only.
+
 ### Fixed
+
+- Image-admission guards no longer overlap when a scoped image operation is
+  already active and a new request also lacks approval or has been denied.
+  The 0.9.21 dispatch priority is preserved: scoped conflict precedes both
+  approval refusals, so no caller is answered differently. The fix removes
+  six overlapping transition pairs across Idle, Attached and Running.
 
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing

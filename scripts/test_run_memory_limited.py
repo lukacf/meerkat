@@ -18,6 +18,7 @@ Nothing else in the copies differs from the scripts.
 
 from pathlib import Path
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -95,6 +96,16 @@ esac
 
 NOTHING = "#!/usr/bin/env bash\nexit 0\n"
 
+SLOW_UNITS = r"""#!/usr/bin/env bash
+# Stand-in for awk: one of the sampler's unit conversions (`-v kib=`) takes a
+# tenth of a second, so that a reading spends its time where its lines are
+# put together, inside command substitutions that have another after them.
+if [[ "${1:-}" == "-v" && "${2:-}" == kib=* ]]; then
+  sleep 0.1
+fi
+exec "@AWK@" "$@"
+"""
+
 
 def group_outlives(group, seconds):
     """Whether a process of the process group is still there after `seconds`."""
@@ -124,7 +135,7 @@ class Machine:
     free space on its disk, and what its sudo does."""
 
     def __init__(self, root, *, memory_kib=RUNNER_MEMORY_KIB, swap_kib=IMAGE_SWAP_KIB, sudo="act",
-                 disk_free_kib=100 * GIB_KIB, own_swap_file_in_use=False, sampler=True):
+                 disk_free_kib=100 * GIB_KIB, own_swap_file_in_use=False, sampler=True, slow_units=False):
         self.root = Path(root)
         self.files = self.root / "machine"
         self.bin = self.root / "bin"
@@ -150,6 +161,9 @@ class Machine:
         for name, text in (("sudo", SUDO), ("df", DF), ("ps", NOTHING), ("free", NOTHING)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
+        if slow_units:
+            (self.bin / "awk").write_text(SLOW_UNITS.replace("@AWK@", shutil.which("awk")))
+            (self.bin / "awk").chmod(0o755)
         (self.bin / "sudo-mode").write_text(sudo)
         (self.bin / "sudo-calls").write_text("")
         (self.bin / "swap-file-mib").write_text("0\n")
@@ -404,17 +418,22 @@ class RunMemoryLimitedTests(unittest.TestCase):
     def test_the_script_ends_with_the_build_whatever_the_sampler_is_doing(self):
         """The sampler used to stop through a trap handler. bash 5.2.21 loses
         a handler when the signal arrives while one command substitution of
-        a command runs and another follows, and a reading is made of such
-        commands: the sampler ran on, and the script waited for it without
-        end, in about 6 of 100 builds that ended during the first reading.
-        Builds of 0 to 300 ms end at every moment of that reading. None may
-        hold the script, and none may leave a process behind."""
-        machine = self.machine(sudo="refuse")
-        for milliseconds in range(0, 301, 10):
-            with self.subTest(milliseconds=milliseconds):
-                result = machine.run("sleep", f"{milliseconds / 1000:.2f}", timeout=10)
+        a command runs and another follows in it: the handler runs inside the
+        parse of the next one, where its own text does not parse. A reading
+        is made of such commands. The sampler then ran on, and the script
+        waited for it without end: in 3 of 49 calls whose build ended at
+        once. Here a reading spends a tenth of a second in each such
+        substitution, and builds of 0.1 to 0.8 s end one in each tenth, so
+        some end inside one. None may hold the script, leave a process
+        behind, or make the sampler print a syntax error."""
+        machine = self.machine(sudo="refuse", slow_units=True)
+        for tenths in range(1, 9):
+            with self.subTest(tenths=tenths):
+                result = machine.run("sleep", f"0.{tenths}", timeout=10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("unexpected EOF", result.stderr)
                 self.assertNotIn("Killed", result.stderr)
+                self.assertIn(f"### {LABEL}: memory during the build step", result.stdout)
 
     def test_the_windows_build_runs_through_the_script(self):
         """The cross-build of the four Windows binaries is the build that

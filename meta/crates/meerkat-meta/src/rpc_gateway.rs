@@ -29716,15 +29716,33 @@ mob = true
             "one helper build: {:?}",
             delegation.builds
         );
+        let [call] = delegation.calls.as_slice() else {
+            panic!("one host tool call: {:?}", delegation.calls);
+        };
+        // The call's params are its routing scope, the tool and its
+        // arguments, and what the call has left of the host tool call time
+        // limit, which every `callback/call_tool` names.
+        let mut routed = call.clone();
+        let time_left_ms = routed
+            .as_object_mut()
+            .and_then(|params| params.remove("time_limit_ms"));
         assert_eq!(
-            delegation.calls,
-            vec![json!({
+            routed,
+            json!({
                 "scope_id": helper_scopes[0],
                 "tool": HOST_TOOL,
                 "arguments": {},
-            })],
+            }),
             "builds: {:?}",
             delegation.builds
+        );
+        let limit_ms = crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64;
+        assert!(
+            time_left_ms
+                .as_ref()
+                .and_then(Value::as_u64)
+                .is_some_and(|left| left > 0 && left <= limit_ms),
+            "the call names what it has left of the {limit_ms} ms limit: {call}"
         );
     }
 

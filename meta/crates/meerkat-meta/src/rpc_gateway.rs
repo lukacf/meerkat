@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::contact_directory::ContactDirectory;
-use crate::identity_first::gateway_bridges::SDK_CALLBACK_SOURCE_ID;
+use crate::identity_first::gateway_bridges::{CallbackToolDiscovery, SDK_CALLBACK_SOURCE_ID};
 use crate::runtime::cross_mob_control::{ControlAuthorizer, ControlGrantTable, ControlListenAddr};
 use crate::shutdown_signal::ShutdownSignal;
 use crate::unified_runtime::EventLogError;
@@ -15058,9 +15058,9 @@ impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBri
 
 /// One SDK-registered callback tool as it crosses the `callback/build_agent`
 /// response wire: a bare name string (legacy shape) or
-/// `{name, description?, input_schema?}` so the agent — and the live
-/// projection's `live_visible_tool_defs` — see the real argument schema
-/// instead of the permissive `{"type": "object"}` placeholder.
+/// `{name, description?, input_schema?, discovery?}`, so that the agent and
+/// the live projection's `live_visible_tool_defs` see the real argument
+/// schema instead of the permissive `{"type": "object"}` placeholder.
 struct CallbackToolSpec {
     name: String,
     description: Option<String>,
@@ -15069,6 +15069,9 @@ struct CallbackToolSpec {
     /// The installed artifact this tool's handler came from; verified against
     /// the host's installed artifacts before the build publishes any tool.
     artifact: Option<meerkat_core::ToolArtifactRef>,
+    /// Whether the tool is sent with every request or may wait behind the
+    /// member's deferred tool catalog. A bare name is inline.
+    discovery: CallbackToolDiscovery,
 }
 
 /// Typed outcome of the runtime-inbox backlog read behind the
@@ -15801,6 +15804,7 @@ impl CallbackToolSpec {
                 input_schema: None,
                 execution: ToolExecutionContract::default(),
                 artifact: None,
+                discovery: CallbackToolDiscovery::default(),
             });
         }
         let Some(object) = value.as_object() else {
@@ -15850,12 +15854,14 @@ impl CallbackToolSpec {
                     .map_err(|error| format!("tool '{name}' artifact is invalid: {error}"))?,
             ),
         };
+        let discovery = CallbackToolDiscovery::of_wire_tool(&name, object)?;
         Ok(Self {
             name,
             description,
             input_schema,
             execution,
             artifact,
+            discovery,
         })
     }
 }
@@ -15941,7 +15947,7 @@ impl CallbackToolDispatcher {
         tools: Vec<CallbackToolSpec>,
         detached_jobs: Option<DetachedCallbackJobRuntime>,
     ) -> Self {
-        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract)> = tools
+        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract, CallbackToolDiscovery)> = tools
             .into_iter()
             .map(|tool| {
                 (
@@ -15965,17 +15971,23 @@ impl CallbackToolDispatcher {
                         }),
                     }),
                     tool.execution,
+                    tool.discovery,
                 )
             })
             .collect();
         let tool_defs = entries
             .iter()
-            .map(|(tool, _)| Arc::clone(tool))
+            .map(|(tool, _, _)| Arc::clone(tool))
             .collect::<Vec<_>>();
+        // A tool that opted into discovery is a deferred entry, owned by the
+        // SDK host's callback source; every other tool is the inline entry it
+        // always was.
         let tool_catalog = entries
             .into_iter()
-            .map(|(tool, execution)| {
-                ToolCatalogEntry::session_inline(tool, true).with_execution_contract(execution)
+            .map(|(tool, execution, discovery)| {
+                discovery
+                    .catalog_entry(tool)
+                    .with_execution_contract(execution)
             })
             .collect::<Vec<_>>();
         let reconcile_registered_catalog = detached_jobs
@@ -30390,6 +30402,17 @@ comms = true
                     .filter(|tool| HOST_TOOLS.iter().any(|name| tool.name == *name))
             ),
         );
+        let mut sizes = first
+            .iter()
+            .map(|tool| {
+                (
+                    definition_volume(std::iter::once(tool)),
+                    tool.name.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sizes.sort_unstable_by(|left, right| right.cmp(left));
+        eprintln!("bytes by definition, largest first: {sizes:?}");
     }
 
     /// The bytes of name, description and input schema of `tools`: the

@@ -35237,13 +35237,15 @@ mod steward_promotion_gate_tests {
         }
     }
 
-    /// The host's Rust door takes a decision under an empty approver id,
-    /// which the stdio door refuses, and the gating owner records the
-    /// approval under that id. An approver id that is empty says nobody:
-    /// where no steward applied such an approval, the next start applies
-    /// none, and the promotion is left as it is.
+    /// No door takes a decision under an empty approver id: the stdio door
+    /// refuses one, and so does the host's Rust door. The Rust door of an
+    /// earlier release took one and recorded the approval under the empty
+    /// id: the stored audit is changed by hand here to hold such an
+    /// approval. An approver id that is empty says nobody, so where no
+    /// steward applied the approval, the next start applies none, and the
+    /// promotion is left as it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_approval_made_under_an_empty_approver_id_is_not_applied_at_the_next_start() {
+    async fn an_approval_recorded_under_an_empty_approver_id_is_not_applied_at_the_next_start() {
         let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
         let (note, gate) = launch.raise(TITLE, BODY).await;
         let pending_id = id_of(&gate);
@@ -35253,26 +35255,28 @@ mod steward_promotion_gate_tests {
             json!(-32602),
             "the stdio door refuses an empty approver id: {refused}"
         );
-        let decided = launch
-            .runtime
-            .decide_gating_action(GatingDecideRequest {
-                pending_id: pending_id.clone(),
-                approver_id: String::new(),
-                decision: GatingDecision::Approve,
-                reason: None,
-            })
-            .await
-            .expect("the Rust door takes a decision under an empty approver id");
-        assert_eq!(decided.approver_id, "");
+        assert_eq!(
+            launch
+                .runtime
+                .decide_gating_action(GatingDecideRequest {
+                    pending_id: pending_id.clone(),
+                    approver_id: String::new(),
+                    decision: GatingDecision::Approve,
+                    reason: None,
+                })
+                .await,
+            Err(GatingDecideError::EmptyPrincipal),
+            "the Rust door refuses an empty approver id"
+        );
+        assert_eq!(launch.pending().await.len(), 1, "the gate still waits");
+        let decided = launch.decide(&pending_id, OTHER, "approve").await;
+        assert!(decided["error"].is_null(), "{decided}");
         launch.nothing_applied(&pending_id, &note).await;
         let state = launch.shut_down().await;
-        let stored = state.gating_state().await;
+        let mut stored = state.gating_state().await;
         let approved = stored_row(&stored, "approval_decided", &pending_id);
-        assert_eq!(
-            stored.audit[approved].detail["approver_id"],
-            json!(""),
-            "the owner recorded the approval under the empty id"
-        );
+        stored.audit[approved].detail["approver_id"] = json!("");
+        state.store_gating_state(Some(&stored)).await;
 
         let launch = Launch::start(state, json!({}), Steward::Listening).await;
         assert_eq!(launch.settled_at_start, 0);

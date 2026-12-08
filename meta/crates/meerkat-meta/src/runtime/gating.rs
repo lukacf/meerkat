@@ -2326,6 +2326,56 @@ mod gating_identity_tests {
         );
     }
 
+    /// A decision names who makes it. The host door refuses a decision
+    /// under an empty or blank approver id, as the stdio door does: nothing
+    /// could say whose decision it was. The refusal leaves the request
+    /// pending and the audit as it was, and the same decision under an
+    /// approver id is taken.
+    #[test]
+    fn the_host_door_refuses_a_decision_under_an_empty_approver_id() {
+        let mut owner = owner();
+        let pending_id = owner
+            .evaluate_gating_action(r3())
+            .pending_id
+            .expect("pends");
+        let rows_before = owner.gating_audit.len();
+        for (approver_id, decision) in [
+            ("", GatingDecision::Approve),
+            ("  ", GatingDecision::Approve),
+            ("", GatingDecision::Reject),
+        ] {
+            assert_eq!(
+                owner.decide_gating_action(GatingDecideRequest {
+                    pending_id: pending_id.clone(),
+                    approver_id: approver_id.to_string(),
+                    decision,
+                    reason: None,
+                }),
+                Err(GatingDecideError::EmptyPrincipal),
+                "an approver id of {approver_id:?}"
+            );
+            assert!(
+                owner.gating_pending.contains_key(&pending_id),
+                "the request stays pending"
+            );
+            assert_eq!(
+                owner.gating_audit.len(),
+                rows_before,
+                "a refusal records nothing"
+            );
+        }
+        let decided = owner
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: pending_id.clone(),
+                approver_id: "operator".to_string(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .expect("a decision under an approver id is taken");
+        assert_eq!(decided.approver_id, "operator");
+        assert!(!owner.gating_pending.contains_key(&pending_id));
+    }
+
     #[test]
     fn owner_without_an_epoch_cannot_mint() {
         let mut owner = owner();

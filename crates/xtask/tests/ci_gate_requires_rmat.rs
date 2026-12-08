@@ -1232,9 +1232,23 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let expected = [
         (
             "meerkat",
-            105,
+            110,
             1,
-            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0 + 75.0 + 75.0 + 100.0 + 75.0,
+            // Include the existing playback reserve as well as close custody;
+            // this sum matches the workflow's accumulated 1,494.85 seconds.
+            19.85
+                + 100.0
+                + 400.0
+                + 100.0
+                + 175.0
+                + 75.0
+                + 100.0
+                + 75.0
+                + 75.0
+                + 100.0
+                + 100.0
+                + 75.0
+                + 100.0,
         ),
         ("mob", 55, 1, 19.25 + 100.0 + 100.0 + 75.0),
         ("workgraph", 100, 1, 889.06 + 300.0),

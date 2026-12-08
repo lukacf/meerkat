@@ -37,6 +37,13 @@ them.
 
 ### Added
 
+- TLC now checks live-channel close custody and lost-response replay through
+  the original pending and activated channel paths in Idle, Attached and
+  Running. All 39 actions in the expanded context witness must execute;
+  separate receipt-form runs and controls for missing replay and overlapping
+  custody guards prevent a vacuous pass. The three close-custody pairs remain
+  structurally unproven, and no runtime guard or generated model changes.
+
 - Transition-exclusivity checks now justify twelve live-context deferral/replay
   pairs using the existing channel-binding invariant, with controls that remove
   each necessary assumption. The TLC witness reaches close and recovery

@@ -32,7 +32,9 @@ CASES=(
   'local-action-missing-escaped-key.yml|is no local action of this tree'
   'tooling-checkout-unknown-input.yml|input "componet" is not defined in action "Fixture action"'
   'tooling-checkout-flow-style.yml|through the tooling checkout in a form the lint does not rewrite'
+  'tooling-checkout-reusable-workflow.yml|could not read reusable workflow file'
   'reusable-workflow-missing.yml|could not read reusable workflow file'
+  'uses-holds-an-expression.yml|may hold no expression'
 )
 
 cd "${REPO_ROOT}"

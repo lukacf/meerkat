@@ -970,7 +970,15 @@ jobs:
       - name: The same one again
         uses: ./.github/actions/used-mor
       - {uses: ./.release-tooling/.github/actions/used-more, with: {no-such-input: x}}
+      - id: outputs
+        uses: ./.github/actions/with-id
+      - &again
+        uses: ./.github/actions/anchored
+      - *again
 EOF
+# A step with an `id` is looked up twice, for its outputs and for the action:
+# a miss and a miss from the cache before one step line. An anchored step and
+# its alias are visited at the anchored step's place, twice.
 cat > "$TEST_ROOT/repo-missing-target/.stub-debug/.github/workflows/uses.yml" <<EOF
 [Visitor] VisitStep at line:7,col:9 took 0ms
 [Visitor] VisitStep at line:8,col:9 took 0ms
@@ -988,17 +996,25 @@ cat > "$TEST_ROOT/repo-missing-target/.stub-debug/.github/workflows/uses.yml" <<
 [Visitor] VisitStep at line:15,col:9 took 0ms
 [LocalActionsCache] No action metadata found in %ROOT%/.release-tooling/.github/actions/used-more
 [Visitor] VisitStep at line:17,col:9 took 0ms
-[Visitor] Visiting 9 steps at job "build" took 0ms
+[LocalActionsCache] No action metadata found in %ROOT%/.github/actions/with-id
+[LocalActionsCache] Cache hit for ./.github/actions/with-id: <nil>
+[Visitor] VisitStep at line:18,col:9 took 0ms
+[LocalActionsCache] No action metadata found in %ROOT%/.github/actions/anchored
+[Visitor] VisitStep at line:21,col:9 took 0ms
+[LocalActionsCache] Cache hit for ./.github/actions/anchored: <nil>
+[Visitor] VisitStep at line:21,col:9 took 0ms
+[Visitor] Visiting 12 steps at job "build" took 0ms
 EOF
 run_lint lint-missing-target missing-target "$STANDINS/pinned"
 check "lint-missing-target: a step whose local action the linter did not find is exit 1" exit_is 1
 for found in '11:9: ./.github/actions/used-mor' '12:9: ./.github/actions/used-mor' \
-  '14:9: ./.github/actions/no-metadata' '15:9: ./.github/actions/used-mor'; do
+  '14:9: ./.github/actions/no-metadata' '15:9: ./.github/actions/used-mor' \
+  '18:9: ./.github/actions/with-id' '21:9: ./.github/actions/anchored'; do
   check "lint-missing-target: found at ${found}" has_line stdout \
     ".github/workflows/uses.yml:${found%%: *}: $(missing_action "${found#*: }")"
 done
-check "lint-missing-target: and nowhere else (another repository's action, an image, an action the linter read, the same one from its cache)" \
-  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 4
+check "lint-missing-target: and nowhere else (another repository's action, an image, an action the linter read, the same one from its cache), each place and path once" \
+  test "$(grep -c -F '[missing-local-target]' "$case_dir/stdout")" = 6
 check "lint-missing-target: a step through the tooling checkout that the lint did not rewrite is named as that" has_line stdout \
   ".github/workflows/uses.yml:17:9: $(unread_tooling ./.release-tooling/.github/actions/used-more)"
 check "lint-missing-target: and only that one" test "$(grep -c -F '[unread-uses]' "$case_dir/stdout")" = 1
@@ -1011,7 +1027,7 @@ check "lint-missing-target: the linter's debug output is not printed" test "$(ca
 
 run_lint lint-missing-target-files missing-target "$STANDINS/pinned" -- .github/workflows/uses.yml
 check "lint-missing-target-files: a named file is held to the same" exit_is 1
-check "lint-missing-target-files: with the same findings" test "$(grep -c -E '\[(missing-local-target|unread-uses)\]$' "$case_dir/stdout")" = 5
+check "lint-missing-target-files: with the same findings" test "$(grep -c -E '\[(missing-local-target|unread-uses)\]$' "$case_dir/stdout")" = 7
 
 # A lookup the linter reports with no step after it, and one for a path
 # outside the repository, are findings all the same: at the file's first
@@ -1029,6 +1045,86 @@ check "lint-unplaced-miss: it is reported at the file's first line" has_line std
   ".github/workflows/build.yml:1:1: $(missing_action ./.github/actions/somewhere)"
 check "lint-unplaced-miss: a path outside the repository is given as the linter gave it" has_line stdout \
   ".github/workflows/build.yml:1:1: $(missing_action /elsewhere/action)"
+
+# A `uses` that holds an expression. GitHub evaluates none there, and the
+# linter gives up on such a step without a word: it looks no action up, so
+# its debug output says nothing of the step. This one thing is read from the
+# file's lines: a `uses` key, plain or quoted, in block or flow style, with
+# `${{` in its value on the same line, or on the line after a key that has no
+# value on its own; a job's `uses` the same way. A comment, another key and a
+# script that hold `${{` are none.
+uses_expression='a `uses` may hold no expression: GitHub evaluates none there, and the linter looks no action up for such a step, so nothing checks it [uses-expression]'
+make_repo uses-expression
+cat > "$TEST_ROOT/repo-uses-expression/.github/workflows/forms.yml" <<'EOF'
+name: Forms
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/${{ 'used-more' }}
+      - {uses: "./.github/actions/${{ 'used-more' }}", with: {no-such-input: x}}
+      - "uses": ./.github/actions/used-more${{ '' }}
+      - name: The value on the next line
+        uses:
+          ./.github/actions/${{ 'used-more' }}
+      - uses: ${{ './.github/actions/used-more' }}
+      - uses: actions/checkout@${{ 'main' }}
+      - uses: ./.github/actions/used-more # not ${{ here }}
+      - name: A script with an expression
+        env:
+          REUSES: ${{ github.sha }}
+        run: echo "${{ github.sha }}"
+  call:
+    uses: ./.github/workflows/${{ 'build' }}.yml
+EOF
+run_lint lint-uses-expression uses-expression "$STANDINS/pinned"
+check "lint-uses-expression: a \`uses\` that holds an expression is exit 1" exit_is 1
+for found in "7:7" "8:7" "9:7" "12:11" "13:7" "14:7" "21:5"; do
+  check "lint-uses-expression: found at ${found}" has_line stdout ".github/workflows/forms.yml:${found}: ${uses_expression}"
+done
+check "lint-uses-expression: and nowhere else (a comment, another key, a script, a step with none)" \
+  test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 7
+
+run_lint lint-uses-expression-files uses-expression "$STANDINS/pinned" -- .github/workflows/forms.yml
+check "lint-uses-expression-files: a named file is held to the same" test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 7
+
+# The tooling checkout prefix is removed for a step's action only. A job that
+# calls a workflow file through it goes to the linter as it is written:
+# GitHub reads such a call from the repository's own tree, where no such path
+# is, and the linter says that it cannot read the file.
+make_repo tooling-call
+cat > "$TEST_ROOT/repo-tooling-call/.github/workflows/release.yml" <<'EOF'
+name: Release
+on: push
+jobs:
+  call:
+    uses: ./.release-tooling/.github/workflows/build.yml
+  quoted:
+    uses: "./.release-tooling/.github/workflows/other.yaml" # a workflow file
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.release-tooling/.github/actions/used-more
+EOF
+cp "$TEST_ROOT/repo-tooling-call/.github/workflows/build.yml" "$TEST_ROOT/tooling-call-as-read.yml"
+cat >> "$TEST_ROOT/tooling-call-as-read.yml" <<'EOF'
+name: Release
+on: push
+jobs:
+  call:
+    uses: ./.release-tooling/.github/workflows/build.yml
+  quoted:
+    uses: "./.release-tooling/.github/workflows/other.yaml" # a workflow file
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/used-more
+EOF
+run_lint lint-tooling-call tooling-call "$STANDINS/pinned"
+check "lint-tooling-call: the stand-in linter finds nothing" exit_is 0
+check "lint-tooling-call: a job's call of a workflow file through the checkout goes to the linter as written, a step's action without the prefix" \
+  diff "$TEST_ROOT/tooling-call-as-read.yml" "$case_dir/ran.stdin"
 
 # The configuration may hold no ignore. With one, a defect in the tree passes
 # while the fixtures, which sit outside the ignored path, still fail.

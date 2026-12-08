@@ -6,12 +6,11 @@
 // network.
 
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-import { ARCHIVED_UNIT_LANES } from "./ci-cargo-lanes.mjs";
 import {
   EVIDENCE_INPUTS,
   EVIDENCE_VERSION,
@@ -27,7 +26,6 @@ import {
   readZipEntry,
   recordEvidence,
 } from "./ci-product-evidence.mjs";
-import { loadProducts, productOfPath } from "./ci-products.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const workflow = readFileSync(resolve(here, "../.github/workflows/ci.yml"), "utf8");
@@ -176,18 +174,8 @@ assert.match(
   "validation_result is success only when the lane check and the budget step succeeded",
 );
 // The record lists the attempt's jobs 30 a page, retrying a server error as
-// the budget step does, and knows the plan's count for each lane wave: every
-// count it reads is the one that lane job's `if:` reads.
+// the budget step does.
 assert.ok(gateBlock.includes("          API_RETRY_DELAYS: 5 10 20\n"), "the record retries a server error");
-const waveCounts = /          WAVE_COUNTS: >-\n((?:            .*\n)+)/.exec(gateBlock);
-assert.ok(waveCounts, "the record step names the plan's wave counts");
-const counted = [...waveCounts[1].matchAll(/"([a-z-]+)": "\$\{\{ needs\.changes\.outputs\.([a-z_]+) \}\}"/g)];
-const countedJobs = Object.values(LANE_JOBS).flatMap((spec) => spec.jobs).filter((key) => !["closure-check", "rustdoc"].includes(key));
-assert.deepEqual(counted.map((match) => match[1]).sort(), [...countedJobs].sort(), "a count for every lane job that shares a lane's name");
-for (const [, key, output] of counted) {
-  assert.match(jobs.get(key) ?? "", new RegExp(`^    if: .*needs\\.changes\\.outputs\\.${output} != '0'`, "m"), `${key} runs on ${output}`);
-}
-JSON.parse(waveCounts[1].replace(/\$\{\{[^}]*\}\}/g, "0").replaceAll("\n", " "));
 
 // --- The rule --------------------------------------------------------------
 
@@ -499,113 +487,55 @@ assert.match(
     failedLanes: [],
     planErrors: 0,
   });
-  assert.deepEqual(shared.jobs.map((entry) => entry.product), [null, "meta"], "a job name two rows of other products share is unknown");
+  assert.deepEqual(
+    shared.jobs.filter((entry) => entry.conclusion === "success").map((entry) => entry.product),
+    [null, "meta"],
+    "a job name two rows of other products share is unknown",
+  );
 }
 
-// --- Unplanned waves ----------------------------------------------------------
+// --- The rows the listing lacks ------------------------------------------------
 
-// GitHub lists a lane job its `if:` skipped under the job's unexpanded name
-// (run 42615640098: `Clippy (${{ matrix.name }})`). The record marks it an
-// unplanned wave when the plan's count for one of the jobs that render that
-// name is 0, so a red row of a product no release depends on, next to an
-// empty rest wave, is still judged; with no zero count it stays unknown.
-{
-  const rowProducts = {
-    closure_tests: [{ name: "tests connect 1/2", product: "connect" }, { name: "tests core 1/9", product: "core" }],
-  };
-  const listed = [
-    { name: "Change classification", conclusion: "success" },
-    { name: "Closure tests (tests connect 1/2)", conclusion: "failure" },
-    { name: "Closure tests (tests core 1/9)", conclusion: "success" },
-    { name: "Closure tests (${{ matrix.name }})", conclusion: "skipped" },
-  ];
-  const record = (waveCounts) =>
-    recordEvidence({ rowProducts, jobs: listed, failedLanes: ["Closure tests"], planErrors: 0, waveCounts });
-  const restEmpty = record({ "closure-tests": 2, "closure-tests-rest": 0 });
-  const skipped = restEmpty.jobs.find((entry) => entry.name.includes("${{"));
-  assert.deepEqual(skipped, { name: "Closure tests (${{ matrix.name }})", conclusion: "skipped", product: null, downstream: false, unplanned: true });
-  const judged = (evidence) =>
-    Object.fromEntries(
-      ["core", "meta"].map((product) => [
-        product,
-        acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence }, product, { changedPaths: [] }).accepted,
-      ]),
-    );
-  assert.deepEqual(judged(restEmpty), { core: true, meta: true }, "a Connect row red beside an empty rest wave");
-  for (const counts of [{ "closure-tests": 2, "closure-tests-rest": 1 }, {}, { "closure-tests": Number.NaN, "closure-tests-rest": Number.NaN }]) {
-    const evidence = record(counts);
-    assert.equal(evidence.jobs.find((entry) => entry.name.includes("${{")).unplanned, undefined, `no zero count: ${JSON.stringify(counts)}`);
-    assert.deepEqual(judged(evidence), { core: false, meta: false }, "an unknown skipped job in a flagged lane refuses");
-  }
-  // Only a skipped job is a wave the plan did not run.
-  const ran = recordEvidence({
-    rowProducts,
-    jobs: [{ name: "Closure tests (${{ matrix.name }})", conclusion: "failure" }],
-    failedLanes: ["Closure tests"],
-    planErrors: 0,
-    waveCounts: { "closure-tests-rest": 0 },
-  });
-  assert.equal(ran.jobs[0].unplanned, undefined, "a job that ran is never an unplanned wave");
-  // Two jobs render "Main unit tests (...)": either one's zero count counts.
-  const archive = recordEvidence({
-    rowProducts: {},
-    jobs: [{ name: "Main unit tests (${{ matrix.name }})", conclusion: "skipped" }],
-    failedLanes: [],
-    planErrors: 0,
-    waveCounts: { "main-unit": 3, "main-unit-rest": 2, "main-unit-archive-run": 0 },
-  });
-  assert.equal(archive.jobs[0].unplanned, true, "the archived run lane's empty wave");
-}
-
-// The two ways a planned wave of the main unit lane comes to be listed
-// skipped under the unexpanded name, each beside a like-named wave the plan
-// left out, and what must refuse them: at most as many skipped jobs of a name
-// are unplanned as the name has jobs with a zero count, and any further one
-// stays unknown, which refuses its lane. The lanes are the ones the gate's own
-// lane check flags for such an attempt, and the gate fails for a cancelled
-// row as for a failed one, so each way is judged with both conclusions.
-// 1. Skipped with its build: the archived run wave after an archive build row
-//    of another product's package ended at its cap or failed, while the rest
-//    wave holds no row. Today the one archived package is Core's (below), so
-//    this takes a package nobody archives yet.
-// 2. Never created: the rest wave of a plan without archived lanes, when the
-//    attempt was cancelled before GitHub made its rows and the gate job was
-//    then run again alone, or the failed jobs were. Its rows never ran. The
-//    planner makes a plan without archived lanes today only for a change
-//    that does not reach Core, since the main unit lane holds Core's rows
-//    only together with the archived lanes: a change to a Meta crate, say,
-//    whose rest wave can hold a row of Meta's and one of Connect's. The
-//    release wrongly accepted there would be Meta's, for a Meta row that
-//    never ran. The rows below give that wave Core's rows beside zero
-//    archive counts, which is no plan the planner makes: they are rows for
-//    the rule, which must hold whatever a wave's rows are. What is not known
-//    is the listing: the one cancelled attempt read (run 46976023981,
-//    attempt 1) lists every wave that was never created as cancelled, which
-//    refuses by itself (a row below), and how a re-run lists them was not
-//    seen. The rule must not rest on that.
+// The plan names every row of every lane with its product (the planner's
+// `row_products`), and the record walks them: a planned row that no listed
+// job stands for is in the record as a row of its own that did not run, with
+// its product. A release is then refused by a row of its own that never ran,
+// and by none of another product's.
+// GitHub lists a lane job without its rows under the job's unexpanded name
+// (run 42615640098: `Clippy (${{ matrix.name }})`): a wave the plan gave no
+// row, skipped by its `if:`; a wave skipped with a job it needs (the archived
+// run wave after an archive build row failed or ended at its cap); a wave of
+// an attempt cancelled before its rows were made. Nothing in the listing
+// tells the three apart, and how a re-run lists the last was not seen: the
+// one cancelled attempt read (run 46976023981, attempt 1) lists every such
+// wave as cancelled. The record does not need to know. The entry names no
+// row and is judged as none, and what the wave held is in the plan.
+// Each attempt below is a plan's rows of the main unit lanes, a listing and
+// the lanes the gate's own lane check flags for it. `waveCounts` is the
+// plan's number of rows per lane job, which the record of version 1 read to
+// tell a wave without rows from one whose rows were missing.
 {
   const wave = "Main unit tests (${{ matrix.name }})";
   const builds = "Main unit build (${{ matrix.name }})";
   const green = (...names) => names.map((name) => ({ name, conclusion: "success" }));
-  const first = [
-    { name: "core+1", product: "core" },
-    { name: "core+2", product: "core" },
-    { name: "meta part 1 of 3", product: "meta" },
-    { name: "connect[console]", product: "connect" },
-  ];
-  const rest = [{ name: "core+3", product: "core" }, { name: "core+4", product: "core" }];
-  const mob = { build: [{ name: "mob", product: "core" }], run: [{ name: "mob 1/2", product: "core" }, { name: "mob 2/2", product: "core" }] };
-  const archived = (product) => ({
-    build: [...mob.build, { name: `${product}-archive`, product }],
-    run: [...mob.run, { name: `${product}-archive 1/2`, product }, { name: `${product}-archive 2/2`, product }],
+  const skipped = (name) => ({ name, conclusion: "skipped" });
+  const row = (name, product) => ({ name, product });
+  const first = [row("core+1", "core"), row("core+2", "core"), row("meta part 1 of 3", "meta"), row("connect[console]", "connect")];
+  const rest = [row("core+3", "core"), row("core+4", "core")];
+  const connectRest = [row("connect[host]", "connect"), row("connect[sdk]", "connect")];
+  const mob = { build: [row("mob", "core")], run: [row("mob 1/2", "core"), row("mob 2/2", "core")] };
+  const archive = (product) => ({
+    build: [row(`${product}-archive`, product)],
+    run: [row(`${product}-archive 1/2`, product), row(`${product}-archive 2/2`, product)],
   });
+  const archived = (product) => ({ build: [...mob.build, ...archive(product).build], run: [...mob.run, ...archive(product).run] });
   const firstWave = green("Change classification", "Main unit tests (core+1)", "Main unit tests (core+2)", "Main unit tests (meta part 1 of 3)");
   const connectRow = (conclusion) => ({ name: "Main unit tests (connect[console])", conclusion });
-  const skipped = (name) => ({ name, conclusion: "skipped" });
+  const bothLanes = ["Main unit tests (packed shards)", "Main unit tests"];
 
-  // Skipped with its build: the first wave ran, the rest wave holds no row
-  // (one unplanned wave), the archive of `product` ended `conclusion`, and the
-  // archived run wave was skipped with it (one planned wave).
+  // Skipped with its build: the first wave ran, the rest wave holds no row,
+  // the archive of `product` ended `conclusion`, and the archived run wave,
+  // which holds Core's rows too, was skipped with it.
   const withItsBuild = (product, conclusion) => ({
     rowProducts: { main_unit: first, main_archive_build: archived(product).build, main_archive_run: archived(product).run },
     jobs: [
@@ -619,26 +549,28 @@ assert.match(
     failedLanes: ["Main unit tests"],
     waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 2, "main-unit-archive-run": 4 },
   });
-  // Never created: no archived lanes (their two jobs listed skipped, both
-  // unplanned), the first wave ran with Connect's row ending `conclusion`, and
-  // the planned rest wave is listed as `created` under the unexpanded name.
-  const neverCreated = (conclusion, created = "skipped") => ({
-    rowProducts: { main_unit: [...first, ...rest] },
-    jobs: [...firstWave, connectRow(conclusion), skipped(builds), skipped(wave), { name: wave, conclusion: created }],
-    failedLanes: ["Main unit tests (packed shards)", "Main unit tests"],
-    waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
+  // Never created: no archived lanes (their two jobs listed skipped), the
+  // first wave ran with Connect's row ending `conclusion`, and the rest wave,
+  // which holds `rows`, is listed as `created` under the unexpanded name, or
+  // not at all (null).
+  const neverCreated = (conclusion, created = "skipped", rows = rest) => ({
+    rowProducts: { main_unit: [...first, ...rows] },
+    jobs: [...firstWave, connectRow(conclusion), skipped(builds), skipped(wave), ...(created === null ? [] : [{ name: wave, conclusion: created }])],
+    failedLanes: bothLanes,
+    waveCounts: { "main-unit": 4, "main-unit-rest": rows.length, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
   });
-  const cases = {
+  const attempts = {
+    // A planned wave skipped with its build, or never created, beside a
+    // like-named wave the plan gave no row: Core's rows in it did not run.
     "skipped with a Meta archive build at its cap": withItsBuild("meta", "cancelled"),
     "skipped with a Meta archive build that failed": withItsBuild("meta", "failure"),
     "skipped with a Connect archive build at its cap": withItsBuild("connect", "cancelled"),
     "skipped with a Connect archive build that failed": withItsBuild("connect", "failure"),
     "never created, Connect's row cancelled": neverCreated("cancelled"),
     "never created, Connect's row failed": neverCreated("failure"),
-    // What refused before and still does.
     "never created and listed cancelled": neverCreated("cancelled", "cancelled"),
     "never created, and no other row of the lane unsuccessful": neverCreated("success"),
-    "never created, with the archived lanes planned (no zero count of the name)": {
+    "never created, with the archived lanes planned": {
       rowProducts: { main_unit: [...first, ...rest], main_archive_build: mob.build, main_archive_run: mob.run },
       jobs: [
         ...firstWave,
@@ -646,7 +578,7 @@ assert.match(
         ...green("Main unit build (mob)", "Main unit tests (mob 1/2)", "Main unit tests (mob 2/2)"),
         skipped(wave),
       ],
-      failedLanes: ["Main unit tests (packed shards)", "Main unit tests"],
+      failedLanes: bothLanes,
       waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
     "skipped with Core's own archive build at its cap": {
@@ -667,11 +599,11 @@ assert.match(
       failedLanes: ["Main unit tests"],
       waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 2, "main-unit-archive-run": 4 },
     },
-    // What was accepted before and still is: nothing planned is missing.
-    "a Connect row cancelled, the other waves all unplanned": {
+    // Nothing planned is missing.
+    "a Connect row cancelled, the other waves all without rows": {
       rowProducts: { main_unit: first },
       jobs: [...firstWave, connectRow("cancelled"), skipped(builds), skipped(wave), skipped(wave)],
-      failedLanes: ["Main unit tests (packed shards)", "Main unit tests"],
+      failedLanes: bothLanes,
       waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
     },
     "a Connect row cancelled, every wave listed by its rows": {
@@ -681,102 +613,167 @@ assert.match(
         connectRow("cancelled"),
         ...green("Main unit tests (core+3)", "Main unit tests (core+4)", "Main unit build (mob)", "Main unit tests (mob 1/2)", "Main unit tests (mob 2/2)"),
       ],
-      failedLanes: ["Main unit tests (packed shards)", "Main unit tests"],
+      failedLanes: bothLanes,
       waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
     },
+    // A wave whose rows are another product's alone refuses no release of
+    // Core or Meta, however GitHub lists the wave, and when it lists nothing.
+    "never created, the wave's rows Connect's alone": neverCreated("cancelled", "skipped", connectRest),
+    "never created and listed cancelled, the wave's rows Connect's alone": neverCreated("cancelled", "cancelled", connectRest),
+    "never created and listed as failed, the wave's rows Connect's alone": neverCreated("cancelled", "failure", connectRest),
+    "never created and not listed, the wave's rows Connect's alone": neverCreated("cancelled", null, connectRest),
+    "never created, a Meta row and a Connect row in the wave": neverCreated("cancelled", "skipped", [
+      row("meta part 2 of 3", "meta"),
+      row("connect[host]", "connect"),
+    ]),
+    "the archived run wave of a Meta package alone, skipped with its build": {
+      rowProducts: { main_unit: first, main_archive_build: archive("meta").build, main_archive_run: archive("meta").run },
+      jobs: [...firstWave, connectRow("success"), { name: "Main unit build (meta-archive)", conclusion: "cancelled" }, skipped(wave), skipped(wave)],
+      failedLanes: ["Main unit tests"],
+      waveCounts: { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-build": 1, "main-unit-archive-run": 2 },
+    },
+    // A planned row that is not in the listing refuses the releases that
+    // depend on it. The listing alone says nothing of it.
+    "never created and not listed": neverCreated("cancelled", null),
+    "a planned row missing from a wave that is listed": {
+      rowProducts: { main_unit: [...first, ...rest] },
+      jobs: [...firstWave, connectRow("cancelled"), ...green("Main unit tests (core+3)"), skipped(builds), skipped(wave)],
+      failedLanes: bothLanes,
+      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
+    },
+    "a Meta row missing from a wave that is listed": {
+      rowProducts: { main_unit: [...first, row("core+3", "core"), row("meta part 2 of 3", "meta")] },
+      jobs: [...firstWave, connectRow("cancelled"), ...green("Main unit tests (core+3)"), skipped(builds), skipped(wave)],
+      failedLanes: bothLanes,
+      waveCounts: { "main-unit": 4, "main-unit-rest": 2, "main-unit-archive-build": 0, "main-unit-archive-run": 0 },
+    },
+    "a name the plan has twice and the listing once": {
+      rowProducts: { main_unit: [row("x", "core"), row("connect[console]", "connect")], main_archive_run: [row("x", "core")] },
+      jobs: [...green("Change classification", "Main unit tests (x)"), connectRow("cancelled"), skipped(builds)],
+      failedLanes: bothLanes,
+      waveCounts: { "main-unit": 2, "main-unit-rest": 0, "main-unit-archive-build": 0, "main-unit-archive-run": 1 },
+    },
+    "a downstream row the listing lacks": {
+      rowProducts: {
+        clippy: [row("core", "core"), { name: "downstream meta", product: "meta", downstream: true }],
+        main_unit: [row("connect[console]", "connect")],
+      },
+      jobs: [...green("Change classification", "Clippy (core)"), connectRow("failure")],
+      failedLanes: ["Main unit tests"],
+      waveCounts: {},
+    },
+    // A job outside the planned lanes that is listed without its rows is no
+    // such wave: the plan lists no rows for it, so nothing stands for what
+    // it held, and it is judged as any other job that did not succeed.
+    "a TLC audit part cancelled before its rows were made": {
+      rowProducts: { main_unit: [row("connect[console]", "connect")] },
+      jobs: [...green("Change classification"), connectRow("failure"), { name: "Bounded TLC audits (${{ matrix.part }})", conclusion: "cancelled" }],
+      failedLanes: ["Main unit tests"],
+      waveCounts: {},
+    },
   };
-  const accepted = Object.fromEntries(
-    Object.entries(cases).map(([label, attempt]) => {
-      const evidence = recordEvidence({ ...attempt, planErrors: 0 });
-      const verdict = (product) =>
-        acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence }, product, { changedPaths: [] }).accepted;
-      return [label, `core ${verdict("core")}, meta ${verdict("meta")}, connect ${verdict("connect")}`];
-    }),
-  );
+  const verdictsOf = (record) =>
+    ["core", "meta", "connect"].map((product) => `${product} ${acceptance(record, product, { changedPaths: [] }).accepted}`).join(", ");
+  const judged = (attempt) => {
+    const evidence = recordEvidence({ ...attempt, planErrors: 0 });
+    const lacking = evidence.jobs
+      .filter((entry) => entry.conclusion === "not_run")
+      .map((entry) => `${entry.name.replace(/^[A-Za-z ]+ \(/, "(")} ${entry.product}${entry.downstream ? " downstream" : ""}`);
+    const verdicts = verdictsOf({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence });
+    return `${verdicts}; not run: ${lacking.join(", ") || "none"}`;
+  };
   const refused = "core false, meta false, connect false";
-  assert.deepEqual(accepted, {
-    "skipped with a Meta archive build at its cap": refused,
-    "skipped with a Meta archive build that failed": refused,
-    "skipped with a Connect archive build at its cap": refused,
-    "skipped with a Connect archive build that failed": refused,
-    "never created, Connect's row cancelled": refused,
-    "never created, Connect's row failed": refused,
-    "never created and listed cancelled": refused,
-    "never created, and no other row of the lane unsuccessful": refused,
-    "never created, with the archived lanes planned (no zero count of the name)": refused,
-    "skipped with Core's own archive build at its cap": refused,
-    "skipped with a Meta archive build at its cap, every wave holding rows": refused,
-    "a Connect row cancelled, the other waves all unplanned": "core true, meta true, connect false",
-    "a Connect row cancelled, every wave listed by its rows": "core true, meta true, connect false",
-  });
-}
-
-// Counted, not guessed: at most as many skipped jobs of a name are unplanned
-// as that name has jobs with a zero count. Which of the like-named entries is
-// marked makes no difference: the listing gives them no key, and they are the
-// same in the record.
-{
-  const wave = "Main unit tests (${{ matrix.name }})";
-  const listed = (name, count) => Array.from({ length: count }, () => ({ name, conclusion: "skipped" }));
-  const marked = (name, count, waveCounts) =>
-    recordEvidence({ rowProducts: {}, jobs: listed(name, count), failedLanes: [], planErrors: 0, waveCounts }).jobs.map(
-      (entry) => entry.unplanned === true,
-    );
-  assert.deepEqual(marked(wave, 2, { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-run": 2 }), [true, false]);
-  assert.deepEqual(marked(wave, 2, { "main-unit": 4, "main-unit-rest": 0, "main-unit-archive-run": 0 }), [true, true]);
-  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 2 }), [true, true, false]);
-  assert.deepEqual(marked(wave, 3, { "main-unit": 0, "main-unit-rest": 0, "main-unit-archive-run": 0 }), [true, true, true]);
-  assert.deepEqual(marked(wave, 2, {}), [false, false], "an unread count marks none");
-  assert.deepEqual(marked(wave, 2, { "main-unit": Number.NaN, "main-unit-rest": 0 }), [true, false]);
-  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 4 }), [true, false]);
-  assert.deepEqual(marked("Clippy (${{ matrix.name }})", 2, { clippy: 0, "clippy-rest": 0 }), [true, true]);
-  assert.deepEqual(marked("Main unit build (${{ matrix.name }})", 1, { "main-unit-archive-build": 0 }), [true]);
-}
-
-// --- The archived unit lanes are Core's ----------------------------------------
-
-// One archive build row that fails or ends at its cap skips the whole archived
-// run wave, every package's rows, and the record tells that wave from a
-// like-named one the plan left out by their number alone. While every
-// archived package is Core's, the build row itself refuses Core's and Meta's
-// releases, whatever the record makes of the skipped wave. A package of
-// another product in the planner's ARCHIVED_UNIT_LANES would rest those
-// releases on the count alone, so adding one fails here first.
-{
-  const root = resolve(here, "..");
-  const products = loadProducts();
-  const members = /^members = \[\n((?:.*\n)*?)\]/m.exec(readFileSync(resolve(root, "Cargo.toml"), "utf8"));
-  assert.ok(members, "the root manifest lists the workspace's members");
-  const manifestOf = new Map();
-  for (const [, pattern] of members[1].matchAll(/^\s*"([^"]+)"/gm)) {
-    const directories = pattern.endsWith("/*")
-      ? readdirSync(resolve(root, pattern.slice(0, -2)), { withFileTypes: true })
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => `${pattern.slice(0, -2)}/${entry.name}`)
-      : [pattern];
-    for (const directory of directories) {
-      let manifest;
-      try {
-        manifest = readFileSync(resolve(root, directory, "Cargo.toml"), "utf8");
-      } catch {
-        continue;
-      }
-      const name = /^\[package\]\n(?:[^[\n].*\n|\n)*?name = "([^"]+)"/m.exec(manifest)?.[1];
-      if (name) manifestOf.set(name, `${directory}/Cargo.toml`);
-    }
-  }
-  assert.ok(ARCHIVED_UNIT_LANES.length > 0, "the planner archives a unit lane");
-  for (const lane of ARCHIVED_UNIT_LANES) {
-    const manifest = manifestOf.get(lane.package);
-    assert.ok(manifest, `the archived unit package ${lane.package} is a member of the workspace`);
-    assert.equal(productOfPath(manifest, products), "core", `the archived unit package ${lane.package} (${manifest}) is not Core's`);
-  }
-  // The check tells the products apart: one member of each resolves to it.
+  const coreAndMeta = "core true, meta true, connect false";
+  const coreAlone = "core true, meta false, connect false";
+  const expected = (verdicts, ...lacking) => `${verdicts}; not run: ${lacking.join(", ") || "none"}`;
+  const mobRows = ["(mob 1/2) core", "(mob 2/2) core"];
+  const restRows = ["(core+3) core", "(core+4) core"];
+  const connectRows = ["(connect[host]) connect", "(connect[sdk]) connect"];
+  // A record of another version than the judge's is no evidence: the two
+  // versions hold different things under the same names.
+  const versioned = (version) => verdictsOf(attestation({ jobs: connectRed, failedLanes: ["Main unit tests"], version }));
   assert.deepEqual(
-    ["meerkat-mob", "meerkat-meta", "meerkat-connect"].map((name) => productOfPath(manifestOf.get(name) ?? "", products)),
-    ["core", "meta", "connect"],
+    {
+      ...Object.fromEntries(Object.entries(attempts).map(([label, attempt]) => [label, judged(attempt)])),
+      "a record of version 1": versioned(1),
+      "a record of version 2": versioned(2),
+    },
+    {
+      "skipped with a Meta archive build at its cap": expected(refused, ...mobRows, "(meta-archive 1/2) meta", "(meta-archive 2/2) meta"),
+      "skipped with a Meta archive build that failed": expected(refused, ...mobRows, "(meta-archive 1/2) meta", "(meta-archive 2/2) meta"),
+      "skipped with a Connect archive build at its cap": expected(refused, ...mobRows, "(connect-archive 1/2) connect", "(connect-archive 2/2) connect"),
+      "skipped with a Connect archive build that failed": expected(refused, ...mobRows, "(connect-archive 1/2) connect", "(connect-archive 2/2) connect"),
+      "never created, Connect's row cancelled": expected(refused, ...restRows),
+      "never created, Connect's row failed": expected(refused, ...restRows),
+      "never created and listed cancelled": expected(refused, ...restRows),
+      "never created, and no other row of the lane unsuccessful": expected(refused, ...restRows),
+      "never created, with the archived lanes planned": expected(refused, ...restRows),
+      "skipped with Core's own archive build at its cap": expected(refused, ...mobRows),
+      "skipped with a Meta archive build at its cap, every wave holding rows": expected(
+        refused,
+        ...mobRows,
+        "(meta-archive 1/2) meta",
+        "(meta-archive 2/2) meta",
+      ),
+      "a Connect row cancelled, the other waves all without rows": expected(coreAndMeta),
+      "a Connect row cancelled, every wave listed by its rows": expected(coreAndMeta),
+      "never created, the wave's rows Connect's alone": expected(coreAndMeta, ...connectRows),
+      "never created and listed cancelled, the wave's rows Connect's alone": expected(coreAndMeta, ...connectRows),
+      "never created and listed as failed, the wave's rows Connect's alone": expected(coreAndMeta, ...connectRows),
+      "never created and not listed, the wave's rows Connect's alone": expected(coreAndMeta, ...connectRows),
+      "never created, a Meta row and a Connect row in the wave": expected(coreAlone, "(meta part 2 of 3) meta", "(connect[host]) connect"),
+      "the archived run wave of a Meta package alone, skipped with its build": expected(coreAlone, "(meta-archive 1/2) meta", "(meta-archive 2/2) meta"),
+      "never created and not listed": expected(refused, ...restRows),
+      "a planned row missing from a wave that is listed": expected(refused, "(core+4) core"),
+      "a Meta row missing from a wave that is listed": expected(coreAlone, "(meta part 2 of 3) meta"),
+      "a name the plan has twice and the listing once": expected(refused, "(x) core"),
+      "a downstream row the listing lacks": expected(refused, "(downstream meta) meta downstream"),
+      "a TLC audit part cancelled before its rows were made": expected(refused),
+      "a record of version 1": refused,
+      "a record of version 2": coreAndMeta,
+    },
   );
+
+  // A row that did not run is named as one, by itself and under each lane
+  // the gate flagged.
+  const lacking = recordEvidence({ ...attempts["a planned row missing from a wave that is listed"], planErrors: 0 });
+  assert.deepEqual(
+    lacking.jobs.filter((entry) => entry.conclusion === "not_run"),
+    [{ name: "Main unit tests (core+4)", conclusion: "not_run", product: "core", downstream: false }],
+    "the record of a planned row the listing lacks",
+  );
+  const { reasons } = acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: lacking }, "core", { changedPaths: [] });
+  assert.deepEqual(reasons, [
+    "core depends on job Main unit tests (core+4) (not_run)",
+    "lane Main unit tests (packed shards): core depends on job Main unit tests (core+4) (not_run)",
+    "lane Main unit tests: core depends on job Main unit tests (core+4) (not_run)",
+  ]);
+  // A name that rows of different products render has no known product in a
+  // row the listing lacks either, and refuses.
+  const unknown = recordEvidence({
+    rowProducts: { main_unit: [row("x", "core")], main_archive_run: [row("x", "connect")] },
+    jobs: [...green("Change classification", "Main unit tests (x)"), connectRow("failure")],
+    failedLanes: ["Main unit tests"],
+    planErrors: 0,
+  });
+  assert.deepEqual(unknown.jobs.at(-1), { name: "Main unit tests (x)", conclusion: "not_run", product: null, downstream: false });
+  assert.match(
+    acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: unknown }, "core", { changedPaths: [] }).reasons.join("; "),
+    /planned row Main unit tests \(x\) did not run and has no known product/,
+  );
+  // The unexpanded name of each planned lane's job names no row; any other
+  // name, a placeholder row's among them, is a job.
+  for (const spec of Object.values(LANE_JOBS)) {
+    const listing = [{ name: "Change classification", conclusion: "success" }, { name: spec.name(placeholderRow), conclusion: "cancelled" }];
+    const evidence = recordEvidence({ rowProducts: {}, jobs: listing, failedLanes: [], planErrors: 0 });
+    const judgement = acceptance({ validation_result: "failure", plan: { mode: "workspace" }, product_evidence: evidence }, "core", { changedPaths: [] });
+    assert.deepEqual(judgement.reasons, ["no failed lane recorded"], `${spec.name(placeholderRow)} names no row`);
+  }
 }
+
+// The record step gives the record the plan's rows, and no count of them.
+assert.ok(gateBlock.includes("          ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}\n"), "the record reads the plan's rows");
+assert.ok(!gateBlock.includes("WAVE_COUNTS"), "the record reads no count of a wave's rows");
 
 // --- The job listing -----------------------------------------------------------
 

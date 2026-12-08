@@ -412,7 +412,8 @@ plus `workspace-tests` when it declares that feature. No dev-dependency turns
 them on (a path-only self dev-dependency made the crate's lib test wait for
 its own library), so every test command passes them:
 `node scripts/core-workspace-args.mjs --tests -p NAME` prints one crate's
-selection with them (`-p meerkat-mob --features test-support`), and `--tests`
+selection with them
+(`-p meerkat-mob --features transition-exclusivity-checks,test-support`), and `--tests`
 alone prints Core's whole selection with every member's. Use that form, as
 above, for every test command. The Make targets, the CI planner's rows, the
 Cargo aliases and the Bazel generator pass them already. A test build of such
@@ -813,7 +814,10 @@ and that CI must be green before a release tag (`require_ci_green`):
   changed against the crates.io releases of its dependencies
   (`scripts/published_crates_standalone.py floor --product <name>`):
   advisory on pull requests and main pushes, required on the product's own
-  `release/<product>-*` branch and in its release workflow.
+  `release/<product>-*` branch and in its release workflow. In the release
+  workflows of Meta and Connect (the `floor_check` jobs of `meta-release.yml`
+  and `connect-release.yml`) that build runs through
+  `scripts/run-memory-limited` (see the release tag path below).
   `connect-checks` runs Connect's packaging, docs and Console panel checks
   on every change under `connect/`.
 - `fmt-governance` (always): fmt, docs-check, semver self-test, version
@@ -864,7 +868,12 @@ and that CI must be green before a release tag (`require_ci_green`):
   shards of their own (`CLIPPY_HEAD_SHARDS`) and packs the rest. Its
   `RUSTC_WRAPPER` is `scripts/ci-clippy-sccache-wrapper`, which sends the
   crates Clippy does not lint to sccache as plain rustc so they are cached;
-  the lane's own packages still go through clippy-driver.
+  the lane's own packages still go through clippy-driver. The wrapper lints
+  the library test target of each crate in its `DEP_GRAPH_TEST_TARGETS`
+  (meerkat-meta) with `-C incremental`, whatever the lane's
+  `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers every
+  task of that compilation afresh, and Clippy over that target passes a
+  32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for
@@ -881,6 +890,18 @@ and that CI must be green before a release tag (`require_ci_green`):
   meerkat-runtime's lane of its own runs as two rows
   (`PARTITIONED_UNIT_PACKAGES`): each builds the crate (10-11 minutes) and
   runs one `--partition hash:k/2` of its tests (7-8 minutes in one job).
+  meerkat-meta's library test binary compiles in three parts
+  (`UNIT_SPLIT_PACKAGES`): each of its unit rows, its feature suites'
+  included, runs as `<row> part k of 3` with `--features
+  unit-split,unit-part-k`. A test module gated to a part compiles only
+  there, an ungated one in every part, under a line budget
+  (`ungated_lines_budget` in `ci/meerkat-meta-unit-parts.json`).
+  `scripts/unit-test-parts.py` keeps the gates and that list: it reads every
+  `mod` of the crate by the compiler's rules and stops on one it cannot
+  read; `apply` writes the gates and the list together, and `check` (run by
+  `make ci-lanes-selftest`) fails when they differ, when a module names a
+  module of another part or when the budget is exceeded
+  (`meta/CONTRIBUTING.md`, "Unit-test modules and parts").
 - Feature-gated unit suites (`FEATURE_UNIT_SUITES` in
   `scripts/ci-cargo-lanes.mjs`): the unit lanes build default features only,
   so each suite adds a `nextest -p <package> --features <list>` row to
@@ -904,7 +925,16 @@ and that CI must be green before a release tag (`require_ci_green`):
   xtask with machine-authority, also on any `.github/workflows/` or `sdks/`
   edit, because its tests pin the workflows and read the SDK manifests and
   generated types), on main pushes, and on PRs for the suites whose package
-  does not compile meerkat-mob. The lane also runs the reader rows: the
+  does not compile meerkat-mob. Two entries are no nextest rows:
+  `transition-exclusivity-feature-off` and
+  `transition-exclusivity-debug-assertions-off` run
+  `scripts/check-transition-exclusivity-mode <mode>`, which builds
+  machine-dsl-tests' `transition_exclusivity` target with the
+  `transition-exclusivity-checks` feature off, or on with debug assertions
+  off, and runs it (the binary of each mode must hold the lazy-guard no-op
+  control, which a build that checks exclusivity compiles out); a
+  change to meerkat-machine-dsl-core, meerkat-machine-dsl, machine-dsl-tests,
+  that script or `ci.yml` selects them. The lane also runs the reader rows: the
   exact target that reads a changed non-Rust input
   (`scripts/ci-non-rust-readers.json`: docs, skills, CHANGELOG, specs,
   fixtures), with the inventory's features and a filter on the reading
@@ -1105,7 +1135,9 @@ and that CI must be green before a release tag (`require_ci_green`):
   run, failed runs included; a push or a dispatch is a full validation run
   that only reports the budget (a failure to measure only warns there);
   schema-4 attestation (backend `github-hosted-cargo`) on every push to
-  `main` and to a `release/**` branch that is not cancelled: its
+  `main` and to a `release/**` branch whose gate runs (a run cancelled
+  before its gate writes none; one that concludes cancelled because a row
+  reached its time cap still writes it): its
   `validation_result` is `success` only when the gate succeeded, and its
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
@@ -1169,7 +1201,15 @@ witness with its completion proof), `machine-verify-deep` (`make
 machine-verify-deep-compositions`: Deep TLC over the compositions that fit
 the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
-the whole domains of the restore inputs its CI profile samples), `sdk-host`,
+the whole domains of the restore inputs its CI profile samples),
+`machine-verify-exclusivity` (`make machine-verify-exclusivity`, a lane apart
+from the canonical sweep: the generated machines' transition-exclusivity
+companions under bounded TLC with the generator's real TLC controls, in five
+machine groups, each a job with a time limit of its own, at most two at
+once; `machine-verify-exclusivity-aggregate` requires every group, and the
+xtask row `nightly_exclusivity_steps_preserve_the_job_environment` fails a
+step that overrides the job's group selection or TLC opt-in; see
+`docs/reference/machine-authority.mdx`), `sdk-host`,
 `nushell-rows` (`scripts/ci-nightly-nushell-rows.sh`: the shell tool's
 ignored real-shell rows against the one Nushell release
 `ci/nushell-pin.json` pins, with `MEERKAT_REQUIRE_NUSHELL=1`, under which a
@@ -1224,6 +1264,15 @@ cross-compiled on an Apple silicon runner (macos-15). The critical archives
 publish as soon as
 their lane passes; the trailing ones are added afterwards, add-only, with the
 complete manifest and the Homebrew formula.
+The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
+(two on a 16 GB hosted runner) and runs through `scripts/run-memory-limited`,
+as the published-floor builds of the Meta and Connect release workflows do:
+the script tops swap up to 16 GiB, moves the build into a control group that
+may hold the machine's memory less 2 GiB, so that a build that outgrows the
+runner pages or fails with its log and does not take the runner with it, and
+prints a memory reading into the step's log every 60 seconds
+(`scripts/sample-build-memory`). A part the machine does not allow is left
+out with a warning, and the build's exit status is the step's.
 
 **Release semver readiness** (`.github/workflows/release-semver-readiness.yml`)
 is a separate workflow triggered by `Cargo.toml`/`CHANGELOG.md` changes on
@@ -1330,7 +1379,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
 - `scripts/pre-push-bazel-locks.sh` (generated BUILD freshness, offline MODULE.bazel.lock recorded-input check, the release test-code gate `scripts/check-bazel-release-features.py` (every Bazel release build passes `--define=meerkat_release_build=1`, under which no target the shipped binaries link enables a feature from `scripts/non-shipping-features.json`, and no crate_universe repository of an external crate listed there under `external_crate_features` enables one of its listed features: tokio's `test-util`, which `tools/third-party/patches/rules_rust-release-stripped-crate-features.patch` moves behind the release select), `bb mod deps --lockfile_mode=error` when the pinned CLI is present; `--require-bb` makes that last gate mandatory and the release preflight passes it)
-- `scripts/test-lock-consistency-gate.sh`, `scripts/test-bazel-module-lock-gate.sh`, `scripts/test-crate-enumeration-gate.sh`, `scripts/test-crate-license-files-gate.sh` (contract tests: each new release-infra gate must still fail on the defect it was written for)
+- `scripts/test-lock-consistency-gate.sh`, `scripts/test-bazel-module-lock-gate.sh`, `scripts/test-crate-enumeration-gate.sh`, `scripts/test-crate-license-files-gate.sh` (contract tests: each new release-infra gate must still fail on the defect it was written for; the lock gate's test also runs `scripts/test_example_locks.py`: the contracts of the lock files the standalone example workspaces 034 and 035 keep, and a row that fails when one of their manifests lacks a setting of the root's dev or test profile, package overrides included, or gives it another value)
 - `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
 - `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)

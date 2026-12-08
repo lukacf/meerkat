@@ -652,19 +652,46 @@ machine-verify: xtask-build
 	@echo "$(GREEN)Running machine-verify (canonical TLC lane)...$(NC)"
 	./crates/xtask/tests/machine_verify_all_tlc_test.sh $(XTASK_BIN) $(if $(MACHINE_VERIFY_PART),--part $(MACHINE_VERIFY_PART))
 
-# Separate companion lane: preserve the canonical sweep's budget and run
-# the real TLC mutation controls before accepting the bounded proof/census.
+# Every group validates the whole nightly partition before its model sweep.
+# Generic real TLC controls run once, in session_document; without a group
+# the local target still runs every companion and all the generic controls.
 machine-verify-exclusivity: xtask-build
-	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
-		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
-		--test artifacts_semantic_model exclusivity_
-	MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
-		$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
-		--lib exclusivity_tlc_oom_is_a_visible_failure
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
 		--test transition_arm_exclusivity
-	TLC_RUN_CAP_SECS=$${TLC_RUN_CAP_SECS:-3300} $(XTASK_BIN) machine-verify --all --exclusivity --skip-cargo-tests
+	TLC_RUN_CAP_SECS=$${TLC_RUN_CAP_SECS:-3300} $(XTASK_BIN) machine-verify --exclusivity --skip-cargo-tests \
+		$(if $(MACHINE_EXCLUSIVITY_GROUP),--exclusivity-group $(MACHINE_EXCLUSIVITY_GROUP),--all)
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = session_document ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test artifacts_semantic_model exclusivity_ && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib exclusivity_tlc_oom_is_a_visible_failure; \
+	fi
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib workgraph_claim_witness_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib mob_kickoff_exclusivity_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib meerkat_rotation_witness_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib recovery_cancellation_tlc_controls; \
+	fi
 
 # Deep-profile TLC (deep.cfg, -coverage 1, every witness with its completion
 # proof, and the zero-hit route/scheduler audit) over the compositions whose

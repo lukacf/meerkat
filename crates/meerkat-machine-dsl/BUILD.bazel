@@ -49,7 +49,12 @@ rust_proc_macro(
     aliases = aliases(package_name = "crates/meerkat-machine-dsl"),
     crate_name = "meerkat_machine_dsl",
     crate_root = "src/lib.rs",
-    crate_features = [],
+    crate_features = select({
+        "//tools/bazel:release_build": [],
+        "//conditions:default": [
+            "transition-exclusivity-checks",
+        ],
+    }),
     edition = "2024",
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [

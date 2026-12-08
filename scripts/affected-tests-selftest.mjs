@@ -812,14 +812,15 @@ check("end to end: a test target change is narrowed", () => {
       return crateGate(text).state === "always" && tests.tests > tests.ignored;
     });
     if (target && !dir.startsWith("meta/") && !dir.startsWith("connect/")) {
-      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs` };
+      pick = { pkg: pkg.name, target: target.name, path: `${dir}/tests/${target.name}.rs`, features: testFeaturesOf(pkg).sort() };
       break;
     }
   }
   assert.ok(pick, "some Core package has a tests/*.rs target");
   const out = cli("--", pick.path);
   assert.equal(out.status, 0, out.stderr);
-  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target`);
+  const featureArgs = pick.features.length > 0 ? ` --features ${pick.features.join(",")}` : "";
+  assert.ok(out.stdout.some((line) => line.includes(`nextest run -p ${pick.pkg}${featureArgs} --test ${pick.target} --profile ${TEST_PROFILE}`)), `${pick.path} runs its target with its package's test features`);
   assert.ok(!out.stdout.some((line) => line.includes(" check -p ")), "no reverse-dependency closure");
   assert.ok(out.stderr.includes("only test targets changed"), out.stderr);
 });
@@ -832,8 +833,10 @@ check("end to end: a gated, a live-gated and a lane-only test target", () => {
     "crates/meerkat-rpc/tests/live_smoke_rpc.rs",
   );
   assert.equal(out.status, 0, out.stderr);
+  const kernels = workspacePackages(readMetadata()).find((pkg) => pkg.name === "meerkat-machine-kernels");
+  const features = [...new Set(["test-oracle", ...testFeaturesOf(kernels)])].sort();
   assert.ok(
-    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features test-oracle --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
+    out.stdout.some((line) => line.includes(`nextest run -p meerkat-machine-kernels --features ${features.join(",")} --test kernel_typed_round_trip --profile ${TEST_PROFILE}`)),
     `the crate-level test-oracle gate is passed as a feature:\n${out.stdout.join("\n")}`,
   );
   assert.ok(!out.stdout.some((line) => /system_cli_realm_mcp|live_smoke_rpc/.test(line)), "the live-gated and lane-only targets are named, not run");
@@ -879,7 +882,7 @@ check("end to end: a narrowed target carries its package's test features", () =>
 
 check("end to end: every feature-bearing integration suite keeps its features for a narrowed target", () => {
   const packages = new Map(workspacePackages(readMetadata()).map((pkg) => [pkg.name, pkg]));
-  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0)) {
+  for (const suite of INTEGRATION_SUITES.filter((entry) => entry.features?.length > 0 && !entry.transition_exclusivity_mode)) {
     const pkg = packages.get(suite.package);
     const target = pkg.targets.find((candidate) => {
       if (!candidate.kind.includes("test") || !candidate.src_path.endsWith(`${sep}tests${sep}${candidate.name}.rs`) || candidate.name.startsWith("e2e_")) return false;
@@ -896,6 +899,23 @@ check("end to end: every feature-bearing integration suite keeps its features fo
     const out = cli("--", path);
     assert.equal(out.status, 0, out.stderr);
     assert.ok(runsWithFeatures(out.stdout, suite.package, target.name, suite.features), `${name}: ${path}\n${out.stdout.join("\n")}`);
+  }
+});
+
+check("end to end: an emitter change runs both isolated no-op fixture modes", () => {
+  const out = cli("--", "crates/meerkat-machine-dsl-core/src/gen_dispatch.rs");
+  assert.equal(out.status, 0, out.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
+  }
+});
+
+check("end to end: an exclusivity fixture-only edit keeps both isolated no-op modes", () => {
+  const out = cli("--", "tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs");
+  assert.equal(out.status, 0, out.stderr);
+  assert.ok(runsWithFeatures(out.stdout, "machine-dsl-tests", "transition_exclusivity", ["transition-exclusivity-checks"]), out.stdout.join("\n"));
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(out.stdout.includes(`bash scripts/check-transition-exclusivity-mode ${mode}`), out.stdout.join("\n"));
   }
 });
 

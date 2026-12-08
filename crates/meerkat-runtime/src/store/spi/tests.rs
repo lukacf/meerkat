@@ -1066,6 +1066,129 @@ async fn a_commit_held_past_the_declared_latency_stops_holding_back_other_runtim
     assert_eq!(*realm.slow_settles().borrow(), 0, "the settle ended");
 }
 
+// A call inside the gate that is in no commit does not count as a slow
+// settle, however long it stays: it may be queued for its scope, or loading
+// one. A cross-scope read queued behind it holds every later call back only
+// for a bound of its own, then steps out of the queue so that they start,
+// and goes on waiting for the gate.
+#[tokio::test(start_paused = true)]
+async fn a_cross_scope_read_behind_a_call_that_stays_inside_lets_later_calls_start() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let healthy = LogicalRuntimeId::new("healthy");
+    store
+        .persist_input_state(
+            &healthy,
+            &persistable(StoredInputState::new_accepted(InputId::new())),
+        )
+        .await
+        .expect("the healthy runtime lands");
+
+    // A call that holds what a reading call holds and does not return.
+    let inside = store
+        .locked_for_test(&[ScopeId::new(super::RUNTIME_FAMILY, "stays-inside")])
+        .await
+        .expect("the call's locks");
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !listing.is_finished(),
+        "the listing waits for the call inside"
+    );
+
+    let bound = realm.timing().max_commit_latency();
+    let asked = tokio::time::Instant::now();
+    let read = tokio::time::timeout(bound * 30, store.load_input_states(&healthy)).await;
+    assert!(
+        read.is_ok(),
+        "a read of another runtime waited behind the listing for {:?}",
+        bound * 30
+    );
+    read.unwrap().expect("the healthy runtime reads");
+    let waited = asked.elapsed();
+    assert!(
+        waited <= bound + Duration::from_millis(100),
+        "held back for {waited:?}, past the read's first bound of {bound:?}"
+    );
+    assert_eq!(
+        *realm.slow_settles().borrow(),
+        0,
+        "no commit is slow: the read stepped out on its own bound"
+    );
+    assert!(
+        !listing.is_finished(),
+        "the listing still waits for the gate"
+    );
+
+    drop(inside);
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers once the call inside returned");
+}
+
+// The read's side of its bound. Two streams of calls overlap, each call
+// inside for one and a half times the first bound, so at no moment that the
+// read could look is the gate free, and each time it steps out a new call
+// starts. Its bound grows from round to round, and a round that outlasts
+// the calls inside gets the gate.
+#[tokio::test(start_paused = true)]
+async fn a_cross_scope_read_answers_under_overlapping_calls_longer_than_its_first_bound() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let bound = realm.timing().max_commit_latency();
+    let inside_for = bound * 3 / 2;
+    let stream = |name: &'static str, starts_after: Duration| {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            tokio::time::sleep(starts_after).await;
+            loop {
+                let call = store
+                    .locked_for_test(&[ScopeId::new(super::RUNTIME_FAMILY, name)])
+                    .await
+                    .expect("a call's locks");
+                tokio::time::sleep(inside_for).await;
+                drop(call);
+            }
+        })
+    };
+    let first = stream("first-stream", Duration::ZERO);
+    let second = stream("second-stream", inside_for / 2);
+    tokio::time::sleep(bound / 10).await;
+
+    let asked = tokio::time::Instant::now();
+    let listing = tokio::time::timeout(bound * 30, store.list_runtime_delivery_authorities()).await;
+    let waited = asked.elapsed();
+    first.abort();
+    second.abort();
+    listing
+        .unwrap_or_else(|_| {
+            panic!(
+                "the listing did not answer within {:?} of calls that each end",
+                bound * 30
+            )
+        })
+        .expect("the listing answers");
+    // The first round ends unanswered at the first bound. The second lasts
+    // twice as long, and the calls inside when it starts are over before
+    // it ends.
+    assert!(
+        waited > bound,
+        "answered after {waited:?}: the calls did not overlap past the first bound of {bound:?}"
+    );
+    assert!(
+        waited <= bound * 3 + Duration::from_millis(200),
+        "answered after {waited:?}, later than its second round allows"
+    );
+}
+
 // No starvation: under a steady stream of fast settles, none of them slow,
 // a cross-scope read keeps its place in the gate's queue and answers while
 // the stream runs, not after it. Every writer holds the gate across each of

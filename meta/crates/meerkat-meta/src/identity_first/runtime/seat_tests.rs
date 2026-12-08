@@ -12621,10 +12621,10 @@ fn where_an_identitys_record_lives_is_asked_in_one_module() {
 
 /// A warm's answer for a member inside a run is the identity's tool record
 /// of the member's session, as it was last written: nothing is read from the
-/// member's session and nothing is written. Without a record of that session
-/// the warm is refused, retryable, and no record is made up.
+/// member's session and nothing is written. A record of another session, or
+/// no record, is no answer, and no record is made up.
 #[tokio::test]
-async fn a_member_in_a_run_answers_the_tool_record_of_its_session_or_is_refused() {
+async fn a_member_in_a_run_answers_only_the_tool_record_of_its_session() {
     let alice = identity("personal:alice");
     let core = Arc::new(SeatCore::default());
     let runtime = runtime_over(None, &core);
@@ -12639,8 +12639,9 @@ async fn a_member_in_a_run_answers_the_tool_record_of_its_session_or_is_refused(
         .expect("the record is written");
 
     let answered = runtime
-        .recorded_tools_of_member_in_a_run(&alice, session.clone())
+        .tool_record_of_session(&alice, &session)
         .await
+        .expect("the record reads")
         .expect("the record of the member's session answers");
     assert_eq!(answered, written, "the record as it was last written");
     assert_eq!(
@@ -12648,28 +12649,22 @@ async fn a_member_in_a_run_answers_the_tool_record_of_its_session_or_is_refused(
         vec!["lookup".to_string(), "search".to_string()]
     );
 
-    let other = SessionId::new();
-    let refused = runtime
-        .recorded_tools_of_member_in_a_run(&alice, other.clone())
-        .await;
-    assert!(
-        matches!(
-            &refused,
-            Err(IdentityRuntimeError::IdentityWakeRetryable { identity, session_id, .. })
-                if *identity == alice && session_id.as_ref() == Some(&other)
-        ),
-        "a record of another session is no answer for this one: {refused:?}"
+    assert_eq!(
+        runtime
+            .tool_record_of_session(&alice, &SessionId::new())
+            .await
+            .expect("the record reads"),
+        None,
+        "a record of another session is no answer for this one"
     );
     let unrecorded = identity("personal:bob");
-    let refused = runtime
-        .recorded_tools_of_member_in_a_run(&unrecorded, session.clone())
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(IdentityRuntimeError::IdentityWakeRetryable { .. })
-        ),
-        "no record, no answer: {refused:?}"
+    assert_eq!(
+        runtime
+            .tool_record_of_session(&unrecorded, &session)
+            .await
+            .expect("the record reads"),
+        None,
+        "no record, no answer"
     );
     assert_eq!(
         runtime
@@ -12677,7 +12672,7 @@ async fn a_member_in_a_run_answers_the_tool_record_of_its_session_or_is_refused(
             .await
             .expect("the record reads"),
         Some(written),
-        "neither answer wrote the record"
+        "no answer wrote the record"
     );
     assert_eq!(
         runtime

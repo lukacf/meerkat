@@ -118,12 +118,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     (`{identity, session_id, tools, record_revision, published_at_ms}`). It
     builds nothing and writes nothing; the first warm that finds the member
     idle writes the record again.
-  - For a member that is not in a run, the read of its live tools is given
-    10 seconds. A session that does not answer in that time (it is settling
-    a run that just ended, for one) is no longer waited for: the warm is
+  - The read of a member's live tools is given 10 seconds, for a member that
+    is not in a run and for a member in a run that has no tool record of its
+    session yet (a build's record is written once the member's session has
+    answered, which a run that starts at once can delay to its end). A run
+    that opens while the read waits answers the record at the end of those
+    10 seconds. A session that does not answer in that time is no longer
+    waited for when no record answers: the runtime reports no open run of
+    the member (it is settling a run that just ended, for one), or the
+    member is in a run and has no record of its session. The warm is then
     refused `-32052` with `data.kind` `identity_wake_retryable`, nothing is
-    built or recorded, and a retry asks again. A member inside a run that
-    has no tool record of its session yet is refused the same way.
+    built or recorded, and a retry asks again.
   - A warm no longer holds a graceful shutdown. A warm that waited behind a
     run was an open identity operation: a shutdown drain was cut
     (`identity_foreground_busy`), and the shutdown that followed waited for

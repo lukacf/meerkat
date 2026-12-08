@@ -6022,6 +6022,13 @@ writes the record again. The record of a member a start restores is written
 when its tools are published, before its runs may start, so it lists the
 tools those runs are offered.
 
+The read of a member's live tools is given 10 seconds, for a member that is
+not in a run and for a member in a run that has no tool record of its
+session yet (a build's record is written once the member's session has
+answered, which a run that starts at once can delay to its end). A run that
+opens while the read waits answers the record at the end of those 10
+seconds.
+
 A member that cannot be materialized is refused typed, as a delivery is:
 `-32052` for a refusal a retry can clear (a stopped mob, a wake that ran
 past its bound, a host build still pending, Core's history unreadable),
@@ -6030,11 +6037,11 @@ host-owned or candidate member) and for a held wake (with its `data.kind`),
 `-32014` while the identity's first-boot row is pending or refused,
 `-32051` when the warm must seat the identity first and Core cannot resume
 its session, `-32001` for an unknown identity, `-32053` for a host-adopted
-one. A live member whose tools cannot be read now is refused `-32052` too
-(`data.kind` `identity_wake_retryable`), with nothing built or recorded:
-its session did not answer within 10 seconds although the runtime reports
-no open run of it (it is settling a run that just ended, for one), or it is
-inside a run and no tool record of its session is written yet. A candidate
+one. A live member whose session did not answer the read within its 10
+seconds is refused `-32052` too (`data.kind` `identity_wake_retryable`),
+with nothing built or recorded: the runtime reports no open run of it (it
+is settling a run that just ended, for one), or it is inside a run and no
+tool record of its session is written yet. A candidate
 launch refuses the method. The Console serves it on
 `POST /console/rpc` with the same result and codes, for a caller its
 visibility policy shows the identity to, under the `agent.respawn` action.

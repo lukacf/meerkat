@@ -283,19 +283,22 @@ impl IdentityRuntime {
     ///
     /// A warm never waits for a run of the member. The member's session
     /// answers the read of its live tools between two of its commands, and a
-    /// run is one command, so a member inside a run answers its record as it
-    /// was last written ([`Self::recorded_tools_of_member_in_a_run`]): nothing
-    /// is read from its session and nothing is written, and the first warm
-    /// that finds the member idle writes the record again. For any other
-    /// member the read is given
+    /// run is one command, so a member the runtime machine reports inside a
+    /// run answers its record as it was last written, when it is of the
+    /// member's session ([`Self::tool_record_of_session`]): nothing is read
+    /// from its session and nothing is written, and the first warm that
+    /// finds the member idle writes the record again. For any other member
+    /// (one that is not in a run, or one in a run whose session has no record
+    /// yet: the report of its build is written once its session has
+    /// answered) the read is given
     /// [`LIVE_TOOLS_READ_BOUND`](crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND).
-    /// A session that does not answer within it is inside a run that opened
-    /// after the machine was asked, which answers the record like any member
-    /// in a run, or is busy with something the machine does not report as a
-    /// run (the settlement of a run that just ended, another command), which
-    /// is refused, retryable, with nothing built or recorded. The wait also
-    /// ends, refused, as soon as the runtime's foreground operations close:
-    /// a warm holds no drain and no shutdown.
+    /// A session that does not answer within it is asked for no longer: when
+    /// the machine reports a run by then (one that opened after the machine
+    /// was asked) and the record is of the session, the record answers, as
+    /// for any member in a run; otherwise the warm is refused, retryable,
+    /// with nothing built or recorded. The wait also ends, refused, as soon
+    /// as the runtime's foreground operations close: a warm holds no drain
+    /// and no shutdown.
     pub(crate) async fn warm(
         &self,
         identity: &AgentIdentity,
@@ -314,10 +317,10 @@ impl IdentityRuntime {
             .ok_or_else(|| {
                 not_live("Core holds no session for the identity's member after its wake")
             })?;
-        if crate::mob_handle_runtime::session_run_is_open(session_service, &session_id).await {
-            return self
-                .recorded_tools_of_member_in_a_run(identity, session_id)
-                .await;
+        if crate::mob_handle_runtime::session_run_is_open(session_service, &session_id).await
+            && let Some(record) = self.tool_record_of_session(identity, &session_id).await?
+        {
+            return Ok(record);
         }
         let bound = crate::mob_handle_runtime::LIVE_TOOLS_READ_BOUND;
         let mut closed = self.foreground_cancel.subscribe();
@@ -344,22 +347,33 @@ impl IdentityRuntime {
                 ));
             }
             SessionAnswer::Missed => {
-                if crate::mob_handle_runtime::session_run_is_open(session_service, &session_id)
-                    .await
-                {
-                    return self
-                        .recorded_tools_of_member_in_a_run(identity, session_id)
+                let run_open =
+                    crate::mob_handle_runtime::session_run_is_open(session_service, &session_id)
                         .await;
+                if run_open
+                    && let Some(record) = self.tool_record_of_session(identity, &session_id).await?
+                {
+                    return Ok(record);
                 }
+                let waited = bound.as_secs();
+                let detail = if run_open {
+                    format!(
+                        "the member is inside a run that outlasted the {waited}s given to the \
+                         read of its live tools, and no tool record of its session is written \
+                         yet; nothing was built or recorded, retry the warm once the run has \
+                         ended"
+                    )
+                } else {
+                    format!(
+                        "the member's session did not answer the read of its live tools within \
+                         {waited}s, and the runtime reports no open run of it; nothing was built \
+                         or recorded, retry the warm"
+                    )
+                };
                 return Err(IdentityRuntimeError::IdentityWakeRetryable {
                     identity: identity.clone(),
                     session_id: Some(session_id),
-                    detail: format!(
-                        "the member's session did not answer the read of its live tools within \
-                         {}s, and the runtime reports no open run of it; nothing was built or \
-                         recorded, retry the warm",
-                        bound.as_secs()
-                    ),
+                    detail,
                 });
             }
         };
@@ -371,29 +385,22 @@ impl IdentityRuntime {
             })
     }
 
-    /// The answer of a warm for `identity`'s member while the runtime machine
-    /// holds a run of it open on `session_id`: the identity's tool record as
-    /// it was last written, when it is of that session. The member's session
-    /// takes no read until the run has ended, so nothing is read from it, and
-    /// nothing is written. Without a record of that session the warm is
-    /// refused, retryable: no record is made up for a member whose live tools
-    /// cannot be read now.
-    pub(super) async fn recorded_tools_of_member_in_a_run(
+    /// The identity's tool record as it was last written, when it is of
+    /// `session_id`: what a warm answers for a member the runtime machine
+    /// reports inside a run on that session. The member's session takes no
+    /// read until the run has ended, so nothing is read from it, and nothing
+    /// is written. `None` without a record of that session: no record is
+    /// made up for a member whose live tools cannot be read now, and a
+    /// record of an earlier session is no answer for this one.
+    pub(super) async fn tool_record_of_session(
         &self,
         identity: &AgentIdentity,
-        session_id: SessionId,
-    ) -> Result<IdentityToolRecord, IdentityRuntimeError> {
-        let record = self
+        session_id: &SessionId,
+    ) -> Result<Option<IdentityToolRecord>, IdentityRuntimeError> {
+        Ok(self
             .last_built_tools(identity)
             .await?
-            .filter(|record| record.session_id == session_id);
-        record.ok_or_else(|| IdentityRuntimeError::IdentityWakeRetryable {
-            identity: identity.clone(),
-            session_id: Some(session_id),
-            detail: "the member is inside a run and no tool record of its session is written \
-                     yet; nothing was built or recorded, retry the warm once the run has ended"
-                .to_string(),
-        })
+            .filter(|record| record.session_id == *session_id))
     }
 
     /// Warm `identity` (`meta/identity/warm`): ask Core to materialize its
@@ -401,9 +408,11 @@ impl IdentityRuntime {
     /// write its live tools to its tool record, as a tracked foreground
     /// operation, so a shutdown waits for it. Answers the record once the
     /// member is live and the record is written, or the wake's typed refusal.
-    /// Idempotent: a member already live is not built again. A member inside
-    /// a run is not waited for: the call answers its record as it was last
-    /// written, at once, and writes nothing.
+    /// Idempotent: a member already live is not built again. A run of the
+    /// member is not waited for: a member inside a run answers its record as
+    /// it was last written, at once, and nothing is written; without a
+    /// record of its session the call gives up, refused and retryable, after
+    /// the bound of its read.
     pub async fn warm_tracked(
         self: &Arc<Self>,
         identity: &AgentIdentity,

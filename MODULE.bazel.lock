@@ -565,7 +565,7 @@
           "FILE:@@//tests/integration/Cargo.toml 211a1ef7ac827fa9c40ffcf553ffcc1041e8c584107b145866b6c04c657dad57",
           "FILE:@@//tests/fixtures/surface-build-fixtures/Cargo.toml 23418b98066c71e901c0610163c86d08793263275efae6e9fd37f06a6ae36d1a",
           "FILE:@@//tests/fixtures/machine-dsl-tests/Cargo.toml 203b14bbd9f2ed6d58523a9e068919af04d48b19f7cd6fb2eebd069acbc5054f",
-          "FILE:@@//meta/crates/meerkat-meta/Cargo.toml 6045a33c2ce6e8f6c35f50c9abcb4a61d2c8dfa3be39c90848f837e6a2a7d5ab",
+          "FILE:@@//meta/crates/meerkat-meta/Cargo.toml 4f24acb6fe49b2e89a34b0c0d8cc8491ac4f7d0017f4198e0a264a24dd327faa",
           "FILE:@@//meta/crates/meta-extension-state/Cargo.toml b4281a3c3a664e1ebbe3b9bb05a3431aaa19a6b8e48e4caaadf77db3fbde31a8",
           "FILE:@@//meta/crates/meta-store-conformance/Cargo.toml 625070514d0c5d1c380af4f3735f484af8e1a4af28e43a7f2773f4f01e86bc2d",
           "FILE:@@//connect/crates/meerkat-connect/Cargo.toml 27ab672f312b346344c1ed026336c042706ce3807ddd7364d3a7b87d6443889f",

@@ -201,17 +201,25 @@ a test module by it still do.
   part and be counted nowhere. Declare a test module with a plain `mod`
   under a test attribute on a line of its own.
 - The package leaves every test module file out: only a test build reads
-  one, and the registry limits the size of a crate file. `check` fails when
-  `[package] exclude` in the crate's `Cargo.toml` lacks a file of a test
-  module (its own file or one declared inside it, whatever its test
-  attribute says beside `test`) or names a source that a build reads, and
-  `apply` writes the list. A new test module file therefore needs `apply`
-  once, and with the manifest it rewrites, `make buildbuddy-lock-update`:
-  the Bazel module lock records every manifest by its digest, and a push
-  with the old lock is refused. Commit `MODULE.bazel.lock` with the
-  manifest. Code outside a test module must not `include_str!` a test module
-  file. A test module file the package must hold is stated, with its
-  reason, in `packaged_test_files` of `ci/meerkat-meta-unit-parts.json`.
+  one, and the registry limits the size of a crate file. `[package] exclude`
+  in the crate's `Cargo.toml` names them by pattern: a file called
+  `tests.rs`, `*_tests.rs` or `test_*.rs`, and everything in a directory
+  called `tests` or `*_tests`, at any depth under `src/`. Name a new test
+  module file that way and the manifest stays as it is. `check` fails on a
+  test module file that nothing in the list covers (its own file or one
+  declared inside it, whatever its test attribute says beside `test`).
+  `apply` then writes a line for it, and because that rewrites the
+  manifest, run `make buildbuddy-lock-update` and commit `MODULE.bazel.lock`
+  with it: the Bazel module lock records every manifest by its digest, and
+  a push with the old lock is refused.
+- `check` also fails on a source that a build reads and that the list
+  leaves out, since a build of the package would not find it: a product
+  module called `something_tests.rs`, or one placed in a `tests` directory.
+  Rename or move it. Where the name must stay, list it in the manifest as
+  `!/src/its_path.rs` after the patterns. Code outside a test module must
+  not `include_str!` a file the list leaves out. A test module file the
+  package must hold is stated, with its reason, in `packaged_test_files` of
+  `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part
   or stays ungated. `apply` keeps a module in its part while that is
   consistent, so adding one does not move the others.

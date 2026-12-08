@@ -9,11 +9,12 @@
     "test it compiles: its own modules and everything ungated.",
     "Do not edit `modules` by hand: `scripts/unit-test-parts.py apply` writes",
     "the gates and this list together, and `check` fails when they differ.",
-    "`package_manifest` is the crate's manifest: the tool keeps its",
-    "`[package] exclude` equal to the files of the library's test modules,",
-    "which only a test build reads. `packaged_test_files` states the ones the",
-    "package must hold all the same, each with its `path` (from the crate",
-    "root, as in the manifest) and the `reason`."
+    "`package_manifest` is the crate's manifest: the tool checks that its",
+    "`[package] exclude` leaves out every file of the library's test modules,",
+    "which only a test build reads, and no source that a build reads.",
+    "`packaged_test_files` states the test module files the package must hold",
+    "all the same, each with its `path` (from the crate root, as in the",
+    "manifest) and the `reason`."
   ],
   "package": "meerkat-meta",
   "source": "meta/crates/meerkat-meta/src",

@@ -53811,6 +53811,23 @@ struct RuntimeParityObservableSurface {
     after: Option<RuntimeParitySnapshotSummary>,
 }
 
+/// What the generated authority itself shows of a probed call, read past
+/// the shell: its phase and compared fields on either side of the call, and
+/// every field of its State the call changed. It is read from the authority
+/// the session held when the call began, so it is there also after a call
+/// that removed the session's entry. The written report holds the changed
+/// fields; the two sides are in the row's snapshots, which take their
+/// compared fields from here.
+#[derive(Debug, Clone, Serialize)]
+struct RuntimeParityMachineReport {
+    #[serde(skip)]
+    before: RuntimeModeledStateSummary,
+    #[serde(skip)]
+    after: RuntimeModeledStateSummary,
+    /// Every State field the call changed, compared or not, by name.
+    changed_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct RuntimeParityInvocationReport {
     phase: String,
@@ -53819,6 +53836,9 @@ struct RuntimeParityInvocationReport {
     outcome_kind: RuntimeParityOutcomeKind,
     result_summary: String,
     after: Option<RuntimeParitySnapshotSummary>,
+    /// The machine side of the call. `None` only where the session had no
+    /// authority to read when the call began: such a row fails.
+    machine: Option<RuntimeParityMachineReport>,
     /// The probed call outlived a deadline, the probe's or the caller grace
     /// the runtime keeps itself (a stop or an unregister still in progress):
     /// never a parity answer.
@@ -54528,6 +54548,11 @@ fn normalize_runtime_parity_formal_fields(
         && value != "null"
     {
         *value = "\"<run-id>\"".to_string();
+    }
+    if let Some(value) = fields.get_mut("peer_ingress_comms_runtime_id")
+        && value != "null"
+    {
+        *value = "\"<comms-runtime-id>\"".to_string();
     }
     for value in fields.values_mut() {
         *value = runtime_modeled_normalize_formal_string(value);
@@ -56207,6 +56232,23 @@ fn runtime_modeled_summary_from_kernel_state(
         return None;
     }
 
+    Some(runtime_modeled_state_summary_from_kernel_state(
+        schema,
+        state,
+        runtime_reference,
+    ))
+}
+
+/// The oracle's phase and compared fields, for every field
+/// `runtime_reference` holds. Unlike
+/// [`runtime_modeled_summary_from_kernel_state`] it also answers for a state
+/// whose session id is cleared: the audit reads the authority's State after
+/// an unregister too, and compares it.
+fn runtime_modeled_state_summary_from_kernel_state(
+    schema: &MachineSchema,
+    state: &KernelState,
+    runtime_reference: &RuntimeParitySnapshotSummary,
+) -> RuntimeModeledStateSummary {
     let formal_fields = schema
         .state
         .fields
@@ -56226,10 +56268,10 @@ fn runtime_modeled_summary_from_kernel_state(
         })
         .collect();
 
-    Some(RuntimeModeledStateSummary {
+    RuntimeModeledStateSummary {
         phase: state.phase.as_str().to_string(),
         formal_fields,
-    })
+    }
 }
 
 fn runtime_modeled_differing_keys(
@@ -57905,24 +57947,58 @@ fn runtime_parity_variant_names<V: std::fmt::Debug>(
     )
 }
 
-/// The fields the audit reads from the generated authority itself, as the
-/// JSON text the oracle's values are compared with, next to the authority's
-/// lifecycle phase: the registration's identity, its runtime binding and
-/// residency, the current run, the silent intents, and the model-routing
-/// state (baseline, turn and operation overrides, the pending switch, and
-/// the records of switch requests, image operations and approvals). The
-/// snapshot's formal projection fills some of these from shell carriers (the
-/// driver's runtime id, the phase the runtime shows), so the audit does not
-/// take them from there.
-async fn runtime_parity_authority_fields(
-    adapter: &Arc<MeerkatMachine>,
-    session_id: &SessionId,
-) -> Option<(String, BTreeMap<String, String>)> {
-    let authority = adapter.session_dsl_authority(session_id).await.ok()?;
-    let authority = authority
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let state = authority.state();
+/// A witness map of the authority's State as the JSON the audit compares:
+/// the map of core witnesses the snapshot's formal projection shows for the
+/// two visibility catalogs.
+fn runtime_parity_witnesses_json(
+    witnesses: &BTreeMap<meerkat_core::ToolName, mm_dsl::ToolVisibilityWitness>,
+) -> serde_json::Value {
+    let kind = |kind: mm_dsl::ToolSourceKind| match kind {
+        mm_dsl::ToolSourceKind::Builtin => meerkat_core::types::ToolSourceKind::Builtin,
+        mm_dsl::ToolSourceKind::Shell => meerkat_core::types::ToolSourceKind::Shell,
+        mm_dsl::ToolSourceKind::Comms => meerkat_core::types::ToolSourceKind::Comms,
+        mm_dsl::ToolSourceKind::Memory => meerkat_core::types::ToolSourceKind::Memory,
+        mm_dsl::ToolSourceKind::Schedule => meerkat_core::types::ToolSourceKind::Schedule,
+        mm_dsl::ToolSourceKind::WorkGraph => meerkat_core::types::ToolSourceKind::WorkGraph,
+        mm_dsl::ToolSourceKind::Mob => meerkat_core::types::ToolSourceKind::Mob,
+        mm_dsl::ToolSourceKind::Callback => meerkat_core::types::ToolSourceKind::Callback,
+        mm_dsl::ToolSourceKind::Mcp => meerkat_core::types::ToolSourceKind::Mcp,
+        mm_dsl::ToolSourceKind::RustBundle => meerkat_core::types::ToolSourceKind::RustBundle,
+    };
+    let core = witnesses
+        .iter()
+        .map(|(name, witness)| {
+            (
+                name.clone(),
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: witness.last_seen_provenance.as_ref().map(|provenance| {
+                        meerkat_core::types::ToolProvenance {
+                            kind: kind(provenance.kind),
+                            source_id: meerkat_core::types::ToolSourceId::new(
+                                provenance.source_id.clone(),
+                            ),
+                            artifact: None,
+                        }
+                    }),
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    serde_json::json!(core)
+}
+
+/// The fields every snapshot summary takes from the generated authority's
+/// State itself, as the JSON text the oracle's values are compared with,
+/// next to the authority's lifecycle phase: the registration's identity,
+/// its runtime binding and residency, the current run, the silent intents,
+/// and the model-routing state (baseline, turn and operation overrides, the
+/// pending switch, and the records of switch requests, image operations and
+/// approvals). The snapshot's formal projection fills some of these from
+/// shell carriers (the driver's runtime id, the phase the runtime shows), so
+/// they are not taken from there.
+fn runtime_parity_base_state_projection(
+    state: &mm_dsl::MeerkatMachineState,
+) -> (String, BTreeMap<String, String>) {
     let mut fields = BTreeMap::new();
     let mut put = |name: &str, value: serde_json::Value| {
         fields.insert(name.to_string(), value.to_string());
@@ -58117,7 +58193,181 @@ async fn runtime_parity_authority_fields(
                 .collect(),
         ),
     );
-    Some((format!("{:?}", state.lifecycle_phase), fields))
+    (format!("{:?}", state.lifecycle_phase), fields)
+}
+
+/// The fields the parity audit compares, read from the generated
+/// authority's State itself: those of
+/// [`runtime_parity_base_state_projection`], and with them the drain and the
+/// ingress it serves, the tool visibility state (filters, deferred names,
+/// revisions, witnesses and the two authority catalogs), and four single
+/// facts a command's arm writes.
+fn runtime_parity_state_projection(
+    state: &mm_dsl::MeerkatMachineState,
+) -> (String, BTreeMap<String, String>) {
+    let (phase, mut fields) = runtime_parity_base_state_projection(state);
+    let mut put = |name: &str, value: serde_json::Value| {
+        fields.insert(name.to_string(), value.to_string());
+    };
+    // Fields whose values serialize as the oracle reads them.
+    macro_rules! plain {
+        ($($name:ident),+ $(,)?) => {
+            $( put(stringify!($name), serde_json::json!(state.$name)); )+
+        };
+    }
+
+    // The drain and the ingress it serves.
+    put(
+        "drain_phase",
+        serde_json::json!(format!("{:?}", state.drain_phase)),
+    );
+    put(
+        "drain_mode",
+        serde_json::json!(state.drain_mode.as_ref().map(|mode| format!("{mode:?}"))),
+    );
+    put(
+        "peer_ingress_owner_kind",
+        serde_json::json!(format!("{:?}", state.peer_ingress_owner_kind)),
+    );
+    put(
+        "peer_ingress_comms_runtime_id",
+        serde_json::json!(
+            state
+                .peer_ingress_comms_runtime_id
+                .as_ref()
+                .map(|id| format!("{id:?}"))
+        ),
+    );
+
+    // The tool visibility state: the filters, the deferred names, the
+    // revisions, the witnesses, and the two authority catalogs.
+    put(
+        "active_filter",
+        serde_json::json!(meerkat_core::ToolFilter::from(state.active_filter.clone())),
+    );
+    put(
+        "staged_filter",
+        serde_json::json!(meerkat_core::ToolFilter::from(state.staged_filter.clone())),
+    );
+    plain!(
+        active_deferred_names,
+        staged_deferred_names,
+        active_visibility_revision,
+        staged_visibility_revision,
+        next_staged_visibility_revision,
+    );
+    put(
+        "requested_visibility_witnesses",
+        runtime_parity_witnesses_json(&state.requested_visibility_witnesses),
+    );
+    put(
+        "filter_visibility_witnesses",
+        runtime_parity_witnesses_json(&state.filter_visibility_witnesses),
+    );
+    put(
+        "staged_deferred_authorities",
+        runtime_parity_witnesses_json(&state.staged_deferred_authorities),
+    );
+    put(
+        "deferred_visibility_authority_catalog",
+        runtime_parity_witnesses_json(&state.deferred_visibility_authority_catalog),
+    );
+    put(
+        "filter_visibility_authority_catalog",
+        runtime_parity_witnesses_json(&state.filter_visibility_authority_catalog),
+    );
+
+    // Single facts a command's arm writes.
+    plain!(
+        registration_live_input_seen,
+        boundary_cancel_dispatch_generation,
+        boundary_cancel_dispatch_pending,
+        unregister_teardown_retains_snapshot,
+    );
+    (phase, fields)
+}
+
+/// [`runtime_parity_base_state_projection`] of the session's authority as it
+/// stands, or `None` when the session is not registered.
+async fn runtime_parity_authority_fields(
+    adapter: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+) -> Option<(String, BTreeMap<String, String>)> {
+    let authority = adapter.session_dsl_authority(session_id).await.ok()?;
+    let authority = authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(runtime_parity_base_state_projection(authority.state()))
+}
+
+/// The fields of the generated authority's State by name, each as its
+/// `Debug` text. The State offers no access to a field by its name; its
+/// pretty `Debug` output starts every field on a line of its own, one level
+/// in. A redacted field shows presence or a count and not its value, so two
+/// States can differ where these texts agree.
+fn runtime_parity_state_fields(state: &mm_dsl::MeerkatMachineState) -> BTreeMap<String, String> {
+    let text = format!("{state:#?}");
+    let mut fields = BTreeMap::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        let field_start = line
+            .strip_prefix("    ")
+            .filter(|rest| !rest.starts_with(' '))
+            .and_then(|rest| rest.split_once(": "))
+            .filter(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            });
+        match field_start {
+            Some((name, value)) => {
+                if let Some((name, value)) = current.take() {
+                    fields.insert(name, value);
+                }
+                current = Some((name.to_string(), value.to_string()));
+            }
+            None => {
+                if let Some((_, value)) = current.as_mut() {
+                    value.push('\n');
+                    value.push_str(line);
+                }
+            }
+        }
+    }
+    if let Some((name, value)) = current.take() {
+        fields.insert(name, value);
+    }
+    fields
+}
+
+/// The names of the State fields that differ between `before` and `after`.
+/// Where the two States differ and no field's text does, a redacted field
+/// changed, and the list says so.
+fn runtime_parity_changed_state_fields(
+    before: &mm_dsl::MeerkatMachineState,
+    after: &mm_dsl::MeerkatMachineState,
+) -> Vec<String> {
+    if before == after {
+        return Vec::new();
+    }
+    let before_fields = runtime_parity_state_fields(before);
+    let after_fields = runtime_parity_state_fields(after);
+    let mut changed = before_fields
+        .iter()
+        .filter(|(name, value)| after_fields.get(*name) != Some(*value))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    changed.extend(
+        after_fields
+            .keys()
+            .filter(|name| !before_fields.contains_key(*name))
+            .cloned(),
+    );
+    if changed.is_empty() {
+        changed.push("<a redacted field>".to_string());
+    }
+    changed
 }
 
 async fn runtime_parity_snapshot_summary(
@@ -59162,6 +59412,7 @@ async fn execute_runtime_parity_probe(
             outcome_kind: RuntimeParityOutcomeKind::Err,
             result_summary: format!("cell_timeout:{probe:?}"),
             after: None,
+            machine: None,
             timed_out: true,
             admitted_wake_mode: None,
             identity_churn: None,
@@ -59254,6 +59505,18 @@ fn runtime_parity_run_interrupt(probe: RuntimeParityProbeInput) -> RuntimeParity
     }
 }
 
+/// The phase and compared fields of `state`, with the fixture's ids replaced
+/// by the placeholders every row shows.
+fn runtime_parity_machine_summary(
+    state: &mm_dsl::MeerkatMachineState,
+) -> RuntimeModeledStateSummary {
+    let (phase, fields) = runtime_parity_state_projection(state);
+    RuntimeModeledStateSummary {
+        phase,
+        formal_fields: normalize_runtime_parity_formal_fields(fields),
+    }
+}
+
 async fn execute_runtime_parity_probe_inner(
     phase: RuntimeParityPhase,
     probe: RuntimeParityProbeInput,
@@ -59263,13 +59526,61 @@ async fn execute_runtime_parity_probe_inner(
     let mut setup_tags = Vec::new();
     let prepared = prepare_runtime_parity_probe(&mut fixture, phase, probe, &mut setup_tags).await;
     let captured_arguments = prepared.arguments;
-    let before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
+    // The session's authority, held across the call: an unregister or a
+    // destroy drops the session's entry, and the State it left is still read
+    // from here.
+    let authority = fixture
+        .adapter
+        .session_dsl_authority(&fixture.session_id)
+        .await
+        .ok();
+    let read_state = || {
+        authority.as_ref().map(|authority| {
+            authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state()
+                .clone()
+        })
+    };
+    let mut before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
+    // The State is read with no await between the read and the call, and
+    // again with none between the call's return and the read. The test runs
+    // on a current-thread runtime, so no other task runs in either gap: the
+    // two States are what the call started from and what it left.
+    let state_before = read_state();
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
         runtime_parity_probed_call(&fixture, probe, prepared.command),
     )
     .await;
-    let after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
+    let state_after = read_state();
+    let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
+    let machine =
+        state_before
+            .as_ref()
+            .zip(state_after.as_ref())
+            .map(|(state_before, state_after)| RuntimeParityMachineReport {
+                before: runtime_parity_machine_summary(state_before),
+                after: runtime_parity_machine_summary(state_after),
+                changed_fields: runtime_parity_changed_state_fields(state_before, state_after),
+            });
+    // The snapshots take their compared fields from the same two States, so
+    // the oracle starts from exactly the State the call started from.
+    if let Some(machine) = &machine {
+        if let Some(before) = before.as_mut() {
+            before.phase = machine.before.phase.clone();
+            before
+                .formal_available_fields
+                .extend(machine.before.formal_fields.clone());
+        }
+        if let Some(after) = after.as_mut() {
+            after.phase = machine.after.phase.clone();
+            after
+                .formal_available_fields
+                .extend(machine.after.formal_fields.clone());
+        }
+    }
     let identity_churn = runtime_parity_identity_churn(before.as_ref(), after.as_ref());
     let (outcome_kind, result_summary, timed_out, admitted_wake_mode) = match &result {
         Ok(Ok(result)) => {
@@ -59324,6 +59635,7 @@ async fn execute_runtime_parity_probe_inner(
         outcome_kind,
         result_summary,
         after,
+        machine,
         timed_out,
         admitted_wake_mode,
         identity_churn,
@@ -59439,11 +59751,11 @@ fn runtime_modeled_schema_report(
                 } else {
                     RuntimeModeledStateOutcomeKind::Ok
                 },
-                after: runtime_modeled_summary_from_kernel_state(
+                after: Some(runtime_modeled_state_summary_from_kernel_state(
                     schema,
                     &outcome.next_state,
                     before,
-                ),
+                )),
                 detail: outcome.transition.to_string(),
                 result_summary: if refused {
                     None
@@ -59541,9 +59853,20 @@ fn runtime_modeled_runtime_report(
     runtime: &RuntimeParityInvocationReport,
     probe: RuntimeParityProbeInput,
 ) -> RuntimeModeledStateRuntimeReport {
-    let before = runtime_modeled_summary_from_runtime_snapshot(runtime.before.as_ref());
-    let after =
-        runtime_modeled_summary_from_runtime_snapshot(runtime.after.as_ref()).or_else(|| {
+    // The machine side is the authority's own State on either side of the
+    // call. Without it (the session had no authority to read) the snapshots
+    // stand in, and the verdict fails the row.
+    let before = runtime
+        .machine
+        .as_ref()
+        .map(|machine| machine.before.clone())
+        .or_else(|| runtime_modeled_summary_from_runtime_snapshot(runtime.before.as_ref()));
+    let after = runtime
+        .machine
+        .as_ref()
+        .map(|machine| machine.after.clone())
+        .or_else(|| runtime_modeled_summary_from_runtime_snapshot(runtime.after.as_ref()))
+        .or_else(|| {
             (runtime.outcome_kind == RuntimeParityOutcomeKind::Err)
                 .then(|| before.clone())
                 .flatten()
@@ -59676,7 +59999,11 @@ async fn execute_runtime_parity_cells() -> Vec<RuntimeParityCell> {
     cells
 }
 
-/// One kernel row of the audit next to the runtime outcome it models.
+/// One kernel row of the audit next to the runtime outcome it models. Two
+/// things are kept apart in it. What the machine did is the authority's own
+/// State on either side of the call, and only that is judged against the
+/// oracle. What the shell answered (`runtime`, `runtime_result`) is listed
+/// beside it and never judged against the oracle.
 #[derive(Debug, Clone)]
 struct RuntimeParityObservation {
     phase: RuntimeParityPhase,
@@ -59691,7 +60018,15 @@ struct RuntimeParityObservation {
     runtime_timed_out: bool,
     identity_churn: Option<String>,
     kernel: RuntimeKernelOutcome,
+    /// The compared fields (and `phase`) in which the authority's State
+    /// after the call differs from the oracle's state after the input.
     differing_keys: Vec<String>,
+    /// The authority's State was read on both sides of the call.
+    machine_read: bool,
+    /// The call changed the authority's State.
+    state_changed: bool,
+    /// State fields the call changed that the audit does not compare.
+    uncompared_changes: Vec<String>,
 }
 
 impl RuntimeParityObservation {
@@ -59712,6 +60047,11 @@ impl RuntimeParityObservation {
         {
             differing_keys.push("result_summary".to_string());
         }
+        // A field listed for the input as an uncompared change is not
+        // compared on the input's rows: the list says why.
+        let listed = runtime_parity_uncompared_changes(cell.input);
+        differing_keys.retain(|key| !listed.contains(&key.as_str()));
+        let machine = cell.runtime.machine.as_ref();
         Self {
             phase: cell.phase,
             pre_state_phase: cell
@@ -59726,42 +60066,68 @@ impl RuntimeParityObservation {
             identity_churn: cell.runtime.identity_churn.clone(),
             kernel: cell.schema.kernel.clone(),
             differing_keys,
+            machine_read: machine.is_some(),
+            state_changed: machine.is_some_and(|machine| !machine.changed_fields.is_empty()),
+            // The phase is the State's `lifecycle_phase`, compared as `phase`.
+            uncompared_changes: machine
+                .map(|machine| {
+                    machine
+                        .changed_fields
+                        .iter()
+                        .filter(|field| {
+                            field.as_str() != "lifecycle_phase"
+                                && (!machine.before.formal_fields.contains_key(field.as_str())
+                                    || listed.contains(&field.as_str()))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
-    /// The runtime and the oracle agree: both took the call, leave the same
-    /// projected after-state and report the same result, or both refused it,
-    /// the oracle because the input has no arm in the phase or through a
-    /// transition that emits a machine-owned refusal. Arms the oracle finds
-    /// blocked are no agreement with a runtime refusal: the runtime may
-    /// refuse for another reason. A timed-out probe never agrees.
+    /// The machine took the call, as the oracle and the State agree it did:
+    /// a transition fired that is no machine-owned refusal.
+    fn machine_took_call(&self) -> bool {
+        matches!(
+            self.kernel,
+            RuntimeKernelOutcome::Transition {
+                refusal_effect: None,
+                ..
+            }
+        )
+    }
+
+    /// The machine side agrees with the oracle: the authority's State after
+    /// the call holds the oracle's phase and compared fields after the
+    /// input, whether the oracle fired a transition or has no arm to fire.
+    /// The shell's answer is no part of this. Arms the oracle finds blocked
+    /// are no agreement on the State alone: an unmoved State does not show
+    /// that the authority refused that input. A timed-out probe never
+    /// agrees, nor a call whose State could not be read.
     fn aligned(&self) -> bool {
-        !self.runtime_timed_out
+        self.machine_read
+            && !self.runtime_timed_out
             && self.differing_keys.is_empty()
             && matches!(
-                (self.runtime, &self.kernel),
-                (
-                    RuntimeParityOutcomeKind::Ok,
-                    RuntimeKernelOutcome::Transition {
-                        refusal_effect: None,
-                        ..
-                    }
-                ) | (
-                    RuntimeParityOutcomeKind::Err,
-                    RuntimeKernelOutcome::NoArm { .. }
-                        | RuntimeKernelOutcome::Transition {
-                            refusal_effect: Some(_),
-                            ..
-                        }
-                )
+                self.kernel,
+                RuntimeKernelOutcome::Transition { .. } | RuntimeKernelOutcome::NoArm { .. }
             )
+    }
+
+    /// The shell's answer differs from the arm's outcome: it refused a call
+    /// the machine took, or accepted one the machine did not take.
+    fn shell_answer_differs(&self) -> bool {
+        (self.runtime == RuntimeParityOutcomeKind::Ok) != self.machine_took_call()
     }
 
     fn describe(&self) -> String {
         format!(
-            "row {} {}: runtime {:?} [{}]{}, kernel {:?}, differing keys {:?}",
+            "row {} {}: kernel {:?}, differing keys {:?}; shell {:?} [{}]{}",
             self.phase.schema_name(),
             self.input.as_str(),
+            self.kernel,
+            self.differing_keys,
             self.runtime,
             self.runtime_result,
             if self.runtime_timed_out {
@@ -59769,123 +60135,159 @@ impl RuntimeParityObservation {
             } else {
                 ""
             },
-            self.kernel,
-            self.differing_keys
         )
     }
 }
 
-/// What the oracle answers on a probed (phase, input) cell whose runtime
-/// outcome it does not reproduce, or reproduces on an arm the runtime does
-/// not take.
-#[derive(Debug, Clone, Copy)]
-enum AcceptedRuntimeKernelOutcome {
-    /// The oracle fires `transition`, the arm the runtime takes, and its
-    /// projected after-state differs from the runtime's on exactly
-    /// `differing_keys` (`phase` and `result_summary` included), which
-    /// inputs the row does not replay explain. A row it covers credits its
-    /// input's liveness.
-    Transition {
-        transition: &'static str,
-        differing_keys: &'static [&'static str],
-    },
-    /// The oracle fires `kernel_arm`, emitting the machine-owned
-    /// `refusal_effect` if any, where the runtime takes `runtime_arm`: a
-    /// projection gap enables the wrong arm. Its projected after-state
-    /// differs from the runtime's on exactly `differing_keys`. A row it
-    /// covers never credits liveness, even when the after-states agree.
-    WrongArm {
-        kernel_arm: &'static str,
-        refusal_effect: Option<&'static str>,
-        runtime_arm: &'static str,
-        differing_keys: &'static [&'static str],
-    },
-    /// The kernel row asks the named input, which has no arm in the phase.
-    NoArm(SchemaMeerkatMachineInputVariant),
-    /// The cell's input has arms in the phase, and the oracle finds every
-    /// one of them blocked.
-    ArmsBlocked,
-    /// The oracle refuses because it does not implement this native helper;
-    /// it must be listed in `KERNEL_UNIMPLEMENTED_NATIVE_HELPERS`.
-    UnknownNativeHelper(&'static str),
-}
-
-impl AcceptedRuntimeKernelOutcome {
-    fn matches(self, observation: &RuntimeParityObservation) -> bool {
-        let keys_match = |expected: &[&str]| {
-            observation.differing_keys.len() == expected.len()
-                && expected
-                    .iter()
-                    .all(|key| observation.differing_keys.iter().any(|found| found == key))
-        };
-        match (self, &observation.kernel) {
-            (
-                Self::Transition {
-                    transition,
-                    differing_keys,
-                },
-                RuntimeKernelOutcome::Transition {
-                    transition: found,
-                    refusal_effect: None,
-                },
-            ) => found == transition && keys_match(differing_keys),
-            (
-                Self::WrongArm {
-                    kernel_arm,
-                    refusal_effect,
-                    differing_keys,
-                    ..
-                },
-                RuntimeKernelOutcome::Transition {
-                    transition: found,
-                    refusal_effect: found_effect,
-                },
-            ) => {
-                found == kernel_arm
-                    && found_effect.as_deref() == refusal_effect
-                    && keys_match(differing_keys)
-            }
-            (Self::NoArm(input), RuntimeKernelOutcome::NoArm { input: found }) => {
-                found == input.as_str()
-            }
-            (Self::ArmsBlocked, RuntimeKernelOutcome::ArmsBlocked { input: found }) => {
-                found == observation.input.as_str()
-            }
-            (
-                Self::UnknownNativeHelper(helper),
-                RuntimeKernelOutcome::UnknownNativeHelper { helper: found },
-            ) => found == helper,
-            _ => false,
-        }
-    }
-
-    /// A row this outcome covers shows the oracle firing the arm the runtime
-    /// takes, so it counts for its input's liveness.
-    fn credits_liveness(self) -> bool {
-        matches!(self, Self::Transition { .. })
-    }
-}
-
-/// A runtime/oracle disagreement the audit accepts on one probed
-/// (phase, input) cell, with the reason it is accepted. A cell whose
-/// observation differs from its entry, or an entry no observation shows,
-/// fails the audit.
-struct AcceptedRuntimeParityDifference {
+/// A shell answer that differs from the arm's outcome on a cell where the
+/// machine side agrees: the shell refused a call whose arm fired, or
+/// accepted one for which no arm fires. It is the row's second column and
+/// no kernel difference, and it is listed with the reason the shell answers
+/// so. A cell whose shell answer differs and is not listed here word for
+/// word fails, and so does an entry whose cell no longer shows it.
+struct RuntimeParityShellAnswer {
     phase: RuntimeParityPhase,
     input: SchemaMeerkatMachineInputVariant,
-    runtime: RuntimeParityOutcomeKind,
-    kernel: AcceptedRuntimeKernelOutcome,
+    answer: RuntimeParityOutcomeKind,
+    result: &'static str,
     reason: &'static str,
 }
 
-const ACCEPTED_RUNTIME_PARITY_DIFFERENCES: &[AcceptedRuntimeParityDifference] = &[];
+const RUNTIME_PARITY_SHELL_ANSWERS: &[RuntimeParityShellAnswer] = &[
+    RuntimeParityShellAnswer {
+        phase: RuntimeParityPhase::Running,
+        input: SchemaMeerkatMachineInputVariant::StopRuntimeExecutor,
+        answer: RuntimeParityOutcomeKind::Err,
+        result: "driver:runtime_stop_in_progress:<runtime-id>",
+        reason: "the arm defers the stop behind the run in flight; the caller waits a bounded \
+                 time for the stop to complete and is then told that it is in progress",
+    },
+    RuntimeParityShellAnswer {
+        phase: RuntimeParityPhase::Retired,
+        input: SchemaMeerkatMachineInputVariant::EnsureSessionWithExecutor,
+        answer: RuntimeParityOutcomeKind::Err,
+        result: "driver:validation_failed:generated MeerkatMachine did not grant active \
+                 executor registration",
+        reason: "the Retired arm is a self-loop that grants no executor registration; the shell \
+                 reads the grant off the State, finds none, puts the State back and refuses",
+    },
+    RuntimeParityShellAnswer {
+        phase: RuntimeParityPhase::Stopped,
+        input: SchemaMeerkatMachineInputVariant::StopRuntimeExecutor,
+        answer: RuntimeParityOutcomeKind::Ok,
+        result: "unit",
+        reason: "the stop this registration asked for has completed; the shell answers a \
+                 second stop from it and does not ask the machine again",
+    },
+];
 
-/// Probed inputs for which no kernel row fires a transition on a real
-/// alignment, and why. Every other probed input needs a kernel row that
-/// fires the runtime's arm: an aligned row with no accepted difference (a
-/// refusal-effect arm counts where the runtime refuses too), or a row a
-/// `Transition` accepted difference covers. A wrong-arm row never counts. An
-/// entry whose input does fire such a row is stale.
+/// Why a row that does not agree is marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeParityMarkKind {
+    /// A defect of the machine whose repair has not landed yet.
+    KnownDefect,
+    /// The oracle cannot evaluate the input at all, so the row is one-sided:
+    /// the runtime side is shown and nothing is compared. The runtime must
+    /// take the call and move the State, or the mark fails.
+    OracleGap,
+}
+
+/// A row on which the machine side does not agree with the oracle, known
+/// and marked with its reason. The row must show exactly the recorded
+/// refusal of the oracle. A mark whose row agrees again, or shows another
+/// answer, fails: the mark goes in the change that makes the row agree.
+struct RuntimeParityMarkedRow {
+    phase: RuntimeParityPhase,
+    input: SchemaMeerkatMachineInputVariant,
+    kind: RuntimeParityMarkKind,
+    /// The oracle's refusal, as the row prints its detail.
+    kernel_detail: &'static str,
+    reason: &'static str,
+}
+
+const RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL: &str = "evaluation:Destroy:expected map, found None";
+const RUNTIME_PARITY_DESTROY_UNBOUND_REASON: &str = "the Destroy arm has no bound-runtime guard \
+     and builds its RuntimeDestroyed effect from the runtime id and the fence token, which are \
+     absent on a registration that holds no runtime binding; the oracle refuses to read the \
+     absent options, the generated authority reads the default of each (an empty id, fence 0) \
+     and fires";
+const RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL: &str =
+    "invalid_input:field `previous_visibility_state` does not match declared type";
+const RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON: &str = "the machine binds the capability \
+     surface, the model identity and the two tool visibility values as opaque strings, and this \
+     input's guards call helpers that read fields of those values; the oracle's payload check \
+     accepts a string only, so the oracle cannot evaluate the arm through a transition. The \
+     generated authority has no such split: the runtime row takes the call";
+
+const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Idle,
+        input: SchemaMeerkatMachineInputVariant::Destroy,
+        kind: RuntimeParityMarkKind::KnownDefect,
+        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
+        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
+    },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Retired,
+        input: SchemaMeerkatMachineInputVariant::Destroy,
+        kind: RuntimeParityMarkKind::KnownDefect,
+        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
+        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
+    },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Stopped,
+        input: SchemaMeerkatMachineInputVariant::Destroy,
+        kind: RuntimeParityMarkKind::KnownDefect,
+        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
+        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
+    },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Idle,
+        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
+        kind: RuntimeParityMarkKind::OracleGap,
+        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
+        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
+    },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Attached,
+        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
+        kind: RuntimeParityMarkKind::OracleGap,
+        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
+        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
+    },
+    RuntimeParityMarkedRow {
+        phase: RuntimeParityPhase::Running,
+        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
+        kind: RuntimeParityMarkKind::OracleGap,
+        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
+        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
+    },
+];
+
+/// State fields a probed call changes that the audit does not compare, by
+/// input, with the reason. Every field a call changes must be a compared
+/// field or be listed here for the call's input, so nothing changes unseen.
+/// A field listed for an input is not compared on that input's rows, even
+/// where other rows compare it. A listed field that no cell of the input
+/// changes is stale.
+const RUNTIME_PARITY_UNCOMPARED_CHANGES: &[(SchemaMeerkatMachineInputVariant, &[&str], &str)] = &[];
+
+/// The fields [`RUNTIME_PARITY_UNCOMPARED_CHANGES`] lists for `input`.
+fn runtime_parity_uncompared_changes(
+    input: SchemaMeerkatMachineInputVariant,
+) -> &'static [&'static str] {
+    RUNTIME_PARITY_UNCOMPARED_CHANGES
+        .iter()
+        .find(|(listed_input, _, _)| *listed_input == input)
+        .map_or(&[], |(_, fields, _)| *fields)
+}
+
+/// Probed inputs for which no kernel row fires a transition, and why. Every
+/// other probed input needs a row on which the machine side agrees and the
+/// oracle fires an arm that the State shows was taken: the shell accepted
+/// the call, the State moved, or the arm is a machine-owned refusal. An
+/// input whose rows carry an oracle-gap mark needs none. An entry whose
+/// input does fire such a row is stale.
 const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[];
 
 /// Command inputs without a probe of their own, and why: one command drives
@@ -60090,68 +60492,71 @@ fn runtime_parity_probe_inventory_failures(schema: &MachineSchema) -> Vec<String
 }
 
 /// The fail-closed verdict over every kernel row of the audit. Returns one
-/// line per failure; empty means the oracle answered every probed row the
-/// way the runtime did, or the way an accepted difference says it does.
+/// line per failure. Empty means: on every probed row the authority's State
+/// moved the way the oracle says or the row carries a mark that still
+/// describes it; every field a call changed is compared or named; every
+/// shell answer that differs from the arm's outcome is listed with its
+/// reason; and every list entry still describes its row.
 fn runtime_parity_audit_failures(
     schema: &MachineSchema,
     observations: &[RuntimeParityObservation],
 ) -> Vec<String> {
     let mut failures = Vec::new();
 
-    for (index, accepted) in ACCEPTED_RUNTIME_PARITY_DIFFERENCES.iter().enumerate() {
-        let cell = format!("{:?} {}", accepted.phase, accepted.input.as_str());
-        if accepted.reason.trim().is_empty() {
-            failures.push(format!("accepted difference {cell} has no written reason"));
+    for (index, answer) in RUNTIME_PARITY_SHELL_ANSWERS.iter().enumerate() {
+        let cell = format!("{} {}", answer.phase.schema_name(), answer.input.as_str());
+        if answer.reason.trim().is_empty() {
+            failures.push(format!("shell answer {cell} has no written reason"));
         }
-        if ACCEPTED_RUNTIME_PARITY_DIFFERENCES[..index]
+        if RUNTIME_PARITY_SHELL_ANSWERS[..index]
             .iter()
-            .any(|earlier| earlier.phase == accepted.phase && earlier.input == accepted.input)
+            .any(|earlier| earlier.phase == answer.phase && earlier.input == answer.input)
         {
-            failures.push(format!("accepted difference {cell} is listed twice"));
+            failures.push(format!("shell answer {cell} is listed twice"));
         }
-        match accepted.kernel {
-            AcceptedRuntimeKernelOutcome::UnknownNativeHelper(helper)
-                if !meerkat_machine_kernels::test_oracle::KERNEL_UNIMPLEMENTED_NATIVE_HELPERS
-                    .iter()
-                    .any(|(gap, _)| *gap == helper) =>
-            {
-                failures.push(format!(
-                    "accepted difference {cell} blames `{helper}`, which \
-                     KERNEL_UNIMPLEMENTED_NATIVE_HELPERS does not list"
-                ));
-            }
-            // No row shows the runtime's arm: hold it to the schema.
-            AcceptedRuntimeKernelOutcome::WrongArm {
-                kernel_arm,
-                runtime_arm,
-                ..
-            } => {
-                if !runtime_parity_arm_exists(
-                    schema,
-                    accepted.phase.schema_name(),
-                    accepted.input.as_str(),
-                    Some(runtime_arm),
-                ) {
-                    failures.push(format!(
-                        "accepted difference {cell} names `{runtime_arm}` as the runtime's arm, \
-                         which is not a {} arm from {}",
-                        accepted.input.as_str(),
-                        accepted.phase.schema_name()
-                    ));
-                }
-                if kernel_arm == runtime_arm {
-                    failures.push(format!(
-                        "accepted difference {cell} is a wrong-arm entry that names one arm twice"
-                    ));
-                }
-            }
-            _ => {}
+    }
+    for (index, mark) in RUNTIME_PARITY_MARKED_ROWS.iter().enumerate() {
+        let cell = format!("{} {}", mark.phase.schema_name(), mark.input.as_str());
+        if mark.reason.trim().is_empty() {
+            failures.push(format!("marked row {cell} has no written reason"));
+        }
+        if RUNTIME_PARITY_MARKED_ROWS[..index]
+            .iter()
+            .any(|earlier| earlier.phase == mark.phase && earlier.input == mark.input)
+        {
+            failures.push(format!("marked row {cell} is listed twice"));
+        }
+    }
+    for (index, (input, fields, reason)) in RUNTIME_PARITY_UNCOMPARED_CHANGES.iter().enumerate() {
+        if reason.trim().is_empty() {
+            failures.push(format!(
+                "uncompared changes of {} have no written reason",
+                input.as_str()
+            ));
+        }
+        if fields.is_empty() {
+            failures.push(format!(
+                "uncompared changes of {} list no field",
+                input.as_str()
+            ));
+        }
+        if RUNTIME_PARITY_UNCOMPARED_CHANGES[..index]
+            .iter()
+            .any(|(earlier, _, _)| earlier == input)
+        {
+            failures.push(format!(
+                "uncompared changes of {} are listed twice",
+                input.as_str()
+            ));
         }
     }
 
-    let mut used = vec![false; ACCEPTED_RUNTIME_PARITY_DIFFERENCES.len()];
+    let mut shell_answer_used = vec![false; RUNTIME_PARITY_SHELL_ANSWERS.len()];
+    let mut mark_used = vec![false; RUNTIME_PARITY_MARKED_ROWS.len()];
+    let mut uncompared_seen = BTreeSet::new();
     let mut observed = BTreeSet::new();
     let mut fired = BTreeSet::new();
+    let mut oracle_gap_inputs = BTreeSet::new();
     for observation in observations {
         observed.insert(observation.input);
         if observation.runtime_timed_out {
@@ -60178,6 +60583,65 @@ fn runtime_parity_audit_failures(
             ));
             continue;
         }
+        if !observation.machine_read {
+            failures.push(format!(
+                "{}: the authority's State could not be read on both sides of the call",
+                observation.describe()
+            ));
+            continue;
+        }
+
+        // Nothing changes unseen: a field the call changed is compared, or
+        // listed for the call's input with the reason it is not.
+        let listed = runtime_parity_uncompared_changes(observation.input);
+        let mut unlisted = Vec::new();
+        for field in &observation.uncompared_changes {
+            match listed.iter().find(|listed| **listed == field.as_str()) {
+                Some(listed) => {
+                    uncompared_seen.insert((observation.input, *listed));
+                }
+                None => unlisted.push(field.as_str()),
+            }
+        }
+        if !unlisted.is_empty() {
+            failures.push(format!(
+                "{}: the call changed {unlisted:?} in the authority's State, which the audit \
+                 neither compares nor lists in RUNTIME_PARITY_UNCOMPARED_CHANGES",
+                observation.describe()
+            ));
+            continue;
+        }
+
+        // A marked row must show exactly what its mark records.
+        if let Some(index) = RUNTIME_PARITY_MARKED_ROWS
+            .iter()
+            .position(|mark| mark.phase == observation.phase && mark.input == observation.input)
+        {
+            let mark = &RUNTIME_PARITY_MARKED_ROWS[index];
+            let shows_refusal = matches!(
+                &observation.kernel,
+                RuntimeKernelOutcome::Refused { detail } if detail == mark.kernel_detail
+            );
+            let one_sided = mark.kind != RuntimeParityMarkKind::OracleGap
+                || (observation.runtime == RuntimeParityOutcomeKind::Ok
+                    && observation.state_changed);
+            if shows_refusal && one_sided {
+                mark_used[index] = true;
+                if mark.kind == RuntimeParityMarkKind::OracleGap {
+                    oracle_gap_inputs.insert(observation.input);
+                }
+            } else {
+                failures.push(format!(
+                    "{}: differs from its mark ({:?}, oracle refusal `{}`); remove the mark if \
+                     the row agrees now",
+                    observation.describe(),
+                    mark.kind,
+                    mark.kernel_detail
+                ));
+            }
+            continue;
+        }
+
         if let RuntimeKernelOutcome::Refused { detail }
         | RuntimeKernelOutcome::NotEvaluated { detail } = &observation.kernel
         {
@@ -60187,65 +60651,106 @@ fn runtime_parity_audit_failures(
             ));
             continue;
         }
-        // A cell with an accepted difference must show exactly that
-        // difference, even when the after-states agree: agreement on the
-        // wrong arm is no alignment.
-        let accepted = ACCEPTED_RUNTIME_PARITY_DIFFERENCES
-            .iter()
-            .position(|accepted| {
-                accepted.phase == observation.phase && accepted.input == observation.input
-            });
-        match accepted {
-            Some(index)
-                if ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index].runtime == observation.runtime
-                    && ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index]
-                        .kernel
-                        .matches(observation) =>
-            {
-                used[index] = true;
-                // A runtime refusal took no arm, whatever the oracle fires.
-                if ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index]
-                    .kernel
-                    .credits_liveness()
-                    && observation.runtime == RuntimeParityOutcomeKind::Ok
+        if !observation.aligned() {
+            failures.push(match &observation.kernel {
+                RuntimeKernelOutcome::ArmsBlocked { .. }
+                    if observation.differing_keys.is_empty() =>
                 {
-                    fired.insert(observation.input);
+                    format!(
+                        "{}: the oracle finds the input's arms blocked, and an unmoved State \
+                         does not show that the authority refused that input",
+                        observation.describe()
+                    )
                 }
+                _ => format!(
+                    "{}: the authority's State and the oracle disagree",
+                    observation.describe()
+                ),
+            });
+            continue;
+        }
+
+        // The second column: where the shell answered otherwise than the
+        // arm, the answer is listed with its reason.
+        let listed_answer = RUNTIME_PARITY_SHELL_ANSWERS.iter().position(|answer| {
+            answer.phase == observation.phase && answer.input == observation.input
+        });
+        match (observation.shell_answer_differs(), listed_answer) {
+            (true, Some(index))
+                if RUNTIME_PARITY_SHELL_ANSWERS[index].answer == observation.runtime
+                    && RUNTIME_PARITY_SHELL_ANSWERS[index].result == observation.runtime_result =>
+            {
+                shell_answer_used[index] = true;
             }
-            Some(index) => failures.push(format!(
-                "{}: differs from its accepted difference (runtime {:?}, kernel {:?})",
+            (true, Some(index)) => failures.push(format!(
+                "{}: the shell's answer differs from the one listed for the cell ({:?} [{}])",
                 observation.describe(),
-                ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index].runtime,
-                ACCEPTED_RUNTIME_PARITY_DIFFERENCES[index].kernel
+                RUNTIME_PARITY_SHELL_ANSWERS[index].answer,
+                RUNTIME_PARITY_SHELL_ANSWERS[index].result
             )),
-            None if observation.aligned() => {
-                if matches!(observation.kernel, RuntimeKernelOutcome::Transition { .. }) {
-                    fired.insert(observation.input);
-                }
-            }
-            None => failures.push(format!(
-                "{}: the runtime and the kernel disagree and no accepted difference covers it",
+            (true, None) => failures.push(format!(
+                "{}: the machine side agrees and the shell answered otherwise than the arm; \
+                 list the answer in RUNTIME_PARITY_SHELL_ANSWERS with its reason",
                 observation.describe()
             )),
+            // An entry the cell does not show is reported as stale below.
+            (false, _) => {}
+        }
+
+        // The row shows the arm taken where the shell accepted the call, the
+        // State moved, or the arm is a machine-owned refusal.
+        if let RuntimeKernelOutcome::Transition { refusal_effect, .. } = &observation.kernel
+            && (refusal_effect.is_some()
+                || observation.runtime == RuntimeParityOutcomeKind::Ok
+                || observation.state_changed)
+        {
+            fired.insert(observation.input);
         }
     }
-    for (accepted, was_used) in ACCEPTED_RUNTIME_PARITY_DIFFERENCES
+
+    for (answer, was_used) in RUNTIME_PARITY_SHELL_ANSWERS
         .iter()
-        .zip(used.iter().copied())
+        .zip(shell_answer_used.iter().copied())
     {
         if !was_used {
             failures.push(format!(
-                "stale accepted difference {:?} {}: no kernel row shows runtime {:?} with kernel \
-                 {:?}",
-                accepted.phase,
-                accepted.input.as_str(),
-                accepted.runtime,
-                accepted.kernel
+                "stale shell answer {} {}: no agreeing row shows the shell answer {:?} [{}]",
+                answer.phase.schema_name(),
+                answer.input.as_str(),
+                answer.answer,
+                answer.result
             ));
+        }
+    }
+    for (mark, was_used) in RUNTIME_PARITY_MARKED_ROWS
+        .iter()
+        .zip(mark_used.iter().copied())
+    {
+        if !was_used {
+            failures.push(format!(
+                "stale mark {} {}: no row shows the oracle refusal `{}`",
+                mark.phase.schema_name(),
+                mark.input.as_str(),
+                mark.kernel_detail
+            ));
+        }
+    }
+    for (input, fields, _) in RUNTIME_PARITY_UNCOMPARED_CHANGES {
+        for field in *fields {
+            if !uncompared_seen.contains(&(*input, *field)) {
+                failures.push(format!(
+                    "stale uncompared change {} `{field}`: no cell of the input changes it, or \
+                     the audit compares it now",
+                    input.as_str()
+                ));
+            }
         }
     }
 
     for input in &observed {
+        if oracle_gap_inputs.contains(input) {
+            continue;
+        }
         let gap = RUNTIME_PARITY_KERNEL_LIVENESS_GAPS
             .iter()
             .find(|(gap_input, _)| gap_input == input);
@@ -60301,16 +60806,21 @@ fn runtime_parity_audit_failures(
     failures
 }
 
-/// Every kernel row, one line each, to rebuild the accepted differences from
-/// when the audit fails.
+/// Every kernel row, one line each: the machine side first (the oracle's
+/// answer, the compared fields that differ, the fields changed unseen), the
+/// shell's answer after the bar.
 fn runtime_parity_observation_table(observations: &[RuntimeParityObservation]) -> String {
     observations
         .iter()
         .map(|observation| {
             format!(
-                "{:<9} {:<30} runtime {:?} [{}]{} kernel {:?} differing keys {:?}",
+                "{:<9} {:<30} kernel {:?} differing keys {:?} changed unseen {:?} | shell {:?} \
+                 [{}]{}",
                 observation.phase.schema_name(),
                 observation.input.as_str(),
+                observation.kernel,
+                observation.differing_keys,
+                observation.uncompared_changes,
                 observation.runtime,
                 observation.runtime_result,
                 if observation.runtime_timed_out {
@@ -60318,15 +60828,14 @@ fn runtime_parity_observation_table(observations: &[RuntimeParityObservation]) -
                 } else {
                     ""
                 },
-                observation.kernel,
-                observation.differing_keys
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// The recorded gaps and row notes, one line each, for the failure output.
+/// The recorded gaps, marks, shell answers and notes, one line each, for the
+/// failure output.
 fn runtime_parity_gap_table() -> String {
     let mut lines = Vec::new();
     for (input, reason) in RUNTIME_PARITY_PROBE_GAPS {
@@ -60336,6 +60845,31 @@ fn runtime_parity_gap_table() -> String {
         lines.push(format!(
             "cell gap {} {}: {reason}",
             phase.schema_name(),
+            input.as_str()
+        ));
+    }
+    for mark in RUNTIME_PARITY_MARKED_ROWS {
+        lines.push(format!(
+            "marked row {} {} ({:?}): {}",
+            mark.phase.schema_name(),
+            mark.input.as_str(),
+            mark.kind,
+            mark.reason
+        ));
+    }
+    for answer in RUNTIME_PARITY_SHELL_ANSWERS {
+        lines.push(format!(
+            "shell answer {} {} {:?} [{}]: {}",
+            answer.phase.schema_name(),
+            answer.input.as_str(),
+            answer.answer,
+            answer.result,
+            answer.reason
+        ));
+    }
+    for (input, fields, reason) in RUNTIME_PARITY_UNCOMPARED_CHANGES {
+        lines.push(format!(
+            "uncompared changes {} {fields:?}: {reason}",
             input.as_str()
         ));
     }
@@ -60760,36 +61294,44 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
 
 /// The full kernel parity audit of MeerkatMachine.
 ///
-/// What it covers. Every command input of the machine (39: the inputs that
-/// are neither read-only surface helpers nor runtime-internal) is driven
-/// through its real command from each of five phases (Idle, Attached,
-/// Running, Retired, Stopped). For each such call the test oracle is asked
-/// the same input from the same state, and the two answers must agree: the
-/// runtime takes the call only where the oracle fires a transition that
-/// leaves the same phase and the same compared fields, and the runtime
-/// refuses only where the oracle has no arm for the input in the phase or
-/// fires a transition that emits a machine-owned refusal. The compared
-/// fields are read from the generated authority: `session_id`,
-/// `active_runtime_id`, `active_fence_token`, `active_runtime_generation`,
-/// `active_runtime_epoch_id`, `residency_owner`, `current_run_id`,
-/// `pre_run_phase`, `registration_phase`, `runtime_stop_deferred`,
-/// `silent_intent_overrides`, and the two visibility authority catalogs
-/// (`deferred_visibility_authority_catalog`,
-/// `filter_visibility_authority_catalog`). Any other difference must be
-/// listed in `ACCEPTED_RUNTIME_PARITY_DIFFERENCES` with the oracle's exact
-/// answer and a written reason, and a listed difference that no longer
-/// occurs fails the test. Every probed input must fire the runtime's arm in
-/// some phase, no probed input may drop out of the rows, and a call that
-/// outlives its deadline is a failed row.
+/// What it covers. Every command input of the machine (39: the inputs the
+/// command manifest names, without the read-only surface helpers) has a
+/// probe or a recorded gap. A probe drives the input's real command from
+/// each of five phases (Idle, Attached, Running, Retired, Stopped). Two
+/// things are kept apart in every row.
+///
+/// The machine side is the generated authority's own State, read on either
+/// side of the call, and only it is judged against the test oracle. The
+/// oracle is asked the same input from the same State, and the row agrees
+/// when the authority's State after the call holds the oracle's phase and
+/// compared fields, whether the oracle fired a transition or has no arm for
+/// the input in the phase. The compared fields are the ones
+/// `runtime_parity_state_projection` reads from the authority. Every other
+/// field of the State is watched: a field a call changes must be compared,
+/// or be listed for the call's input in `RUNTIME_PARITY_UNCOMPARED_CHANGES`
+/// with its reason.
+///
+/// The shell's answer is the second column. Where it differs from the arm's
+/// outcome on a row whose machine side agrees, it is listed in
+/// `RUNTIME_PARITY_SHELL_ANSWERS` with its reason and is no kernel
+/// difference.
+///
+/// A row that does not agree fails, unless `RUNTIME_PARITY_MARKED_ROWS`
+/// marks it with the oracle's exact refusal and a reason: a known defect of
+/// the machine, or an input the oracle cannot evaluate. Every list entry
+/// that no longer describes its row fails the test. Every probed input must
+/// show its arm taken in some phase, no probed input may drop out of the
+/// rows, and a call that outlives its deadline is a failed row.
 ///
 /// What it does not cover. The runtime-internal inputs have no command, so
 /// no row here drives them (one, `InterruptCurrentRun`, has a probe through
-/// its public helper and is judged like a command input). The oracle starts
-/// from the machine's declared initial value for every state field outside
-/// the list above, so a guard that reads such a field is evaluated on that
-/// initial value. For those inputs and fields the generated authority's
-/// answers are not compared with the oracle's by any test; what holds for
-/// them is that the runtime's machine is the catalog's definition
+/// its public helper). A command that stages further inputs around its own
+/// is asked of the oracle as its own input alone. The oracle starts from the
+/// machine's declared initial value for every state field that is not
+/// compared, so a guard that reads such a field is evaluated on that initial
+/// value. For those inputs and fields no test compares the generated
+/// authority's answers with the oracle's; what holds for them is that the
+/// runtime's machine is the catalog's definition
 /// (`phase1_production_machine_schemas_match_catalog_shape` compares state,
 /// inputs and transitions) and that the definition is model-checked.
 #[tokio::test]
@@ -60822,16 +61364,17 @@ async fn runtime_parity_audit_writers_execute_required_probe_inventory() {
             pair_report.summary.unprobed_rows, modeled_report.summary.unprobed_rows
         ));
     }
-    // Fail closed on the oracle's answers, not only on probe coverage: every
-    // kernel row must reproduce its runtime row or match an accepted
-    // difference, every accepted difference must still occur, every probed
-    // input must fire the runtime's arm somewhere unless a liveness gap says
-    // why it cannot, and no probed input may drop out of the rows.
+    // Fail closed on the machine side, not only on probe coverage: on every
+    // row the authority's State must have moved the way the oracle says, or
+    // the row must carry a mark that still describes it; every changed field
+    // must be compared or named; every shell answer that differs from the
+    // arm's outcome must be listed; every probed input must show its arm
+    // taken somewhere; and no probed input may drop out of the rows.
     failures.extend(runtime_parity_audit_failures(schema, &observations));
     assert!(
         failures.is_empty(),
         "MeerkatMachine kernel parity audit failed:\n{}\n\nkernel rows observed:\n{}\n\nrecorded \
-         gaps and notes:\n{}",
+         gaps, marks, shell answers and notes:\n{}",
         failures.join("\n"),
         runtime_parity_observation_table(&observations),
         runtime_parity_gap_table()

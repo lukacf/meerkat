@@ -571,7 +571,11 @@ assert.match(
 // 2. Never created: the rest wave of a plan without archived lanes, when the
 //    attempt was cancelled before GitHub made its rows and the gate job was
 //    then run again alone, or the failed jobs were. Its rows, Core's among
-//    them, never ran. This needs nothing that is not there today.
+//    them, never ran. The plan and the job graph for it are today's. What is
+//    not known is the listing: the one cancelled attempt read (run
+//    46976023981, attempt 1) lists every wave that was never created as
+//    cancelled, which refuses by itself (a row below), and how a re-run lists
+//    them was not seen. The rule must not rest on that.
 {
   const wave = "Main unit tests (${{ matrix.name }})";
   const builds = "Main unit build (${{ matrix.name }})";

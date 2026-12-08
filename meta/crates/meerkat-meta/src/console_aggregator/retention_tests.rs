@@ -1,0 +1,1296 @@
+//! Retention of the console log by age.
+//!
+//! A host that declares nothing keeps every frame. A host that declares a
+//! retention has its log's removable frames removed from the old end, in
+//! runs: a frame goes once it, and every removable frame stored before it,
+//! is older than the retention. The frames a person looks back for stay
+//! however old they are: a send record, a private reply, an agent lifecycle
+//! record, an app locator and the record of each run. The session-history
+//! projection keeps to the same cutoff, so a transcript row a run removed
+//! is not stored again. A candidate launch removes nothing.
+#![allow(clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::*;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+type TestResult = Result<(), Failure>;
+
+const RUNTIME: &str = "retention-runtime";
+const IDENTITY: &str = "worker";
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+/// The time the store rows run at.
+const NOW_MS: u64 = 1_800_000_000_000;
+/// A time older than the retention the rows declare.
+const OLD_MS: u64 = NOW_MS - 2 * HOUR_MS;
+/// A time inside the retention the rows declare.
+const RECENT_MS: u64 = NOW_MS - 60_000;
+/// The key every record of a run begins with.
+const RECORD_KEY: &str = "console-log-pruned:";
+
+fn hour() -> ConsoleLogRetention {
+    ConsoleLogRetention::from_millis(HOUR_MS).expect("one hour is the shortest retention")
+}
+
+fn both_stores() -> ConsoleLogResult<[Arc<dyn ConsoleLogStore>; 2]> {
+    Ok([
+        Arc::new(SqliteConsoleLogStore::in_memory()?),
+        Arc::new(InMemoryConsoleLogStore::new()),
+    ])
+}
+
+fn frame(
+    key: &str,
+    kind: &str,
+    source: ConsoleFrameSourceKind,
+    status: ConsoleFrameStatus,
+    timestamp_ms: u64,
+) -> NewConsoleFrame {
+    NewConsoleFrame {
+        mob_id: None,
+        id: None,
+        dedupe_key: key.to_string(),
+        timestamp_ms,
+        runtime_key: RUNTIME.to_string(),
+        identity: IDENTITY.to_string(),
+        conversation_id: Some(IDENTITY.to_string()),
+        session_id: None,
+        kind: kind.to_string(),
+        status,
+        payload: json!({ "key": key }),
+        source: ConsoleFrameSource {
+            member_provenance: None,
+            kind: source,
+            source_cursor: None,
+        },
+        source_event_id: None,
+        interaction_id: None,
+        turn_id: None,
+        run_id: None,
+        parent_frame_id: None,
+        caused_by_frame_id: None,
+    }
+}
+
+/// A complete assistant text row of the live event stream stamped
+/// `timestamp_ms`: a frame retention removes.
+fn event(key: &str, timestamp_ms: u64) -> NewConsoleFrame {
+    frame(
+        key,
+        "text_complete",
+        ConsoleFrameSourceKind::ConsoleEvent,
+        ConsoleFrameStatus::Delivered,
+        timestamp_ms,
+    )
+}
+
+/// A settled send record stamped `timestamp_ms`: a frame retention keeps.
+fn send(key: &str, timestamp_ms: u64) -> NewConsoleFrame {
+    frame(
+        key,
+        "user_input",
+        ConsoleFrameSourceKind::Send,
+        ConsoleFrameStatus::Completed,
+        timestamp_ms,
+    )
+}
+
+/// The kinds retention removes once they are old, each with the source that
+/// writes it. A temporary member's spawn and retire rows are among them,
+/// and so is the transcript row of what a person wrote, which has the kind
+/// of a send record and is none.
+fn removable_kinds() -> Vec<(&'static str, ConsoleFrameSourceKind)> {
+    vec![
+        ("text_delta", ConsoleFrameSourceKind::ConsoleEvent),
+        ("text_complete", ConsoleFrameSourceKind::ConsoleEvent),
+        ("tool_result_received", ConsoleFrameSourceKind::ConsoleEvent),
+        (
+            "tool_execution_completed",
+            ConsoleFrameSourceKind::ConsoleEvent,
+        ),
+        ("run_started", ConsoleFrameSourceKind::ConsoleEvent),
+        ("member_spawned", ConsoleFrameSourceKind::ConsoleEvent),
+        ("member_retired", ConsoleFrameSourceKind::ConsoleEvent),
+        ("text_complete", ConsoleFrameSourceKind::SessionHistory),
+        (
+            "tool_execution_completed",
+            ConsoleFrameSourceKind::SessionHistory,
+        ),
+        ("user_input", ConsoleFrameSourceKind::SessionHistory),
+        (
+            "runtime_notice_snapshot",
+            ConsoleFrameSourceKind::SessionHistory,
+        ),
+        (
+            "assistant_history_snapshot",
+            ConsoleFrameSourceKind::SessionHistory,
+        ),
+        ("frame_updated", ConsoleFrameSourceKind::Synthetic),
+        ("source_gap", ConsoleFrameSourceKind::Synthetic),
+    ]
+}
+
+/// The frames retention keeps however old they are, each with the source
+/// that writes it and a status.
+fn kept_kinds() -> Vec<(&'static str, ConsoleFrameSourceKind, ConsoleFrameStatus)> {
+    vec![
+        (
+            "user_input",
+            ConsoleFrameSourceKind::Send,
+            ConsoleFrameStatus::Completed,
+        ),
+        (
+            "user_input",
+            ConsoleFrameSourceKind::Send,
+            ConsoleFrameStatus::Accepted,
+        ),
+        (
+            "private_reply",
+            ConsoleFrameSourceKind::Synthetic,
+            ConsoleFrameStatus::Completed,
+        ),
+        (
+            "identity_respawned",
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameStatus::Delivered,
+        ),
+        (
+            "identity_retired",
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameStatus::Delivered,
+        ),
+        (
+            "identity_reset",
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameStatus::Delivered,
+        ),
+        (
+            "identity_deleted",
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameStatus::Delivered,
+        ),
+        (
+            "mcp_app",
+            ConsoleFrameSourceKind::ToolApplication,
+            ConsoleFrameStatus::Completed,
+        ),
+        // An app locator the session-history pass derived.
+        (
+            "mcp_app",
+            ConsoleFrameSourceKind::SessionHistory,
+            ConsoleFrameStatus::Completed,
+        ),
+    ]
+}
+
+/// The keys of what [`seed`] stores, by what a run at [`NOW_MS`] does with
+/// each.
+struct Seeded {
+    old_removable: Vec<String>,
+    old_kept: Vec<String>,
+    recent: Vec<String>,
+}
+
+/// Store, in this order, an old frame of every removable kind, an old frame
+/// of every kept kind and a recent frame of every removable kind.
+async fn seed(store: &dyn ConsoleLogStore) -> ConsoleLogResult<Seeded> {
+    let mut seeded = Seeded {
+        old_removable: Vec::new(),
+        old_kept: Vec::new(),
+        recent: Vec::new(),
+    };
+    for (index, (kind, source)) in removable_kinds().into_iter().enumerate() {
+        let old = format!("old-{index}-{kind}");
+        store
+            .append_if_absent(frame(
+                &old,
+                kind,
+                source,
+                ConsoleFrameStatus::Delivered,
+                OLD_MS,
+            ))
+            .await?;
+        seeded.old_removable.push(old);
+    }
+    for (index, (kind, source, status)) in kept_kinds().into_iter().enumerate() {
+        let kept = format!("kept-{index}-{kind}");
+        store
+            .append_if_absent(frame(&kept, kind, source, status, OLD_MS))
+            .await?;
+        seeded.old_kept.push(kept);
+    }
+    for (index, (kind, source)) in removable_kinds().into_iter().enumerate() {
+        let recent = format!("recent-{index}-{kind}");
+        store
+            .append_if_absent(frame(
+                &recent,
+                kind,
+                source,
+                ConsoleFrameStatus::Delivered,
+                RECENT_MS,
+            ))
+            .await?;
+        seeded.recent.push(recent);
+    }
+    Ok(seeded)
+}
+
+/// Every frame of the default mob the store holds, oldest first.
+async fn stored(store: &dyn ConsoleLogStore) -> ConsoleLogResult<Vec<ConsoleFrame>> {
+    let mut frames = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store
+            .query_frames(ConsoleTimelineQuery {
+                identity: None,
+                mob_id: None,
+                conversation_id: None,
+                after,
+                limit: 1_000,
+            })
+            .await?;
+        if page.frames.is_empty() {
+            return Ok(frames);
+        }
+        after = page.next_cursor.clone();
+        frames.extend(page.frames);
+        if after.is_none() {
+            return Ok(frames);
+        }
+    }
+}
+
+fn keys(frames: &[ConsoleFrame]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|frame| frame.dedupe_key.clone())
+        .collect()
+}
+
+/// The keys of the frames the store holds, the records of runs left out.
+async fn keys_beside_the_records(store: &dyn ConsoleLogStore) -> ConsoleLogResult<Vec<String>> {
+    Ok(keys(&stored(store).await?)
+        .into_iter()
+        .filter(|key| !key.starts_with(RECORD_KEY))
+        .collect())
+}
+
+fn records(frames: &[ConsoleFrame]) -> Vec<&ConsoleFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.kind == CONSOLE_LOG_PRUNED_FRAME_KIND)
+        .collect()
+}
+
+/// A console over `store` that declares a retention of one hour and
+/// removes.
+fn removing(store: &Arc<dyn ConsoleLogStore>) -> ConsoleLogResult<MetaConsoleAggregator> {
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove)?;
+    Ok(aggregator)
+}
+
+/// One run of `aggregator` at `now_ms`. A console that declares a retention
+/// answers what its run did.
+async fn run_at(
+    aggregator: &MetaConsoleAggregator,
+    now_ms: u64,
+) -> Result<ConsoleLogRetentionRun, Failure> {
+    let run = aggregator.run_log_retention(now_ms).await?;
+    assert!(
+        run.is_some(),
+        "a console log that declares a retention is run"
+    );
+    run.ok_or_else(|| "asserted above".into())
+}
+
+/// One step over `store`. Both bundled stores remove frames by age.
+async fn step(
+    store: &dyn ConsoleLogStore,
+    prune: &ConsoleLogPrune,
+) -> ConsoleLogResult<ConsoleLogPruned> {
+    let done = store.remove_frames_older_than(prune).await;
+    assert!(
+        done.is_ok(),
+        "a bundled console log store removes frames by age: {:?}",
+        done.as_ref().err()
+    );
+    done
+}
+
+/// A step of a run at [`NOW_MS`] with a retention of one hour that removes
+/// at most `limit` frames and writes into the record `key` names.
+fn removal(limit: usize, key: &str) -> ConsoleLogPrune {
+    ConsoleLogPrune::removal(
+        NOW_MS - HOUR_MS,
+        NOW_MS,
+        limit,
+        ConsoleLogPruneMarker::new(format!("{RECORD_KEY}{key}"), RUNTIME, NOW_MS, HOUR_MS),
+    )
+}
+
+/// A log whose host declares no retention keeps every frame, however old,
+/// and a run over it does nothing and leaves no record: exactly what a
+/// console log did before a retention could be declared.
+#[tokio::test]
+async fn a_log_that_declares_no_retention_keeps_every_frame() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = MetaConsoleAggregator::new(store.clone());
+        seed(store.as_ref()).await?;
+        let before = stored(store.as_ref()).await?;
+
+        assert_eq!(aggregator.log_retention(), None);
+        assert_eq!(aggregator.run_log_retention(NOW_MS).await?, None);
+
+        assert_eq!(stored(store.as_ref()).await?, before);
+        assert!(records(&before).is_empty(), "no run, no record");
+    }
+    Ok(())
+}
+
+/// A run removes the old frames of the kinds retention removes: live event
+/// frames (a temporary member's spawn and retire rows among them),
+/// transcript rows, the two snapshot kinds, update markers and gap markers.
+/// It keeps every frame inside the retention, and keeps a send record
+/// (settled or not), a private reply, an agent lifecycle record and an app
+/// locator however old they are, each under the cursor it had.
+#[tokio::test]
+async fn a_run_removes_the_old_frames_of_the_removable_kinds_and_keeps_the_rest() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        assert_eq!(aggregator.log_retention(), Some(hour()));
+        let seeded = seed(store.as_ref()).await?;
+        let before: BTreeMap<String, ConsoleCursor> = stored(store.as_ref())
+            .await?
+            .into_iter()
+            .map(|frame| (frame.dedupe_key, frame.cursor))
+            .collect();
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(run.cutoff_ms, NOW_MS - HOUR_MS);
+        assert_eq!(run.removed, seeded.old_removable.len() as u64);
+        assert_eq!(
+            run.would_remove, None,
+            "a launch that removes takes no census"
+        );
+
+        let after = stored(store.as_ref()).await?;
+        let left = keys(&after);
+        for key in &seeded.old_removable {
+            assert!(
+                !left.contains(key),
+                "{key} is older than the retention and goes"
+            );
+        }
+        for key in seeded.old_kept.iter().chain(&seeded.recent) {
+            let frame = after
+                .iter()
+                .find(|frame| &frame.dedupe_key == key)
+                .ok_or_else(|| format!("{key} is kept"))?;
+            assert_eq!(
+                Some(&frame.cursor),
+                before.get(key),
+                "{key} keeps its cursor"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A frame is removed once it, and every removable frame stored before it,
+/// is older than the retention. An old frame stored behind a frame that is
+/// not yet old stays until that frame has aged too: the run stops at the
+/// first removable frame inside the retention and reads nothing behind it.
+/// A kept frame holds nothing back.
+#[tokio::test]
+async fn a_frame_goes_once_it_and_every_removable_frame_stored_before_it_is_old() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        store.append_if_absent(event("old-first", OLD_MS)).await?;
+        store.append_if_absent(send("kept-send", RECENT_MS)).await?;
+        store.append_if_absent(event("old-second", OLD_MS)).await?;
+        store.append_if_absent(event("recent", RECENT_MS)).await?;
+        // Stored late with an older time, as a transcript row can be.
+        store
+            .append_if_absent(frame(
+                "old-stored-late",
+                "text_complete",
+                ConsoleFrameSourceKind::SessionHistory,
+                ConsoleFrameStatus::Delivered,
+                OLD_MS,
+            ))
+            .await?;
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(run.removed, 2);
+        assert_eq!(
+            keys_beside_the_records(store.as_ref()).await?,
+            ["kept-send", "recent", "old-stored-late"],
+            "the frame stored behind one that is not yet old stays"
+        );
+
+        // One retention after the frame before it was stamped, both are old.
+        let run = run_at(&aggregator, RECENT_MS + HOUR_MS + 1).await?;
+        assert_eq!(run.removed, 2);
+        assert_eq!(
+            keys_beside_the_records(store.as_ref()).await?,
+            ["kept-send"]
+        );
+    }
+    Ok(())
+}
+
+/// A frame stamped later than the run's time is stepped over, and the next
+/// run looks at it again: it does not hold the frames stored behind it,
+/// and it goes once it is old. This is no guard on the host's clock: the
+/// retention reads that clock, and a clock that jumps moves what a run
+/// takes for old.
+#[tokio::test]
+async fn a_frame_stamped_later_than_now_is_stepped_over_and_looked_at_again() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        let ahead = NOW_MS + 10 * HOUR_MS;
+        store.append_if_absent(event("old-first", OLD_MS)).await?;
+        store.append_if_absent(event("ahead", ahead)).await?;
+        store.append_if_absent(event("old-second", OLD_MS)).await?;
+        store.append_if_absent(event("recent", RECENT_MS)).await?;
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(run.removed, 2, "the old frames on both sides of it go");
+        assert_eq!(
+            keys_beside_the_records(store.as_ref()).await?,
+            ["ahead", "recent"]
+        );
+
+        // Once its own time is older than the retention it goes like any
+        // other frame, and so does what was stored behind it.
+        let run = run_at(&aggregator, ahead + HOUR_MS + 1).await?;
+        assert_eq!(run.removed, 2);
+        assert!(
+            keys_beside_the_records(store.as_ref()).await?.is_empty(),
+            "only the records of the two runs are left"
+        );
+    }
+    Ok(())
+}
+
+/// A run that stepped over a frame stamped later than its time holds the
+/// cursor its record names before that frame, through every later step: the
+/// steps walk on past it, and the next run begins before it. The run ends
+/// however many kept frames lie behind the frame it stepped over.
+#[tokio::test]
+async fn a_run_that_stepped_over_a_later_frame_holds_its_cursor_before_it() -> TestResult {
+    for store in both_stores()? {
+        let first = store.append_if_absent(event("old-first", OLD_MS)).await?;
+        let ahead = store
+            .append_if_absent(event("ahead", NOW_MS + 10 * HOUR_MS))
+            .await?;
+        // More kept frames than one step of this run walks.
+        for index in 0..40 {
+            store
+                .append_if_absent(send(&format!("kept-{index}"), OLD_MS))
+                .await?;
+        }
+        let last = store.append_if_absent(event("old-last", OLD_MS)).await?;
+        let held_at = first.frame.cursor;
+
+        let mut prune = removal(1, "held");
+        let mut removed = 0;
+        let mut steps = 0;
+        let done = loop {
+            let done = step(store.as_ref(), &prune).await?;
+            removed += done.removed;
+            steps += 1;
+            assert!(steps <= 10, "the run ends: {done:?}");
+            if steps > 1 || done.held {
+                assert!(done.held, "a later step holds what an earlier one held");
+                assert_eq!(
+                    done.walked_through.as_ref(),
+                    Some(&held_at),
+                    "the cursor stays before the frame that was stepped over"
+                );
+            }
+            if !done.more {
+                break done;
+            }
+            prune = prune.following(&done);
+        };
+        assert_eq!(removed, 2, "the old frames on both sides go");
+        assert!(
+            steps > 1,
+            "the kept frames behind it took more than one step"
+        );
+        assert!(
+            done.walked_to.as_ref().and_then(ConsoleCursor::seq) >= last.frame.cursor.seq(),
+            "the steps walked on to the end of the log: {done:?}"
+        );
+        let after = stored(store.as_ref()).await?;
+        let found = records(&after);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].payload["walked_through"], json!(held_at));
+        assert_eq!(found[0].payload["removed"], json!(2));
+
+        // The next run walks on after that cursor and meets the frame again.
+        let later = NOW_MS + 12 * HOUR_MS;
+        let again = step(
+            store.as_ref(),
+            &ConsoleLogPrune::removal(
+                later - HOUR_MS,
+                later,
+                10,
+                ConsoleLogPruneMarker::new(format!("{RECORD_KEY}later"), RUNTIME, later, HOUR_MS),
+            )
+            .after(Some(held_at)),
+        )
+        .await?;
+        assert_eq!(again.removed, 1);
+        assert!(
+            !keys(&stored(store.as_ref()).await?).contains(&ahead.frame.dedupe_key),
+            "the frame that was stepped over went once it was old"
+        );
+    }
+    Ok(())
+}
+
+/// A run leaves one record in the log: a frame of the console's own
+/// identity that says how many frames of which kind went, up to which time
+/// and after which cursor the next run walks on. A run that removes nothing
+/// leaves none.
+#[tokio::test]
+async fn a_run_leaves_one_record_of_what_it_removed() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        let seeded = seed(store.as_ref()).await?;
+        let before = stored(store.as_ref()).await?;
+        let last_walked = before
+            .iter()
+            .rfind(|frame| seeded.old_kept.contains(&frame.dedupe_key))
+            .map(|frame| frame.cursor.clone())
+            .ok_or("the kept frames are stored")?;
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        let after = stored(store.as_ref()).await?;
+        let found = records(&after);
+        assert_eq!(found.len(), 1, "one record for the run");
+        let record = found[0];
+        assert_eq!(run.marker.as_ref(), Some(record));
+        assert_eq!(
+            record.identity,
+            crate::console_contracts::CONSOLE_GAP_IDENTITY
+        );
+        assert_eq!(record.mob_id, None, "a record of the default mob");
+        assert_eq!(record.source.kind, ConsoleFrameSourceKind::Synthetic);
+        assert_eq!(record.timestamp_ms, NOW_MS);
+        assert_eq!(record.payload["removed"], json!(seeded.old_removable.len()));
+        assert_eq!(record.payload["through_ms"], json!(NOW_MS - HOUR_MS));
+        assert_eq!(record.payload["retention_ms"], json!(HOUR_MS));
+        assert_eq!(record.payload["more"], json!(false));
+        assert_eq!(
+            record.payload["walked_through"],
+            json!(last_walked),
+            "the walk ended at the last frame before the first that is not yet old"
+        );
+        let mut by_kind = BTreeMap::<String, u64>::new();
+        for (kind, _) in removable_kinds() {
+            *by_kind.entry(kind.to_string()).or_default() += 1;
+        }
+        assert_eq!(record.payload["removed_by_kind"], json!(by_kind));
+        assert_eq!(run.removed_by_kind, by_kind);
+
+        // Nothing older than the retention is left at the old end: the next
+        // run removes nothing and leaves no record of its own.
+        let again = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(again.removed, 0);
+        assert_eq!(again.marker, None);
+        assert_eq!(records(&stored(store.as_ref()).await?).len(), 1);
+    }
+    Ok(())
+}
+
+/// A step removes no more than its limit and says that more remains, so a
+/// first run over a long log never holds the log for longer than one step.
+/// Each step walks on after the cursor the step before it ended at, and the
+/// steps of one run write into one record.
+#[tokio::test]
+async fn a_run_is_taken_in_bounded_steps_that_share_one_record() -> TestResult {
+    for store in both_stores()? {
+        let mut cursors = Vec::new();
+        for index in 0..25 {
+            let stored = store
+                .append_if_absent(event(&format!("old-{index}"), OLD_MS))
+                .await?;
+            cursors.push(stored.frame.cursor);
+        }
+        let prune = removal(10, "one-run");
+
+        let first = step(store.as_ref(), &prune).await?;
+        assert_eq!((first.removed, first.more), (10, true));
+        assert_eq!(first.walked_to.as_ref(), Some(&cursors[9]));
+        assert_eq!(first.walked_through.as_ref(), Some(&cursors[9]));
+        let prune = prune.following(&first);
+        let second = step(store.as_ref(), &prune).await?;
+        assert_eq!((second.removed, second.more), (10, true));
+        assert_eq!(second.walked_to.as_ref(), Some(&cursors[19]));
+        let prune = prune.following(&second);
+        let third = step(store.as_ref(), &prune).await?;
+        assert_eq!((third.removed, third.more), (5, false));
+        assert!(!third.held);
+
+        let after = stored(store.as_ref()).await?;
+        let found = records(&after);
+        assert_eq!(found.len(), 1, "the steps of one run share one record");
+        assert_eq!(found[0].payload["removed"], json!(25));
+        assert_eq!(found[0].payload["more"], json!(false));
+        assert_eq!(third.marker.as_ref(), Some(found[0]));
+        assert_eq!(after.len(), 1, "only the record is left");
+        // The record is a frame the walk keeps: the last step walked over
+        // it, the newest frame of the log, and the next run walks on after
+        // it.
+        assert!(
+            found[0]
+                .cursor
+                .seq()
+                .is_some_and(|seq| Some(seq) > cursors[24].seq())
+        );
+        assert_eq!(third.walked_through.as_ref(), Some(&found[0].cursor));
+        assert_eq!(found[0].payload["walked_through"], json!(found[0].cursor));
+    }
+    Ok(())
+}
+
+/// A census step removes nothing and counts what a removal would take.
+#[tokio::test]
+async fn a_census_step_counts_and_removes_nothing() -> TestResult {
+    for store in both_stores()? {
+        let seeded = seed(store.as_ref()).await?;
+        let before = stored(store.as_ref()).await?;
+
+        let census = step(
+            store.as_ref(),
+            &ConsoleLogPrune::census(NOW_MS - HOUR_MS, NOW_MS, 1_000),
+        )
+        .await?;
+        assert_eq!(census.removed, seeded.old_removable.len() as u64);
+        assert_eq!(census.marker, None);
+        assert!(!census.more);
+        assert_eq!(stored(store.as_ref()).await?, before);
+    }
+    Ok(())
+}
+
+/// A cursor a run removed is never given to a later frame, and a reader
+/// that holds it reads on from the next frame the log keeps: the log's own
+/// read, and the console's, which refuses a cursor past the log's newest.
+#[tokio::test]
+async fn a_removed_cursor_is_not_given_out_again_and_a_reader_past_it_reads_on() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        let mut cursors = Vec::new();
+        for index in 0..5 {
+            let outcome = store
+                .append_if_absent(event(&format!("old-{index}"), OLD_MS))
+                .await?;
+            cursors.push(outcome.frame.cursor);
+        }
+        let highest = cursors
+            .iter()
+            .filter_map(ConsoleCursor::seq)
+            .max()
+            .ok_or("the frames have cursors")?;
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(run.removed, 5);
+
+        // The reader holds the newest cursor the log had given out, and the
+        // run removed the frame under it.
+        let read = aggregator
+            .query_timeline_windowed(ConsoleTimelineWindowQuery {
+                identity: Some(IDENTITY.to_string()),
+                after: Some(cursors[4].clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            read.as_ref().is_ok_and(|page| page.frames.is_empty()),
+            "the console answers the reader, with nothing new: {read:?}"
+        );
+
+        let later = store.append_if_absent(event("later", NOW_MS)).await?;
+        assert!(
+            later.frame.cursor.seq().is_some_and(|seq| seq > highest),
+            "a later frame is stored past every cursor the log gave out"
+        );
+        let page = store
+            .query_frames(ConsoleTimelineQuery {
+                identity: Some(IDENTITY.to_string()),
+                mob_id: None,
+                conversation_id: None,
+                after: Some(cursors[1].clone()),
+                limit: 100,
+            })
+            .await?;
+        assert_eq!(keys(&page.frames), vec!["later".to_string()]);
+    }
+    Ok(())
+}
+
+/// A console log store over another that forwards what a run needs and
+/// writes down where each step was told to walk on from. With `removes`
+/// unset it keeps the provided forms: it cannot remove frames by age.
+struct WatchedStore {
+    inner: InMemoryConsoleLogStore,
+    removes: bool,
+    walked_on_after: std::sync::Mutex<Vec<Option<ConsoleCursor>>>,
+}
+
+impl WatchedStore {
+    fn new(removes: bool) -> Self {
+        Self {
+            inner: InMemoryConsoleLogStore::new(),
+            removes,
+            walked_on_after: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn walked_on_after(&self) -> Vec<Option<ConsoleCursor>> {
+        self.walked_on_after
+            .lock()
+            .expect("the list of steps")
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ConsoleLogStore for WatchedStore {
+    async fn append_if_absent(&self, frame: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome> {
+        self.inner.append_if_absent(frame).await
+    }
+
+    async fn update_frame_status(
+        &self,
+        frame_id: &str,
+        status: ConsoleFrameStatus,
+    ) -> ConsoleLogResult<Option<ConsoleFrame>> {
+        self.inner.update_frame_status(frame_id, status).await
+    }
+
+    async fn query_frames(
+        &self,
+        query: ConsoleTimelineQuery,
+    ) -> ConsoleLogResult<ConsoleTimelinePage> {
+        self.inner.query_frames(query).await
+    }
+
+    async fn query_windowed_frames(
+        &self,
+        query: ConsoleTimelineWindowQuery,
+    ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
+        self.inner.query_windowed_frames(query).await
+    }
+
+    async fn frame_by_dedupe_key(
+        &self,
+        dedupe_key: &str,
+    ) -> ConsoleLogResult<Option<ConsoleFrame>> {
+        self.inner.frame_by_dedupe_key(dedupe_key).await
+    }
+
+    async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
+        self.inner.latest_cursor().await
+    }
+
+    async fn clear_frames(&self) -> ConsoleLogResult<()> {
+        self.inner.clear_frames().await
+    }
+
+    async fn record_source_watermark(
+        &self,
+        runtime_key: &str,
+        source_kind: ConsoleFrameSourceKind,
+        source_cursor: &str,
+    ) -> ConsoleLogResult<()> {
+        self.inner
+            .record_source_watermark(runtime_key, source_kind, source_cursor)
+            .await
+    }
+
+    async fn source_watermark(
+        &self,
+        runtime_key: &str,
+        source_kind: ConsoleFrameSourceKind,
+    ) -> ConsoleLogResult<Option<String>> {
+        self.inner.source_watermark(runtime_key, source_kind).await
+    }
+
+    fn supports_removal_by_age(&self) -> bool {
+        self.removes
+    }
+
+    async fn remove_frames_older_than(
+        &self,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        if !self.removes {
+            return Err("this console log store does not remove frames by age".into());
+        }
+        self.walked_on_after
+            .lock()
+            .expect("the list of steps")
+            .push(prune.after.clone());
+        self.inner.remove_frames_older_than(prune).await
+    }
+}
+
+/// A retention declared over a log store that cannot remove frames by age
+/// is refused, and the console holds no retention: a host never runs with
+/// a retention that removes nothing.
+#[tokio::test]
+async fn a_store_that_cannot_remove_frames_by_age_refuses_the_declaration() -> TestResult {
+    let store = Arc::new(WatchedStore::new(false));
+    assert!(!store.supports_removal_by_age());
+    assert!(
+        store
+            .remove_frames_older_than(&ConsoleLogPrune::census(NOW_MS, NOW_MS, 1))
+            .await
+            .is_err(),
+        "the store refuses the removal"
+    );
+    let aggregator = MetaConsoleAggregator::new(store);
+
+    let refused = aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove);
+    assert!(refused.is_err(), "the declaration is refused: {refused:?}");
+    assert_eq!(aggregator.log_retention(), None);
+    assert_eq!(aggregator.run_log_retention(NOW_MS).await?, None);
+    Ok(())
+}
+
+/// A console declares its retention once: the same declaration again is
+/// taken, and another is refused and changes nothing.
+#[tokio::test]
+async fn a_second_declaration_that_differs_is_refused() -> TestResult {
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+    let aggregator = removing(&store)?;
+    aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove)?;
+
+    let longer = ConsoleLogRetention::from_millis(2 * HOUR_MS)?;
+    let refused = aggregator.declare_log_retention(longer, ConsoleLogRetentionMode::Remove);
+    assert!(
+        refused.is_err(),
+        "another retention is refused: {refused:?}"
+    );
+    let refused = aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::CensusOnly);
+    assert!(refused.is_err(), "another mode is refused: {refused:?}");
+    assert_eq!(aggregator.log_retention(), Some(hour()));
+    Ok(())
+}
+
+/// A start walks on from the cursor the newest record holds: a console
+/// started over a log an earlier one ran over does not walk the old end's
+/// kept frames again. A log that holds no record, or whose record names a
+/// cursor past its newest frame (a log that was replaced), is walked from
+/// the old end.
+#[tokio::test]
+async fn a_start_walks_on_from_the_cursor_the_newest_record_holds() -> TestResult {
+    let watched = Arc::new(WatchedStore::new(true));
+    let store: Arc<dyn ConsoleLogStore> = watched.clone();
+    seed(store.as_ref()).await?;
+
+    // The first console finds no record: it walks from the old end.
+    let first = removing(&store)?;
+    let run = run_at(&first, NOW_MS).await?;
+    let reached: ConsoleCursor = serde_json::from_value(
+        run.marker
+            .as_ref()
+            .ok_or("the run removed frames and left its record")?
+            .payload["walked_through"]
+            .clone(),
+    )?;
+    assert_eq!(watched.walked_on_after(), vec![None]);
+
+    // A console started afterwards holds nothing of the first one's: it
+    // reads the record and walks on after its cursor.
+    let second = removing(&store)?;
+    run_at(&second, NOW_MS).await?;
+    assert_eq!(
+        watched.walked_on_after(),
+        vec![None, Some(reached.clone())],
+        "the second console's walk begins where the record says the first one's ended"
+    );
+
+    // A record whose cursor lies past the log's newest frame says nothing
+    // about this log.
+    store.clear_frames().await?;
+    store
+        .append_if_absent(NewConsoleFrame {
+            identity: crate::console_contracts::CONSOLE_GAP_IDENTITY.to_string(),
+            conversation_id: None,
+            payload: json!({ "walked_through": reached, "keep_rule": 1 }),
+            ..frame(
+                "console-log-pruned:of-another-log",
+                CONSOLE_LOG_PRUNED_FRAME_KIND,
+                ConsoleFrameSourceKind::Synthetic,
+                ConsoleFrameStatus::Completed,
+                OLD_MS,
+            )
+        })
+        .await?;
+    let third = removing(&store)?;
+    run_at(&third, NOW_MS).await?;
+    assert_eq!(
+        watched.walked_on_after().last(),
+        Some(&None),
+        "a cursor past the log's newest frame is not walked on from"
+    );
+    Ok(())
+}
+
+/// A retention below one hour is refused where it is made.
+#[test]
+fn a_retention_below_one_hour_is_refused() {
+    assert_eq!(
+        ConsoleLogRetention::from_millis(ConsoleLogRetention::MIN_RETENTION_MS - 1),
+        Err(ConsoleLogRetentionError::BelowMinimum {
+            retention_ms: ConsoleLogRetention::MIN_RETENTION_MS - 1,
+            minimum_ms: ConsoleLogRetention::MIN_RETENTION_MS,
+        })
+    );
+    assert_eq!(hour().retention_ms(), HOUR_MS);
+    assert_eq!(hour().cutoff_ms(NOW_MS), NOW_MS - HOUR_MS);
+}
+
+/// Every table of the log at `path`, row by row.
+fn dump_every_table(path: &Path) -> BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the log read-only");
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("list the tables")
+        .query_map([], |row| row.get(0))
+        .expect("read the tables")
+        .collect::<Result<_, _>>()
+        .expect("table names");
+    tables
+        .into_iter()
+        .map(|table| {
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                .expect("read a table");
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .expect("read the rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("rows");
+            (table, rows)
+        })
+        .collect()
+}
+
+/// A candidate launch removes nothing: its run counts what the
+/// authoritative launch will remove, and every table of the log is row for
+/// row what it was.
+#[tokio::test]
+async fn a_candidate_launch_removes_nothing_and_counts_what_will_go() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("meta_console.sqlite3");
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(SqliteConsoleLogStore::open(&path)?);
+    let seeded = seed(store.as_ref()).await?;
+    store
+        .record_source_watermark(RUNTIME, ConsoleFrameSourceKind::ConsoleEvent, "event-7")
+        .await?;
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::CensusOnly)?;
+    let before = dump_every_table(&path);
+    assert!(
+        before.get("console_frames").is_some_and(|rows| rows.len()
+            == seeded.old_removable.len() + seeded.old_kept.len() + seeded.recent.len()),
+        "the dump reads the frames: {:?}",
+        before.keys().collect::<Vec<_>>()
+    );
+
+    let run = run_at(&aggregator, NOW_MS).await?;
+
+    assert_eq!(run.removed, 0);
+    assert_eq!(run.marker, None);
+    assert_eq!(run.would_remove, Some(seeded.old_removable.len() as u64));
+    assert_eq!(dump_every_table(&path), before);
+    Ok(())
+}
+
+fn rfc3339(timestamp_ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms as i64)
+        .expect("a time in range")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn assistant_message(id: &str, text: &str, created_at_ms: u64) -> Value {
+    json!({
+        "role": "block_assistant",
+        "blocks": [{ "block_type": "text", "data": { "text": text } }],
+        "stop_reason": "end_turn",
+        "created_at": rfc3339(created_at_ms),
+        "assistant_message_id": id,
+    })
+}
+
+fn history_page(
+    session: &str,
+    messages: &[Value],
+) -> ConsoleLogResult<meerkat_core::service::SessionHistoryPage> {
+    let messages = messages
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<Message>, _>>()?;
+    Ok(meerkat_core::service::SessionHistoryPage::from_messages(
+        meerkat_core::types::SessionId::parse(session)?,
+        &messages,
+        meerkat_core::service::SessionHistoryQuery::default(),
+    ))
+}
+
+/// The transcript rows the log holds for `identity`, by their text, sorted.
+async fn transcript_texts(
+    store: &dyn ConsoleLogStore,
+    identity: &str,
+) -> ConsoleLogResult<Vec<String>> {
+    let page = store
+        .query_frames(ConsoleTimelineQuery {
+            identity: Some(identity.to_string()),
+            mob_id: None,
+            conversation_id: None,
+            after: None,
+            limit: 1_000,
+        })
+        .await?;
+    let mut texts: Vec<String> = page
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.source.kind == ConsoleFrameSourceKind::SessionHistory
+                && frame.kind == "text_complete"
+        })
+        .filter_map(|frame| frame.payload["text"].as_str().map(str::to_string))
+        .collect();
+    texts.sort();
+    Ok(texts)
+}
+
+const OLD_MESSAGE: &str = "00000000-0000-4000-8000-000000000a01";
+const RECENT_MESSAGE: &str = "00000000-0000-4000-8000-000000000a02";
+const LATER_MESSAGE: &str = "00000000-0000-4000-8000-000000000a03";
+const OLD_ANSWER: &str = "1 An answer older than the retention";
+const RECENT_ANSWER: &str = "2 An answer inside the retention";
+const LATER_ANSWER: &str = "3 A later answer";
+
+/// A live session of a stress runtime's one member, seated idle, with what
+/// a history pass over it needs. The runtime is registered with a console
+/// directly, so no discovery loop runs and only a row starts a pass.
+struct LiveSession {
+    _temp: tempfile::TempDir,
+    runtime: Arc<crate::unified_runtime::UnifiedRuntime>,
+    service: super::tests::DelayedHistorySessionService,
+    entry: RuntimeEntry,
+    record: ConsoleIdentityRecord,
+    session_id: String,
+}
+
+impl LiveSession {
+    async fn start() -> Result<Self, Failure> {
+        let durable: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let (temp, runtime, service) =
+            super::tests::build_stress_runtime_with_durable_runtime_store(
+                0,
+                Duration::ZERO,
+                Some(durable.clone()),
+            )
+            .await;
+        runtime
+            .spawn(meerkat_mob::SpawnMemberSpec::from_wire(
+                "worker".to_string(),
+                "agent-0".to_string(),
+                None,
+                None,
+                None,
+            ))
+            .await?;
+        let mut entry = super::tests::runtime_entry_for_test(RUNTIME, &runtime);
+        entry.identity_namespace.clear();
+        let member = runtime
+            .mob_handle()
+            .list_members_observation_snapshot()
+            .await
+            .into_iter()
+            .next()
+            .ok_or("fixture member missing")?;
+        let record = identity_record_for_member(&entry, &runtime.mob_handle(), &member)
+            .await
+            .ok_or("fixture identity missing")?;
+        let session_id = record.session_id.clone().ok_or("fixture session missing")?;
+        super::tests::commit_fixture_session_boundary(durable.as_ref(), &session_id, "committed")
+            .await;
+        Ok(Self {
+            _temp: temp,
+            runtime,
+            service,
+            entry,
+            record,
+            session_id,
+        })
+    }
+
+    /// Register the session's runtime with `aggregator`, as a start does.
+    fn register_with(&self, aggregator: &MetaConsoleAggregator) -> ConsoleLogResult<()> {
+        aggregator
+            .inner
+            .runtimes
+            .write()
+            .map_err(|_| std::io::Error::other("runtime fixture lock"))?
+            .insert(RUNTIME.into(), self.entry.clone());
+        Ok(())
+    }
+
+    /// One forced history pass of `aggregator` over a transcript of
+    /// `messages`, with the member read as settled.
+    async fn pass(&self, aggregator: &MetaConsoleAggregator, messages: &[Value]) -> TestResult {
+        self.service
+            .script_history([super::tests::ScriptedHistoryRead {
+                page: Some(history_page(&self.session_id, messages)?),
+                gate: None,
+            }]);
+        backfill_one_session_history_with_refresh_observer(
+            aggregator.inner.clone(),
+            SessionBackfillTarget {
+                assistant_refresh:
+                    assistant_history_refresh::AssistantHistoryRefreshReason::Recovery,
+                provenance: None,
+                entry: self.entry.clone(),
+                record: self.record.clone(),
+                session_id: self.session_id.clone(),
+            },
+            true,
+            |_, _, _, _| {
+                Box::pin(std::future::ready(
+                    assistant_history_refresh::AssistantHistoryRefreshGate::Settled,
+                ))
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn stop(self) -> TestResult {
+        self.runtime.mob_handle().stop().await?;
+        Ok(())
+    }
+}
+
+/// A live session with transcript rows older than the cutoff is pruned, a
+/// further history pass runs, and none of the removed rows is stored again:
+/// not by the console that removed them, and not by a console started over
+/// the same log afterwards, which holds nothing of what the first one read.
+/// The cutoff is the declaration's: a console over the same log that
+/// declares no retention stores the whole transcript again.
+#[tokio::test]
+async fn a_transcript_row_a_run_removed_is_not_stored_again_by_a_later_history_pass() -> TestResult
+{
+    let session = LiveSession::start().await?;
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    session.register_with(&aggregator)?;
+    let now = current_time_ms();
+    let old = assistant_message(OLD_MESSAGE, OLD_ANSWER, now - 2 * HOUR_MS);
+    let recent = assistant_message(RECENT_MESSAGE, RECENT_ANSWER, now - 60_000);
+    let transcript = [old, recent];
+
+    // No retention is declared yet: the pass stores the whole transcript.
+    session.pass(&aggregator, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [OLD_ANSWER, RECENT_ANSWER],
+        "a log that declares no retention holds the whole transcript"
+    );
+
+    // The host declares a retention, and a run removes the old row.
+    aggregator.declare_log_retention(hour(), ConsoleLogRetentionMode::Remove)?;
+    let run = run_at(&aggregator, now).await?;
+    assert!(run.removed > 0, "the run removed the old row: {run:?}");
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER]
+    );
+
+    // A further pass of the same console over the same transcript.
+    session.pass(&aggregator, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER],
+        "the console that removed the row does not store it again"
+    );
+
+    // A console started over the same log, with the same declaration.
+    let restarted = removing(&store)?;
+    session.register_with(&restarted)?;
+    session.pass(&restarted, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER],
+        "a console started afterwards does not store it again either"
+    );
+
+    // A console started over the same log that declares no retention holds
+    // itself to no cutoff: the session still has the message, and the pass
+    // stores its row again.
+    let undeclared = MetaConsoleAggregator::new(store.clone());
+    session.register_with(&undeclared)?;
+    session.pass(&undeclared, &transcript).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [OLD_ANSWER, RECENT_ANSWER],
+        "without a declared retention the pass stores the whole transcript"
+    );
+    session.stop().await
+}
+
+/// The session-history pass keeps to the retention's cutoff from the first
+/// pass on. The transcript of a live session holds a message older than
+/// the retention: a pass stores the messages inside the retention and not
+/// the older one, and a later pass over a transcript that grew does not
+/// store it either.
+#[tokio::test]
+async fn a_transcript_row_older_than_the_retention_is_not_stored() -> TestResult {
+    let session = LiveSession::start().await?;
+    let store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+    let aggregator = removing(&store)?;
+    session.register_with(&aggregator)?;
+    let now = current_time_ms();
+    let old = assistant_message(OLD_MESSAGE, OLD_ANSWER, now - 2 * HOUR_MS);
+    let recent = assistant_message(RECENT_MESSAGE, RECENT_ANSWER, now - 60_000);
+
+    session
+        .pass(&aggregator, &[old.clone(), recent.clone()])
+        .await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER],
+        "the pass stores the transcript inside the retention alone"
+    );
+
+    // The transcript grew: the pass projects the whole of it again.
+    let later = assistant_message(LATER_MESSAGE, LATER_ANSWER, now - 1_000);
+    session.pass(&aggregator, &[old, recent, later]).await?;
+    assert_eq!(
+        transcript_texts(store.as_ref(), &session.record.identity).await?,
+        [RECENT_ANSWER, LATER_ANSWER],
+        "a later pass does not store the older row either"
+    );
+    session.stop().await
+}

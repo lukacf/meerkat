@@ -43,6 +43,10 @@ mod provenance_search_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_store_revision_tests;
 mod query_error;
+mod retention;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod retention_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
@@ -100,6 +104,10 @@ use crate::unified_runtime::{ConsoleEventStore, UnifiedRuntime};
 
 pub use query_error::{ConsoleTimelineQueryError, ConsoleTimelineQueryResult};
 pub(crate) use query_error::{OperationServesTheDefaultMobAlone, StoreServesTheDefaultMobAlone};
+pub use retention::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+};
 pub(crate) use send_recovery::{
     ConsoleSendRecovery, INTERACTIVE_SEND_READ_BOUND, NativeSendObservation, ScopedReservation,
     SendDispatchClaim, governed_delivery_key, governed_input_id,

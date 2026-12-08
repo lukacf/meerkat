@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use super::retention::{ConsoleLogPrune, ConsoleLogPruned};
 use super::types::{
     AppendDisposition, AppendOutcome, ConsoleCursor, ConsoleDeltaCompaction, ConsoleFrame,
     ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleTimelineMode,
@@ -694,6 +695,48 @@ pub trait ConsoleLogStore: Send + Sync {
         Err(boxed_error(
             "console log store must implement remove_frames_of_mob to remove one mob's frames",
         ))
+    }
+
+    /// One step of a retention run ([`ConsoleLogPrune`]): walk the log from
+    /// its old end, after the step's cursor, in the order the frames were
+    /// stored; step over each frame retention keeps and each frame stamped
+    /// later than the run's time; remove each other frame that is older
+    /// than the cutoff, at most the step's limit; and stop at the first
+    /// such frame that is not older. The frames of every mob the log holds
+    /// are walked. No cursor is given out again.
+    ///
+    /// A step with a record ([`ConsoleLogPrune::marker`]) removes, and in
+    /// the same transaction adds what it removed to the run's one record, a
+    /// frame of the default mob under the record's key: written by the
+    /// first step that removes a frame, updated by each later step of the
+    /// run. A step without a record is a census: it removes nothing and
+    /// answers what a removal would take.
+    ///
+    /// The answer ([`ConsoleLogPruned`]) says how many frames went, by kind,
+    /// whether the step ended on its limit, the cursor the walk ended at
+    /// (the next step of the run walks on after it) and the cursor the next
+    /// run walks on after.
+    ///
+    /// The provided form refuses: a store that cannot remove frames by age
+    /// says so ([`Self::supports_removal_by_age`]), and a console declares
+    /// no retention over it
+    /// ([`MetaConsoleAggregator::declare_log_retention`](super::MetaConsoleAggregator::declare_log_retention)).
+    async fn remove_frames_older_than(
+        &self,
+        prune: &ConsoleLogPrune,
+    ) -> ConsoleLogResult<ConsoleLogPruned> {
+        let _ = prune;
+        Err(boxed_error(
+            "this console log store does not remove frames by age",
+        ))
+    }
+
+    /// Whether this store implements [`Self::remove_frames_older_than`]: a
+    /// console whose host declares a retention is not built over a store
+    /// that answers `false`. By default `false`; a store that implements
+    /// the removal answers `true`, and a wrapper forwards both.
+    fn supports_removal_by_age(&self) -> bool {
+        false
     }
 
     async fn clear_frames(&self) -> ConsoleLogResult<()>;

@@ -123,6 +123,10 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_log = {"retention_ms": N}`: how long the
+    /// console log keeps the frames retention removes. Absent, or an object
+    /// without `retention_ms`, the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -528,6 +532,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_log_retention: None,
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -27436,6 +27441,11 @@ mod host_app_routes_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "gateway_console_log_option_tests.rs"]
+mod gateway_console_log_option_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

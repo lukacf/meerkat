@@ -319,53 +319,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
-- The documentation of `meta/mob_status` said more than the read does. It
-  said that the mob records a member's work in flight and health class
-  when the member's status is read (`meta/member_status`). The mob records
-  them when a status read observes the member: the member's session answers
-  the read within the short time the read waits for it. A member in a turn
-  answers only when the turn ends, so a status read that meets it in a turn
-  longer than that wait is answered with the run state the runtime reports
-  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
-  then answers the facts of the last status read that observed the member,
-  or `never_observed` when none has, however often the member's status was
-  read. The API reference now says so. Behaviour is unchanged.
-- **Memory stage prompts are made in one pass, and a distill call sends its
-  evidence once.** Two defects in how the distiller, the memory steward and
-  the hygienist made a prompt from their prompt bundle are fixed.
-  - The distiller's bundle opens with a comment for the people who maintain
-    it. The comment names the bundle's placeholders, and it was filled like
-    the rest of the bundle. Every extraction therefore sent the agent's
-    record list, the list of deleted records and the transcript window
-    twice, the first copy ahead of the instructions. A distill call now
-    sends each once, which is about half the input for a full transcript
-    window. The instructions, the three sections and the output contract
-    are sent as before; only the comment is no longer sent. The hygienist's
-    bundle has the same kind of comment and sent its transcript and its
-    protected spans twice.
-  - Each stage replaced one placeholder after another over the whole text
-    built so far, so text it had just put in was read again. A record whose
-    title held the name of a placeholder filled later, such as
-    `Release notes {{transcript}}`, had that name replaced by the section
-    it stands for: in the distiller by the deleted records or the
-    transcript window; in the steward's request for evidence, usage audit
-    and consolidation by the signals, the request budget, the evidence
-    windows, the usage verdicts or the gathered evidence; in the hygienist,
-    a transcript message that held `{{protected_ranges}}` by the protected
-    spans. Each placeholder is now replaced where it stands in the bundle,
-    and text from a record, a transcript or a proposal is never read as a
-    placeholder.
-
-  For text that holds no placeholder name, every request of a steward dream
-  is byte-identical to before. No bundle file changed. The calibration
-  scorecard was not rerun for this change (it needs live providers), so
-  what a model does with the shorter distiller request is not measured
-  here. The hygienist is parked: the gateway refuses every option that
-  would switch it on, so its part changes nothing for a deployment that has
-  not built that stage in through the Rust crate.
-- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
-- A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
-- When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -447,6 +400,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shutdown, and a candidate launch writes none of it for an observer. The
   runtime does this for every observer of the ends of gates (see
   Breaking).
+- The documentation of `meta/mob_status` said more than the read does. It
+  said that the mob records a member's work in flight and health class
+  when the member's status is read (`meta/member_status`). The mob records
+  them when a status read observes the member: the member's session answers
+  the read within the short time the read waits for it. A member in a turn
+  answers only when the turn ends, so a status read that meets it in a turn
+  longer than that wait is answered with the run state the runtime reports
+  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
+  then answers the facts of the last status read that observed the member,
+  or `never_observed` when none has, however often the member's status was
+  read. The API reference now says so. Behaviour is unchanged.
+- **Memory stage prompts are made in one pass, and a distill call sends its
+  evidence once.** Two defects in how the distiller, the memory steward and
+  the hygienist made a prompt from their prompt bundle are fixed.
+  - The distiller's bundle opens with a comment for the people who maintain
+    it. The comment names the bundle's placeholders, and it was filled like
+    the rest of the bundle. Every extraction therefore sent the agent's
+    record list, the list of deleted records and the transcript window
+    twice, the first copy ahead of the instructions. A distill call now
+    sends each once, which is about half the input for a full transcript
+    window. The instructions, the three sections and the output contract
+    are sent as before; only the comment is no longer sent. The hygienist's
+    bundle has the same kind of comment and sent its transcript and its
+    protected spans twice.
+  - Each stage replaced one placeholder after another over the whole text
+    built so far, so text it had just put in was read again. A record whose
+    title held the name of a placeholder filled later, such as
+    `Release notes {{transcript}}`, had that name replaced by the section
+    it stands for: in the distiller by the deleted records or the
+    transcript window; in the steward's request for evidence, usage audit
+    and consolidation by the signals, the request budget, the evidence
+    windows, the usage verdicts or the gathered evidence; in the hygienist,
+    a transcript message that held `{{protected_ranges}}` by the protected
+    spans. Each placeholder is now replaced where it stands in the bundle,
+    and text from a record, a transcript or a proposal is never read as a
+    placeholder.
+
+  For text that holds no placeholder name, every request of a steward dream
+  is byte-identical to before. No bundle file changed. The calibration
+  scorecard was not rerun for this change (it needs live providers), so
+  what a model does with the shorter distiller request is not measured
+  here. The hygienist is parked: the gateway refuses every option that
+  would switch it on, so its part changes nothing for a deployment that has
+  not built that stage in through the Rust crate.
+- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
+- A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
+- When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,

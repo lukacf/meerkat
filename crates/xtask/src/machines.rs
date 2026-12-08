@@ -551,7 +551,9 @@ fn run_tlc_lane(
                 job_budget,
                 machine_requires_transition_coverage(&machine.schema, profile)
                     || (exclusivity
-                        && has_unresolved_exclusivity_pairs(&machine.schema, &baseline)),
+                        && (has_unresolved_exclusivity_pairs(&machine.schema, &baseline)
+                            || (matches!(profile, VerifyProfile::Ci)
+                                && machine.schema.machine.as_str() == "MobMachine"))),
             );
             if exclusivity
                 && matches!(profile, VerifyProfile::Ci)
@@ -580,6 +582,17 @@ fn run_tlc_lane(
                 });
             }
             capture.result = capture.result.and_then(|mut coverage| {
+                if exclusivity
+                    && matches!(profile, VerifyProfile::Ci)
+                    && machine.schema.machine.as_str() == "MobMachine"
+                {
+                    ensure_mob_kickoff_exclusivity_coverage(
+                        &machine.schema,
+                        coverage
+                            .as_ref()
+                            .context("Mob kickoff TLC counters missing")?,
+                    )?;
+                }
                 if exclusivity && let Some(coverage) = &mut coverage {
                     credit_machine_exclusivity_coverage(&machine.schema, coverage)?;
                 }
@@ -837,6 +850,26 @@ const WORKGRAPH_CLAIM_WITNESS_ACTIONS: &[&str] = &[
     "ClassifyConfirmationAdmissionSelfAttestEmptyInProgress",
     "ClassifyConfirmationAdmissionSupervisorMismatchInProgress",
 ];
+
+fn ensure_mob_kickoff_exclusivity_coverage(
+    schema: &MachineSchema,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
+    let wrappers = machine_exclusivity_transition_names(schema)?;
+    for action in ["KickoffMarkStarting", "KickoffMarkStartingReplayRunning"] {
+        let wrapper = wrappers
+            .get(action)
+            .with_context(|| format!("Mob kickoff action {action} missing from the catalog"))?;
+        if coverage
+            .counts_by_operator
+            .get(wrapper)
+            .is_none_or(|counts| counts.evaluations == 0)
+        {
+            bail!("Mob kickoff did not generate a checked successor for {action}");
+        }
+    }
+    Ok(())
+}
 
 /// A supplemental profile, not a replacement for the canonical CI sweep.
 /// One typed principal sample lets Create/Claim reach InProgress. Two steps
@@ -5008,7 +5041,7 @@ fn check_exclusivity_domain_ratchet(
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
         (VerifyProfile::Ci, "MeerkatMachine") => 177,
-        (VerifyProfile::Ci, "MobMachine") => 86,
+        (VerifyProfile::Ci, "MobMachine") => 64,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -5077,7 +5110,7 @@ fn check_exclusivity_action_ratchet(
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
         "MeerkatMachine" => 188,
-        "MobMachine" => 86,
+        "MobMachine" => 85,
         _ => 0,
     };
     if census.neither > ceiling {

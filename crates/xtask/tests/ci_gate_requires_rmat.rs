@@ -1171,6 +1171,29 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             .any(|step| { step["run"].as_str() == Some("make machine-verify-exclusivity") }),
         "the nightly invokes the Make target that executes the real TLC controls"
     );
+    let makefile = std::fs::read_to_string(repository_path("Makefile")).expect("Makefile");
+    let recipe = makefile
+        .split_once("machine-verify-exclusivity: xtask-build\n")
+        .expect("exclusivity recipe")
+        .1
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with('\t'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n\t", " ");
+    for control in [
+        "exclusivity_tlc_oom_is_a_visible_failure",
+        "workgraph_claim_witness_tlc_controls",
+        "mob_kickoff_exclusivity_tlc_controls",
+    ] {
+        assert!(
+            recipe.lines().any(|line| {
+                line.contains("MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test")
+                    && line.contains(&format!("--lib {control} -- --test-threads=1"))
+            }),
+            "nightly must execute real {control} serially"
+        );
+    }
 }
 
 #[test]

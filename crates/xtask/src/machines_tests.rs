@@ -1922,7 +1922,7 @@ fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
             "MeerkatMachine" => 177,
-            "MobMachine" => 86,
+            "MobMachine" => 64,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2170,6 +2170,120 @@ fn workgraph_claim_witness_tlc_controls() {
                     )),
                     "{name}: {error:#}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn mob_kickoff_exclusivity_requires_both_checked_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_mob_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    let actions = ["KickoffMarkStarting", "KickoffMarkStartingReplayRunning"];
+    for missing in actions {
+        let mut coverage = TlcCoverageSummary::default();
+        for action in actions {
+            coverage.counts_by_operator.insert(
+                wrappers[action].clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: u64::from(action != missing),
+                },
+            );
+        }
+        let error = ensure_mob_kickoff_exclusivity_coverage(&schema, &coverage)
+            .expect_err("each arm required");
+        assert!(format!("{error:#}").contains(missing));
+    }
+}
+
+/// A completed TLC search with either payload sample removed must fail the
+/// domain ratchet. Kickoff uses identity alone, so only that mutation must also
+/// fail the named-action gate and action ratchet.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn mob_kickoff_exclusivity_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_mob_machine();
+    let baseline = read_exclusivity_baseline(&repo_root().expect("root")).expect("baseline");
+    let dir = tempfile::tempdir().expect("Mob controls directory");
+    fs::write(
+        dir.path().join("model.tla"),
+        render_machine_semantic_model(&schema).expect("model"),
+    )
+    .expect("model");
+    fs::write(
+        dir.path().join("exclusivity.tla"),
+        render_machine_exclusivity_model(&schema).expect("companion"),
+    )
+    .expect("companion");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(180)).expect("budget");
+    for missing in [
+        None,
+        Some("AgentIdentityValues"),
+        Some("AgentRuntimeIdValues"),
+    ] {
+        let mut input = config.clone();
+        if let Some(domain) = missing {
+            let line = config
+                .lines()
+                .find(|line| line.starts_with(&format!("  {domain} = ")))
+                .expect("sample");
+            input = input.replace(line, &format!("  {domain} = {{}}"));
+            assert_ne!(input, config);
+        }
+        fs::write(dir.path().join("exclusivity-ci.cfg"), input).expect("config");
+        let capture = run_tlc_capture(
+            dir.path(),
+            "mob-kickoff-control",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            budget,
+            true,
+        );
+        let mut coverage = capture
+            .result
+            .expect("TLC must complete without invariant violations")
+            .expect("counters");
+        let actions = ensure_mob_kickoff_exclusivity_coverage(&schema, &coverage);
+        let domains =
+            exclusivity_domain_census(&schema, &baseline, &capture.output).expect("domain census");
+        credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
+        let census = exclusivity_action_census(&schema, &baseline, &coverage);
+        eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
+        if missing.is_none() {
+            actions.expect("both kickoff actions generate successors");
+            assert_eq!(domains.empty, 64);
+            assert_eq!(census.neither, 85);
+            assert_eq!(census.both, 1);
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
+                .expect("domain gate");
+            check_exclusivity_action_ratchet(&schema, &census).expect("action gate");
+        } else {
+            assert!(
+                check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
+                "missing {missing:?}: {domains:?}"
+            );
+            if missing == Some("AgentIdentityValues") {
+                let error = actions.expect_err("green TLC alone is insufficient");
+                assert!(
+                    format!("{error:#}")
+                        .contains("Mob kickoff did not generate a checked successor")
+                );
+                assert!(
+                    check_exclusivity_action_ratchet(&schema, &census).is_err(),
+                    "missing identity: {census:?}"
+                );
+            } else {
+                actions.expect("kickoff uses identity, not runtime identity");
+                assert_eq!(census.neither, 85);
+                assert_eq!(census.both, 1);
+                check_exclusivity_action_ratchet(&schema, &census)
+                    .expect("identity still reaches kickoff");
             }
         }
     }

@@ -159,6 +159,20 @@ const resolvedDependencyPackageIds = new Map(
     new Set((node.deps ?? []).map((dep) => dep.pkg)),
   ]),
 );
+// The same, for the dependencies a library or binary gets: those Cargo's
+// default resolve links as normal dependencies. A dependency that is optional
+// for the library and also a dev-dependency is in the set above (through its
+// dev edge) but not in this one.
+const resolvedNormalDependencyPackageIds = new Map(
+  (metadata.resolve?.nodes ?? []).map((node) => [
+    node.id,
+    new Set(
+      (node.deps ?? [])
+        .filter((dep) => (dep.dep_kinds ?? [{ kind: null }]).some((kind) => (kind.kind ?? null) === null))
+        .map((dep) => dep.pkg),
+    ),
+  ]),
+);
 
 function addFeature(pkg, feature) {
   if (!feature || feature.startsWith("dep:")) return false;
@@ -607,13 +621,17 @@ function externalCrateLabel(dep) {
   return `@${repository}//:${pkg.name}-${pkg.version}`;
 }
 
+// `forTest` says which `all_crate_deps` the target takes: a test takes the
+// normal and the dev dependencies, a library or binary the normal ones only.
 function optionalExternalDeps(
   pkg,
   features = requiredTargetFeatures.get(pkg.id) ?? new Set(),
+  forTest = false,
 ) {
   const labels = new Set();
   const alreadyResolved = resolvedFeatures.get(pkg.id) ?? new Set();
-  const alreadyResolvedDependencyIds = resolvedDependencyPackageIds.get(pkg.id) ?? new Set();
+  const alreadyResolvedDependencyIds =
+    (forTest ? resolvedDependencyPackageIds : resolvedNormalDependencyPackageIds).get(pkg.id) ?? new Set();
   for (const feature of features) {
     if (alreadyResolved.has(feature)) continue;
     for (const expansion of pkg.features?.[feature] ?? []) {
@@ -621,10 +639,13 @@ function optionalExternalDeps(
       if (!depName) continue;
       const dep = pkg.dependencies.find((candidate) => candidate.name === depName && candidate.source !== null);
       const externalPkg = dep ? externalCratePackage(dep) : null;
-      // `all_crate_deps` already owns every dependency in Cargo's default
-      // resolved graph, even when a second feature also expands to it. Add an
-      // explicit label only for a package absent from that graph; otherwise
-      // the same label appears twice once the second feature is selected.
+      // The target's `all_crate_deps` already owns every dependency Cargo's
+      // default resolve gives a target of its kind, even when a second
+      // feature also expands to it. Add an explicit label only for a package
+      // absent from that set; otherwise the same label appears twice once
+      // the second feature is selected. A package the default resolve links
+      // as a dev-dependency only is absent for a library and present for a
+      // test.
       if (!dep || !externalPkg || alreadyResolvedDependencyIds.has(externalPkg.id)) continue;
       const label = externalCrateLabel(dep);
       if (label) labels.add(label);
@@ -2533,7 +2554,7 @@ for (const pkg of localPackages.values()) {
       : rule === "rust_binary" || rule === "rust_proc_macro"
       ? productionCrateFeaturesExpr(key, targetCrateFeatures, productionCrateFeaturesFor(key, pkg))
       : listExpr(targetCrateFeatures);
-    const optionalExternal = optionalExternalDeps(pkg, targetCrateFeatures);
+    const optionalExternal = optionalExternalDeps(pkg, targetCrateFeatures, isTest);
     const selfLibraryLabel = packageLabel(pkg);
     // A binary links its own library and normal dependencies only: Cargo never
     // gives a bin target its package's dev-dependencies.
@@ -2974,9 +2995,15 @@ for (const pkg of localPackages.values()) {
       const unitLocalDeps = shouldRewriteAgentFactoryDepsFor(key, true)
         ? rewriteAgentFactoryDeps(localDeps(pkg, false, true))
         : localDeps(pkg, false, true);
+      // The unit test takes the dev-dependencies too (externalNormalWithDev),
+      // so its explicit optional labels are the ones absent from that wider
+      // set; the library's own list would name a dev-dependency twice.
+      const unitOwnDeps = [
+        ...new Set([...targetDeps, ...optionalExternalDeps(pkg, targetCrateFeatures, true)]),
+      ].sort();
       const unitBaseDeps = shouldRewriteAgentFactoryDepsFor(key, true)
-        ? rewriteAgentFactoryDeps(depsWithOptionalExternal)
-        : depsWithOptionalExternal;
+        ? rewriteAgentFactoryDeps(unitOwnDeps)
+        : unitOwnDeps;
       const unitDeps = [
         ...new Set([
           ...unitBaseDeps,

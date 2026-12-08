@@ -72,6 +72,7 @@ rust_library(
     deps = [
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "@crates//:serde-saphyr-2.0.0",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",
@@ -245,6 +246,7 @@ rust_binary(
         "//crates/meerkat-machine-codegen:meerkat_machine_codegen",
         "//crates/meerkat-machine-schema:meerkat_machine_schema",
         "//crates/xtask:xtask",
+        "@crates//:serde-saphyr-2.0.0",
         "@crates//:which-7.0.3",
     ] + all_crate_deps(
         package_name = "crates/xtask",

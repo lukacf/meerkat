@@ -369,4 +369,14 @@ grep -q 'out="\${RUNNER_TEMP}/live-gate"' "$workflow" \
 awk '/name = "workspace_runfiles"/{f=1} f&&/^\)/{exit} f' "${ROOT}/BUILD.bazel" | grep -q '"\*\*/\*.log"' \
   || fail "workspace_runfiles must exclude logs so a stray log is never a test input"
 
+# No check of this script pipes a command into a quiet grep. Under pipefail
+# such a check fails by chance: the grep leaves at its first match, and a
+# writer that still has output ends on SIGPIPE (status 141), which fails the
+# pipeline although the match was there. A check searches a file or a
+# here-string instead.
+piped_quiet_grep='[|][[:space:]]*grep[[:space:]]+-[A-Za-z]*q'
+if grep -nE "$piped_quiet_grep" "${ROOT}/scripts/tests/live_gate_selftest.sh"; then
+  fail "a check pipes a command into grep -q; search a file or a here-string instead"
+fi
+
 echo "live gate selftest: ok"

@@ -1330,7 +1330,8 @@ when the build has ended (`scripts/sample-build-memory`). A part the machine
 does not allow is left out with a warning, the limit too where the swap could
 not be topped up (the limit takes 2 GiB of the machine's memory from the
 build, and only the swap makes up for it), and the build's exit status is
-the step's.
+the step's. A build that ran without the limit is named in the step summary
+too, with the reason.
 
 **Release semver readiness** (`.github/workflows/release-semver-readiness.yml`)
 is a separate workflow triggered by `Cargo.toml`/`CHANGELOG.md` changes on

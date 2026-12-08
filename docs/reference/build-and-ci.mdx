@@ -1007,9 +1007,12 @@ group automatically cancels the older in-progress attempt, even when nobody
 issues an explicit cancel command.
 
 Pushes to `main` share one group (`main-main-superseded`) with
-`cancel-in-progress: true`: a newer main commit supersedes the still-running
-first attempt of an older one, so only the newest main commit is fully tested
-while merges stream in, and its run covers every superseded change. The
+`cancel-in-progress: true`: a newer push that starts a run supersedes the
+still-running first attempt of an older one. Only a candidate's push starts a
+run, so the superseding push is a newer candidate: only the newest candidate
+is fully tested, and its run covers every superseded change, because a main
+push plans every change since the last main commit whose run completed green
+with an attestation. The
 account runs at most 40 hosted jobs at once and a main run starts 35-50 of
 them; in the 2026-10-01 02:27-03:50 UTC merge burst, 46% of the main-run
 job-minutes (806 of 1760) ran after a newer main commit had been pushed, while

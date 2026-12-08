@@ -91,6 +91,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
 
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes (2,048), or the mob does not answer within five
+  seconds, the fire is kept and asked again, as where the record has not
+  read the journal at all; a Console caller's scheduled send that comes due
+  then is not sent for that occurrence. On a long journal a member seated
+  long ago and seated again just now can be thousands of rows from the row
+  the read starts at, so more than one ask is usual there; where the
+  launch's own reader of the journal stays behind for the whole misfire
+  window and more than about 12,000 rows are to be read, the fire ends as
+  misfired, with a warning, and the read goes on at the schedule's next
+  fire. The follower of a private member's end leaves a schedule created
+  after the retirement began as it is while the record has not read up to
+  the member that holds the name, and its fire is read anew.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -136,6 +156,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- The documentation of `meta/mob_status` said more than the read does. It
+  said that the mob records a member's work in flight and health class
+  when the member's status is read (`meta/member_status`). The mob records
+  them when a status read observes the member: the member's session answers
+  the read within the short time the read waits for it. A member in a turn
+  answers only when the turn ends, so a status read that meets it in a turn
+  longer than that wait is answered with the run state the runtime reports
+  and `progress.health` `unknown`, and records nothing. `meta/mob_status`
+  then answers the facts of the last status read that observed the member,
+  or `never_observed` when none has, however often the member's status was
+  read. The API reference now says so. Behaviour is unchanged.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

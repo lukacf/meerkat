@@ -958,8 +958,8 @@ pub enum HostStoreError {
     /// The request breaks a limit or is malformed; nothing was applied.
     #[error("invalid: {0}")]
     Invalid(String),
-    /// The store cannot be reached or cannot serve now; nothing was
-    /// applied.
+    /// The store cannot be reached or cannot serve now; nothing of a batch
+    /// was applied, and a renew gave its caller no lease.
     #[error("unavailable: {0}")]
     Unavailable(String),
     /// An exclusive acquire found a live holder: `holder`, whose recorded
@@ -1003,7 +1003,11 @@ pub trait HostStore: Send + Sync {
     /// its lease, [`FenceGrant::superseded_lease`] and any
     /// [`HostStoreError::Held`] answer are read in that call), an error
     /// answer means the acquire holds no token, and each call applies its
-    /// own mode to what the store shows then.
+    /// own mode to what the store shows then. An unfinished acquire grants
+    /// nothing: a commit or a renew of the lower token that the store does
+    /// not serve meanwhile answers [`HostStoreError::Unavailable`], and
+    /// [`HostStoreError::FencedOut`], naming the granted token, only once a
+    /// higher token is granted.
     async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError>;
 
     /// Confirm that no token higher than `token` exists, and record a new

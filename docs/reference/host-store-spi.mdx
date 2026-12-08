@@ -141,12 +141,15 @@ truncates a value and never commits part of a change.
 | `FencedOut { current }` | A token higher than the caller's exists. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
 | `Indeterminate(detail)` | The outcome is unknown: the batch may or may not have landed | Unknown |
 | `Invalid(detail)` | The request breaks a limit or is malformed | Nothing |
-| `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing |
+| `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing of a batch; a renew gives its caller no lease |
 | `Held { holder, remaining }` | An exclusive acquire found a live holder, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
 
-Answer `Unavailable` only when nothing was applied. When you cannot tell
-whether a commit landed, answer `Indeterminate`: Core then settles it by
-retrying the same batch or by loading the head.
+Answer `Unavailable` only when nothing of a batch was applied. A renew that
+answers it gives its caller no lease; a lease your store recorded before it
+refused the renew may still count for other processes, for no longer than
+the lease you declared. When you cannot tell whether a commit landed, answer
+`Indeterminate`: Core then settles it by retrying the same batch or by
+loading the head.
 
 ### How Core Settles A Commit
 
@@ -494,7 +497,10 @@ unfinished acquire in its handle and go on with it in the handle's next
 answers the grant is the one that wrote it (so its lease, `superseded_lease`
 and any `Held` answer are read in that call), an error answer means the
 acquire holds no token, and each call applies its own mode to what the store
-shows then.
+shows then. An unfinished acquire grants nothing: a commit or a renew of the
+lower token that the store does not serve meanwhile answers `Unavailable`,
+and `FencedOut`, naming the granted token, only once a higher token is
+granted.
 
 ### Core's Writer Rules
 
@@ -838,7 +844,7 @@ Its rows run in order:
 | Retry | A commit id sent again acts once, from the same handle or a new one |
 | Rows, removal and listing | Rows keep stable indices through truncation and drops, removal takes effect with its batch, listings page every visible scope once in name order, and a batch at the size limits lands byte-exact |
 | Relisting after a re-acquire | A process that acquires again on its own handle lists every batch another process committed meanwhile (creates, updates and deletes over several kinds, a kind of several pages, the four kinds listed at once), and its next listing shows its own next commit |
-| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is polled once and dropped, as Core drops an acquire of its re-acquire at its timeout. The store then says what the dropped call left: a renew of the holder's token succeeds, or answers `FencedOut` naming a token above it, which renews as the current token does. With a lease live again, the handle's next exclusive acquire answers `Held` naming that holder, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named, with the holder's remaining lease. An acquire that answers at its first poll is not dropped, and the row checks nothing more |
+| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is polled once and dropped, as Core drops an acquire of its re-acquire at its timeout. The store then says what the dropped call left by how it answers a commit and a renew of the holder's own token: it serves them (no higher token is granted, and the renew makes the holder's lease live), or answers `Unavailable` (an unfinished acquire stands above the token, no higher token is granted, nothing of the batch was applied and the renew gave its caller no lease), or answers `FencedOut` naming the token it granted the dropped call, which renews as the current token does. After `Unavailable` a new process acquires, so that a lease is live in every case; where the refused renew left a lease that other processes count, it is first held by the holder's own token, and acquires again once every lease lapsed again. The handle's next exclusive acquire then answers `Held` naming the live holder, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named, with the holder's remaining lease. A commit acknowledged while no higher token was granted stays visible to the end, and a refused one shows nowhere. An acquire that answers at its first poll is not dropped, and the row checks nothing more |
 | Independence | Over 200 scopes commit concurrently without a stall |
 | Stalled commit | A commit held in flight on one scope does not hold up a commit on another |
 | Superseded token refused at commit | A commit under a superseded token answers `FencedOut` naming the current token, every time, never `Ok`, and shows nowhere |

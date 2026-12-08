@@ -221,8 +221,10 @@ a test module by it still do.
   package must hold is stated, with its reason, in `packaged_test_files` of
   `ci/meerkat-meta-unit-parts.json`.
 - A module that other test modules use for helpers either shares their part
-  or stays ungated. `apply` keeps a module in its part while that is
-  consistent, so adding one does not move the others.
+  or stays ungated. `apply` gates an ungated module to the part of the
+  modules that use it; one that modules of more than one part use stays
+  ungated, so that no module has to move. `apply` keeps a module in its part
+  while that is consistent, so adding one does not move the others.
 - The split features are for unit rows only. They are in no default set, the
   planner refuses them behind another feature or in a dependency, and no
   release workflow may name them.

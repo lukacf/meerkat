@@ -3410,7 +3410,7 @@ for (const path of [
   assert.ok(consolePr.deferred_to_push.integration_suites.includes("connect-console-composition"));
   assert.deepEqual(
     names(planFor(["Cargo.toml"])),
-    ["meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
+    ["machine-dsl-tests", "machine-dsl-tests", "meerkat-runtime", "meerkat-machine-codegen", "xtask", "meerkat-machine-kernels", "meerkat", "meerkat", "meerkat", "meerkat-rpc", "meerkat-integration-tests", "meerkat-authorization", "meerkat-connect"],
     "workspace mode runs every suite",
   );
   // Config layering, core construction and facade changes must execute both
@@ -4177,7 +4177,7 @@ for (const path of [
     "reader xtask:test:buildbuddy_static_lanes | -p xtask | --test buildbuddy_static_lanes -E test(/(^|::)(deprecated_backend_references_stay_rejected_only|generated_header_truthfulness_is_clean|retired_public_surface_tokens_stay_out_of_unowned_paths|retired_session_control_names_are_absent)$/)";
   const pullRequest = planFor(["docs/index.mdx"], ["--event", "pull_request"]);
   assert.deepEqual(rowsOf(pullRequest), [
-    "reader machine-schema:test:docs_machine_authority_alignment | -p meerkat-machine-schema | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
+    `reader machine-schema:test:docs_machine_authority_alignment | ${testRowFlags("-p meerkat-machine-schema")} | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)`,
     "reader xtask:package | -p xtask | --lib --bins",
     staticLanes,
   ]);
@@ -4188,7 +4188,7 @@ for (const path of [
   assert.deepEqual(JSON.parse(prLines.integration_matrix).include.map((row) => [row.name, row.packages, row.tests]), [
     [
       "reader machine-schema:test:docs_machine_authority_alignment",
-      "-p meerkat-machine-schema",
+      testRowFlags("-p meerkat-machine-schema"),
       "--test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
     ],
     ["reader xtask:package", "-p xtask", "--lib --bins"],
@@ -5091,8 +5091,8 @@ for (const path of [
     /must not include workspace-tests/,
   );
 
-  // Every test row of a whole-workspace push passes its members' test
-  // features, and Core's rows Core's selection with them.
+  // Ordinary test rows pass their members' test features. The two isolated
+  // no-op probes intentionally override them and are pinned separately below.
   const whole = run(["--format", "json", "--event", "push"]);
   assert.equal(whole.status, 0, whole.stderr);
   const plan = JSON.parse(whole.stdout);
@@ -5101,7 +5101,7 @@ for (const path of [
     ...plan.main_unit_shards,
     ...plan.main_feature_unit_shards,
     ...plan.main_archive_builds,
-    ...plan.integration_suites,
+    ...plan.integration_suites.filter((row) => !row.transition_exclusivity_mode),
     ...plan.reader_rows,
   ];
   assert.ok(withFeatures.length > 0, "the push has package-scoped test rows");
@@ -5323,6 +5323,40 @@ for (const path of [
 {
   const result = run(["--format", "yaml", "--", "crates/meerkat-core/src/lib.rs"]);
   assert.notEqual(result.status, 0, "invalid format is an error");
+}
+
+// Checking a machine in its own crate's row must not depend on a different
+// selected package happening to enable the shared emitter feature.
+{
+  const push = planFor(["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"], ["--event", "push"]);
+  for (const pkg of ["meerkat-runtime", "meerkat-mob", "meerkat-authorization"]) {
+    assert.ok(WORKSPACE_BY_NAME.get(pkg).metadata.meerkat["standalone-tests"].features.includes("transition-exclusivity-checks"), `${pkg}: explicitly requests the check in its own test metadata`);
+    const rows = [
+      ...push.main_unit_shards.filter((row) => row.packages.includes(pkg)),
+      ...push.main_archive_builds.filter((row) => row.package_flags.startsWith(`-p ${pkg} `) && !row.name.includes("[")),
+    ];
+    assert.ok(rows.length > 0, `${pkg}: own unit rows exist`);
+    for (const row of rows) assert.ok(row.package_flags.includes("transition-exclusivity-checks"), `${pkg}: own row enables the check`);
+  }
+  assert.ok(!FEATURE_UNIT_SUITES.some((suite) => suite.package === "meerkat-machine-kernels" && suite.id === "test-oracle"), "kernels' metadata-enabled lib tests are not duplicated by a feature suite");
+
+  const paths = ["crates/meerkat-machine-dsl-core/src/gen_dispatch.rs"];
+  const pr = planFor(paths, ["--event", "pull_request"]);
+  const probes = pr.integration_suites.filter((suite) => suite.transition_exclusivity_mode);
+  assert.deepEqual(probes.map((suite) => suite.transition_exclusivity_mode).sort(), ["debug-assertions-off", "feature-off"]);
+  for (const probe of probes) {
+    assert.equal(probe.test_flags, "--test transition_exclusivity");
+    assert.equal(probe.package_flags.includes("--features"), probe.transition_exclusivity_mode === "debug-assertions-off", "no-op rows bypass normal metadata feature unification");
+  }
+  const github = run(["--format", "github", "--event", "pull_request", "--", ...paths]);
+  assert.equal(github.status, 0, github.stderr);
+  for (const mode of ["feature-off", "debug-assertions-off"]) {
+    assert.ok(github.stdout.includes(`"transition_exclusivity_mode":"${mode}"`), `GitHub matrix carries ${mode}`);
+  }
+  assert.ok(readFileSync(join(here, "../.github/workflows/ci.yml"), "utf8").includes('scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"'), "workflow executes the isolated mode probe");
+  const fixture = planFor(["tests/fixtures/machine-dsl-tests/tests/transition_exclusivity.rs"], ["--event", "pull_request"]);
+  assert.equal(fixture.integration_suites.filter((suite) => suite.transition_exclusivity_mode).length, 2,
+    "the fixture package trigger retains both probes for ordinary source changes; release projections are covered separately");
 }
 
 console.log("ci-cargo-lanes fail-closed contracts hold");

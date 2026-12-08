@@ -1396,6 +1396,14 @@ pub fn render_machine_ci_cfg(
     schema: &MachineSchema,
     deep: bool,
 ) -> Result<String, CompositionTlaError> {
+    render_machine_cfg_with_domain_samples(schema, deep, &[])
+}
+
+fn render_machine_cfg_with_domain_samples(
+    schema: &MachineSchema,
+    deep: bool,
+    domain_samples: &[(&str, usize)],
+) -> Result<String, CompositionTlaError> {
     if schema.tlc_model.is_some() {
         validate_machine_model(schema)?;
     }
@@ -1456,7 +1464,12 @@ pub fn render_machine_ci_cfg(
             } else {
                 // Deep-profile per-domain override (machine analog of the
                 // composition path): absent keys use the profile default.
-                let domain_cardinality = if deep {
+                let domain_cardinality = if let Some((_, cardinality)) = domain_samples
+                    .iter()
+                    .find(|(domain, _)| *domain == name.as_str())
+                {
+                    *cardinality
+                } else if deep {
                     schema
                         .deep_domain_overrides
                         .get(name.as_str())
@@ -3196,13 +3209,20 @@ pub fn render_machine_exclusivity_model(
     MachineTlaCompiler::new(schema).render_exclusivity()
 }
 
-/// The same profile bounds and original invariants, plus transition exclusivity.
+/// The same state bounds and original invariants, plus transition exclusivity.
+/// Mob's CI companion supplies one typed identity and runtime sample so its
+/// kickoff check cannot pass vacuously through empty payload domains.
 pub fn render_machine_exclusivity_cfg(
     schema: &MachineSchema,
     deep: bool,
 ) -> Result<String, CompositionTlaError> {
     let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
-    let cfg = render_machine_ci_cfg(schema, deep)?;
+    let domain_samples: &[(&str, usize)] = if !deep && schema.machine.as_str() == "MobMachine" {
+        &[("AgentIdentityValues", 1), ("AgentRuntimeIdValues", 1)]
+    } else {
+        &[]
+    };
+    let cfg = render_machine_cfg_with_domain_samples(schema, deep, domain_samples)?;
     instrument_exclusivity_cfg(schema, &cfg, &names)
 }
 
@@ -5665,6 +5685,47 @@ fn collect_composition_named_bindings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusivity_mob_samples_preserve_every_other_config_setting() {
+        for schema in meerkat_machine_schema::canonical_machine_schemas() {
+            let names = ExclusivityNames::new(
+                &schema,
+                &render_machine_semantic_model(&schema).expect("model"),
+            );
+            for deep in [false, true] {
+                let canonical = render_machine_ci_cfg(&schema, deep).expect("canonical config");
+                let expected = instrument_exclusivity_cfg(&schema, &canonical, &names)
+                    .expect("instrument config");
+                let actual =
+                    render_machine_exclusivity_cfg(&schema, deep).expect("companion config");
+                if schema.machine.as_str() == "MobMachine" && !deep {
+                    let mut restored = actual;
+                    let deep_config = render_machine_ci_cfg(&schema, true).expect("typed samples");
+                    for line in [
+                        "  AgentIdentityValues = {\"agentidentity_1\"}\n",
+                        "  AgentRuntimeIdValues = {\"agentruntimeid_1\"}\n",
+                    ] {
+                        assert_eq!(restored.matches(line).count(), 1);
+                        let (domain, _) = line.split_once(" = ").expect("assignment");
+                        let sample = line.split_once('{').expect("set").1.trim_end_matches("}\n");
+                        assert!(
+                            deep_config
+                                .lines()
+                                .any(|entry| entry.starts_with(domain) && entry.contains(sample))
+                        );
+                        restored = restored.replace(line, &format!("{domain} = {{}}\n"));
+                    }
+                    assert_eq!(
+                        restored, expected,
+                        "all original constraints/invariants survive"
+                    );
+                } else {
+                    assert_eq!(actual, expected, "{} deep={deep}", schema.machine);
+                }
+            }
+        }
+    }
 
     #[test]
     fn exclusivity_config_rejects_missing_or_duplicate_instrumentation_anchors() {

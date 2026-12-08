@@ -65,10 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   by the text: a completed dream keeps `guidance: { version, bytes }` in its
   run detail (`meta/memory/panel/dream_runs` and the
   `memory.dream.completed` event), and the log line of a completed distill
-  run or dream names the version. The version is on the run's log line; a
-  stored distill run record is a follow-up. The Python and TypeScript
-  builders take the key in both blocks. What a model then keeps or leaves
-  out is the model's judgment. See
+  run or dream names the version. A distill run has no stored run detail.
+  The Python and TypeScript builders take the key in both blocks. What a
+  model then keeps or leaves out is the model's judgment. See
   [Deployment guidance for the distiller and the steward](docs/concepts/memory.mdx#deployment-guidance-for-the-distiller-and-the-steward).
 - Rust API of `meerkat-meta`, memory engines: `StageGuidance` (one fallible
   constructor), `StageGuidanceError`, `MAX_STAGE_GUIDANCE_BYTES`,

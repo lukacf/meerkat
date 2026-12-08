@@ -54,7 +54,9 @@ file):
   - a test module named from code outside every test module, and whatever it
     names, stays ungated; so does a module named by `shared_min_users` or
     more other test modules (shared test support), so its users need not
-    share one part;
+    share one part, and an ungated module that modules of more than one
+    part name: to gate it, apply would have to pull those modules, and the
+    ones they name, into one part;
   - the ungated test modules and the test support modules stay under
     `ungated_lines_budget` lines: they compile in every part. A new test
     module may stay ungated while it fits; past the budget, `apply` assigns
@@ -1027,6 +1029,15 @@ def assign(tree, rebalance):
         count = len(tree.users[id(candidate)])
         if count >= share and current[id(candidate)] is None:
             pinned.setdefault(id(candidate), f"shared by {count} test modules")
+    # An ungated module that modules of more than one part name stays where
+    # it is: to gate it, every module that names it would have to move into
+    # one part, and the modules those name with them.
+    for candidate in tree.candidates:
+        if id(candidate) in pinned or current[id(candidate)] is not None:
+            continue
+        named_from = sorted({current[user] for user in tree.users[id(candidate)] if user not in pinned and current[user] is not None})
+        if len(named_from) > 1:
+            pinned[id(candidate)] = f"named by modules of parts {' and '.join(str(part) for part in named_from)}"
     queue = list(pinned)
     while queue:
         item = queue.pop()

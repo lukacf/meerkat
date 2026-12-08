@@ -581,11 +581,7 @@ pub(crate) fn agents_listed_by_allows<'c>(
 /// name does, so no record describes it either.
 pub(crate) fn name_no_rule_lists(config: &AccessControlConfig) -> String {
     let mut name = String::from("\u{0}a-name-no-rule-lists");
-    while config
-        .rules
-        .iter()
-        .any(|rule| rule.agents.iter().any(|listed| *listed == name))
-    {
+    while config.rules.iter().any(|rule| rule.agents.contains(&name)) {
         name.push('\u{0}');
     }
     name

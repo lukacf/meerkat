@@ -2109,6 +2109,125 @@ mod tests {
         );
     }
 
+    /// Three deferred tools behind a bound scope, for the two rows on how a
+    /// search reads the session's filters.
+    fn control_over_three_deferred() -> (
+        CatalogControlDispatcher,
+        Arc<CatalogControlVisibilityProvider>,
+    ) {
+        let tools = [
+            session_tool("first_deferred_tool", "First deferred MCP tool"),
+            session_tool("second_deferred_tool", "Second deferred MCP tool"),
+            session_tool("third_deferred_tool", "Third deferred MCP tool"),
+        ];
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: tools.to_vec().into(),
+            catalog: tools
+                .iter()
+                .map(|tool| {
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        callback_provenance("test"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(generated_visibility_scope(
+            tools.to_vec().into(),
+            tools.iter().map(|tool| tool.name.clone()).collect(),
+        ));
+        (
+            CatalogControlDispatcher::new(dispatcher, Arc::clone(&visibility_provider)),
+            visibility_provider,
+        )
+    }
+
+    /// A search whose session filters cannot be read answers the same for
+    /// every query: the empty answer that says temporarily unavailable,
+    /// whether the query matches every entry, one entry, no entry, or is
+    /// absent. What a caller is told does not depend on what it asked for.
+    #[tokio::test]
+    async fn search_whose_filters_cannot_be_read_answers_the_same_for_every_query() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(0);
+        let mut answers = Vec::new();
+        for arguments in [
+            json!({ "query": "deferred" }),
+            json!({ "query": "second" }),
+            json!({ "query": "matches-nothing" }),
+            json!({}),
+        ] {
+            let outcome = control
+                .dispatch(search_call(SEARCH_TOOL_NAME, arguments))
+                .await
+                .unwrap();
+            answers.push(outcome.result.text_content());
+        }
+        let response: SearchResponse = serde_json::from_str(&answers[0]).unwrap();
+        assert!(response.results.is_empty(), "{}", answers[0]);
+        assert_eq!(response.total_matches, 0, "{}", answers[0]);
+        assert_eq!(
+            response.empty_result_status,
+            Some(SearchVisibilityStatus::TemporarilyUnavailable),
+            "{}",
+            answers[0]
+        );
+        assert_eq!(
+            answers,
+            vec![answers[0].clone(); 4],
+            "the same answer for every query"
+        );
+    }
+
+    /// A search reads the session's filters once, however many entries its
+    /// query matches. With one read allowed, a search that matches all three
+    /// entries answers all three; the next search needs a read of its own
+    /// and gets none.
+    #[tokio::test]
+    async fn search_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let search = || async {
+            let outcome = control
+                .dispatch(search_call(
+                    SEARCH_TOOL_NAME,
+                    json!({ "query": "deferred" }),
+                ))
+                .await
+                .unwrap();
+            outcome.result.text_content()
+        };
+
+        let answer = search().await;
+        let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "first_deferred_tool",
+                "second_deferred_tool",
+                "third_deferred_tool"
+            ],
+            "one read of the filters serves the whole search: {answer}"
+        );
+
+        let answer = search().await;
+        let response: SearchResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            (response.total_matches, response.empty_result_status),
+            (0, Some(SearchVisibilityStatus::TemporarilyUnavailable)),
+            "the next search reads the filters again: {answer}"
+        );
+    }
+
     /// Gate (#201): with a `ToolScope` bound, behavior is unchanged — a valid
     /// deferred load is accepted and the `RequestDeferredTools` effect is
     /// emitted as before.

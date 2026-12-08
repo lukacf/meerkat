@@ -31853,6 +31853,33 @@ mod tests {
         assert_eq!(seen.len(), 3, "the removal is reported once: {seen:?}");
     }
 
+    /// A boundary composes the session's staged tool filters once, however
+    /// many deferred tools the notice asks them about. Composing them takes
+    /// the scope's locks, copies its visibility state and joins every filter
+    /// layer, so the cost of a boundary must not grow with the catalog.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn deferred_catalog_notice_composes_the_session_filters_once_per_boundary() {
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(StaticLlmClient),
+                Arc::new(DeferredLoadDispatcher::new()),
+                Arc::new(NoopStore),
+            )
+            .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        // One boundary: the model answers with text and loads nothing. The
+        // dispatcher's two deferred tools are both hidden behind the catalog.
+        let before = crate::tool_scope::staged_session_filter_compositions();
+        agent.run("prompt".to_string().into()).await.unwrap();
+        let composed = crate::tool_scope::staged_session_filter_compositions() - before;
+        assert_eq!(
+            composed, 1,
+            "one composition of the staged session filters for the boundary's two deferred tools"
+        );
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn direct_builder_exact_catalog_without_control_plane_keeps_deferred_tools_inline() {

@@ -1611,6 +1611,20 @@ pub fn tool_never_wider_than(name: &str) -> Option<&'static str> {
         .map(|(_, bound)| *bound)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread composed a scope's staged session filters:
+    /// what a row reads to tell how often a boundary composes them.
+    static STAGED_SESSION_FILTER_COMPOSITIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: the staged session filter compositions this thread has made.
+#[cfg(test)]
+pub(crate) fn staged_session_filter_compositions() -> usize {
+    STAGED_SESSION_FILTER_COMPOSITIONS.with(std::cell::Cell::get)
+}
+
 /// Composed filter representation using most-restrictive semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposedToolFilter {
@@ -2537,6 +2551,8 @@ impl ToolScope {
         &self,
         name: &str,
     ) -> Result<bool, ToolScopeApplyError> {
+        #[cfg(test)]
+        STAGED_SESSION_FILTER_COMPOSITIONS.with(|count| count.set(count.get() + 1));
         let state = self
             .state
             .read()

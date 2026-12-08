@@ -76,6 +76,16 @@ them.
   granted: in `FencedOut` to the holder's token, or as the holder in
   `Held`.
 
+- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
+  the mob it created when it fails after it wrote the mob's creation. The
+  mob is resumed only to be torn down, with its destroy admitted before
+  anything of it starts, and the host's activation hook is not asked. The
+  failure is a `MobCreateFailure`: the create's own error, and
+  `creation_kept`, which is set when that destroy could not complete and the
+  storage still holds the mob. `MobBuilder::create` is unchanged for such a
+  failure: it leaves the mob created and not started, and a retry is
+  `MobBuilder::resume`.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go
@@ -94,16 +104,6 @@ them.
   other processes, for no longer than the declared lease.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
-
-- `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
-  the mob it created when it fails after it wrote the mob's creation. The
-  mob is resumed only to be torn down, with its destroy admitted before
-  anything of it starts, and the host's activation hook is not asked. The
-  failure is a `MobCreateFailure`: the create's own error, and
-  `creation_kept`, which is set when that destroy could not complete and the
-  storage still holds the mob. `MobBuilder::create` is unchanged for such a
-  failure: it leaves the mob created and not started, and a retry is
-  `MobBuilder::resume`.
 
 ### Changed
 
@@ -132,6 +132,12 @@ them.
   precedes safety filtering and refusal. This removes fifteen overlapping
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
+
+- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
+  complete member state and topology epoch unchanged. The first recovery
+  still marks the member retiring and advances the epoch once. This corrects
+  a latent behavior of the public machine API; the runtime currently has no
+  caller of this signal.
 
 - A mob create that answers an error leaves no mob behind. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
@@ -165,12 +171,6 @@ them.
 
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
-
-- Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
-  complete member state and topology epoch unchanged. The first recovery
-  still marks the member retiring and advances the epoch once. This corrects
-  a latent behavior of the public machine API; the runtime currently has no
-  caller of this signal.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.

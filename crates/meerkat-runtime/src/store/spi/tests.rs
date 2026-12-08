@@ -4056,6 +4056,10 @@ fn a_batch_unsettled_at_its_fence_window_stays_typed() {
 /// What one poisoned scope refuses, and what it leaves serving.
 mod poison_radius;
 
+/// A save of a long session sends what it changed, and a restart reads it
+/// back.
+mod incremental_save;
+
 /// An acquire the realm gave up on, which the store grants anyway (H0).
 mod abandoned_acquire;
 

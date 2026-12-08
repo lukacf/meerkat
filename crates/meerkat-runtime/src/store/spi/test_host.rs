@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use meerkat_core::host_store::{
     AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
     HostStoreError, Row, RowIndex, ScopeConflict, ScopeHead, ScopeKind, ScopeName, ScopeRef,
-    ScopeVersion, VersionedHead,
+    ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use tokio::time::Instant;
 
@@ -58,6 +58,8 @@ struct HostState {
     deleted: HashSet<(ScopeKind, String)>,
     landed: HashSet<String>,
     commits: u64,
+    /// The head and row bytes of every batch that landed, together.
+    committed_bytes: u64,
     /// Scopes the host loads as a typed conflict.
     conflicts: BTreeMap<(ScopeKind, String), ConflictedScope>,
 }
@@ -165,6 +167,9 @@ pub(crate) struct TestHost {
     session_reads_peak: std::sync::atomic::AtomicUsize,
     /// Every call, in order, until a row takes them.
     calls: Mutex<Vec<HostCall>>,
+    /// Whether the host declares segmented session documents
+    /// ([`TestHost::declare_segmented_documents`]).
+    segmented_documents: std::sync::atomic::AtomicBool,
 }
 
 /// One row read waiting at its delay, counted until it is dropped (answered
@@ -204,7 +209,15 @@ impl TestHost {
             session_reads_waiting: std::sync::atomic::AtomicUsize::new(0),
             session_reads_peak: std::sync::atomic::AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
+            segmented_documents: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// From the next open on, the host declares the layout a row names for
+    /// its session documents: segmented, or whole again.
+    pub(crate) fn declare_segmented_documents(&self, segmented: bool) {
+        self.segmented_documents
+            .store(segmented, std::sync::atomic::Ordering::Release);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, HostState> {
@@ -429,6 +442,12 @@ impl TestHost {
         self.state().commits
     }
 
+    /// The head and row bytes of every batch that landed, together: what
+    /// the host received and kept.
+    pub(crate) fn committed_bytes(&self) -> u64 {
+        self.state().committed_bytes
+    }
+
     /// The highest token the host acquired.
     pub(crate) fn token(&self) -> u64 {
         self.state().token
@@ -597,6 +616,17 @@ impl HostStore for TestHost {
 
     fn fence_timing(&self) -> FenceTiming {
         self.timing
+    }
+
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        if self
+            .segmented_documents
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            SessionDocumentLayout::Segmented
+        } else {
+            SessionDocumentLayout::Whole
+        }
     }
 
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
@@ -876,6 +906,7 @@ impl HostStore for TestHost {
         }
         state.landed.insert(batch.commit_id().as_str().to_string());
         state.commits += 1;
+        state.committed_bytes += batch.payload_bytes() as u64;
         if indeterminate {
             return Err(HostStoreError::Indeterminate("injected after apply".into()));
         }

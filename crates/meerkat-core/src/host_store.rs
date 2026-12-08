@@ -978,6 +978,29 @@ pub enum HostStoreError {
     Corrupt(String),
 }
 
+/// How Core keeps a session's document in a host store. The host declares it
+/// ([`HostStore::session_document_layout`]); the store itself never sees the
+/// difference, since it keeps opaque bytes either way.
+///
+/// The declaration decides only what a save writes. Core reads both forms
+/// whatever is declared, so a host may change it between two opens: each
+/// session takes the declared form at its next save.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionDocumentLayout {
+    /// One value per document, written whole at every save. Every release
+    /// with a host store adapter reads it.
+    #[default]
+    Whole,
+    /// The document as segments cut where its content says, each a row entry
+    /// of the session's scope under its digest, and a small manifest that
+    /// names them in order. A save appends the segments the scope does not
+    /// hold yet and the manifest, so its cost follows what changed, not the
+    /// length of the session. A release that does not know this form refuses
+    /// a session saved in it.
+    Segmented,
+}
+
 /// The storage interface a host implements for one realm. Core is the only
 /// writer; see the module documentation for the obligations.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -1015,6 +1038,17 @@ pub trait HostStore: Send + Sync {
     /// [`FenceTiming::default`].
     fn fence_timing(&self) -> FenceTiming {
         FenceTiming::default()
+    }
+
+    /// How Core keeps session documents in this store. The default,
+    /// [`SessionDocumentLayout::Whole`], is the form every release reads. A
+    /// host declares [`SessionDocumentLayout::Segmented`] once every process
+    /// that may open the realm runs a release that reads it: from then on a
+    /// save of a long session writes what the save changed. This is a
+    /// declaration, not an obligation: the store keeps the same opaque heads
+    /// and rows either way.
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        SessionDocumentLayout::Whole
     }
 
     /// The scope's visible head and version, or `None` when the scope does

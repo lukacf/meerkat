@@ -331,9 +331,9 @@ struct AggregatorInner {
     event_tx: broadcast::Sender<ConsoleTimelineEvent>,
     active_session_backfills:
         tokio::sync::Mutex<BTreeMap<String, Option<AssistantHistoryRefreshReason>>>,
-    // The passes events ask of one session share one slot, forced or not:
-    // one runs (or waits out the floor after it), and at most one more is
-    // owed. The owed pass keeps the latest requested registration
+    // The passes of one session that events and sweeps ask for share one
+    // slot, forced or not: one runs (or waits after it), and at most one
+    // more is owed. The owed pass keeps the latest requested registration
     // incarnation.
     targeted_session_backfills: tokio::sync::Mutex<BTreeMap<String, Option<OwedSessionPass>>>,
     opportunistic_session_backfills: tokio::sync::Mutex<BTreeSet<String>>,
@@ -8190,7 +8190,33 @@ async fn backfill_session_history(
             session_id,
         });
     }
-    backfill_session_history_targets(inner, targets, force_refresh).await
+    if force_refresh {
+        // A refresh of every session reads each one now and answers when
+        // all are read.
+        return backfill_session_history_targets(inner, targets, force_refresh).await;
+    }
+    // The discovery sweep and the sweep at a registration ask each session's
+    // slot for its pass: a session is not read beside a pass of it that is in
+    // flight or waiting, and a pass the console log changed under is run
+    // again by its slot, after its wait, not by the next sweep.
+    for target in targets {
+        spawn_sweep_session_pass(inner.clone(), target);
+    }
+    Ok(())
+}
+
+/// Ask the slot of `target`'s session for the pass a sweep makes of it
+/// ([`run_targeted_session_history_backfill`]): not forced.
+fn spawn_sweep_session_pass(inner: Arc<AggregatorInner>, target: SessionBackfillTarget) {
+    let activity = BackfillActivity::begin(&inner);
+    tokio::spawn(async move {
+        let _activity = activity;
+        let runtime_key = target.entry.runtime_key.clone();
+        if let Err(err) = run_targeted_session_history_backfill(inner, target, false).await {
+            tracing::warn!(runtime_key = %runtime_key, error = %err,
+                "console session-history backfill failed");
+        }
+    });
 }
 
 /// Whether a member's session history would be recorded under a
@@ -8923,7 +8949,7 @@ async fn observe_runtime_notice_attempts_with_cache(
         observation.frontier_anchor = fallback_anchor;
     }
     if inner.store.history_prefix_revision().await? != prefix_revision {
-        return Err(std::io::Error::other(
+        return Err(HistoryPassRunAgain(
             "console history prefix changed during assistant history observation; retry required",
         )
         .into());
@@ -10406,7 +10432,7 @@ where
                 )
                 .await?
                 {
-                    return Err(std::io::Error::other(
+                    return Err(HistoryPassRunAgain(
                         "console history prefix changed before assistant snapshot publication; retry required",
                     ).into());
                 }
@@ -10481,7 +10507,7 @@ where
                     )
                     .await?
                 {
-                    return Err(std::io::Error::other(
+                    return Err(HistoryPassRunAgain(
                         "assistant history snapshot lost its registration or prefix witness; retry required",
                     ).into());
                 }
@@ -11366,19 +11392,66 @@ fn session_keeps_pass_floor(session_id: &str) -> bool {
     session_pass_floors::kept_for(session_id)
 }
 
-/// Run the pass an event asked of `target`'s session, in the session's one
+/// A session history pass that has to be run again: the console log
+/// changed under it (a connection other than this console's own committed
+/// to it between two of the pass's reads), so what the pass read is not one
+/// image of the log. Its text is what a deployment's logs show for such a
+/// pass.
+#[derive(Debug)]
+struct HistoryPassRunAgain(&'static str);
+
+impl std::fmt::Display for HistoryPassRunAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for HistoryPassRunAgain {}
+
+/// The least a pass that has to be run again waits
+/// ([`session_pass_wait`]).
+const SESSION_PASS_AGAIN_FIRST: Duration = Duration::from_millis(250);
+/// The most a pass that has to be run again waits: as long as a member's
+/// status stays unread after reads that did not answer
+/// ([`STATUS_UNKNOWN_BACKOFF_MAX`]).
+const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
+
+/// How long the slot of `session_id` waits after a pass that took
+/// `pass_took`, before it runs what is owed or is free: the floor
+/// ([`session_pass_floor`]), and after `again_in_a_row` passes in a row
+/// that have to be run again ([`HistoryPassRunAgain`]) the floor or a
+/// quarter of a second, whichever is longer, doubled for each such pass
+/// after the first, thirty seconds at most. A console log that another
+/// connection keeps committing to costs each session a pass per wait, not a
+/// pass per commit, and a session is read again thirty seconds after the
+/// commits stop at the latest.
+fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32) -> Duration {
+    let floor = session_pass_floor(session_id, pass_took);
+    if again_in_a_row == 0 {
+        return floor;
+    }
+    floor
+        .max(SESSION_PASS_AGAIN_FIRST)
+        .saturating_mul(1 << again_in_a_row.saturating_sub(1).min(16))
+        .min(SESSION_PASS_AGAIN_LONGEST)
+}
+
+/// Run the pass that was asked of `target`'s session, in the session's one
 /// slot.
 ///
-/// The passes events ask of one session (a console event of its member, the
-/// re-drive of a pass that found its member unsettled or its boundary
-/// moved, the first pass of a session, a read of its identity) share the
-/// slot, forced or not: while one runs, or waits out the floor after it
-/// ([`session_pass_floor`]), a request is answered by the one pass after
-/// it, which is forced when any request it answers was. A request that is
-/// neither forced nor asks the settled read is not kept while a pass is in
-/// flight, as before: the pass in flight reads for it. The discovery sweep
-/// and a refresh of every session are not asked here; they read each
-/// session once, on their own schedule.
+/// Every pass of a session that no person asked for shares the slot, forced
+/// or not: the pass a console event of its member asks, the re-drive of a
+/// pass that found its member unsettled or its boundary moved, the first
+/// pass of a session, a read of its identity, and the pass a sweep makes of
+/// it (the discovery sweep, the sweep at a registration). While one runs,
+/// or waits after it ([`session_pass_wait`]), a request is answered by the
+/// one pass after it, which is forced when any request it answers was. A
+/// request that is neither forced nor asks the settled read is not kept
+/// while a pass is in flight, as before: the pass in flight reads for it.
+/// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
+/// again by the slot after its wait, and said in the log each time. Only a
+/// refresh of every session ([`MetaConsoleAggregator::refresh_session_history`])
+/// reads outside the slots, each session once.
 async fn run_targeted_session_history_backfill(
     inner: Arc<AggregatorInner>,
     mut target: SessionBackfillTarget,
@@ -11438,26 +11511,61 @@ async fn run_targeted_session_history_backfill(
         }
     }
     let mut first_error = None;
+    // The passes of this slot in a row that have to be run again.
+    let mut again_in_a_row: u32 = 0;
     loop {
         let started = tokio::time::Instant::now();
-        if let Err(error) = backfill_one_session_history(inner.clone(), target, force_refresh).await
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-        // The slot is held through the floor: what is asked meanwhile is
-        // owed, and the pass that answers it starts when the floor ends.
-        let floor = session_pass_floor(&session_id, started.elapsed());
-        if !floor.is_zero() {
-            tokio::time::sleep(floor).await;
+        // Kept to run the pass again if the console log changes under it.
+        let again = session_keeps_pass_floor(&session_id).then(|| target.clone());
+        let run_again =
+            match backfill_one_session_history(inner.clone(), target, force_refresh).await {
+                Ok(()) => None,
+                Err(error) => {
+                    match again.filter(|_| error.downcast_ref::<HistoryPassRunAgain>().is_some()) {
+                        Some(again) => {
+                            // Said here, once for each such pass: the slot
+                            // runs it again and does not answer it as failed.
+                            tracing::warn!(
+                                active_key = %active_key,
+                                error = %error,
+                                "console targeted session-history backfill failed"
+                            );
+                            Some(again)
+                        }
+                        None => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+        again_in_a_row = if run_again.is_some() {
+            again_in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        // The slot is held through the wait: what is asked meanwhile is
+        // owed, and the pass that answers it starts when the wait ends.
+        let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
         if let Some(owed) = active.get_mut(&active_key).and_then(Option::take) {
             target = owed.target;
-            force_refresh = owed.force_refresh;
+            // A pass that is run again is asked as it was, whatever else is
+            // owed.
+            force_refresh = owed.force_refresh || (run_again.is_some() && force_refresh);
             // A burst during this pass requests one trailing read. New
             // triggers during that read can request another, without polling
             // or retaining one job per trigger.
+            drop(active);
+            continue;
+        }
+        if let Some(again) = run_again {
+            target = again;
             drop(active);
             continue;
         }

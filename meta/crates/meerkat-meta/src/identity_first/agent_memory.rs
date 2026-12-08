@@ -4276,7 +4276,7 @@ mod tests {
     /// of a word scores under it, so the record is selected exactly when the
     /// query is a whole word of the text.
     ///
-    /// Every row is printed (`WORD-MATCH ...`), so a run with `--no-capture`
+    /// Every row is printed (`WORD-ROW ...`), so a run with `--no-capture`
     /// shows what each row came to, not only the rows that differ.
     mod word_matching {
         use super::*;
@@ -5395,10 +5395,10 @@ mod tests {
         /// Print one row, and keep it when it differs.
         fn report(differing: &mut Vec<String>, line: String, wrong: &[&str]) {
             if wrong.is_empty() {
-                eprintln!("WORD-MATCH as expected | {line}");
+                eprintln!("WORD-ROW as expected | {line}");
             } else {
                 let line = format!("{line} | differs in {}", wrong.join(", "));
-                eprintln!("WORD-MATCH DIFFERS | {line}");
+                eprintln!("WORD-ROW DIFFERS | {line}");
                 differing.push(line);
             }
         }

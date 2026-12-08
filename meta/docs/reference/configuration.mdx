@@ -138,8 +138,7 @@ The stock SDK gateway (`rpc_gateway`) consumes the `runtime_options` object of `
 | `provider_credentials_root` | Absolute directory path | The provider credentials directory every agent the gateway builds resolves and persists provider credentials in, in place of the process default `<config dir>/meerkat/credentials`, which every process of the OS user shares. Opened once at init, creating the directory when missing. A non-string, empty or relative value refuses init with `-32602`, and a root that cannot be opened refuses init with `-32014`, never a fall back to the default. Refused with `-32602` under a native host composition, whose `GatewayHostComposition::provider_auth_persistence` names the store instead. Omitted, agents keep the process default as before. Python `.provider_credentials_root(path)`, TypeScript `.providerCredentialsRoot(path)`. `meta_gateway` takes the same path as its top-level `provider_credentials_root` init param; a top-level `provider_credentials_root` sent to `rpc_gateway` is refused with `-32602` naming `runtime_options.provider_credentials_root`. See [Provider credentials](#provider-credentials). |
 | `native_realm` | Object `{realm_id, context_root, state_root, user_config_root}` | A realm a native host keeps, whose whole effective configuration every agent the gateway builds starts from, in place of `meerkat_config_path`: the two are refused together (`native_realm_config_conflict`). `realm_id` is the realm's id under `state_root`, the realms root it lives under; `user_config_root` is the home-like root whose `.rkat/config.toml` is the `global` realm's document; `context_root` is the native host's context root, which selects no document. Every field is required, each root is an absolute path, and no other field is accepted (`native_realm_invalid`). Read once at init with Meerkat's own native reader (`StorageLayout`, `FilesystemRealmConfigSource`, `EffectiveConfigReader`, the environment overrides, then `Config::validate`), copying and writing nothing. A realm the state root does not hold refuses init with `-32014` (`native_realm_unknown`), and so does one whose storage cannot be resolved (`native_realm_unreadable`); documents that cannot be read or do not validate refuse it with `-32602` (`native_realm_config_invalid`), as a bad `meerkat_config_path` file does. None falls back to the default configuration. Requires `member_auth_binding` (`member_auth_binding_required`). Refused at the top level of the init params. Python `.native_realm(realm_id, *, context_root, state_root, user_config_root)`, TypeScript `.nativeRealm({realmId, contextRoot, stateRoot, userConfigRoot})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
 | `member_auth_binding` | Object `{realm, binding, profile?, origin?}` | The configured auth binding every member the gateway builds uses, exactly, or its build is refused: Meerkat's `AuthBindingRef`. `origin`, when present, must be `"configured"` (`member_auth_binding_origin`); a malformed value is `member_auth_binding_invalid`. Checked at init against the members' configuration (the native realm's, or the `meerkat_config_path` file's): a binding it does not define is `member_auth_binding_unknown`, a definition profile whose model or provider the binding does not serve is `member_auth_binding_mismatch`, and an automatic `[spawn_policy]`, an enabled model fallback target that names another binding or none, image generation, or the agent memory engines are `member_auth_binding_uncarried`. A spawn that names another binding is refused, and so are an agent's `mob_create` of a child mob that would make provider calls off the binding, `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`. Every init refusal answers `-32602` before any agent factory is built and never falls back to a default binding. Refused at the top level of the init params. Python `.member_auth_binding(AuthBindingRef(...))`, TypeScript `.memberAuthBinding({...})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
-| `workgraph` | Boolean or directory string | WorkGraph construction switch, default `true`. `false` disables the store, the member `workgraph_*` tools, the attention overlays and the `meta/workgraph/*` RPCs; a non-empty string is an explicit directory for the durable store (`workgraph.sqlite3` is created inside it); any other value fails initialization. Python `.workgraph(enabled)` and TypeScript `.workgraph(enabled)` take `true`, `false` or the directory string; an unused setter sends nothing and the gateway default applies. Store placement per launch mode, the auto-issued namespace grant and the memory-backed fallback are in [WorkGraph](#workgraph). |
-| `workgraph_pursuit` | Boolean | Idle pursuit of WorkGraph work, default `false`. `true` makes this launch start a turn of a member of its own mob when work that the member's attention is bound to in the `pursue` mode is written; see [Idle pursuit](#idle-pursuit). It needs the WorkGraph, a state directory and a mob id that forms a WorkGraph realm: with `workgraph: false`, without `persistent_state`, or for a mob id that forms none, a launch that states `true` fails initialization, and so does a value that is not a boolean; none of these has made the launch's state directory by then. A launch that states `true` and whose WorkGraph store does not open fails initialization too, and that one after its state directory has been made. With the WorkGraph on, a mob id that forms no WorkGraph realm is refused without the key as well: later, when the mob is created or resumed, after the state directory has been made. `false` asks for nothing and is the same as leaving the key out. A gateway from before this key refuses a launch that names it at all, with `unsupported runtime_options fields: workgraph_pursuit`, so name it only to opt in. |
+| `workgraph` | Boolean or directory string | WorkGraph construction switch, default `true`. `false` disables the store, the member `workgraph_*` tools, the attention overlays and the `meta/workgraph/*` RPCs; a non-empty string is an explicit directory for the durable store (`workgraph.sqlite3` is created inside it); any other value fails initialization. Python `.workgraph(enabled)` and TypeScript `.workgraph(enabled)` take `true`, `false` or the directory string; an unused setter sends nothing and the gateway default applies. Store placement per launch mode, the auto-issued namespace grant and the memory-backed fallback are in [WorkGraph](#workgraph). For automatic attention turns, see [Idle pursuit](#idle-pursuit). |
 | `work_register_tools` | Boolean | Whether the gateway offers its mobs' members the ten tools of the responsibility register (`workgraph_register_*`; unstable, as the register is in Meerkat). Default `false`: a member's tool list holds no register tool, as in every release before. `true` offers them, beside the WorkGraph's item tools, to every member whose profile has `workgraph = true`, in the launch mob and in every mob the gateway hosts beside it; the register is kept in the gateway's own WorkGraph store. It is the choice of each launch and is stored nowhere. It needs the WorkGraph: `true` with `workgraph: false` fails initialization, and so does a value that is no boolean. The tools give a member no right by themselves: who may decide is what an operator [declares on the host's door](/api/rpc#responsibility-register-what-the-host-declares-host-door-only). Neither SDK has a setter for it yet; a host that starts the gateway itself passes it in `runtime_options`. `meta_gateway` takes the same switch as the `meta/init` param `work_register_tools`; it has no `workgraph` switch and refuses nothing for it, and where the switch is on it joins the resume key, so a launch with `--resume-from-registry` is answered only by a live runtime whose launch made the same choice. On either gateway a launch whose WorkGraph store does not open starts all the same, offers no register tool and logs one warning that names the option. |
 
 Unsupported nested fields fail initialization with `-32602` instead of being silently ignored.
@@ -1737,105 +1736,42 @@ schedules a wait uses are under
 [Scheduling](/concepts/scheduling#work-item-waits).
 ### Idle pursuit
 
-A member whose attention is bound to a WorkGraph item takes a turn under that
-binding when something starts one: a prompt, a peer's message, a schedule. A
-write to the item starts nothing. That is the default, and a launch that does
-not state `runtime_options.workgraph_pursuit`, or states it `false`, runs so.
+Starting in Meerkat Meta 0.9.20, `rpc_gateway` and `meta_gateway` can start a turn
+for a member of their launch mob when its WorkGraph binding is owed one.
+Do not send `runtime_options.workgraph_pursuit` in `meta/init`: `rpc_gateway`
+rejects both `true` and `false` with `-32602` (unsupported runtime option).
 
-A launch of `rpc_gateway` that states `runtime_options.workgraph_pursuit: true`
-pursues. From the moment the launch's mob exists, a committed write to an
-item or to an attention binding starts one turn of the member that a pursued
-binding of the written work names, under the binding's current projection.
-The member is told by the attention notice; nobody sends it a prompt.
+To opt in, configure the **host**, not the SDK launch options. Set
+`workgraph_attention_ledger_enabled = true` under `[tools]` and set
+`workgraph_attention_continuity_witness_dir` to an existing absolute
+directory outside the state directory. See [WorkGraph](#workgraph) before
+enabling the ledger on an existing store: earlier goals need reconciliation.
+`meta/capabilities` returns `workgraph_attention_ledger_start`, which reports the store's
+startup outcome. A store that keeps no ledger or has closed attention turns
+cannot start a pursuit turn.
 
-- **Which bindings are pursued.** The active bindings in the `pursue` mode
-  whose target is a member of the launch's own mob. `pursue` is the mode of a
-  goal created without a `mode`, so a goal made with the defaults is pursued.
-  A binding in any other mode, `observe` for one, is not: a write to its item
-  starts no turn, with the key `true` as without it. The gateway decides this
-  from the stored binding; nothing a member passes is read.
-- **Which writes start a turn.** Committed writes to an item or to an
-  attention binding, through the gateway's `meta/workgraph/*` methods or
-  through members' own `workgraph_*` tools. A refused write and a read
-  start nothing.
-- **A member's own write.** A write that a member makes through its own
-  tools to work it pursues starts no turn, for that member or for another
-  member that pursues the same item. A member that does not pursue the item
-  starts the turns of those that do.
-- **What does not start a turn.** Time by itself: the pursuit is started by
-  a committed write and keeps no clock. Work that the store already held
-  when the launch started: nothing is started for it at the start, and the
-  next committed write of its item is the first one weighed.
-- **An accepted launch can still wake nobody.** A pursued binding whose
-  target is a member key that no member of the launch's mob holds gets no
-  turn. The launch is accepted and serves, the write commits, and the
-  gateway logs a warning for the hand-over it could not make (`a WorkGraph
-  attention continuation was refused`). Nothing is kept of it, so that write
-  is not tried again; the next committed write is weighed anew. Look for
-  that warning, not for a refused launch.
-- **Across a restart.** A turn that was waiting behind a member's running
-  turn when the gateway process was killed is taken after the next start on
-  the same state directory, when that start states the key `true` as well.
-  A write that a member makes while that start loads the mob is weighed
-  once the mob is loaded. A committed write that no running pursuit weighed
-  (no process ran, or the process was killed first) is not weighed later.
-- **What a woken turn can do.** It is a turn under an attention binding, so
-  it is held to that binding's projection: after its own first write to the
-  bound item its further WorkGraph calls are refused as stale (Meerkat's
-  WorkGraph reference, "Goal Attention Bindings"). With pursuit on, a later
-  committed write by the host, or by another member that does not pursue
-  the item, starts the next turn.
-- **A peer's message beside a pursuit's turn.** A peer's message that
-  waits in the member's queue beside a pursuit's turn is answered in that
-  turn. The turn is offered the tools of the binding's mode only, so the
-  member answers its peer without its other tools. This is a limit of the
-  key as it is: the message is not lost, and it does not get a turn of
-  its own.
-- **Members that take no pursuit turn.** A member that is hosted on
-  another host, or that has no session, takes no pursuit turn. The write
-  commits; the hand-over is refused and logged with the same warning as
-  for a key no member holds.
-- **A candidate launch pursues nothing.** A launch that states
-  `mob_composition.authority = "candidate"` composes no pursuit, whatever
-  this key says. The key is read and validated there as on any launch and
-  the launch is accepted, but nothing is attached and no write starts a
-  turn there.
-- **Warning: going back to a 0.9.19 gateway.** Do not go back to 0.9.19
-  on a state directory on which this key is on while pursuit work is
-  pending or running. If you did, go forward again. A turn that was handed
-  over and is not ended stays in the state directory as a stored
-  continuation, and the recovery of 0.9.19 refuses a continuation of this
-  kind. What was observed, point by point:
-  - *The process starts, the mob does not start normally.* A 0.9.19
-    gateway on such a state directory starts and answers `meta/init`
-    without an error (it is started without the key, which it does not
-    know). But that mob does not start normally: one agent is reported
-    broken, in the `broken_members` of the init result and in a warning of
-    the gateway's log, no turn is started for the waiting work, and the
-    mob's other agents must not be relied on to serve.
-  - *When it arises.* It was observed after the gateway was killed while
-    a continuation was waiting. By the source, not by a run: an orderly
-    stop ends a continuation that is only queued; one whose turn is
-    running when the gateway stops may be left unfinished. Neither
-    orderly-stop case has been run. On a state directory in which no
-    continuation was left unfinished, a 0.9.19 gateway started its agent
-    and the agent took a prompt (observed once, on a directory the gateway
-    left at a kill after its turn had ended).
-  - *Going forward again.* This release's gateway, started again on that
-    state directory with the key on, reported no broken agent, and a
-    waiting continuation whose work had not changed took its one turn.
-  - *Work that changed in between.* A waiting continuation whose item was
-    revised, or whose binding was paused, while the 0.9.19 gateway held
-    the directory was not run on the return: it was refused three times
-    and ended abandoned.
-- **Scope.** The launch's own mob. A mob hosted beside it is not attached.
-  `meta_gateway` and a Rust host that embeds Meta compose no pursuit from
-  this key.
+Enabling the ledger alone does not dispatch a turn. A gateway with a
+WorkGraph service attaches pursuit to **its own launch mob** when it has
+composition authority. At startup it checks active `pursue` bindings for
+eligible members with a session. On an opted-in host it also checks after
+committed writes. A member takes a turn only when the ledger authorizes
+the start for that binding; a read or the passage of time does not start
+one. With the host switch off (the default), a start check answers
+`opted_out` and writes do not trigger pursuit. A candidate launch attaches
+no pursuit and makes no start pass. Read `attention_start_pass` in
+`meta/workgraph/goal/status` to see what the host checked for the binding.
 
-The key adds no RPC method, no permission and no new stored type: it is
-read once, at initialization, and a restart without it pursues nothing. A
-turn that still waits is stored, though, as a continuation that a 0.9.19
-gateway refuses when it starts (see the warning above).
+A Rust embedder that enables the ledger on its service has not thereby
+attached pursuit. To compose it, build the pursuit over that service with
+`workgraph_pursuit::launch_pursuit`, use the service returned by
+`workgraph_service()` for the mob's tools and bootstrap, and pass the pursuit
+to `MobBootstrapSpec::with_workgraph_pursuit`.
+
+**Before downgrading:** do not open a state directory with a 0.9.19 gateway
+while an attention continuation is pending or running. The older gateway can
+answer `meta/init` successfully yet report a broken member and leave that
+mob unable to serve normally. If that happens, return to the newer gateway;
+do not rely on the older one to run the waiting turn.
 
 ## Mob announcements
 

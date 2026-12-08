@@ -825,9 +825,10 @@ realm, which starts empty:
 A process that stopped also acquires the fence again on its own handle, as
 Core's writer does after a failed renew: a handle keeps nothing it listed
 under one grant for the next. The chapter kills a process by dropping its
-handle, with any commit it has in flight. It also drops one acquire part
-way, as Core drops an acquire of its re-acquire at its timeout, and
-acquires again on the same handle. Where an obligation can be met at
+handle, with any commit it has in flight. On main after 0.9.21 the chapter
+also polls one exclusive acquire once. If it is pending, the chapter drops it
+and later acquires again on the same handle, as Core does after a timeout.
+Passing the 0.9.21 chapter does not exercise this case. Where an obligation can be met at
 commit or at load, it accepts both, except obligation 5: a commit under a
 superseded token must answer `FencedOut`, so a store that fences only at load
 fails the chapter. Every listing it reads takes both lists of each page: at

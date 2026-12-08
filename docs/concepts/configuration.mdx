@@ -741,11 +741,12 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   [native governed embedding](/rust/native-authorization)), and the absolute
   working directory of the command hooks and MCP stdio servers it confines.
 
-On macOS, unrestricted networking also permits the system DNS resolver,
-system CA files and the native `com.apple.TrustEvaluationAgent` service used
-to verify TLS certificates. These compatibility allowances are absent with denied
-networking. They do not grant the keychain service, other Unix sockets or
-additional writable paths; filesystem exclusions still apply.
+On macOS, unrestricted networking permits the system DNS resolver and
+system CA files. On main after 0.9.21, it also permits the native trust
+service used to verify TLS certificates. The successful HTTPS check on
+macOS 15 used unrestricted IP; it does not establish HTTPS support under a
+narrower policy. These allowances add no keychain service or writable paths;
+filesystem exclusions still apply.
 
 Confinement applies to launched processes only. The file tools (`apply_patch`,
 `view_image`, `blob_save_file`, `blob_load_file`) run inside the host and are
@@ -812,7 +813,7 @@ resolver's is the only one it can connect to. Without IP access the profile
 adds none of these: a process then creates Unix sockets, and connects to one,
 only where its requirement grants a Unix socket (a `custom` requirement can;
 the `workspace` mode grants none). A denied read (`deny_read`) still wins over
-the file and socket allowances. Unrestricted IP access also permits lookup of
+the file and socket allowances. On main after 0.9.21, unrestricted IP access also permits lookup of
 `com.apple.TrustEvaluationAgent`, which the system TLS backend uses for
 certificate verification. Denied IP and host-limited IP grant no Mach
 services. This TLS allowance adds no other Mach service, including

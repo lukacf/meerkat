@@ -4723,6 +4723,7 @@ BeginImageOperationScopedConflictRunning(operation_id, target_model, target_real
 
 BeginImageOperationApprovalUnavailableIdle(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
@@ -4734,6 +4735,7 @@ BeginImageOperationApprovalUnavailableIdle(operation_id, target_model, target_re
 
 BeginImageOperationApprovalUnavailableAttached(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
@@ -4745,6 +4747,7 @@ BeginImageOperationApprovalUnavailableAttached(operation_id, target_model, targe
 
 BeginImageOperationApprovalUnavailableRunning(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ ~(approval_available))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -4756,6 +4759,7 @@ BeginImageOperationApprovalUnavailableRunning(operation_id, target_model, target
 
 BeginImageOperationApprovalDeniedIdle(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Idle"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Idle"
@@ -4771,6 +4775,7 @@ BeginImageOperationApprovalDeniedIdle(operation_id, target_model, target_realtim
 
 BeginImageOperationApprovalDeniedAttached(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Attached"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Attached"
@@ -4786,6 +4791,7 @@ BeginImageOperationApprovalDeniedAttached(operation_id, target_model, target_rea
 
 BeginImageOperationApprovalDeniedRunning(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override) ==
     /\ phase = "Running"
+    /\ (model_routing_operation_override_id = None)
     /\ (requires_approval /\ approval_available /\ approval_denied)
     /\ (approval_reason # None)
     /\ phase' = "Running"

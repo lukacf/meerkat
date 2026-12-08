@@ -736,7 +736,8 @@ same variable; see `docs/reference/build-and-ci.mdx`, which also says how a
 dispatch on a `rel/**` branch fills the compile cache before a release
 merge). A candidate's pull request runs what fits the 20-minute cap from
 the start of the pre-push hook to a green `CI gate`; its push runs every lane,
-and that CI must be green before a release tag (`require_ci_green`):
+and a release tag needs that run green, or failed or capped only in rows the
+release's product does not depend on (`require_ci_green`):
 - `changes` classifies the diff with `scripts/ci-cargo-lanes.mjs --event
   <event>` (fail closed: every Rust-relevant change yields lanes; unmapped
   Rust paths, a missing base, or global build configuration escalate to the
@@ -1149,7 +1150,8 @@ and that CI must be green before a release tag (`require_ci_green`):
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
   lanes and plan errors), so a release whose product depends on none of the
-  failed rows can still use a failed run (see `require_ci_green` below). A
+  rows that did not succeed can still use a failed run, or one that
+  concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git
   diff --name-status --no-renames`: a renamed path counts under both names);
@@ -1247,7 +1249,9 @@ feature when its test targets would build without it. Publication does not
 wait for the census yet: the release gate on a passing run at the release
 commit returns once a nightly run has passed and its duration is measured.
 
-The release tag path requires successful exact-main CI (schema-4 attestation;
+The release tag path requires exact-main CI that `require_ci_green` accepts
+(a successful push run, or a failed or capped one whose product evidence
+clears Core; schema-4 attestation;
 for a maintenance release, the same push CI on `release/<version>`, the
 release branch of the tag's version)
 and then, while `MEERKAT_GCP_BUILDBUDDY_ENABLED` is `true`, runs the full
@@ -1399,8 +1403,8 @@ duplicated is the authority; heavy lanes are CI's, below):
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
 the push stage ran these before 0.9.3, 68-116 minutes of every push on 2026-10-14..16,
-and a release candidate's CI runs each of them before merge or on the push a
-release tag requires green (for any other change `ci.yml` runs only the
+and a release candidate's CI runs each of them before merge or on the push
+whose run a release tag needs (for any other change `ci.yml` runs only the
 release contracts of the last entry, until the next candidate's push), except
 the deterministic gate's lib tests under
 the workspace's unified features, which only nightly's workspace unit lane runs:

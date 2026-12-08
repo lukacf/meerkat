@@ -36082,6 +36082,191 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// A host's own observer of the ends of gates that keeps the gates it
+    /// was told of, in the order it was told them.
+    #[derive(Default)]
+    struct EndsTold(std::sync::Mutex<Vec<String>>);
+
+    impl crate::runtime::GatingResolutionObserver for EndsTold {
+        fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+            self.0
+                .lock()
+                .expect("the ends told")
+                .push(notice.pending_id.clone());
+        }
+    }
+
+    impl EndsTold {
+        fn ends(&self) -> Vec<String> {
+            self.0.lock().expect("the ends told").clone()
+        }
+    }
+
+    /// A request the host must decide, asked of the launch's gating owner:
+    /// its pending id.
+    async fn a_request_to_decide(launch: &Launch, action: &str) -> String {
+        launch
+            .runtime
+            .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                action: action.to_string(),
+                actor_id: "requester".to_string(),
+                risk_tier: crate::runtime::GatingRiskTier::R3,
+                rationale: None,
+                requested_approver: None,
+                approval_recipient: None,
+                approval_channel: None,
+                approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+                entity: Some("front-desk".to_string()),
+                topic: Some(action.to_string()),
+            })
+            .await
+            .pending_id
+            .expect("a pending request")
+    }
+
+    /// An observer that fails while it is told of an end costs its own
+    /// telling and no other. Two host observers are registered with a
+    /// launch that keeps its gating state: the first panics whenever it is
+    /// told of an end, the second keeps what it is told. A request is
+    /// rejected, and another after it: the second observer is told of both,
+    /// in the order they were decided.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observer_that_fails_costs_its_own_telling_and_no_other() {
+        struct Fails;
+        impl crate::runtime::GatingResolutionObserver for Fails {
+            fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
+                panic!("an observer that fails on the end of {}", notice.pending_id);
+            }
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        launch
+            .runtime
+            .register_gating_resolution_observer(Arc::new(Fails))
+            .await;
+        let told = Arc::new(EndsTold::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let first = a_request_to_decide(&launch, "a first action").await;
+        let second = a_request_to_decide(&launch, "a second action").await;
+        for pending_id in [&first, &second] {
+            let rejected = launch.decide(pending_id, OTHER, "reject").await;
+            assert!(rejected["error"].is_null(), "{rejected}");
+        }
+        crate::test_wait::poll_until(
+            "the observer that does not fail is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(told.ends(), vec![first, second]);
+        let _ = launch.shut_down().await;
+    }
+
+    /// The ends of gates are told in the order they were decided at the
+    /// Console's door too. That door decides under an access fence and
+    /// hands the ends over after it has released the gating owner, so the
+    /// ends of two decisions made one right after the other can be handed
+    /// over the wrong way round. The row decides as the Console does, by
+    /// the owner's attested decision, which returns the ends undelivered:
+    /// the gate of a promotion is escalated, its successor is approved,
+    /// and the ends of the approval are handed over before the ends of the
+    /// escalation. A host's own observer is still told of the escalation
+    /// first, and the steward follows the escalation before it applies the
+    /// approval: the promotion is committed in that process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ends_decided_at_the_console_door_are_told_in_the_order_they_were_decided() {
+        use crate::runtime::{
+            GatingDecideRequest, GatingDecider, GatingDecision, GatingDecisionEvidence,
+            GatingDecisionResult, GatingNoticeBatch, MetaRuntimeHandle,
+        };
+
+        /// A decision of `pending_id` taken as the Console takes one, for
+        /// the signed-in `principal`: what was decided, and the ends to
+        /// hand over once the owner is released.
+        async fn decided_at_the_console_door(
+            owner: &tokio::sync::Mutex<MetaRuntimeHandle>,
+            pending_id: &str,
+            principal: &str,
+            decision: GatingDecision,
+        ) -> (GatingDecisionResult, GatingNoticeBatch) {
+            let evidence = GatingDecisionEvidence {
+                assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
+                login_scope_digest: "digest".to_string(),
+            };
+            let mut owner = owner.lock().await;
+            let (decided, ends) = owner.decide_gating_action_attested(
+                GatingDecideRequest {
+                    pending_id: pending_id.to_string(),
+                    approver_id: principal.to_string(),
+                    decision,
+                    reason: None,
+                },
+                &evidence,
+                |_| true,
+                |_| {
+                    Ok::<_, ()>(GatingDecider {
+                        principal: principal.to_string(),
+                        held_approver_ids: [principal.to_string()].into_iter().collect(),
+                    })
+                },
+            );
+            let decided = decided
+                .expect("the decider is authorized")
+                .unwrap_or_else(|refusal| panic!("the decision of {pending_id}: {refusal}"));
+            (decided, ends)
+        }
+
+        let launch = Launch::first().await;
+        launch
+            .runtime
+            .set_gating_escalation_routes(crate::runtime::GatingEscalationRoutes {
+                default: Some(APPROVER.to_string()),
+                ..Default::default()
+            })
+            .await;
+        let told = Arc::new(EndsTold::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+
+        let owner = launch.runtime.module_runtime_handle();
+        let (escalated, ends_of_the_escalation) =
+            decided_at_the_console_door(&owner, &pending_id, OTHER, GatingDecision::Escalate).await;
+        let successor = escalated
+            .next_pending_id
+            .expect("the escalation names its successor");
+        let (_, ends_of_the_approval) =
+            decided_at_the_console_door(&owner, &successor, APPROVER, GatingDecision::Approve)
+                .await;
+        // The owner is released, and the ends are handed over the wrong
+        // way round.
+        ends_of_the_approval.deliver();
+        ends_of_the_escalation.deliver();
+
+        crate::test_wait::poll_until(
+            "the observer is told of both ends",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || told.ends().len() == 2,
+        )
+        .await;
+        assert_eq!(
+            told.ends(),
+            vec![pending_id, successor.clone()],
+            "the escalation is told before the approval of its successor"
+        );
+        launch.settled(&successor, "committed").await;
+        assert_eq!(launch.shared_titles().await, vec![TITLE.to_string()]);
+        assert_eq!(launch.record(&note).await.status, RecordStatus::Tombstoned);
+        let _ = launch.shut_down().await;
+    }
+
     /// After a launch has made its last write of the gating state, at its
     /// shutdown, nothing writes that state again. A rejection is decided
     /// while the write of the gating state fails, with a host's own

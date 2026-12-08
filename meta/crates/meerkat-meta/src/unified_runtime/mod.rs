@@ -1114,10 +1114,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))

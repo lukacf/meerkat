@@ -906,7 +906,16 @@ release's product does not depend on (`require_ci_green`):
   `mod` of the crate by the compiler's rules and stops on one it cannot
   read; `apply` writes the gates and the list together, and `check` (run by
   `make ci-lanes-selftest`) fails when they differ, when a module names a
-  module of another part or when the budget is exceeded
+  module of another part or when the budget is exceeded. It also keeps the
+  library's test module files, which only a test build reads, out of the
+  crate's package: the manifest's `[package] exclude` names them by pattern
+  (`*_tests.rs`, a `tests` directory and the like under `src/`), `check`
+  fails on a test module file the package would hold (unless
+  `packaged_test_files` in the list states it with its reason) and on a
+  source a build reads that the package would leave out, and for a test
+  module file no pattern covers `apply` writes a line of its own, which
+  changes the manifest and with it an input of the Bazel module lock
+  (`make buildbuddy-lock-update`)
   (`meta/CONTRIBUTING.md`, "Unit-test modules and parts").
 - Feature-gated unit suites (`FEATURE_UNIT_SUITES` in
   `scripts/ci-cargo-lanes.mjs`): the unit lanes build each package's default

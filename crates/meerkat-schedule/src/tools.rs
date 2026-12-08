@@ -9125,6 +9125,15 @@ mod tests {
                 json!({ "model": MODEL, "realm_id": "another" }),
             ),
             (
+                "an instance id",
+                json!({ "model": MODEL, "instance_id": "instance-1" }),
+            ),
+            ("a backend", json!({ "model": MODEL, "backend": "sqlite" })),
+            (
+                "a config generation",
+                json!({ "model": MODEL, "config_generation": 3 }),
+            ),
+            (
                 "the label mob_id",
                 json!({ "model": MODEL, "labels": { "mob_id": "ops" } }),
             ),
@@ -9165,13 +9174,15 @@ mod tests {
     /// WHAT A SESSION'S TURN MAY WRITE IN A CREATE SPEC. The session a
     /// schedule creates is the host's to name and to place. A create spec
     /// written from a session's turn carries no comms name, no realm but the
-    /// writer's own (none is stated for this writer, so none is taken), and
-    /// no label, peer-metadata label or app-context key the host reserves.
+    /// writer's own (none is stated for this writer, so none is taken), no
+    /// instance id, no backend, no config generation, and no label,
+    /// peer-metadata label or app-context key the host reserves.
     /// Each is refused with one code, on a create and on an update that
     /// writes the target, for a writer the host states unrestricted and for
     /// one the host's allowance admits: the allowance admits the writer, not
     /// the members. Nothing is stored. A spec with none of them is stored
-    /// as before, with its own labels, peer metadata and app context.
+    /// as before, with its own labels, peer metadata and app context, and
+    /// with `keep_alive` as the turn wrote it.
     #[tokio::test]
     async fn a_sessions_create_spec_carries_no_name_no_other_realm_and_no_reserved_key() {
         let writer = SessionId::new();
@@ -9206,6 +9217,7 @@ mod tests {
             "labels": { "team": "infra" },
             "peer_meta": { "description": "Reports.", "labels": { "lang": "rust" } },
             "app_context": { "client_ref": "r-1" },
+            "keep_alive": true,
         });
         let taken = judged_call(
             &tools,
@@ -9220,6 +9232,14 @@ mod tests {
         );
         let stored = ScheduleId::parse(taken.unwrap()["schedule_id"].as_str().unwrap()).unwrap();
         let before = service.get(&stored).await.unwrap();
+        assert_eq!(
+            before
+                .target
+                .session_creation_spec()
+                .map(|create| create.keep_alive),
+            Some(true),
+            "keep_alive is stored as the turn wrote it"
+        );
 
         // An update that writes the target writes the spec.
         for (case, create) in &refused {
@@ -9268,8 +9288,9 @@ mod tests {
 
     /// WHAT A HOST'S OWN CALL MAY WRITE IN A CREATE SPEC. A call of no
     /// session's turn keeps the members a session's turn may not write: a
-    /// comms name, and a realm where it is the realm the schedule's service
-    /// stands in. It is held to the rule every door that takes
+    /// comms name, a realm where it is the realm the schedule's service
+    /// stands in, an instance id, a backend and a config generation. It is
+    /// held to the rule every door that takes
     /// labels from a caller asks: no label, peer-metadata label or
     /// app-context key the host reserves for facts it owns. And it names no
     /// session by a mob member's form of comms name. Each such spec is
@@ -9282,7 +9303,11 @@ mod tests {
         service.stand_in_realm(Some(meerkat_core::RealmId::parse("another").unwrap()));
         let tools = ScheduleToolDispatcher::new(service.clone());
         let hosts = meerkat_core::ToolDispatchContext::default();
-        let kept = |case: &str| case == "a comms name" || case.starts_with("a realm");
+        let kept = |case: &str| {
+            case == "a comms name"
+                || case.starts_with("a realm")
+                || matches!(case, "an instance id" | "a backend" | "a config generation")
+        };
         let is_refused_arguments = |answer: &Result<Value, ToolError>| {
             matches!(answer, Err(ToolError::InvalidArguments { .. }))
         };
@@ -9312,7 +9337,11 @@ mod tests {
             stored.len(),
             "only the specs a host may write are stored"
         );
-        assert_eq!(stored.len(), 2, "a comms name, and a realm");
+        assert_eq!(
+            stored.len(),
+            5,
+            "a comms name, a realm, an instance id, a backend and a config generation"
+        );
 
         // An update that writes the target writes the spec.
         let before = service.get(&stored[0]).await.unwrap();

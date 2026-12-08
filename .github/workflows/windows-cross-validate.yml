@@ -1,10 +1,10 @@
 name: Validate Windows cross-build
 
-# PROBE BRANCH ONLY, never merged: the Windows cross-build with a rustc
-# wrapper that keeps its largest crates from compiling side by side, each
-# setting on its own hosted runner, with a memory reading every minute that
-# is also posted as a commit status of this probe commit, and Cargo's timing
-# report. It publishes nothing and attests nothing.
+# PROBE BRANCH ONLY, never merged: no build at all. Four processes hold and
+# keep rewriting memory on a hosted runner, more than the runner has, with
+# and without the memory control group of the Windows cross-build, to see
+# which of the two ends the job as a lost runner. Readings are posted every
+# 30 seconds as commit statuses of this probe commit.
 on:
   workflow_dispatch:
   push:
@@ -15,86 +15,92 @@ permissions:
   contents: read
   statuses: write
 
-env:
-  HEAVIEST: meerkat_machine_schema meerkat_runtime meerkat_mob rkat
-  MIDDLE: meerkat_core meerkat_machine_kernels meerkat_contracts meerkat meerkat_tools meerkat_mob_mcp meerkat_rpc meerkat_rest meerkat_mcp_server rkat_rpc rkat_rest rkat_mcp
-
 jobs:
-  build_windows_cross:
+  hold_memory:
     name: Probe ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: 4 jobs, heaviest alone, middle crates together
-            slug: lock-4-two-classes
-            jobs: "4"
-            exclusive: heaviest
-            shared: middle
-          - name: 4 jobs, every listed crate alone
-            slug: lock-4-all-alone
-            jobs: "4"
-            exclusive: both
-            shared: none
-          - name: 6 jobs, every listed crate alone
-            slug: lock-6-all-alone
-            jobs: "6"
-            exclusive: both
-            shared: none
-          - name: 2 jobs, heaviest never side by side
-            slug: lock-2-heaviest
-            jobs: "2"
-            exclusive: heaviest
-            shared: none
+          - name: four processes of 5.5 GiB, no limit
+            slug: thrash-open
+            gib: "5.5"
+            confine: "false"
+          - name: four processes of 5.5 GiB, in a control group
+            slug: thrash-group
+            gib: "5.5"
+            confine: "true"
+          - name: four processes of 8 GiB, no limit
+            slug: exhaust-open
+            gib: "8"
+            confine: "false"
+          - name: four processes of 8 GiB, in a control group
+            slug: exhaust-group
+            gib: "8"
+            confine: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: ./.github/actions/setup-rust-ci
-
-      - name: Resolve workspace version and the lock classes
-        id: version
+      - name: Swap as the Windows cross-build sets it up on main
         shell: bash
-        env:
-          EXCLUSIVE: ${{ matrix.exclusive }}
-          SHARED: ${{ matrix.shared }}
         run: |
           set -euo pipefail
-          version="$(awk -F '"' '/^\[workspace.package\]/ { in_pkg = 1 } in_pkg && /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
-          [[ -n "${version}" ]] || { echo "workspace version not found" >&2; exit 1; }
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          class() {
-            case "$1" in
-              heaviest) echo "${HEAVIEST}" ;;
-              middle) echo "${MIDDLE}" ;;
-              both) echo "${HEAVIEST} ${MIDDLE}" ;;
-              none) echo "" ;;
-              *) echo "unknown class $1" >&2; exit 1 ;;
-            esac
-          }
-          echo "exclusive=$(class "${EXCLUSIVE}")" >> "${GITHUB_OUTPUT}"
-          echo "shared=$(class "${SHARED}")" >> "${GITHUB_OUTPUT}"
+          swap_kb="$(awk '/SwapTotal/ { print $2 }' /proc/meminfo)"
+          if (( swap_kb < 8 * 1024 * 1024 )); then
+            sudo fallocate -l 8G /xwin-swapfile
+            sudo chmod 600 /xwin-swapfile
+            sudo mkswap /xwin-swapfile
+            sudo swapon /xwin-swapfile
+          fi
+          free -g
+          for name in Runner.Listener Runner.Worker; do
+            for pid in $(pgrep -x "${name}" || true); do
+              echo "${name} ${pid}: oom_score_adj $(cat "/proc/${pid}/oom_score_adj"), cgroup $(cat "/proc/${pid}/cgroup")"
+            done
+          done
 
-      - name: Build
-        uses: ./.github/actions/build-windows-cross
-        with:
-          version: ${{ steps.version.outputs.version }}
-          save-sdk-cache: ${{ github.event_name != 'workflow_dispatch' }}
-          probe-jobs: ${{ matrix.jobs }}
-          probe-confine: "false"
-          probe-staged: "false"
-          probe-status-context: probe/${{ matrix.slug }}
-          probe-exclusive: ${{ steps.version.outputs.exclusive }}
-          probe-shared: ${{ steps.version.outputs.shared }}
-
-      - name: Upload the timing reports and the memory samples
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: probe-${{ matrix.slug }}
-          path: |
-            target/cargo-timings/
-            ${{ runner.temp }}/windows-cross-memory.tsv
-          if-no-files-found: warn
+      - name: Hold memory for ten minutes
+        shell: bash
+        env:
+          GIB: ${{ matrix.gib }}
+          CONFINE: ${{ matrix.confine }}
+          SAMPLE_STATUS_CONTEXT: probe/${{ matrix.slug }}
+          PROBE_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          probe_token="${PROBE_TOKEN}"
+          unset PROBE_TOKEN
+          mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+          build_group=/sys/fs/cgroup/windows-cross-build
+          GH_TOKEN="${probe_token}" bash scripts/sample-build-memory run "Memory probe" "${RUNNER_TEMP}/probe-memory.tsv" 30 "${build_group}" &
+          sampler_pid=$!
+          if [[ "${CONFINE}" == "true" ]]; then
+            high=$(( (mem_kib - 3 * 1024 * 1024) * 1024 ))
+            max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
+            sudo mkdir "${build_group}"
+            echo "${high}" | sudo tee "${build_group}/memory.high" >/dev/null
+            echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null
+            echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null
+            echo "in ${build_group}: memory.high ${high}, memory.max ${max}"
+          fi
+          cat /proc/self/cgroup
+          pids=()
+          for number in 1 2 3 4; do
+            python3 scripts/probe-memory-hog.py "${GIB}" 600 &
+            pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "${pid}"
+            echo "process ${pid} ended with status $?"
+          done
+          kill "${sampler_pid}" 2>/dev/null || true
+          wait "${sampler_pid}" 2>/dev/null || true
+          grep -E '^(oom_kill|pswpin|pswpout) ' /proc/vmstat || true
+          if [[ -r "${build_group}/memory.events" ]]; then
+            echo "control group events: $(tr '\n' ' ' <"${build_group}/memory.events")"
+          fi
+          sudo dmesg | grep -i -E 'out of memory|oom-kill|killed process|oom_reaper' | tail -n 20 || true
+          bash scripts/sample-build-memory summary "Memory probe" "${RUNNER_TEMP}/probe-memory.tsv" | tee -a "${GITHUB_STEP_SUMMARY}" || true

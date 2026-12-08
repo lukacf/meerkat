@@ -2845,13 +2845,15 @@ class MetaCiGateTests(unittest.TestCase):
                 self.assertIsNotNone(self.gate([[]], bypass=bypass)["failed"])
 
     @staticmethod
-    def scoped(failed, conclusion="failure"):
+    def scoped(failed, conclusion="failure", extra=()):
         """A failed run's attestation whose product evidence shows only the
         `failed` jobs (name: product) unsuccessful, each with `conclusion`
-        ("cancelled" for a row that reached its time cap)."""
+        ("cancelled" for a row that reached its time cap); `extra` are
+        further job records as the gate writes them."""
         jobs = [{"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
                 *({"name": name, "conclusion": conclusion, "product": product, "downstream": False}
-                  for name, product in failed.items())]
+                  for name, product in failed.items()),
+                *extra]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
                 "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
 
@@ -2867,13 +2869,19 @@ class MetaCiGateTests(unittest.TestCase):
         self.accepted(result)
         self.assertEqual(result["sleeps"], 0)
         self.assertEqual(len(result["warnings"]), 1)
+        # The warning of a red run, and why a cancelled run was taken: the
+        # rows its attestation records as cancelled.
         self.assertIn("only in rows Meta does not depend on", result["warnings"][0])
-        self.assertIn("connect[console]", result["warnings"][0])
+        self.assertIn("concluded cancelled because a row reached its time limit", result["warnings"][0])
+        self.assertIn("cancelled in its attestation: Main unit tests (connect[console])", result["warnings"][0])
         self.assertNotIn("gh run rerun", result["warnings"][0])
         # The run-level word changes nothing the reader decides: a row that
         # failed, in a run that concluded cancelled, is judged the same way.
         result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect)),), reader=True)
         self.accepted(result)
+        self.assertIn("concluded cancelled after its gate had attested it", result["warnings"][0])
+        self.assertIn("connect[console]", result["warnings"][0])
+        self.assertNotIn("reached its time limit", result["warnings"][0])
         for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
                              ("a Core row at its cap", {"Clippy (core)": "core"})):
             with self.subTest(case=case):
@@ -2888,6 +2896,59 @@ class MetaCiGateTests(unittest.TestCase):
         self.assertEqual(result["outputs"], {})
         self.assertEqual(len(result["warnings"]), 1)
         self.assertIn("gh run rerun 42 --repo lukacf/meerkat", result["warnings"][0])
+
+    def test_a_run_that_concluded_cancelled_is_refused_wherever_a_red_one_is(self):
+        """One path: the gate hands a run that concluded cancelled to the
+        reader that judges a red one, so whatever refuses a red run refuses
+        that run, and the verdict on the attempt is said in the same words.
+        A red run that does not count stays silent; a cancelled one is also
+        told how to re-run."""
+        connect = {"Main unit tests (connect[console])": "connect"}
+        good = ((42, 1, self.scoped(connect)),)
+        # A job Meta depends on that had not concluded when the gate listed
+        # the jobs, and a wave that never ran because the row it needs did
+        # not succeed: GitHub lists it once, skipped, under its unexpanded
+        # matrix name, which names no row and no product.
+        pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
+        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                "downstream": False}
+        bare = {key: value for key, value in self.scoped(connect).items() if key != "product_evidence"}
+        for case, options, reason in (
+                ("the parent's copy refuses", {"attestations": good, "parent_reader": "refusing"}, "this copy refuses"),
+                ("the parent has no reader", {"attestations": good, "parent_reader": None},
+                 "no product-scoped evidence reader"),
+                ("the commit changes ci.yml", {"attestations": good, "changed": (".github/workflows/ci.yml",)},
+                 "changes .github/workflows/ci.yml"),
+                ("the commit's changes are unknown", {"attestations": good, "changed": None}, "are unknown"),
+                ("the attestation says every lane succeeded",
+                 {"attestations": ((42, 1, {**self.scoped(connect), "validation_result": "success"}),)},
+                 "its attestation says every lane succeeded"),
+                ("no product evidence", {"attestations": ((42, 1, bare),)}, "no product evidence"),
+                ("a Meta row", {"attestations": ((42, 1, self.scoped({"Main unit tests (meta)": "meta"})),)},
+                 "meta depends on job Main unit tests (meta)"),
+                ("a Core row that had not concluded",
+                 {"attestations": ((42, 1, self.scoped(connect, extra=(pending,))),)},
+                 "meta depends on job Clippy (core) (pending)"),
+                ("a wave skipped behind the row that did not succeed",
+                 {"attestations": ((42, 1, self.scoped(connect, extra=(wave,))),)},
+                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)"),
+                ("an attestation of another attempt only", {"attestations": ((42, 2, self.scoped(connect)),)},
+                 "the attempt has no exact-tree attestation"),
+                ("no attestation", {}, "the attempt has no exact-tree attestation")):
+            with self.subTest(case=case):
+                answers = {}
+                for conclusion in ("failure", "cancelled"):
+                    result = self.gate([[{**self.CI, "conclusion": conclusion}]], reader=True, **options)
+                    self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+                    self.assertEqual(result["outputs"], {})
+                    answers[conclusion] = (result["failed"], self.said(result))
+                    hints = [warning for warning in result["warnings"]
+                             if "gh run rerun 42 --repo lukacf/meerkat" in warning]
+                    self.assertEqual(len(hints), 1 if conclusion == "cancelled" else 0)
+                    self.assertEqual(len(result["warnings"]), len(hints))
+                self.assertEqual(answers["cancelled"], answers["failure"])
+                self.assertEqual(len(answers["failure"][1]), 1)
+                self.assertIn(reason, answers["failure"][1][0])
 
     def test_a_red_run_counts_only_when_its_failures_are_rows_meta_does_not_depend_on(self):
         red = {**self.CI, "conclusion": "failure"}

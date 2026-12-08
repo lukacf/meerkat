@@ -1356,18 +1356,21 @@ class CandidateProtocolTests(unittest.TestCase):
                 self.assertFalse(any("/zip" in c["args"][1] for c in self.state["calls"] if c["args"][0] == "api"))
                 self.assertFalse((self.root / f"refused-{status}").exists())
 
-    def red_ci(self, failed, *, result="failure", run_conclusion="failure", job_conclusion="failure", **overrides):
+    def red_ci(self, failed, *, result="failure", run_conclusion="failure", job_conclusion="failure", extra=(),
+               **overrides):
         """Main CI run CI attempt 1 concluded `run_conclusion`, and left an
         exact-tree attestation whose product evidence shows only the `failed`
-        jobs (name: product) unsuccessful, each with `job_conclusion`;
-        `overrides` replace attestation fields. A row that reaches its time
-        cap is a cancelled job in a run GitHub concludes cancelled."""
+        jobs (name: product) unsuccessful, each with `job_conclusion`, and
+        the `extra` job records as the gate writes them; `overrides` replace
+        attestation fields. A row that reaches its time cap is a cancelled
+        job in a run GitHub concludes cancelled."""
         self.state["api"][attempt_endpoint(CI, 1)].update(conclusion=run_conclusion)
         jobs = [{"name": "Change classification", "conclusion": "success", "product": "core", "downstream": False},
                 {"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
                 {"name": "Main unit tests (meta)", "conclusion": "success", "product": "meta", "downstream": False},
                 *({"name": name, "conclusion": job_conclusion, "product": product, "downstream": False}
-                  for name, product in failed.items())]
+                  for name, product in failed.items()),
+                *extra]
         record = {"schema_version": 4, "validation_backend": "github-hosted-cargo", "validation_result": result,
                   "repository": REPO, "commit_sha": SHA, "tree_sha": SOURCE_TREE, "workflow": "CI",
                   "workflow_run_id": str(CI), "workflow_run_attempt": "1", "event": "push",
@@ -1434,35 +1437,58 @@ class CandidateProtocolTests(unittest.TestCase):
                                         "--ci-run-id", str(CI), "--ci-run-attempt", "1", success=False)
                 self.assertIn(reason, error)
 
-    def test_a_red_ci_run_refuses_the_candidate_unless_the_parents_reader_accepts_it_for_meta(self):
+    def test_an_unsuccessful_ci_run_refuses_the_candidate_unless_the_parents_reader_accepts_it_for_meta(self):
+        """One path for a run that failed and for one that concluded
+        cancelled: each refusal below is given for both, and where the reader
+        speaks, in the same words."""
         connect = {"Main unit tests (connect[console])": "connect"}
-        for case, failed, setup, reason in (
+        # A job Meta depends on that had not concluded when the gate listed
+        # the jobs, and a wave that never ran because the row it needs did
+        # not succeed: GitHub lists it once, skipped, under its unexpanded
+        # matrix name, which names no row and no product.
+        pending = {"name": "Clippy (core)", "conclusion": "pending", "product": "core", "downstream": False}
+        wave = {"name": "Main unit tests (${{ matrix.name }})", "conclusion": "skipped", "product": None,
+                "downstream": False}
+        unbound = "CI attestation does not bind this run attempt, the source commit and its tree on main"
+        for case, failed, setup, reason, attestation in (
                 ("a Meta row failed", {"Main unit tests (meta)": "meta"}, None,
-                 "meta depends on job Main unit tests (meta)"),
-                ("a Core row failed", {"Clippy (core)": "core"}, None, "meta depends on job Clippy (core)"),
+                 "meta depends on job Main unit tests (meta)", {}),
+                ("a Core row failed", {"Clippy (core)": "core"}, None, "meta depends on job Clippy (core)", {}),
                 ("the parent has no reader", connect, lambda: setattr(self, "parent_reader", False),
-                 "ci-product-evidence.mjs"),
+                 "ci-product-evidence.mjs", {}),
                 ("the commit changes the reader", connect,
                  lambda: setattr(self, "changed_paths", ("M\tscripts/ci-product-evidence.mjs",)),
-                 "changes scripts/ci-product-evidence.mjs"),
+                 "changes scripts/ci-product-evidence.mjs", {}),
                 # Both names of a rename count: renaming an input away too.
                 ("the commit renames the products file", connect,
                  lambda: setattr(self, "changed_paths", ("D\tci/products.json", "A\tci/products-renamed.json")),
-                 "changes ci/products.json"),
+                 "changes ci/products.json", {}),
                 ("the commit moves a Core package under Meta's root", connect,
                  lambda: setattr(self, "changed_paths", ("D\tcrates/meerkat-moved/Cargo.toml",
                                                          "A\tmeta/crates/meerkat-moved/Cargo.toml")),
-                 "deletes the package manifest crates/meerkat-moved/Cargo.toml"),
-                ("the attestation names another commit", connect, None, "attestation")):
-            with self.subTest(case=case):
-                self.parent_reader, self.changed_paths = True, ("M\tmeta/crates/meerkat-meta/src/lib.rs",)
-                if setup:
-                    setup()
-                overrides = {"commit_sha": OTHER_SHA} if case == "the attestation names another commit" else {}
-                self.red_ci(failed, **overrides)
-                _, error = self.command("collect", "--output-dir", str(self.fresh("refused")),
-                                        "--ci-run-id", str(CI), "--ci-run-attempt", "1", success=False)
-                self.assertIn(reason, error)
+                 "deletes the package manifest crates/meerkat-moved/Cargo.toml", {}),
+                ("the attestation names another commit", connect, None, unbound, {"commit_sha": OTHER_SHA}),
+                ("the attestation names another attempt", connect, None, unbound, {"workflow_run_attempt": "2"}),
+                ("the attestation says every lane succeeded", connect, None,
+                 "its attestation says every lane succeeded", {"result": "success"}),
+                ("a Core row had not concluded", connect, None, "meta depends on job Clippy (core) (pending)",
+                 {"extra": (pending,)}),
+                ("a wave was skipped behind the row that did not succeed", connect, None,
+                 "meta depends on job Main unit tests (${{ matrix.name }}) (skipped)", {"extra": (wave,)})):
+            verdicts = []
+            for run_conclusion in ("failure", "cancelled"):
+                with self.subTest(case=case, run=run_conclusion):
+                    self.parent_reader, self.changed_paths = True, ("M\tmeta/crates/meerkat-meta/src/lib.rs",)
+                    if setup:
+                        setup()
+                    self.red_ci(failed, run_conclusion=run_conclusion, **attestation)
+                    _, error = self.command("collect", "--output-dir", str(self.fresh("refused")),
+                                            "--ci-run-id", str(CI), "--ci-run-attempt", "1", success=False)
+                    self.assertIn(reason, error)
+                    said = error.partition("refused for meta: ")[2].splitlines()
+                    verdicts.append(said[0] if said else None)
+            with self.subTest(case=case, check="the reader's words"):
+                self.assertEqual(verdicts[0], verdicts[1])
 
     def test_a_candidate_stays_bound_to_the_ci_attempt_it_judged_when_the_run_is_re_run(self):
         """The shape of ci.yml run 42570473155: once re-run, the run's own

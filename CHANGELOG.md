@@ -157,6 +157,12 @@ them.
   - A create that fails before it wrote a creation no longer leaves an
     empty store file under the persistent root.
 
+  For a Rust host that drives `MobBuilder` itself: `create` is unchanged
+  for a failure after the mob's creation was written (the mob stays in the
+  storage, and a retry is `resume`). The new `create_or_destroy` is what
+  destroys that mob again, and the hosted mob set, which calls it, is what
+  removes a refused create's store file.
+
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
 

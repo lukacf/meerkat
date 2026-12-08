@@ -4522,9 +4522,10 @@ const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
     DocumentedCandidateWrite {
         path: "agent-memory/*.sqlite3",
         table: "stage",
-        reason: "the memory store deletes a staged batch older than a day that no pending \
-                 promotion names when it first opens a realm; the authoritative launch deletes \
-                 the same rows at its own next open",
+        reason: "OWED to the memory store learning that its launch is a candidate: when it \
+                 first opens a realm the store deletes a staged batch older than a day that no \
+                 pending promotion names. The authoritative launch deletes the same rows at \
+                 its own next open, but it is a delete by a launch that is to act nowhere",
     },
     DocumentedCandidateWrite {
         path: "agent-memory/*.sqlite3",

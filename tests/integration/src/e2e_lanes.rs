@@ -1779,6 +1779,7 @@ fn build_commands_for_mode(
 /// `package_test_features_match_cargo_metadata` test keeps this table equal
 /// to cargo metadata.
 const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
+    ("machine-dsl-tests", &["transition-exclusivity-checks"]),
     (
         "meerkat",
         &[
@@ -1798,17 +1799,33 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
         ],
     ),
     ("meerkat-auth-core", &["workspace-tests"]),
-    ("meerkat-authorization", &["workspace-tests"]),
+    (
+        "meerkat-authorization",
+        &["transition-exclusivity-checks", "workspace-tests"],
+    ),
     ("meerkat-comms", &["workspace-tests"]),
     ("meerkat-core", &["workspace-tests"]),
     ("meerkat-llm-core", &["workspace-tests"]),
+    (
+        "meerkat-machine-dsl-core",
+        &["transition-exclusivity-checks"],
+    ),
+    (
+        "meerkat-machine-kernels",
+        &["test-oracle", "transition-exclusivity-checks"],
+    ),
+    ("meerkat-machine-schema", &["transition-exclusivity-checks"]),
     ("meerkat-mcp", &["workspace-tests"]),
-    ("meerkat-mob", &["test-support"]),
+    (
+        "meerkat-mob",
+        &["transition-exclusivity-checks", "test-support"],
+    ),
     ("meerkat-openai", &["workspace-tests"]),
     ("meerkat-rpc", &["workspace-tests"]),
     (
         "meerkat-runtime",
         &[
+            "transition-exclusivity-checks",
             "test-support",
             "sqlite-store",
             "live",

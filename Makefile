@@ -669,6 +669,11 @@ machine-verify-exclusivity: xtask-build
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
 	fi
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib workgraph_claim_witness_tlc_controls; \
+	fi
 
 # Deep-profile TLC (deep.cfg, -coverage 1, every witness with its completion
 # proof, and the zero-hit route/scheduler audit) over the compositions whose

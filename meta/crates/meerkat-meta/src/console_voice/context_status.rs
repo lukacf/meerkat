@@ -97,6 +97,7 @@ impl From<&meerkat::surface::LiveContextPreparationStatus> for VoiceContextPrepa
 }
 
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod tests {
     use super::*;
     use meerkat::surface::{

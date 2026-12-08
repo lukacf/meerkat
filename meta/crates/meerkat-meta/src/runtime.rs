@@ -51,6 +51,7 @@ pub use module_process::{
 };
 pub mod keyed_inject;
 #[cfg(all(test, unix))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod module_process_tests;
 pub mod remote_host;
 mod routing;

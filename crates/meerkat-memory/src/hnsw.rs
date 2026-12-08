@@ -4588,6 +4588,253 @@ mod tests {
         assert_eq!(store.hnsw_point_count(), 4);
     }
 
+    /// An embedding model of three dimensions that knows five texts, so that
+    /// a search for one of them has a known nearest point and score. Any
+    /// other text has no direction and matches nothing.
+    struct FiveTextEmbeddingModel;
+
+    impl EmbeddingModel for FiveTextEmbeddingModel {
+        fn dimension(&self) -> usize {
+            3
+        }
+
+        fn embed(&self, text: &str) -> Vec<f32> {
+            match text {
+                "old alpha" => vec![1.0, 0.0, 0.0],
+                "near replacement" => vec![0.0, 0.8, 0.6],
+                "third" => vec![-1.0, 0.0, 0.0],
+                "replacement" => vec![0.0, 1.0, 0.0],
+                "new stage" => vec![0.0, 0.0, 1.0],
+                _ => vec![0.0, 0.0, 0.0],
+            }
+        }
+    }
+
+    fn five_text_store(memory_dir: &std::path::Path) -> HnswMemoryStore {
+        HnswMemoryStore::open_with_policy(
+            memory_dir,
+            MemoryRankingPolicy::new(Arc::new(FiveTextEmbeddingModel), HnswParams::default()),
+        )
+        .unwrap()
+    }
+
+    /// The nearest entry to `query` and its score.
+    async fn top(store: &HnswMemoryStore, scope: &MemorySearchScope, query: &str) -> (String, f32) {
+        store
+            .search(scope, query, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|hit| (hit.content, hit.score))
+            .unwrap()
+    }
+
+    /// A scope a store holds loaded, three rows. Its lowest row then leaves
+    /// without the scope's tombstone, and an old binary issues that row's ID
+    /// again for a row of other text, with a NULL projection cell. Once that
+    /// cell is healed the scope has as many rows as the live index holds and
+    /// the same highest ID: the index holds a point for a row that is gone,
+    /// under the ID of one it has never seen.
+    struct ReplacedRow {
+        _dir: TempDir,
+        memory_dir: std::path::PathBuf,
+        db_path: std::path::PathBuf,
+        session_id: SessionId,
+        scope: MemorySearchScope,
+        store: HnswMemoryStore,
+        rows: i64,
+        highest: i64,
+    }
+
+    async fn a_loaded_scope_whose_lowest_row_an_old_binary_replaced() -> ReplacedRow {
+        let dir = TempDir::new().unwrap();
+        let memory_dir = dir.path().join("memory");
+        let db_path = memory_dir.join("memory.sqlite3");
+        let session_id = SessionId::new();
+        let scope = MemorySearchScope::for_session(session_id.clone());
+        let store = five_text_store(&memory_dir);
+        for text in ["old alpha", "near replacement", "third"] {
+            store
+                .index_scoped(request(text, &session_id))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.hnsw_point_count(), 3, "the scope is loaded");
+        let rows = query_i64(&db_path, "SELECT COUNT(*) FROM memory_metadata");
+        let highest = highest_point_id(&db_path);
+        let old_id = query_i64(
+            &db_path,
+            "SELECT point_id FROM memory_text WHERE content = CAST('old alpha' AS BLOB)",
+        );
+        assert!(old_id < highest);
+
+        remove_row(&db_path, old_id);
+        insert_old_binary_row(&db_path, old_id, &session_id, "replacement");
+        assert_eq!(null_projection_cells(&db_path), 1);
+        ReplacedRow {
+            _dir: dir,
+            memory_dir,
+            db_path,
+            session_id,
+            scope,
+            store,
+            rows,
+            highest,
+        }
+    }
+
+    impl ReplacedRow {
+        /// The scope's next finalization by the store that holds it loaded,
+        /// then what that store answers for the replacement's text, beside
+        /// what a store opened afresh on the same files answers.
+        async fn answers_after_the_next_finalization(&self) -> ((String, f32), (String, f32)) {
+            let projection =
+                compaction_projection(&self.session_id, "parent-replaced", "revision-replaced");
+            self.store
+                .stage_compaction_batch(projection.clone(), batch(&self.session_id, &["new stage"]))
+                .await
+                .unwrap();
+            self.store
+                .finalize_compaction_batch(&projection)
+                .await
+                .unwrap();
+            let afresh = five_text_store(&self.memory_dir);
+            (
+                top(&self.store, &self.scope, "replacement").await,
+                top(&afresh, &self.scope, "replacement").await,
+            )
+        }
+
+        /// The scope has as many rows, and the same highest ID, as when the
+        /// store's live index was built.
+        fn assert_the_scope_counts_as_before(&self) {
+            assert_eq!(null_projection_cells(&self.db_path), 0);
+            assert_eq!(
+                query_i64(&self.db_path, "SELECT COUNT(*) FROM memory_metadata"),
+                self.rows
+            );
+            assert_eq!(highest_point_id(&self.db_path), self.highest);
+        }
+    }
+
+    /// The answer of a store whose index holds the replacement under its own
+    /// text: the replacement itself, at no distance.
+    fn assert_the_replacement_is_the_nearest(answer: &(String, f32)) {
+        assert_eq!(answer.0, "replacement");
+        assert!((answer.1 - 1.0).abs() < 1e-6, "{answer:?}");
+    }
+
+    /// The old binary's row is healed by an enumeration of the store that
+    /// holds the scope loaded, not by a publisher. The scope then counts as
+    /// it did when the live index was built, and no row of an old binary is
+    /// left for the next finalization to find. That finalization still does
+    /// not take the index as current: a heal by this process has passed
+    /// since the index was built, so it builds the scope, and the store
+    /// answers as one opened afresh does.
+    #[tokio::test]
+    async fn a_replaced_row_healed_by_an_enumeration_is_found_after_the_next_finalization() {
+        let replaced = a_loaded_scope_whose_lowest_row_an_old_binary_replaced().await;
+        let page = replaced
+            .store
+            .enumerate_scoped(&replaced.scope, enumeration(10, 0))
+            .await
+            .unwrap();
+        assert!(
+            page.records
+                .iter()
+                .any(|record| record.content == "replacement")
+        );
+        replaced.assert_the_scope_counts_as_before();
+
+        let (held, afresh) = replaced.answers_after_the_next_finalization().await;
+        assert_the_replacement_is_the_nearest(&afresh);
+        assert_eq!(held, afresh);
+    }
+
+    /// The same where another store of this process, on the same files,
+    /// heals the row: the heals of a process are known to every store it has
+    /// open on those files.
+    #[tokio::test]
+    async fn a_replaced_row_healed_by_another_store_of_this_process_is_found_after_the_next_finalization()
+     {
+        let replaced = a_loaded_scope_whose_lowest_row_an_old_binary_replaced().await;
+        let other = five_text_store(&replaced.memory_dir);
+        let page = other
+            .enumerate_scoped(&replaced.scope, enumeration(10, 0))
+            .await
+            .unwrap();
+        assert!(
+            page.records
+                .iter()
+                .any(|record| record.content == "replacement")
+        );
+        replaced.assert_the_scope_counts_as_before();
+
+        let (held, afresh) = replaced.answers_after_the_next_finalization().await;
+        assert_the_replacement_is_the_nearest(&afresh);
+        assert_eq!(held, afresh);
+    }
+
+    /// A heal that fails part way has healed the rows before the one it
+    /// failed on, and they stay healed. Here it heals the replaced row and
+    /// then meets a row that does not decode: the enumeration answers the
+    /// store's typed fault. With that row alone removed, the next
+    /// finalization still builds the scope, as after a heal that succeeded.
+    #[tokio::test]
+    async fn a_replaced_row_healed_by_a_heal_that_then_failed_is_found_after_the_next_finalization()
+    {
+        let replaced = a_loaded_scope_whose_lowest_row_an_old_binary_replaced().await;
+        insert_undecodable_old_binary_row(&replaced.db_path, 1000, "legacy entry charlie delta");
+        let err = replaced
+            .store
+            .enumerate_scoped(&replaced.scope, enumeration(10, 0))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "memory_embedding");
+        assert_eq!(
+            null_projection_cells(&replaced.db_path),
+            1,
+            "the replaced row is healed; the row that does not decode is not"
+        );
+        remove_row(&replaced.db_path, 1000);
+        replaced.assert_the_scope_counts_as_before();
+
+        let (held, afresh) = replaced.answers_after_the_next_finalization().await;
+        assert_the_replacement_is_the_nearest(&afresh);
+        assert_eq!(held, afresh);
+    }
+
+    /// The documented limit of the judgment, as the code stands: a row that
+    /// ANOTHER PROCESS healed. This process learns of no heal, the scope
+    /// counts as it did when the live index was built, and the next
+    /// finalization extends the index: the store answers the replacement's
+    /// text with its old neighbour, until the scope is next built. The other
+    /// process is made here by the heal's own statement on a connection of
+    /// its own.
+    ///
+    /// The row states what happens, not what should: it changes when a heal
+    /// leaves a durable trace that every process reads.
+    #[tokio::test]
+    async fn the_limit_a_replaced_row_healed_by_another_process_is_a_stale_hit_until_the_scope_is_built()
+     {
+        let replaced = a_loaded_scope_whose_lowest_row_an_old_binary_replaced().await;
+        {
+            let conn = Connection::open(&replaced.db_path).unwrap();
+            conn.execute(
+                "UPDATE memory_metadata SET session_id = ?1 WHERE session_id IS NULL",
+                params![replaced.session_id.to_string()],
+            )
+            .unwrap();
+        }
+        replaced.assert_the_scope_counts_as_before();
+
+        let (held, afresh) = replaced.answers_after_the_next_finalization().await;
+        assert_the_replacement_is_the_nearest(&afresh);
+        assert_eq!(held.0, "near replacement", "the stale hit");
+        assert!((held.1 - 0.9).abs() < 1e-4, "{held:?}");
+    }
+
     /// A point ID is issued once. The rollback of a batch that committed
     /// removes its rows and leaves the allocator's counter where it stood,
     /// and so does the removal of the highest row: the next row takes an ID

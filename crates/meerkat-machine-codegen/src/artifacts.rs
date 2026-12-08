@@ -3202,10 +3202,27 @@ pub fn render_machine_exclusivity_cfg(
     deep: bool,
 ) -> Result<String, CompositionTlaError> {
     let names = ExclusivityNames::new(schema, &render_machine_semantic_model(schema)?);
-    Ok(render_machine_ci_cfg(schema, deep)?
+    let cfg = render_machine_ci_cfg(schema, deep)?;
+    instrument_exclusivity_cfg(schema, &cfg, &names)
+}
+
+fn instrument_exclusivity_cfg(
+    schema: &MachineSchema,
+    cfg: &str,
+    names: &ExclusivityNames,
+) -> Result<String, CompositionTlaError> {
+    for anchor in ["SPECIFICATION Spec\n", "INVARIANTS\n"] {
+        if cfg.matches(anchor).count() != 1 {
+            return Err(CompositionTlaError::InvalidTlcModel {
+                machine: schema.machine.to_string(),
+                reason: format!("exclusivity config requires exactly one {anchor:?} anchor"),
+            });
+        }
+    }
+    Ok(cfg
         .replacen(
-            "SPECIFICATION Spec",
-            &format!("SPECIFICATION {}", names.spec),
+            "SPECIFICATION Spec\n",
+            &format!("SPECIFICATION {}\n", names.spec),
             1,
         )
         .replacen(
@@ -5648,6 +5665,42 @@ fn collect_composition_named_bindings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusivity_config_rejects_missing_or_duplicate_instrumentation_anchors() {
+        let schema = meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine();
+        let names = ExclusivityNames::new(
+            &schema,
+            &render_machine_semantic_model(&schema).expect("model"),
+        );
+        let cfg = render_machine_ci_cfg(&schema, false).expect("config");
+        assert!(instrument_exclusivity_cfg(&schema, &cfg, &names).is_ok());
+        for anchor in ["SPECIFICATION Spec\n", "INVARIANTS\n"] {
+            assert!(instrument_exclusivity_cfg(&schema, &cfg.replace(anchor, ""), &names).is_err());
+            assert!(
+                instrument_exclusivity_cfg(&schema, &format!("{cfg}{anchor}"), &names).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exclusivity_next_rejects_a_binding_without_a_payload_type() {
+        let mut schema = meerkat_machine_schema::catalog::dsl::dsl_schedule_lifecycle_machine();
+        let bindings = match &mut schema.transitions[0].on {
+            TriggerMatch::Input { bindings, .. } => Some(bindings),
+            _ => None,
+        }
+        .expect("input fixture");
+        bindings.push(
+            meerkat_machine_schema::identity::FieldId::parse("missing_payload_type").expect("id"),
+        );
+        let compiler = MachineTlaCompiler::new(&schema);
+        assert!(
+            compiler
+                .render_next(&mut String::new(), "Next", None, "TerminalStutter")
+                .is_err()
+        );
+    }
 
     /// A populated witness map literal renders as a TLC function in both the
     /// witness-literal path and the expression path, never as the `None`
@@ -11510,9 +11563,15 @@ impl<'a> MachineTlaCompiler<'a> {
                 let mut prefix = String::new();
                 let mut forced_domains = Vec::new();
                 for binding in transition.on.bindings() {
-                    let Some(ty) = binding_types.get(binding.as_str()) else {
-                        return Ok(());
-                    };
+                    let ty = binding_types.get(binding.as_str()).ok_or_else(|| {
+                        CompositionTlaError::InvalidTlcModel {
+                            machine: self.schema.machine.to_string(),
+                            reason: format!(
+                                "transition {} binding {binding} has no payload type",
+                                transition.name
+                            ),
+                        }
+                    })?;
                     let domain = self.binding_domain_for_binding(
                         trigger_input_variant(transition),
                         binding.as_str(),
@@ -11597,6 +11656,61 @@ impl<'a> MachineTlaCompiler<'a> {
             &mut out,
             "\\* Generated companion: preserve the original model and its audit actions."
         );
+        // Evaluate the actual configured domains in TLC, including typed sample
+        // operators and composite types. A nonempty domain only makes a check
+        // eligible; it does not establish that its source state is reachable.
+        for (namespace, variants) in [
+            ("input", &self.schema.inputs.variants),
+            ("signal", &self.schema.signals.variants),
+        ] {
+            for variant in variants {
+                if !self.schema.transitions.iter().any(|arm| {
+                    arm.on.variant_str() == variant.name.as_str()
+                        && matches!(arm.on, TriggerMatch::Signal { .. }) == (namespace == "signal")
+                }) {
+                    continue;
+                }
+                let domains = variant
+                    .fields
+                    .iter()
+                    .filter_map(|field| {
+                        if !self.schema.transitions.iter().any(|arm| {
+                            arm.on.variant_str() == variant.name.as_str()
+                                && matches!(arm.on, TriggerMatch::Signal { .. })
+                                    == (namespace == "signal")
+                                && arm.on.bindings().contains(&field.name)
+                        }) {
+                            return None;
+                        }
+                        let input = (namespace == "input").then_some(variant.name.as_str());
+                        if input.is_some_and(|input| {
+                            matches!(
+                                self.schema.input_field_domain(input, field.name.as_str()),
+                                Some(meerkat_machine_schema::InputFieldDomainKind::StateField(_))
+                            )
+                        }) {
+                            // A state-field payload domain is always a singleton,
+                            // even when the value in it is an empty collection.
+                            return None;
+                        }
+                        let domain =
+                            self.binding_domain_for_binding(input, field.name.as_str(), &field.ty);
+                        Some(format!("({domain}) # {{}}"))
+                    })
+                    .collect::<BTreeSet<_>>();
+                let predicate = if domains.is_empty() {
+                    "TRUE".to_owned()
+                } else {
+                    domains.into_iter().collect::<Vec<_>>().join(" /\\ ")
+                };
+                pushln!(
+                    &mut out,
+                    "ASSUME PrintT(\"MEERKAT_EXCLUSIVITY_DOMAIN {namespace}:{} \" \\o IF ({predicate}) THEN \"eligible\" ELSE \"empty\")",
+                    variant.name
+                );
+            }
+        }
+        pushln!(&mut out);
         pushln!(&mut out, "VARIABLE {}", names.ambiguity_flag);
         pushln!(
             &mut out,
@@ -11740,7 +11854,6 @@ impl<'a> MachineTlaCompiler<'a> {
         names: &ExclusivityNames,
     ) -> String {
         let mut competitors = Vec::new();
-        let variant = transition_trigger_variant(self.schema, transition);
         for sibling in &self.schema.transitions {
             if sibling.name == transition.name
                 || sibling.on.variant_str() != transition.on.variant_str()
@@ -11784,22 +11897,10 @@ impl<'a> MachineTlaCompiler<'a> {
         if competitors.is_empty() {
             return "FALSE".into();
         }
-        let mut clauses = BTreeSet::new();
-        if let Some(variant) = variant {
-            for field in &variant.fields {
-                if !bindings.contains_key(field.name.as_str()) {
-                    let domain = self.binding_domain_for_binding(
-                        trigger_input_variant(transition),
-                        field.name.as_str(),
-                        &field.ty,
-                    );
-                    // Even an unused omitted field must admit a complete input.
-                    clauses.insert(format!("({domain}) # {{}}"));
-                }
-            }
-        }
-        clauses.insert(format!("({})", competitors.join(" \\/ ")));
-        clauses.into_iter().collect::<Vec<_>>().join(" /\\ ")
+        // A field omitted by both guards must not veto an overlap just
+        // because its unused sample domain is empty. The modeled action can
+        // still fire; only sibling guard bindings need extra quantifiers.
+        format!("({})", competitors.join(" \\/ "))
     }
 
     fn render_helper(&self, out: &mut String, helper: &HelperSchema) {

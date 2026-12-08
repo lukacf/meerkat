@@ -867,7 +867,7 @@ jobs:
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
     # nightly.yml's limit for the same step (its machine-verify job).
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -876,15 +876,11 @@ jobs:
       # The generated adaptive composition is large enough that Java's
       # container-selected ~3.5 GiB heap OOMs during semantic processing.
       JAVA_TOOL_OPTIONS: -Xmx8g
-      # Same sizing as nightly.yml: measured original/companion sums were
-      # 1629.58/2889.36 s (1.773x); SessionDocument was 519.49/914.33 s
-      # (1.760x). Scaling the earlier hosted 846 s / slow-host 1180 s estimate
-      # projects 1489/2077 s, not measured hosted timings. A 1.5x margin on
-      # the slow projection, rounded up to 300 s, gives 3300 s. Setup (600 s)
-      # + other 28 measured runs (1975 s) + cap (3300 s) is 98 min within
-      # the 120 min job budget.
-      # The xtask default remains 900 s. A capped run fails as TLC INCOMPLETE.
-      TLC_RUN_CAP_SECS: "3300"
+      # nightly.yml's per-run TLC cap for the same sweep, for the reason it
+      # gives there: the checker's default of 900 s ended the sweep's
+      # longest run early on the slower kind of hosted runner. A run that
+      # reaches the cap still fails as TLC INCOMPLETE, never as a pass.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

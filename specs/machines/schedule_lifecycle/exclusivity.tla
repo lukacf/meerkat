@@ -1,6 +1,23 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Create " \o IF ((MisfirePolicyValues) # {} /\ (MissingTargetPolicyValues) # {} /\ (OptionU64Values) # {} /\ (OverlapPolicyValues) # {} /\ (ScheduleIdValues) # {} /\ (TargetBindingIdValues) # {} /\ (TriggerKeyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Revise " \o IF ((0..2) # {} /\ (MisfirePolicyValues) # {} /\ (MissingTargetPolicyValues) # {} /\ (OverlapPolicyValues) # {} /\ (TargetBindingIdValues) # {} /\ (TriggerKeyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:UpdatePlanningConfig " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordPlanningWindow " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SyncTargetSnapshot " \o IF ((TargetBindingIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Pause " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Resume " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Delete " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ConfirmOccurrencesSuperseded " \o IF ((0..2) # {} /\ (OccurrenceIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PauseForTarget " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResumeForTarget " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordSpent " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Expire " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SetExpiry " \o IF ((OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ChooseOverdue " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExpiryTold " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

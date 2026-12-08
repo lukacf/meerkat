@@ -1,6 +1,18 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Enroll " \o IF ((OptionAttentionLedgerIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Reseat " \o IF ((0..2) # {} /\ (OptionAttentionLedgerIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleStart " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (OptionAttentionLedgerIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Observe " \o IF ((0..2) # {} /\ (OptionAttentionLedgerIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Describe " \o IF ((OptionAttentionLedgerIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:IntendStart " \o IF ((0..2) # {} /\ (AttentionAttemptBindingValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:StartCommitted " \o IF ((0..2) # {} /\ (AttentionAttemptBindingValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:StartNotCommitted " \o IF ((0..2) # {} /\ (AttentionAttemptBindingValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:IntendResolution " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolutionCommitted " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolutionNotCommitted " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

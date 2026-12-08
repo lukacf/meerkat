@@ -1,6 +1,14 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Open " \o IF ((BOOLEAN) # {} /\ (WorkResponsibilityPartyKindValues) # {} /\ (WorkResponsibilityStandingAnswerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:OpenDelegated " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Delegate " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkResponsibilityActorRelationValues) # {} /\ (WorkResponsibilityPartyKindValues) # {} /\ (WorkResponsibilitySeatAnswerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Name " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkResponsibilityActorRelationValues) # {} /\ (WorkResponsibilityPartyKindValues) # {} /\ (WorkResponsibilitySeatAnswerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BindDecider " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkResponsibilityActorRelationValues) # {} /\ (WorkResponsibilityGrantAnswerValues) # {} /\ (WorkResponsibilityPartyKindValues) # {} /\ (WorkResponsibilitySeatAnswerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:TakeOver " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkResponsibilityActorRelationValues) # {} /\ (WorkResponsibilityPartyKindValues) # {} /\ (WorkResponsibilitySuccessionAnswerValues) # {} /\ (WorkResponsibilitySuccessionUseValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordProposalStep " \o IF (TRUE) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

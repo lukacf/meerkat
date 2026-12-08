@@ -1,6 +1,18 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Open " \o IF ((BOOLEAN) # {} /\ (InputSamples_Open_row_limit) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginRecordRead " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AdoptRow " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (StringValues) # {} /\ (WorkDeclaredRowKindValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:EndRecordRead " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkDeclaredSpeakingValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Declare " \o IF ((BOOLEAN) # {} /\ (StringValues) # {} /\ (WorkDeclaredEarlierSeatValues) # {} /\ (WorkDeclaredRowKindValues) # {} /\ (WorkDeclaredSeatNowValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Withdraw " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:UseRow " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseWithMob " \o IF ((StringValues) # {} /\ (WorkDeclaredMobEndedValues) # {} /\ (WorkDeclaredMobNowValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:WriteWritten " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:WriteNotWritten " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:WriteOutcomeNotKnown " \o IF (TRUE) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

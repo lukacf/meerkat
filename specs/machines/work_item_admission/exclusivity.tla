@@ -1,6 +1,9 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Bind " \o IF ((OptionWorkAdmissionDigestRefValues) # {} /\ (OptionWorkAdmissionKeyRefValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyAdmissionReplay " \o IF ((WorkAdmissionDigestRefValues) # {} /\ (WorkAdmissionKeyRefValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

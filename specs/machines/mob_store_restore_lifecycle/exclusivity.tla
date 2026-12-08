@@ -1,6 +1,22 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Census " \o IF ((InputSamples_Census_begin) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Register " \o IF ((BOOLEAN) # {} /\ (InputSamples_Register_begin) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Declare " \o IF ((BOOLEAN) # {} /\ (InputSamples_Declare_begin) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:EndLaunchWait " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RequestLoad " \o IF ((InputSamples_RequestLoad_begin) # {} /\ (MobStoreLoadTriggerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveLoad " \o IF ((MobQuarantineClassValues) # {} /\ (MobStoreRestoreOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RequestRetry " \o IF ((InputSamples_RequestRetry_begin) # {} /\ (MobStoreRetryTriggerValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveRetry " \o IF ((MobQuarantineClassValues) # {} /\ (MobStoreRestoreOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RequestUnload " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveUnload " \o IF ((MobStoreStopValues) # {} /\ (MobStoreUnloadOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseHeld " \o IF ((InputSamples_ReleaseHeld_begin) # {} /\ (MobStoreRestoreOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Destroy " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RequestCreate " \o IF ((BOOLEAN) # {} /\ (InputSamples_RequestCreate_begin) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveCreate " \o IF ((BOOLEAN) # {} /\ (MobStoreCreateOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReadStop " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

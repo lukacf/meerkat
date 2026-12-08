@@ -1,6 +1,37 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PlanOccurrence " \o IF ((0..2) # {} /\ (MisfirePolicyValues) # {} /\ (MissingTargetPolicyValues) # {} /\ (OccurrenceIdValues) # {} /\ (OptionSessionIdValues) # {} /\ (OverlapPolicyValues) # {} /\ (ScheduleIdValues) # {} /\ (StringValues) # {} /\ (TargetBindingIdValues) # {} /\ (TriggerKeyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SyncTargetSnapshot " \o IF ((OptionSessionIdValues) # {} /\ (TargetBindingIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordReceipt " \o IF ((OptionCorrelationIdValues) # {} /\ (OptionRuntimeOutcomeKeyValues) # {} /\ (OptionSessionIdValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyDue " \o IF ((0..2) # {} /\ (AdmissionEvidenceValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyOccurrenceTerminality " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyClaimedDispatchDisposition " \o IF ((0..2) # {} /\ (ClaimedDispatchSchedulePhaseValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyCompletionSupersession " \o IF ((0..2) # {} /\ (ClaimedDispatchSchedulePhaseValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Claim " \o IF ((0..2) # {} /\ (AdmissionEvidenceValues) # {} /\ (ClaimOwnerValues) # {} /\ (ClaimTokenValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:DispatchStarted " \o IF ((0..2) # {} /\ (OptionCorrelationIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:DispatchAccepted " \o IF ((0..2) # {} /\ (DeliveryAdmissionOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AwaitCompletion " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Complete " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveRuntimeCompletion " \o IF ((0..2) # {} /\ (OptionStringValues) # {} /\ (RuntimeCompletionOutcomeValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveDeliveryCompletionFailure " \o IF ((0..2) # {} /\ (DeliveryCompletionFailureReasonValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveDeliveryFailure " \o IF ((0..2) # {} /\ (DeliveryFailureReasonValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveTargetProbe " \o IF ((0..2) # {} /\ (ClaimRedeliveryValues) # {} /\ (OccurrenceTargetProbeOutcomeValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveDueMisfire " \o IF ((0..2) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Supersede " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RenewLease " \o IF ((0..2) # {} /\ (ClaimTokenValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:LeaseExpired " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseLeaseForPausedSchedule " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyTransitionFailure " \o IF ((OccurrenceLifecycleInputVariantValues) # {} /\ (OccurrenceTransitionFailureRefusalKindValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyStaleCompletionArrival " \o IF ((OccurrenceLifecycleInputVariantValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveReclaimExhausted " \o IF ((0..2) # {} /\ (AdmissionEvidenceValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveUnprovenLateNotAdmitted " \o IF ((0..2) # {} /\ (AdmissionEvidenceValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseClaimBeforeDispatch " \o IF ((0..2) # {} /\ (AdmissionEvidenceValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SupersedeByLaterDue " \o IF ((0..2) # {} /\ (InputSamples_SupersedeByLaterDue_later_occurrence_id) # {} /\ (ScheduleIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PlanStandsFor " \o IF ((BOOLEAN) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordReplacedDueTimes " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveCondition " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

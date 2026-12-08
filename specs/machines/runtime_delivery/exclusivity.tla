@@ -1,6 +1,16 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BindDeliveryRecipients " \o IF ((0..2) # {} /\ (MapStringStringValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleDeliveryRecipient " \o IF ((0..2) # {} /\ (DeliveryRecipientOutcomeValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:FinishDeliveryRecipients " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CommitDelivery " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkDeliveryApplied " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AcknowledgeDelivery " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AdvanceAcknowledgedPrefix " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleRefusedDelivery " \o IF ((0..2) # {} /\ (DeliveryRefusalReasonValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyDeliveryStatus " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

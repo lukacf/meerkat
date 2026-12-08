@@ -1,6 +1,19 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Offer " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (InputSamples_Offer_offerer_standing) # {} /\ (OptionU64Values) # {} /\ (WorkOrderAcceptorAnswerValues) # {} /\ (WorkOrderApplyAnswerValues) # {} /\ (WorkOrderItemPreconditionsValues) # {} /\ (WorkOrderPartyKindValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Accept " \o IF (((0..2 \cup {3, 4})) # {} /\ (0..2) # {} /\ (BOOLEAN) # {} /\ (InputSamples_Accept_acceptor_standing) # {} /\ (InputSamples_Accept_offerer_standing) # {} /\ (InputSamples_Accept_subject_revision) # {} /\ (WorkOrderActorRelationValues) # {} /\ (WorkOrderItemPreconditionsValues) # {} /\ (WorkOrderOfferedSubjectValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Decline " \o IF (((0..2 \cup {3, 4})) # {} /\ (0..2) # {} /\ (WorkOrderActorRelationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Withdraw " \o IF (((0..2 \cup {3, 4})) # {} /\ (0..2) # {} /\ (WorkOrderActorRelationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Supersede " \o IF ((WorkOrderActorRelationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Close " \o IF (((0..2 \cup {3, 4})) # {} /\ (0..2) # {} /\ (BOOLEAN) # {} /\ (InputSamples_Close_holder_standing) # {} /\ (InputSamples_Close_subject_claim) # {} /\ (InputSamples_Close_subject_revision) # {} /\ (OptionU64Values) # {} /\ (WorkOrderActorRelationValues) # {} /\ (WorkOrderCloseKindValues) # {} /\ (WorkOrderItemPreconditionsValues) # {} /\ (WorkOrderSubjectItemValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:HandOver " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Expire " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Lapse " \o IF ((0..2) # {} /\ (InputSamples_Lapse_subject_claim) # {} /\ (OptionU64Values) # {} /\ (WorkOrderSubjectItemValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Sever " \o IF (((0..2 \cup {3, 4})) # {} /\ (0..2) # {} /\ (BOOLEAN) # {} /\ (InputSamples_Sever_actor_kind) # {} /\ (InputSamples_Sever_asker_standing) # {} /\ (InputSamples_Sever_subject_claim) # {} /\ (InputSamples_Sever_subject_revision) # {} /\ (OptionU64Values) # {} /\ (WorkOrderActorRelationValues) # {} /\ (WorkOrderSeatEndAnswerValues) # {} /\ (WorkOrderSubjectItemValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyStanding " \o IF ((0..2) # {} /\ (InputSamples_ClassifyStanding_subject_claim) # {} /\ (OptionU64Values) # {} /\ (WorkOrderSubjectItemValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SeverByHost " \o IF ((BOOLEAN) # {} /\ (WorkOrderActorRelationValues) # {} /\ (WorkOrderSeverCauseKindValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

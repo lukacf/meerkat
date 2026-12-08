@@ -85,6 +85,20 @@ fn record_exclusivity_control(
         String::from_utf8_lossy(&output.stderr)
     );
     std::fs::write(directory.join("tlc.log"), &log).expect("control log");
+    if matches!(name, "empty_domain" | "empty_domain_alias" | "exclusive") {
+        let expected = if name.starts_with("empty_domain") {
+            "empty"
+        } else {
+            "eligible"
+        };
+        assert!(
+            log.contains(&format!(
+                "MEERKAT_EXCLUSIVITY_DOMAIN input:Pause {expected}"
+            )),
+            "TLC must report the evaluated payload domain, not infer coverage from a green run: {log}"
+        );
+    }
+
     let passed = match violated {
         Some(invariant) => {
             output.status.code() == Some(12)
@@ -168,6 +182,7 @@ fn exclusivity_uses_one_payload_and_the_generated_actions() {
         ("exclusive", false),
         ("overlapping", true),
         ("empty_domain", true),
+        ("empty_domain_alias", true),
         ("boundary_overlap", true),
         ("out_of_bound_update", true),
     ] {
@@ -196,16 +211,23 @@ fn exclusivity_uses_one_payload_and_the_generated_actions() {
                 }
             }
         }
-        let model = render_machine_exclusivity_model(&schema).expect("render exclusivity fixture");
+        let mut model =
+            render_machine_exclusivity_model(&schema).expect("render exclusivity fixture");
         let mut cfg =
             render_machine_exclusivity_cfg(&schema, false).expect("render fixture config");
-        if name == "empty_domain" {
+        if name.starts_with("empty_domain") {
             let domain = cfg
                 .lines()
                 .find(|line| line.starts_with("  StringValues = "))
                 .expect("string domain")
                 .to_owned();
-            cfg = cfg.replace(&domain, "  StringValues = {}");
+            if name == "empty_domain_alias" {
+                cfg = cfg.replace(&domain, "  StringValues <- EmptyPayloadDomainForControl");
+                let end = model.rfind("\n====").expect("module terminator");
+                model.insert_str(end, "\nEmptyPayloadDomainForControl == {}\n");
+            } else {
+                cfg = cfg.replace(&domain, "  StringValues = {}");
+            }
         }
         assert!(model.contains("NoAmbiguousTransition == ~ambiguous_transition"));
         assert!(model.contains("Checked_PauseActiveOrPaused(at_utc_ms, unused_payload) ==\n    /\\ GuardEnabled_PauseActiveOrPaused(at_utc_ms)"));
@@ -226,6 +248,27 @@ fn exclusivity_uses_one_payload_and_the_generated_actions() {
         };
         record_exclusivity_control(name, &schema, &model, &cfg, violated);
     }
+    // An unused field omitted by both arms must not hide an overlap when
+    // its sample domain is empty: the original modeled action still fires.
+    for arm in &mut schema.transitions {
+        if let TriggerMatch::Input { bindings, .. } = &mut arm.on {
+            bindings.retain(|binding| binding != &unused);
+        }
+    }
+    let model = render_machine_exclusivity_model(&schema).expect("omitted field model");
+    let cfg = render_machine_exclusivity_cfg(&schema, false).expect("omitted field config");
+    let domain = cfg
+        .lines()
+        .find(|line| line.starts_with("  StringValues = "))
+        .expect("string domain");
+    let cfg = cfg.replace(domain, "  StringValues = {}");
+    record_exclusivity_control(
+        "omitted_empty_domain_overlap",
+        &schema,
+        &model,
+        &cfg,
+        Some("NoAmbiguousTransition"),
+    );
 }
 
 /// Schema names may already use the generated proof operator spelling, and
@@ -358,8 +401,17 @@ fn exclusivity_allocates_distinct_operators_and_shared_payload_locals() {
         .expect("string domain")
         .to_owned();
     cfg = cfg.replace(&domain, "  StringValues = {}");
-    assert!(model.contains("(StringValues) # {}"));
-    record_exclusivity_control("empty_partial_payload", &partial, &model, &cfg, None);
+    assert!(
+        !model.contains("(StringValues) # {}"),
+        "an unrelated omitted field must not silence sibling-only guard checks"
+    );
+    record_exclusivity_control(
+        "empty_partial_payload",
+        &partial,
+        &model,
+        &cfg,
+        Some("NoAmbiguousTransition_3"),
+    );
 
     let mut namespaces = schema.clone();
     namespaces.signals.variants.push(

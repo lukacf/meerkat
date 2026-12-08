@@ -1,6 +1,40 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Acquire " \o IF ((0..2) # {} /\ (OptionStringValues) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkExpiring " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveCredentialFreshness " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginRefresh " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CompleteRefresh " \o IF ((0..2) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RefreshFailed " \o IF ((RefreshFailureDispositionValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkReauthRequired " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClearCredentialLifecycle " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseCredentialLifecycle " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginRelease " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Release " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreAuthoritySnapshot " \o IF ((0..2) # {} /\ (AuthLifecyclePhaseValues) # {} /\ (BOOLEAN) # {} /\ (InputSamples_RestoreAuthoritySnapshot_last_refresh) # {} /\ (InputSamples_RestoreAuthoritySnapshot_refresh_attempt) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreCredentialLifecycleSnapshot " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh) # {} /\ (InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt) # {} /\ (OptionAuthLifecyclePhaseValues) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreOAuthBrowserFlow " \o IF ((OptionStringValues) # {} /\ (OptionU64Values) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreOAuthDeviceFlow " \o IF ((OptionStringValues) # {} /\ (OptionU64Values) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreOAuthDevicePoll " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AdmitOAuthBrowserFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:VerifyOAuthBrowserFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ConsumeOAuthBrowserFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ExpireOAuthBrowserFlow " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AdmitOAuthDeviceFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ConfirmOAuthDurableAdmission " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:VerifyOAuthDeviceFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginOAuthDevicePoll " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:FinishOAuthDevicePoll " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ConsumeOAuthDeviceFlow " \o IF ((0..2) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ExpireOAuthDeviceFlow " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveRefreshFailureDisposition " \o IF ((BOOLEAN) # {} /\ (OptionStringValues) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveCredentialUseAdmission " \o IF ((CredentialUseIntentValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveOAuthLoginCredentialDisposition " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveSourceCredentialPublication " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkPublicationRefused " \o IF ((0..2) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveStoredPublicationAdoption " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

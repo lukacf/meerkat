@@ -2,6 +2,8 @@
 
 #[cfg(feature = "machine-authority")]
 use std::collections::BTreeSet;
+#[cfg(feature = "machine-authority")]
+use std::fmt::Write as _;
 use std::fs;
 
 use super::*;
@@ -1782,4 +1784,203 @@ fn companion_profiles_are_known_but_unknown_configs_still_fail() {
     let mismatches = collect_stale_cfg_mismatches(root.path()).expect("stale config detection");
     assert_eq!(mismatches.len(), 1);
     assert!(mismatches[0].ends_with("orphan.cfg"));
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn canonical_machine_profile_requires_explicit_companion_opt_in() {
+    assert_eq!(machine_profile_config(VerifyProfile::Ci, false), "ci.cfg");
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Deep, false),
+        "deep.cfg"
+    );
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Ci, true),
+        "exclusivity-ci.cfg"
+    );
+    assert_eq!(
+        machine_profile_config(VerifyProfile::Deep, true),
+        "exclusivity-deep.cfg"
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_grant_authority_machine();
+    let triggers = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>();
+    let output = triggers.iter().fold(String::new(), |mut output, trigger| {
+        writeln!(output, "\"MEERKAT_EXCLUSIVITY_DOMAIN {trigger} eligible\"")
+            .expect("write to string");
+        output
+    });
+    assert_eq!(
+        exclusivity_domain_census(&schema, &[], &output).expect("complete evidence"),
+        ExclusivityDomainCensus { total: 0, empty: 0 }
+    );
+    assert!(exclusivity_domain_census(&schema, &[], "").is_err());
+    assert!(exclusivity_domain_census(&schema, &[], &format!("{output}{output}")).is_err());
+    assert!(
+        exclusivity_domain_census(
+            &schema,
+            &[],
+            &format!("{output}MEERKAT_EXCLUSIVITY_DOMAIN input:typo eligible\n")
+        )
+        .is_err()
+    );
+    assert!(exclusivity_domain_census(&schema, &[], &output.replace("eligible", "maybe")).is_err());
+    let stale =
+        parse_exclusivity_baseline("GrantAuthorityMachine Ready input:Missing A B unproven-1811")
+            .expect("baseline syntax");
+    assert!(exclusivity_domain_census(&schema, &stale, &output).is_err());
+    assert!(
+        parse_exclusivity_baseline("GrantAuthorityMachine Ready input:Missing B A unproven-1811")
+            .is_err()
+    );
+    assert!(parse_exclusivity_baseline("").is_err());
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
+    for schema in canonical_machine_schemas() {
+        let ceiling = match schema.machine.as_str() {
+            "MeerkatMachine" => 198,
+            "MobMachine" => 103,
+            _ => 0,
+        };
+        let permitted = ExclusivityDomainCensus {
+            total: ceiling + 1,
+            empty: ceiling,
+        };
+        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &permitted).is_ok());
+        let increased = ExclusivityDomainCensus {
+            total: ceiling + 1,
+            empty: ceiling + 1,
+        };
+        assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &increased).is_err());
+        assert!(
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Deep, &increased).is_err()
+        );
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_census_counts_the_same_pair_when_its_payload_domain_changes() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_auth_machine();
+    let pairs = parse_exclusivity_baseline("AuthMachine Expiring input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromExpiring ObserveCredentialFreshnessExpiring unproven-1811").expect("known unresolved pair");
+    let output = schema
+        .transitions
+        .iter()
+        .map(exclusivity_trigger)
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .fold(String::new(), |mut output, trigger| {
+            writeln!(output, "\"MEERKAT_EXCLUSIVITY_DOMAIN {trigger} eligible\"")
+                .expect("write to string");
+            output
+        });
+    let eligible = exclusivity_domain_census(&schema, &pairs, &output).expect("nonempty domains");
+    assert_eq!(eligible, ExclusivityDomainCensus { total: 1, empty: 0 });
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &eligible).is_ok());
+    let output = output.replace(
+        "input:ObserveCredentialFreshness eligible",
+        "input:ObserveCredentialFreshness empty",
+    );
+    let empty =
+        exclusivity_domain_census(&schema, &pairs, &output).expect("empty domain still reports");
+    assert_eq!(empty, ExclusivityDomainCensus { total: 1, empty: 1 });
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &empty).is_err());
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_cli_is_opt_in_and_refuses_compositions() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        verify: VerifyArgs,
+    }
+    let canonical = Cli::try_parse_from(["verify", "--all"]).expect("canonical selector");
+    assert!(!canonical.verify.exclusivity);
+    let companion =
+        Cli::try_parse_from(["verify", "--all", "--exclusivity"]).expect("companion selector");
+    assert!(companion.verify.exclusivity);
+    assert!(
+        Cli::try_parse_from([
+            "verify",
+            "--exclusivity",
+            "--composition",
+            "auth_lease_bundle"
+        ])
+        .is_err()
+    );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_action_census_distinguishes_neither_one_and_both_firing() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_auth_machine();
+    let pairs = parse_exclusivity_baseline("AuthMachine Expiring input:ObserveCredentialFreshness ObserveCredentialFreshnessExpiredFromExpiring ObserveCredentialFreshnessExpiring unproven-1811").expect("pair");
+    let mut coverage = TlcCoverageSummary::default();
+    let neither = exclusivity_action_census(&schema, &pairs, &coverage);
+    assert_eq!(
+        neither,
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 1,
+            both: 0
+        }
+    );
+    assert!(check_exclusivity_action_ratchet(&schema, &neither).is_err());
+    coverage.counts_by_operator.insert(
+        pairs[0].first.clone(),
+        TlcCoverageCounts {
+            truth_hits: 99,
+            evaluations: 0,
+        },
+    );
+    assert_eq!(
+        exclusivity_action_census(&schema, &pairs, &coverage),
+        neither,
+        "guard evaluations alone do not count as successors"
+    );
+    coverage.counts_by_operator.insert(
+        pairs[0].first.clone(),
+        TlcCoverageCounts {
+            truth_hits: 0,
+            evaluations: 1,
+        },
+    );
+    let one = exclusivity_action_census(&schema, &pairs, &coverage);
+    assert_eq!(
+        one,
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 0,
+            both: 0
+        }
+    );
+    assert!(check_exclusivity_action_ratchet(&schema, &one).is_ok());
+    coverage.counts_by_operator.insert(
+        pairs[0].second.clone(),
+        TlcCoverageCounts {
+            truth_hits: 0,
+            evaluations: 1,
+        },
+    );
+    assert_eq!(
+        exclusivity_action_census(&schema, &pairs, &coverage),
+        ExclusivityActionCensus {
+            total: 1,
+            neither: 0,
+            both: 1
+        }
+    );
 }

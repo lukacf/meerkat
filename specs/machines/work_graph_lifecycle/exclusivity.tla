@@ -1,6 +1,34 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CreateOpen " \o IF ((0..2) # {} /\ (CancelledChildJoinPolicyValues) # {} /\ (FailedChildJoinPolicyValues) # {} /\ (OptionU64Values) # {} /\ (OptionWorkAdmissionDigestRefValues) # {} /\ (OptionWorkAdmissionKeyRefValues) # {} /\ (OptionWorkOwnerKeyValues) # {} /\ (WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CreateBlocked " \o IF ((0..2) # {} /\ (CancelledChildJoinPolicyValues) # {} /\ (FailedChildJoinPolicyValues) # {} /\ (OptionU64Values) # {} /\ (OptionWorkAdmissionDigestRefValues) # {} /\ (OptionWorkAdmissionKeyRefValues) # {} /\ (OptionWorkOwnerKeyValues) # {} /\ (WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Update " \o IF ((0..2) # {} /\ (OptionU64Values) # {} /\ (OptionWorkOwnerKeyValues) # {} /\ (WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PolicyEscalate " \o IF ((OptionU64Values) # {} /\ (OptionWorkOwnerKeyValues) # {} /\ (WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Claim " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (OptionU64Values) # {} /\ (WorkOwnerKeyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Release " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveLeaseExpiry " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveReadiness " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Block " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RefreshEligibility " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyChildJoin " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ValidateLink " \o IF ((WorkDependencyPathKeyValues) # {} /\ (WorkEdgeKeyValues) # {} /\ (WorkEdgeKindValues) # {} /\ (WorkItemKeyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CloseCompleted " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CloseCancelled " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CloseFailed " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AddEvidence " \o IF ((OptionWorkOwnerKeyValues) # {} /\ (WorkEvidenceKindValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyWorkGraphPublicError " \o IF ((WorkGraphErrorKindValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyTerminality " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyBlockerSatisfied " \o IF ((BOOLEAN) # {} /\ (WorkLifecycleStateValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyCreateStatusAdmission " \o IF ((WorkLifecycleStateValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyCreateCompletionPolicyAdmission " \o IF ((WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyCloseStatusAdmission " \o IF ((WorkLifecycleStateValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyPublicConfirmationAdmission " \o IF ((WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyCompletionPolicyMutationAdmission " \o IF ((OptionU64Values) # {} /\ (OptionWorkOwnerKeyValues) # {} /\ (WorkCompletionPolicyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyConfirmationAdmission " \o IF ((OptionWorkOwnerKeyValues) # {} /\ (OptionWorkOwnerKindValues) # {} /\ (WorkCompletionPolicyValues) # {} /\ (WorkConfirmationEvidenceObservationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyReadiness " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SetAudience " \o IF ((OptionWorkAudienceRefValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

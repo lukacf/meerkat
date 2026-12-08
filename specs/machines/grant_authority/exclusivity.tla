@@ -1,6 +1,15 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Configure " \o IF ((0..2) # {} /\ (EvidenceIdValues) # {} /\ (GrantAuthorityIncarnationValues) # {} /\ (GrantPrincipalValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:IssueRoot " \o IF ((GrantPrincipalValues) # {} /\ (GrantRecordValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:IssueChild " \o IF ((0..2) # {} /\ (DerivedChildRestrictionsValues) # {} /\ (GrantPrincipalValues) # {} /\ (GrantRecordValues) # {} /\ (SeqOfGrantRecordValues) # {} /\ (Sha256DigestValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Revoke " \o IF ((GrantPrincipalValues) # {} /\ (GrantRecordValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveUse " \o IF ((0..2) # {} /\ (EvidenceIdValues) # {} /\ (GrantAuthorityIncarnationValues) # {} /\ (GrantPrincipalValues) # {} /\ (GrantRecordValues) # {} /\ (OptionGrantOperationBindingValues) # {} /\ (OptionGrantPrincipalValues) # {} /\ (OptionOriginalWorkRefValues) # {} /\ (SeqOfGrantRecordValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ConsumeUse " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (EvidenceIdValues) # {} /\ (GrantAuthorityIncarnationValues) # {} /\ (GrantPrincipalValues) # {} /\ (GrantRecordValues) # {} /\ (OptionGrantOperationBindingValues) # {} /\ (OptionGrantPrincipalValues) # {} /\ (OptionOriginalWorkRefValues) # {} /\ (SeqOfGrantRecordValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseCustody " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordUncertainAppend " \o IF (TRUE) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

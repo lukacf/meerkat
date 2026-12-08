@@ -769,7 +769,7 @@ jobs:
     needs: gcp-buildbuddy
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -778,21 +778,19 @@ jobs:
       # The generated adaptive composition is large enough that Java's
       # container-selected ~3.5 GiB heap OOMs during semantic processing.
       JAVA_TOOL_OPTIONS: -Xmx8g
-      # The per-run TLC cap of this job's sweep (xtask's default is 900 s).
-      # Standalone machines now use exclusivity-ci.cfg companions, replacing
-      # the original runs while retaining their invariants and bounds.
-      # On 2026-12-07, 4 workers/8 GiB on the same development host took
-      # 1629.58 s summed over the 29 original runs and 2889.36 s over their
-      # companions (1.773x); these are summed wall times, not sweep elapsed.
-      # SessionDocument took 519.49 -> 914.33 s (1.760x). Applying that ratio
-      # to the earlier 846 s hosted run / 1180 s slow-host estimate projects
-      # 1489 / 2077 s, respectively; these are estimates, not hosted timings.
-      # 1.5 * 2077 s rounded up to 300 s gives a 3300 s per-run cap. Setup
-      # (600 s) + the other 28 measured runs (1975 s) + this cap is 98 min,
-      # within the 120 min job budget. Compositions/witnesses are unchanged.
-      # A capped run still fails as TLC INCOMPLETE, never as a pass. Multiple
-      # capped runs can exhaust the overall job budget before the checker.
-      TLC_RUN_CAP_SECS: "3300"
+      # The per-run TLC cap of this job's sweep (the checker's default is
+      # 900 s). The longest run, SessionDocumentMachine's ci.cfg
+      # (156,393,703 states generated over 38,712 distinct ones), finished
+      # in 846 s on one kind of hosted runner (2026-11-16) and was killed at
+      # 900 s, 78 percent through, on a slower kind (2026-11-14 and
+      # 2026-11-16: about 1180 s projected), so the machine had no complete
+      # bounded check on those nights. 1800 s is 1.5 times the slower kind's
+      # need. A run that reaches the cap still fails as TLC INCOMPLETE,
+      # never as a pass. The cap holds for every run of the sweep: with one
+      # run at the cap the job takes about 61 of its 90 minutes (setup and
+      # the xtask build 10, the other runs 21), so the checker reports it;
+      # with a second run at the cap the job's limit can come first.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -839,15 +837,92 @@ jobs:
           setup-java: "false"
 
       # Only the lane's machine-verify part, which no per-change lane runs:
-      # the bounded adaptive witness, then `machine-verify --all`. The
-      # exclusivity companions replace the standalone runs; the measured
-      # budget and slower-runner projection are above. The lane's
+      # the bounded adaptive witness, then `machine-verify --all`: 40 minutes
+      # with setup and the xtask build on 2026-11-16, and about 50 on the
+      # slower kind of runner (see TLC_RUN_CAP_SECS above). The lane's
       # forty-nine audit shards run in ci.yml's tlc-audits job on every
       # change scripts/machine-authority-changed matches. The whole lane in
       # one 4-vCPU job needs an estimated 218-260 minutes, and it hit this
       # job's 90-minute limit every night from 2026-11-04.
       - name: Adaptive witness and machine-verify --all sweep
         run: make machine-verify MACHINE_VERIFY_PART=machine-verify
+
+  machine-verify-exclusivity:
+    name: Transition exclusivity TLC and domain coverage
+    if: ${{ !cancelled() && !inputs.graph_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTC_WRAPPER: sccache
+      # A dedicated runner has no Cargo lock contention, so keep xtask under
+      # the standard cached target root instead of the local /tmp isolation.
+      XTASK_TARGET_DIR: ${{ github.workspace }}/target
+      # Coverage trees are long-lived: with the default young generation,
+      # MeerkatMachine exhausts 8-10 GiB. Reserving 512 MiB for young objects
+      # completes at 10 GiB in 19.9 s, close to a roomy 12-GiB run (19.4 s),
+      # with 9.22 GiB peak RSS. One JVM + 1.15 GiB driving xtask + a 1-GiB
+      # OS/runner reserve leaves 4.23 GiB of the hosted runner's 15.6 GiB.
+      TLC_WORKERS: "4"
+      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4
+      # Separate from canonical verification. Same-host 4-worker/8-GiB
+      # companion runs summed to 2889.36 s; SessionDocument took 914.33 s
+      # versus 519.49 s original (1.760x). Scaling the earlier hosted 846 s
+      # and slow-host 1180 s estimates projects 1489/2077 s, not measured
+      # hosted timings. 1.5 * 2077 rounded up to 300 s gives this 3300 s cap.
+      # With the final heap/counter selection, all 29 sum to 3650.16 s;
+      # SessionDocument takes 709.41 s and the other 28 total 2940.75 s.
+      # The controls' first local test build took 769 s; reserve 1800 s for
+      # setup/controls. That + the other 28 + this cap is 134.01 minutes,
+      # rounded up to 150. A timeout is INCOMPLETE, never a pass.
+      TLC_RUN_CAP_SECS: "3300"
+      MEERKAT_EXCLUSIVITY_TLC: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+
+      - name: Setup Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
+      - name: Compile without sccache when its install failed
+        if: ${{ steps.sccache.outcome == 'failure' }}
+        shell: bash
+        run: |
+          echo "::warning::sccache-action did not install sccache (see its Setup sccache step); this job compiles without sccache"
+          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+
+      - name: Setup mold linker
+        uses: ./.github/actions/setup-mold-ci
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: nightly-machine-exclusivity
+          # Registry only: compiled objects come from sccache. Per-job target
+          # caches would exceed the repository's 10 GB cache limit and evict the
+          # pull-request lanes' sccache objects every night.
+          cache-targets: "false"
+          cache-on-failure: true
+
+      - name: Setup TLC
+        uses: ./.github/actions/setup-tlc-ci
+        with:
+          setup-java: "false"
+
+      - name: Real TLC controls, structural baseline, companion sweep and domain ratchet
+        run: make machine-verify-exclusivity
 
   machine-verify-deep:
     name: Deep TLC composition verification

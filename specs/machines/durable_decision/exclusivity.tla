@@ -1,6 +1,21 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Hold " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionDigestValues) # {} /\ (DecisionPartyValues) # {} /\ (OptionDecisionPartyValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Present " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionDigestValues) # {} /\ (DecisionPartyValues) # {} /\ (OptionDecisionDigestValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Decide " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionDigestValues) # {} /\ (DecisionPartyValues) # {} /\ (InputSamples_Decide_carried_audience) # {} /\ (InputSamples_Decide_carried_complete) # {} /\ (InputSamples_Decide_carried_digest) # {} /\ (InputSamples_Decide_carried_link_served_digest) # {} /\ (OptionStringValues) # {} /\ (OptionU64Values) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Review " \o IF ((0..2) # {} /\ (DecisionDigestValues) # {} /\ (DecisionPartyValues) # {} /\ (DurableDecisionReviewVerdictValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Withdraw " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionPartyValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Expire " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AuthorizeExecution " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionDigestValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseExecution " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExecuted " \o IF ((0..2) # {} /\ (DecisionDigestValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CloseRefused " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleNotice " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:OweCleanup " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleCleanup " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleReply " \o IF ((DecisionDigestValues) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

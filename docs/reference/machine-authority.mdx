@@ -885,11 +885,21 @@ the catalog, generated kernels, composition routes, or runtime bridge code.
 
 ### Transition exclusivity
 
-For standalone machines, `machine-verify` runs the generated `exclusivity.tla`
-companion with `exclusivity-ci.cfg` or `exclusivity-deep.cfg`. These retain the
-original model's invariants and bounds and add `NoAmbiguousTransition`.
-The original `model.tla`, `ci.cfg` and `deep.cfg` remain available to the
-handwritten fault-injection audits.
+`machine-verify` keeps the canonical `model.tla` sweep with `ci.cfg` or
+`deep.cfg`. `make machine-verify-exclusivity` is a separate nightly lane:
+it runs the generator's actual TLC mutation controls, validates the structural
+pair baseline, then runs the standalone companions with `exclusivity-ci.cfg`.
+The explicit xtask selector is `machine-verify --all --exclusivity
+--skip-cargo-tests --tlc-run-cap-secs 3300`; `--all --exclusivity` selects
+only standalone machines. The Make target defaults to a 3300-second cap and
+accepts a `TLC_RUN_CAP_SECS` override. The nightly job runs one TLC process
+with four workers, a 10 GiB heap and a 512 MiB young generation. The coverage
+trees need space for long-lived objects; an untuned 8–10 GiB heap exhausts
+memory on MeerkatMachine. Local parallel runs need capacity for each JVM.
+`--profile deep` selects `exclusivity-deep.cfg` for a deliberate deeper run.
+Companions retain the original model's invariants and bounds and add
+`NoAmbiguousTransition`. Their independent cap and job budget do not change
+the canonical, Bazel or release sweeps.
 
 When a wrapper accepts an explored payload, it checks whether another arm
 accepts the same payload in the same source phase and input or signal
@@ -904,6 +914,37 @@ explicit samples and representative inputs. It does not establish exclusivity
 for every possible runtime state or payload, or explore outgoing transitions
 from states rejected by the profile's constraints. The structural guard
 contract and runtime classification tests provide separate evidence.
+
+Each companion also asks TLC to evaluate whether the payload fields bound by
+its modeled input/signal actions have nonempty configured domains. The lane
+joins that evidence to the structural test's unresolved pair baseline and
+reports, for every machine,
+total unresolved pairs, domain-eligible pairs and pairs blocked by an empty
+domain. Missing, duplicate or unrecognized census output fails the lane.
+An eligible pair is **not** a reached pair: source phases, state constraints,
+guards and representative payload selection still bound the actual check.
+Every companion with unresolved baseline pairs requests TLC action coverage.
+The existing all-transition requirements also keep it enabled. Companions
+with neither requirement still check all their invariants without collecting
+unused action counters. A second census reports
+unresolved pairs with neither checked action firing, with at least one firing,
+and with both firing. This is aggregate action coverage: an action spanning
+several phases does not establish which shared phase was exercised. The seven
+machines requiring all-transition coverage retain that separate successor
+gate.
+
+The CI profile currently leaves 198 unresolved MeerkatMachine pairs and 103
+MobMachine pairs blocked by empty domains. Every other machine has a zero
+allowance. The Mob count includes 47 pairs whose record domains alias empty
+operators, not just literal empty sets in the configuration. A per-machine
+ratchet rejects increases; lower its ceiling when coverage improves.
+
+The action-firing ratchet separately starts at 209 pairs with neither arm
+firing for MeerkatMachine, 103 for MobMachine and 4 for WorkGraphLifecycleMachine
+(zero for every other machine): 316 of 383 in total. The independent review
+observed 67 pairs with at least one arm firing, including 33 with both. This
+is a different measurement from the 301 pairs blocked by empty domains.
+The nightly lane does not claim that all 383 pairs have been exercised.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):

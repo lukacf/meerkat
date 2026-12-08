@@ -1,6 +1,11 @@
 ---- MODULE exclusivity ----
 EXTENDS model
 \* Generated companion: preserve the original model and its audit actions.
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Propose " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkRulingActorRelationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Answer " \o IF ((0..2) # {} /\ (WorkRulingActorRelationValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Rule " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (WorkRulingActorRelationValues) # {} /\ (WorkRulingGrantAnswerValues) # {} /\ (WorkRulingReplacedValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Supersede " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE

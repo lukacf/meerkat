@@ -35,6 +35,15 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Replayed assistant transcript deltas for discarded realtime responses are
+  ignored as duplicates instead of returning an ambiguous-transition error.
+  **Store compatibility:** these accepted duplicate events are now persisted in
+  the realtime sidecar. A pre-fix 0.9.21 reader rejects them during replay;
+  once such an event is written, do not roll back to that reader or share the
+  store with mixed pre-fix and fixed readers.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking

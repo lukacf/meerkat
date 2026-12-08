@@ -1126,6 +1126,17 @@ mod the_forwarders_of_the_store {
                     method.name
                 );
             }
+            // What a forwarder keeps of an argument it does not own is a
+            // copy made from that argument and named as it: a copy made
+            // from another argument would hand the operation that one under
+            // this one's name.
+            for (name, made_from) in owned_copies(method.body) {
+                assert_eq!(
+                    name, made_from,
+                    "`{}` makes its copy of `{name}` from another argument",
+                    method.name
+                );
+            }
             // A method that is handed over hands over once, inside the
             // hand-over; the fenced branch of the keyed create with targets
             // is the one call that stays on the caller's thread beside it.
@@ -1139,17 +1150,26 @@ mod the_forwarders_of_the_store {
             match (hands_over, on_this_thread.len()) {
                 (1, 0) => {}
                 (1, 1) if method.name == "insert_item_admitted_with_targets" => {
+                    // The whole condition, and the branch it guards: a
+                    // create that carries a fence returns the inline call.
                     let fenced = method
                         .body
-                        .find("if fence.is_some()")
-                        .expect("the fenced branch");
-                    let inline = method
-                        .body
-                        .find("OnThisThread(self)")
-                        .expect("the inline call");
+                        .find("        if fence.is_some() {\n")
+                        .expect("the fenced branch, on a fence alone");
+                    let first_statement = method.body[fenced..]
+                        .lines()
+                        .skip(1)
+                        .map(str::trim)
+                        .find(|line| !line.starts_with("//"))
+                        .expect("the branch's body");
+                    assert!(
+                        first_statement.starts_with("return OnThisThread(self)"),
+                        "a keyed create that carries a fence returns the call made on the \
+                         caller's thread"
+                    );
                     let handed = method.body.find("hand_over(").expect("the hand-over");
                     assert!(
-                        fenced < inline && inline < handed,
+                        fenced < handed,
                         "a keyed create that carries a fence stays on the caller's thread"
                     );
                 }
@@ -1162,5 +1182,29 @@ mod the_forwarders_of_the_store {
             on_the_callers_thread, ON_THE_CALLERS_THREAD,
             "the methods that are not handed over"
         );
+    }
+
+    /// The owned copies a forwarder's body makes: for each `let`, the name
+    /// it binds and what the value it is made from begins with.
+    fn owned_copies(body: &str) -> Vec<(&str, &str)> {
+        let mut copies = Vec::new();
+        for statement in body.split(';') {
+            let Some(binding) = statement.trim_start().strip_prefix("let ") else {
+                continue;
+            };
+            let (name, made_from) = binding
+                .split_once('=')
+                .expect("a `let` of a forwarder binds a value");
+            let name = name.trim().trim_start_matches("mut ");
+            assert!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                "a `let` of a forwarder binds one plain name: `{name}`"
+            );
+            copies.push((name, begins_with(made_from.trim_start())));
+        }
+        copies
     }
 }

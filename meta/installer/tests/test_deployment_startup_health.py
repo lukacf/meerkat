@@ -16,10 +16,9 @@ from test_deployment import Guide, Implementation, Service, submit
 
 TOKEN = "private-health-fixture-token"
 # A Console check that passes ends when the Console answers well, so a wide
-# window costs a row nothing: it only has to outlast a slow host.
+# window costs a row nothing: it only has to outlast a slow host. A row whose
+# outcome is the end of that window brings the end about itself.
 CONSOLE_START_WINDOW = 30
-# For rows whose asserted outcome is the expiry of that window itself.
-EXPIRING_CONSOLE_START_WINDOW = 0.15
 
 
 class ConsoleFixture:
@@ -77,15 +76,12 @@ async def fixture(tmp_path, monkeypatch):
         "status": "available", "observed_at": "2026-10-03T08:00:00+00:00"}
     monkeypatch.setattr(module, "require_available_console_port", available)
     monkeypatch.setattr(deployment, "require_available_console_port", available)
+    monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", CONSOLE_START_WINDOW)
     monkeypatch.setattr(module, "CONSOLE_START_RETRY_INTERVAL", 0.01)
     monkeypatch.setattr(module, "console_health_headers", lambda destination: {"Authorization": "Bearer " + TOKEN})
     consoles, servers, supervisors = [], [], []
 
-    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0,
-                     console_start_timeout=CONSOLE_START_WINDOW):
-        # The window belongs to the supervisor created here, so it is set
-        # here: a row asks for the one its outcome needs.
-        monkeypatch.setattr(module, "CONSOLE_START_TIMEOUT", console_start_timeout)
+    async def create(responses, *, blocked=False, child_lifetime=60, readiness_extra=None, console_delay=0):
         console = ConsoleFixture(responses, blocked=blocked, delay=console_delay)
         server = await asyncio.start_server(console.handle, "127.0.0.1", 0)
         consoles.append(console)
@@ -593,13 +589,30 @@ async def test_private_authorization_failure_is_safe_and_never_sends(fixture, mo
     assert TOKEN not in str(error.value)
 
 
-async def test_deadline_cancels_inflight_probe_and_reaps_owned_child(fixture):
-    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True,
-        console_start_timeout=EXPIRING_CONSOLE_START_WINDOW)
+async def test_deadline_cancels_inflight_probe_and_reaps_owned_child(fixture, monkeypatch):
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})], blocked=True)
+    actual_wait = asyncio.wait
+    armed = []
+
+    async def wait(tasks, **options):
+        tasks = set(tasks)
+        if any(getattr(getattr(getattr(task, "get_coro", lambda: None)(), "cr_code", None), "co_name", None) == "probe"
+               for task in tasks):
+            # The row decides when the window ends. The wait the worker armed
+            # for its probe runs out once the Console holds that probe,
+            # however long the host took to deliver it.
+            armed.append(options["timeout"])
+            await console.admitted.wait()
+            options["timeout"] = 0
+        return await actual_wait(tasks, **options)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
     with pytest.raises(RuntimeError, match="health check failed \\(timeout\\)"):
         await asyncio.wait_for(supervisor.start(definition), 3)
     receipt = assert_unready(supervisor)
     assert len(console.requests) == 1 and receipt["startup_console_health"]["category"] == "timeout"
+    # The worker waited on the probe once, for what was left of the window.
+    assert len(armed) == 1 and 0 < armed[0] <= CONSOLE_START_WINDOW
 
 
 async def test_successful_identity_response_parsed_after_deadline_never_publishes_ready(fixture, monkeypatch):

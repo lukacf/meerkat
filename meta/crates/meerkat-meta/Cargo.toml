@@ -121,6 +121,7 @@ exclude = [
     "/src/schedule_wiring_writer_tests.rs",
     "/src/sqlite_lock_profile_tests.rs",
     "/src/unified_runtime/bootstrap_completion_tests.rs",
+    "/src/unified_runtime/console_capability_list_tests.rs",
     "/src/unified_runtime/continuity_mirror_blob_tests.rs",
     "/src/unified_runtime/continuity_mirror_core_tests.rs",
     "/src/unified_runtime/control_listener_mobs_tests.rs",

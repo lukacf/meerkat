@@ -59,9 +59,15 @@ const KEPT_FROM_THE_LEDGER: &str = "kept-from-the-ledger@example.test";
 const KEPT_FROM_ANOTHER_MOB: &str = "kept-from-another-mob@example.test";
 /// Holds every action on [`SCOUT`], by one rule that names it.
 const ALL_OF_THE_SCOUT: &str = "all-of-the-scout@example.test";
+/// Views and changes [`SCOUT`] by a rule that names it, and is denied the
+/// change of [`SCOUT`] by a rule that names it.
+const KEPT_FROM_THE_SCOUT: &str = "kept-from-the-scout@example.test";
+/// Views and changes [`SCOUT`] by a rule that names it, and is denied the
+/// change of every agent by a rule whose selector is `agents = ["*"]`.
+const KEPT_FROM_EVERY_NAME: &str = "kept-from-every-name@example.test";
 
 /// Every person of the rows.
-const PEOPLE: [&str; 12] = [
+const PEOPLE: [&str; 14] = [
     KEEPER,
     READER,
     STRANGER,
@@ -74,6 +80,8 @@ const PEOPLE: [&str; 12] = [
     KEPT_FROM_THE_LEDGER,
     KEPT_FROM_ANOTHER_MOB,
     ALL_OF_THE_SCOUT,
+    KEPT_FROM_THE_SCOUT,
+    KEPT_FROM_EVERY_NAME,
 ];
 
 /// The methods of the family that act on one agent.
@@ -211,6 +219,34 @@ fn rules_of_the_rows() -> Vec<AccessRule> {
             Allow,
             &["*"],
             &[SCOUT],
+        ),
+        rule(
+            "kept-from-the-scout-keeps-the-scout",
+            KEPT_FROM_THE_SCOUT,
+            Allow,
+            &[view, manage],
+            &[SCOUT],
+        ),
+        rule(
+            "kept-from-the-scout",
+            KEPT_FROM_THE_SCOUT,
+            Deny,
+            &[manage],
+            &[SCOUT],
+        ),
+        rule(
+            "kept-from-every-name-keeps-the-scout",
+            KEPT_FROM_EVERY_NAME,
+            Allow,
+            &[view, manage],
+            &[SCOUT],
+        ),
+        rule(
+            "kept-from-every-name",
+            KEPT_FROM_EVERY_NAME,
+            Deny,
+            &[manage],
+            &["*"],
         ),
     ]
 }
@@ -823,6 +859,51 @@ async fn a_deny_with_a_selector_leaves_the_methods_of_its_action_listed() {
         "a deny that names another agent leaves the changes listed: \
          {to_the_one_kept_from_an_agent:?}"
     );
+}
+
+/// A deny whose selector covers the very agent the caller's allow names
+/// leaves the methods of its action listed, and the call is refused: the
+/// list reads no deny that has a selector, so it lists such a caller a
+/// method the door serves it for no agent. The deny names the agent the
+/// allow names, or every agent (`agents = ["*"]`).
+#[tokio::test]
+async fn a_deny_whose_selector_covers_the_allowed_agent_leaves_its_methods_listed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let created = scout_and_ledger_created(&app).await;
+    let digest = digest_of(&app, ADMIN, SCOUT).await;
+    let mut answered = Vec::new();
+    for (person, request_id) in [
+        (KEPT_FROM_THE_SCOUT, "capability-rows-kept-from-the-scout"),
+        (KEPT_FROM_EVERY_NAME, "capability-rows-kept-from-every-name"),
+    ] {
+        let refused = renamed_by(&app, person, SCOUT, request_id, &digest).await;
+        let listed = listed_to(&app, person).await;
+        answered.push((person, refused, listed));
+    }
+    shut_down(&host, &[]).await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    for (person, refused, listed) in answered {
+        assert_eq!(
+            (
+                &refused["error"]["code"],
+                &refused["error"]["data"]["action"],
+                &refused["error"]["data"]["resource"],
+            ),
+            (
+                &serde_json::json!(-32030),
+                &serde_json::json!(ACTION_AGENT_IDENTITY_MANAGE),
+                &serde_json::json!(SCOUT),
+            ),
+            "{person}: the change of the agent the allow names is refused by the deny: {refused}"
+        );
+        assert_eq!(
+            among(&listed, &CHANGES_OF_ONE_AGENT),
+            CHANGES_OF_ONE_AGENT,
+            "{person}: and the methods of the denied action stay listed: {listed:?}"
+        );
+    }
 }
 
 /// A Console whose access rules are not enforced lists every caller the

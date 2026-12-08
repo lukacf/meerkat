@@ -48031,6 +48031,31 @@ mod identity_family_console_access_tests {
         }
         Ok(())
     }
+
+    /// The Console judges a plan as the method that makes the change it
+    /// names, and a method the access requirements do not map is asked
+    /// nothing. So the method of every change a plan can plan is asked an
+    /// action, and so is the plan of it, whether the request names an agent
+    /// or none: a change added to the family's table cannot be planned, or
+    /// made, unjudged.
+    #[test]
+    fn the_method_of_every_change_a_plan_can_plan_is_asked_an_action() {
+        use crate::rpc::identity_methods::PlannedChange;
+        for change in PlannedChange::ALL {
+            for params in [
+                json!({ "change": change.token(), "name": "scout" }),
+                json!({ "change": change.token() }),
+            ] {
+                for method in [change.method(), "meta/identity/plan"] {
+                    assert!(
+                        console_rpc_access_requirements(method, &params)
+                            .is_some_and(|requirements| !requirements.is_empty()),
+                        "{method} of {change:?} is asked no action: {params}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

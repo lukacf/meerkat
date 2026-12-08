@@ -1232,9 +1232,9 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let expected = [
         (
             "meerkat",
-            85,
+            90,
             1,
-            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0,
+            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0 + 75.0,
         ),
         ("mob", 50, 1, 19.25 + 100.0 + 100.0),
         ("workgraph", 100, 1, 889.06 + 300.0),
@@ -1423,6 +1423,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
     let mut image_calls = 0;
+    let mut admission_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
     let mut declared_calls = 0;
@@ -1480,6 +1481,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let images = calls.matches("--lib image_terminal_tlc_controls").count();
         assert_eq!(images, usize::from(name == "meerkat"));
         image_calls += images;
+        let admissions = calls.matches("--lib image_admission_tlc_controls").count();
+        assert_eq!(admissions, usize::from(name == "meerkat"));
+        admission_calls += admissions;
         let run_starts = calls
             .matches("--lib run_start_release_tlc_controls")
             .count();
@@ -1509,18 +1513,20 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             rotation_calls,
             recovery_calls,
             image_calls,
+            admission_calls,
             run_start_calls,
             handoff_calls,
             declared_calls
         ),
-        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+        (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 11);
+    assert_eq!(all.matches("nextest run").count(), 12);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
+    run("meerkat", "image_admission_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));

@@ -224,12 +224,16 @@ struct GateWhole {
     waiting: BTreeMap<u64, Holder>,
 }
 
-/// One call's place among those queued for a gate whole.
+/// What the record keeps of a queued call once it has its lock.
 #[derive(Debug, Clone, Copy)]
-struct WholeWait {
-    gate: usize,
-    arrival: u64,
-    call: &'static str,
+enum Records {
+    /// Nothing: a share of a gate, or a scope taken without a name.
+    Nothing,
+    /// The call as the named holder of the scope with this cell.
+    ScopeHolder { cell: usize, call: &'static str },
+    /// The call as the one that has its gate whole. Until then it is kept
+    /// among the calls queued for the gate whole, at `arrival`.
+    WholeGate { arrival: u64, call: &'static str },
 }
 
 /// How many calls are queued, per lock, and which named call holds a scope
@@ -306,7 +310,7 @@ impl Queues {
     }
 
     /// A call queues for `gate` whole: its place among the waiting ones.
-    fn whole_queued(&mut self, gate: usize, waiting: Holder) -> WholeWait {
+    fn whole_queued(&mut self, gate: usize, waiting: Holder) -> u64 {
         self.arrivals += 1;
         let arrival = self.arrivals;
         self.whole
@@ -314,19 +318,15 @@ impl Queues {
             .or_default()
             .waiting
             .insert(arrival, waiting);
-        WholeWait {
-            gate,
-            arrival,
-            call: waiting.call,
-        }
+        arrival
     }
 
-    /// The call at `wait` waits for its gate whole no more.
-    fn whole_left(&mut self, wait: &WholeWait) {
-        if let Some(whole) = self.whole.get_mut(&wait.gate) {
-            whole.waiting.remove(&wait.arrival);
+    /// The call queued at `arrival` waits for `gate` whole no more.
+    fn whole_left(&mut self, gate: usize, arrival: u64) {
+        if let Some(whole) = self.whole.get_mut(&gate) {
+            whole.waiting.remove(&arrival);
             if whole.holder.is_none() && whole.waiting.is_empty() {
-                self.whole.remove(&wait.gate);
+                self.whole.remove(&gate);
             }
         }
     }
@@ -361,8 +361,7 @@ impl HandoffRecord {
         Err(Queued {
             record: self,
             key: Some(key),
-            holds_as: None,
-            whole: None,
+            records: Records::Nothing,
         })
     }
 
@@ -401,12 +400,11 @@ impl HandoffRecord {
         }
         let key = LockKey::Gate(gate);
         queues.join(&key);
-        let whole = queues.whole_queued(gate, now);
+        let arrival = queues.whole_queued(gate, now);
         Err(Queued {
             record: self,
             key: Some(key),
-            holds_as: None,
-            whole: Some(whole),
+            records: Records::WholeGate { arrival, call },
         })
     }
 
@@ -467,8 +465,10 @@ impl HandoffRecord {
         Err(Queued {
             record: self,
             key: Some(key),
-            holds_as: call.map(|call| (cell_key(cell), call)),
-            whole: None,
+            records: call.map_or(Records::Nothing, |call| Records::ScopeHolder {
+                cell: cell_key(cell),
+                call,
+            }),
         })
     }
 
@@ -550,11 +550,7 @@ impl HandoffRecord {
 pub(crate) struct Queued<'a> {
     record: &'a HandoffRecord,
     key: Option<LockKey>,
-    /// The scope's cell and the name this call holds it under once it has
-    /// it.
-    holds_as: Option<(usize, &'static str)>,
-    /// This call's place among those queued for a gate whole.
-    whole: Option<WholeWait>,
+    records: Records,
 }
 
 impl<'a> Queued<'a> {
@@ -576,8 +572,8 @@ impl<'a> Queued<'a> {
             return false;
         };
         let mut queues = self.record.queues();
-        if let Some(whole) = self.whole.take() {
-            queues.whole_left(&whole);
+        if let (LockKey::Gate(gate), Records::WholeGate { arrival, .. }) = (&key, self.records) {
+            queues.whole_left(*gate, arrival);
         }
         queues.leave(&key)
     }
@@ -587,19 +583,24 @@ impl<'a> Queued<'a> {
         let Some(key) = self.key.take() else {
             return;
         };
-        let holder = self.holds_as.map(|(cell, call)| (cell, Holder::now(call)));
-        let whole = self
-            .whole
-            .take()
-            .map(|whole| (whole, Holder::now(whole.call)));
+        // Read before the record's mutex is taken.
+        let now = match self.records {
+            Records::Nothing => None,
+            Records::ScopeHolder { call, .. } | Records::WholeGate { call, .. } => {
+                Some(Holder::now(call))
+            }
+        };
         let mut queues = self.record.queues();
         queues.leave(&key);
-        if let Some((cell, holder)) = holder {
-            queues.holders.insert(cell, holder);
-        }
-        if let Some((whole, holder)) = whole {
-            queues.whole_left(&whole);
-            queues.whole_taken(whole.gate, holder);
+        match (self.records, now, &key) {
+            (Records::ScopeHolder { cell, .. }, Some(holder), _) => {
+                queues.holders.insert(cell, holder);
+            }
+            (Records::WholeGate { arrival, .. }, Some(holder), LockKey::Gate(gate)) => {
+                queues.whole_left(*gate, arrival);
+                queues.whole_taken(*gate, holder);
+            }
+            _ => {}
         }
     }
 }

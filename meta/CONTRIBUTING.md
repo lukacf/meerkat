@@ -153,9 +153,11 @@ reaches no Meta lane) keep current for Meta's configurations.
 
 `meerkat-meta`'s library test binary is one compile of the whole crate with
 every unit test, and its memory grows with the crate. CI therefore builds
-the unit tests in parts. A unit-test module that belongs to part N is
-declared at the top level of its parent file with a part attribute under
-its `#[cfg(test)]`
+the unit tests in parts. A test module is a `mod` whose `cfg` attribute
+holds only in a test build (`#[cfg(test)]`, `#[cfg(all(test, unix))]`), and
+the outermost one is the unit: what it declares belongs to it. A test
+module that belongs to part N carries a part attribute under its test
+attribute
 
 ```rust
 #[cfg(test)]
@@ -167,26 +169,37 @@ and a CI unit row builds with `--features unit-split,unit-part-N`: it
 compiles part N's modules and every module that carries no part attribute,
 and leaves the other parts' modules out. Plain `cargo test` and a build with
 every feature compile every test, so nothing changes for a local run or for
-Clippy. The `#[cfg(test)]` line stays as it is: the source checks that know
+Clippy. The test attribute stays as it is: the source checks that know
 a test module by it still do.
 
-- A new test module can start with `#[cfg(test)]` alone: it compiles in
+- A new test module can start with its test attribute alone: it compiles in
   every part, and its tests run in the first part's row. The ungated modules
   have a line budget (`ungated_lines_budget` in
-  `ci/meerkat-meta-unit-parts.json`).
+  `ci/meerkat-meta-unit-parts.json`). A test module that holds no test of
+  its own (test support) is never assigned to a part and counts toward that
+  budget.
 - `python3 scripts/unit-test-parts.py apply` (from the repository root)
   writes the gates and the list together: a module that must share a part
   moves to it, and past the budget (or with `--rebalance`) it assigns the
   unassigned modules to the lightest part. `check` (run by
   `make ci-lanes-selftest`) fails when a module names a module of another
   part, when an ungated module names a gated one, when the budget is
-  exceeded, when the list and the gates differ, or when a line names a part
-  feature where the tool reads no part attribute, and says which.
+  exceeded, when the list and the gates differ, when a line names a part
+  feature where the tool reads no part attribute, or when the crate holds a
+  module the tool cannot read, and says which.
 - Write a part attribute only in the form above, or let `apply` write it:
-  one line, directly under the `#[cfg(test)]` of a top-level `mod`, with
-  nothing but one-line attributes between it and the `mod` line. In any
-  other place the module would compile in one part and run in no later
-  part's row, so `check` refuses it.
+  a line of its own among the attributes of an outermost test module of the
+  library. In any other place the module would compile in one part and run
+  in no later part's row, so `check` refuses it.
+- The tool reads every `mod` of the crate, whatever attributes, comments
+  and blank lines stand above it. It stops on a module it cannot read: one
+  declared inside a macro or a function body, a `mod NAME;` whose file it
+  does not find or that a second `mod` loads, a source file no `mod`
+  reaches, a module that an inner attribute or a `cfg_attr` makes
+  test-only, an inline module with `#[path]`, and a test attribute that
+  shares its line with other code. Such a module would compile in every
+  part and be counted nowhere. Declare a test module with a plain `mod`
+  under a test attribute on a line of its own.
 - A module that other test modules use for helpers either shares their part
   or stays ungated. `apply` keeps a module in its part while that is
   consistent, so adding one does not move the others.

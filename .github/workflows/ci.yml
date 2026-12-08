@@ -2339,11 +2339,16 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
+          TRANSITION_EXCLUSIVITY_MODE: ${{ matrix.transition_exclusivity_mode }}
           # One build job for a row whose packages name meerkat-meta (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in an integration lane"; exit 1; }
+          if [[ -n "${TRANSITION_EXCLUSIVITY_MODE}" ]]; then
+            scripts/check-transition-exclusivity-mode "${TRANSITION_EXCLUSIVITY_MODE}"
+            exit
+          fi
           if [[ "${META_ROW}" == "true" ]]; then
             export CARGO_BUILD_JOBS=1
           fi

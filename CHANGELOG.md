@@ -307,8 +307,7 @@ them.
   no session owns. The two are now written in one step, in every store
   (SQLite, in memory, external storage), so after such an interruption the
   create left nothing or everything. The stored events, their order and
-  their cursors are unchanged. A store that already holds a mob without its
-  owner is not repaired by this change.
+  their cursors are unchanged.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.

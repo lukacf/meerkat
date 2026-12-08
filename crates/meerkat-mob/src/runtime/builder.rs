@@ -9199,8 +9199,8 @@ impl MobBuilder {
 
     /// Bind create-time owner bridge-session lifecycle through generated
     /// `MobMachine` authority. The create writes the binding with the mob's
-    /// creation, in one step of the storage: a storage never holds the
-    /// creation of such a mob without its owner binding.
+    /// creation, in one step of the storage: it leaves the creation with
+    /// its owner binding, or neither.
     #[doc(hidden)]
     pub fn with_owner_bridge_session_create_authority(
         mut self,

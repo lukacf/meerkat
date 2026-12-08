@@ -89,7 +89,9 @@ file):
     tool does not read would compile in every part, counted nowhere.
 
 Assignment is sticky: a gated module keeps its part while that is
-consistent; an unassigned group goes to the lightest part.
+consistent; an unassigned group goes to the lightest part. The assignment
+is repeated on its own result until it rests, so one run of apply leaves
+nothing for a second.
 References are found by name, without expanding macros: a use this misses is
 a compile error of a part build, and a name matched by accident only keeps
 two modules together. A bare `NAME::` is read in the scope it stands in:
@@ -1019,9 +1021,25 @@ def unread_feature_lines(tree):
 
 
 def assign(tree, rebalance):
-    """Each candidate's part after apply (None: ungated). Returns {id: part}."""
+    """Each candidate's part after apply (None: ungated). Returns ({id: part}, {id: why it stays ungated}).
+
+    One pass reads the parts as they stand. A pass that moves a module
+    changes which parts name another module, so the passes repeat on their
+    own result until it rests: apply then rests after one run.
+    """
+    decided, pinned = assign_pass(tree, rebalance, {id(c): c["part"] for c in tree.candidates})
+    for _ in range(len(tree.candidates) + 1):
+        again, pinned = assign_pass(tree, False, decided)
+        if again == decided:
+            break
+        decided = again
+    return decided, pinned
+
+
+def assign_pass(tree, rebalance, parts):
+    """One pass of the assignment over the parts given (None: ungated)."""
     share = tree.config["shared_min_users"]
-    current = {id(c): (None if rebalance else c["part"]) for c in tree.candidates}
+    current = {id(c): (None if rebalance else parts[id(c)]) for c in tree.candidates}
     current = {key: (part if part is None or 1 <= part <= tree.parts else None) for key, part in current.items()}
     pinned = dict(tree.outside)
     over_budget = every_part_lines(tree, current) > tree.config["ungated_lines_budget"]

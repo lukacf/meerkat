@@ -49,6 +49,13 @@ them.
 
 ### Fixed
 
+- Image terminal classification guards now select exactly one outcome when
+  provider HTTP status and error code imply different failures. Existing
+  dispatch priority is preserved: timeout precedes HTTP cancellation, which
+  precedes safety filtering and refusal. This removes fifteen overlapping
+  transition pairs across Idle, Attached and Running without changing the
+  terminal outcomes returned by ordinary dispatch.
+
 - A mob create that answers an error leaves no mob behind. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
   session's delegation mob, temporary councils), a create that failed after
@@ -101,6 +108,18 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+
+- The WorkGraph reference and the stock `workgraph-workflow` skill say how a
+  `blocked` item ends. It holds no claim and cannot take one, so it is closed
+  directly with `workgraph_close`, with no claim first, by any caller that has
+  the tool and is given the item; `cancelled` and `failed` need no evidence,
+  and `completed` needs the item's completion policy satisfied. The skill told
+  agents to claim before shared work and that a blocked item cannot be
+  claimed, and did not say how one is closed; the reference described
+  `self_attest` by who may close, and neither it nor the guide said that a
+  completion policy decides a close as `completed` only. WorkGraph's
+  behaviour is unchanged: an agent that loads the skill is told one more
+  sentence.
 
 ### Security
 

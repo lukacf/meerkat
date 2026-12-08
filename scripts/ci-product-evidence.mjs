@@ -176,20 +176,25 @@ function singleJob(name) {
 // lists a lane job under when the job was skipped without one.
 const UNEXPANDED_ROW = { name: "${{ matrix.name }}", features: "${{ matrix.features }}" };
 
-// Whether a listed job is a lane wave the plan did not run: GitHub lists a
-// matrix job its `if:` skipped under the unexpanded name, which names no row,
-// and it is an unplanned wave when the plan's count for one of the lane jobs
-// that render that name (`waveCounts`, by ci.yml job key) is 0.
-function unplannedWave(job, waveCounts) {
-  if (job.conclusion !== "skipped" || !String(job.name).includes("${{")) return false;
+// How many lane waves the plan did not run are listed under `name`: GitHub
+// lists a matrix job its `if:` skipped once, under the unexpanded name, which
+// names no row, and the plan did not run a lane job whose count
+// (`waveCounts`, by ci.yml job key) is 0. Several jobs can render one name.
+function unplannedWaves(name, waveCounts) {
+  if (!String(name).includes("${{")) return 0;
   return Object.values(LANE_JOBS)
-    .filter((lane) => lane.name(UNEXPANDED_ROW) === job.name)
-    .some((lane) => lane.jobs.some((key) => waveCounts?.[key] === 0));
+    .filter((lane) => lane.name(UNEXPANDED_ROW) === name)
+    .reduce((count, lane) => count + lane.jobs.filter((key) => waveCounts?.[key] === 0).length, 0);
 }
 
 // The product_evidence of one run attempt: every job but the gate, with its
 // conclusion and its product (null when nothing names it); a skipped wave
 // the plan did not run is marked `unplanned`.
+// A wave the plan did run is listed the same way when a job it needs did not
+// succeed (the archived run wave after a failed archive build), and nothing
+// in the listing tells the two apart. So at most as many skipped jobs of a
+// name are marked as the plan left waves of that name out; any further one
+// stays unknown, which refuses the lane it belongs to.
 export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors, waveCounts = {} }) {
   const planned = new Map();
   for (const [lane, rows] of Object.entries(rowProducts ?? {})) {
@@ -205,6 +210,7 @@ export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors, wav
       planned.set(name, earlier && !same ? { product: null, downstream: false } : entry);
     }
   }
+  const marked = new Map();
   return {
     version: EVIDENCE_VERSION,
     plan_errors: planErrors,
@@ -219,7 +225,11 @@ export function recordEvidence({ rowProducts, jobs, failedLanes, planErrors, wav
           product: known?.product ?? null,
           downstream: known?.downstream ?? false,
         };
-        return !known && unplannedWave(entry, waveCounts) ? { ...entry, unplanned: true } : entry;
+        if (known || entry.conclusion !== "skipped") return entry;
+        const before = marked.get(entry.name) ?? 0;
+        if (before >= unplannedWaves(entry.name, waveCounts)) return entry;
+        marked.set(entry.name, before + 1);
+        return { ...entry, unplanned: true };
       }),
   };
 }

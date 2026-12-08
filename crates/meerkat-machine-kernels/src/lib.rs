@@ -78,3 +78,22 @@ pub mod test_oracle {
         TransitionRefusal,
     };
 }
+
+// Workspace test selections must enable the verification features they declare.
+#[cfg(all(
+    test,
+    not(all(feature = "test-oracle", feature = "transition-exclusivity-checks"))
+))]
+mod test_features_canary {
+    fn require<T>() {
+        const {
+            let _ = size_of::<T>();
+            assert!(
+                option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
+                "Workspace tests require `cargo test -p meerkat-machine-kernels --features test-oracle,transition-exclusivity-checks`"
+            );
+        }
+    }
+    #[used]
+    static REQUIRE: fn() = require::<()>;
+}

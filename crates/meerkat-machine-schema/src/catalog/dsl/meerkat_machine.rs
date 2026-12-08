@@ -10921,6 +10921,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_turn_channel_by_ref.get_cloned(provider_turn_ref))
         }
 
+        // A provider-turn start records the conversation start in the same
+        // transition. Later actions may remove provider turns, while the
+        // conversation-start map only grows. This separates context delivery
+        // deferred by an active turn from delivery awaiting a conversation.
+        invariant live_provider_turn_requires_started_conversation {
+            for_all(channel_id in self.live_provider_turn_by_channel.keys(),
+                self.live_conversation_started_channels.contains_key(channel_id))
+        }
+
         invariant live_assistant_turn_has_frozen_typed_attribution {
             self.live_assistant_interaction_by_turn.keys()
                 == self.live_assistant_turn_channel_by_ref.keys()
@@ -16223,6 +16232,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "operation_recorded" { self.model_routing_image_operation_phases.contains_key(operation_id) }
             guard "provider_http_error" { observation == RoutingImageTerminalObservation::ProviderHttpError }
             guard "cancelled_status" { http_status_code == Some(499) }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::Cancelled);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16247,6 +16262,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error_code == RoutingImageProviderErrorCode::OpenAiContentFilter
                 || error_code == RoutingImageProviderErrorCode::GeminiSafety
             }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::SafetyFiltered);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16270,6 +16297,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "refusal_code" {
                 error_code == RoutingImageProviderErrorCode::OpenAiModelRefusal
                 || error_code == RoutingImageProviderErrorCode::GeminiModelRefusal
+            }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
             }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::RefusedByProvider);

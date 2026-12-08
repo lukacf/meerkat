@@ -58112,7 +58112,12 @@ mod tests {
             )
             .with_session_service(svc.clone())
             .allow_ephemeral_sessions(true)
-            .with_network_member_comms()
+            // The seat takes its endpoint from a key of its own under this
+            // root, so it owes no boot. On network comms a seat's endpoint is
+            // owed, and the mob wakes the member for it as soon as the seat
+            // is made: that wake builds the session this row holds never
+            // built, a few milliseconds after the seat.
+            .with_member_comms_identity_root(root.path().join("member-comms"))
             .create()
             .await
             .expect("create the mob");

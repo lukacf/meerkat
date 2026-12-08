@@ -3786,6 +3786,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Idle`
 
@@ -3795,6 +3796,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Attached`
 
@@ -3804,6 +3806,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Running`
 
@@ -16784,6 +16787,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
+  - `not_capacity_slot`
   - `status_non_terminal`
   - `not_running_detached_job_wait`
   - `no_terminal_witnesses`
@@ -22174,6 +22178,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Idle`
@@ -22183,6 +22188,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Attached`
@@ -22192,6 +22198,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Running`
@@ -22201,6 +22208,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Retired`
@@ -22210,6 +22218,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Stopped`

@@ -1565,13 +1565,15 @@ jobs:
     # the generated machine crates peak above 13 GB. On Linux at four jobs the
     # same build took 72 to 81 minutes on the v0.9.4 to v0.9.6 prebuilds, and
     # the v0.9.7 prebuild was cancelled at the former 90-minute cap during
-    # Build and package, so the cap became 150 minutes. At four jobs the
-    # hosted runner was also lost twice on 2026-12-07, 41 and 65 minutes into
-    # the build, so the build now runs one job per 7 GiB of the runner's
-    # memory: two on the hosted runner (.github/actions/build-windows-cross,
-    # whose comment gives the basis). No duration at two jobs is measured
-    # yet, so the cap is 240 minutes until one is. The cross-compiled build
-    # still needs verification on a real Windows runner:
+    # Build and package, so the cap became 150 minutes. Between 2026-11-03
+    # and 2026-12-07, 17 four-job builds passed, four lost their runner 64
+    # to 67 minutes in, and one was shut down 41 minutes in: the build needs
+    # more memory than the hosted runner has. It now runs one job per 7 GiB
+    # of the runner's memory (two on the hosted runner) inside a memory
+    # limit of its own (.github/actions/build-windows-cross, whose comments
+    # give the readings, and scripts/run-memory-limited). A build that pages
+    # inside its limit is slow, so the cap is 240 minutes. The cross-compiled
+    # build still needs verification on a real Windows runner:
     # verify_windows_binaries runs the binaries there.
     runs-on: ubuntu-24.04
     permissions:

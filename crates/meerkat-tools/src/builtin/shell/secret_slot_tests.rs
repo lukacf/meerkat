@@ -445,6 +445,31 @@ fn part_shown<'a>(value: &'a str, text: &str) -> Option<&'a str> {
         .find(|part| text.contains(part))
 }
 
+/// A temporary directory's name is no place where a slot's value can stand.
+/// A result says where its command ran, and a name that happens to spell
+/// three characters in a row of the value is not a part of the value shown.
+/// The same characters anywhere else are, also right after such a name.
+#[test]
+fn a_temporary_directorys_name_is_not_taken_for_a_part_of_the_value() {
+    let part = &CUT_CANARY[4..7];
+
+    let in_the_name = format!(r#"{{"working_root":"/tmp/.tmp{part}abc/work"}}"#);
+    assert_eq!(
+        part_shown(CUT_CANARY, &in_the_name),
+        None,
+        "a temporary directory's name was searched: {in_the_name}"
+    );
+
+    let in_a_stream = format!(r#"{{"stdout":"{part}"}}"#);
+    assert_eq!(part_shown(CUT_CANARY, &in_a_stream), Some(part));
+    let after_the_name = format!("/tmp/.tmp{part}abc/{part}");
+    assert_eq!(part_shown(CUT_CANARY, &after_the_name), Some(part));
+    // `.tmp` with fewer than six letters and digits after it is not such a
+    // name.
+    let in_another_name = format!("/tmp/.tmp{part}/work");
+    assert_eq!(part_shown(CUT_CANARY, &in_another_name), Some(part));
+}
+
 /// `project`'s configuration with the short cap, declaring the row's slot
 /// with the value the cut rows judge.
 fn cut_config(project: &Path) -> Slotted {

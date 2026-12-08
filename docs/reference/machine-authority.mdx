@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 168 unresolved MeerkatMachine pairs and 64
+The CI profile currently leaves 153 unresolved MeerkatMachine pairs and 64
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1009,13 +1009,14 @@ by the caller's per-run cap, and uses the same worker and heap settings.
 
 The structural checker proves another 76 pairs exclusive, followed by the
 WorkDeclaredRows release pair through a positive existential condition, leaving
-289 unresolved pairs. This shrinks the baseline, without adding reachable-state
-coverage: the model inputs and bounds have not changed. The action-firing
-ratchet allows 101 unresolved pairs with neither action firing for
-MeerkatMachine and 77 for MobMachine, and zero for every other machine: 178 of
-289 in total. This is a different measurement from the 232 pairs blocked by
-empty domains. The nightly lane does not claim that all 289 pairs have been
-exercised, or that one representative owner covers every claim.
+289 unresolved pairs. Those checker improvements add no reachable-state
+coverage. The image terminal guard repair removes fifteen real overlaps,
+leaving 274 pairs, and adds a separate witness described below. The measured
+action-firing ratchet now allows 77 unresolved pairs with neither action firing
+for MeerkatMachine and 77 for MobMachine, and zero for every other machine: 154
+of 274 in total. This differs from the 217 pairs blocked by empty domains in
+the ordinary CI profiles. The nightly lane does not claim that all 274 pairs
+have been exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive
@@ -1169,6 +1170,35 @@ conversation-start update fails the named invariant. The Meerkat group alone
 runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
 100 local seconds for the witness and controls under the existing slow-runner
 projection and setup margin.
+
+Image terminal classification has its own supplemental witness. Original
+initialization, session registration, binding, run preparation and image-plan
+recording reach Idle, Attached and Running. Each phase explores every generated
+observation, error-code and provider-text value, with status absent, 0, 200,
+408, 499, 504 and the model's finite upper bound. The witness retains the
+canonical invariants and Deep cardinality bounds, limits execution to eight
+steps, and uses two explicit string payloads. The ordinary CI sweep is retained.
+
+All eight classification families must generate checked successors in all
+three phases. This requirement remains after their guards are structurally
+proved disjoint. A real TLC control removes the Running refusal action: the
+remaining paths satisfy the invariants but fail required action coverage.
+Five further controls restore the timeout/cancellation overlaps in generated
+actions and their companion predicates; each must violate
+`NoAmbiguousTransition`. The Make target runs these controls only in the
+Meerkat group, or when all groups are requested.
+The local witness took 23 seconds and the positive/negative controls plus
+profile contract took 136 seconds with four workers and a 10 GiB heap.
+The group reserves 175 additional local seconds. Applying the existing
+slow-runner factor, setup allowance and margin raises its limit from 70 to
+80 minutes; this is a projection, pending a hosted grouped run.
+
+The guards preserve the previous dispatch order, including raw native-error
+inputs carrying an HTTP status: timeout precedes HTTP cancellation, followed
+by safety filtering and provider refusal. A 4,536-case matrix checks the
+native generated authority and generic oracle against that previous order,
+including absent operations and the full Rust `u64` upper bound. These finite
+checks establish the stated cases, not all possible runtime histories.
 
 On main after 0.9.21, the non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by

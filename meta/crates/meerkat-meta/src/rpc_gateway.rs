@@ -27457,6 +27457,7 @@ mod host_app_routes_tests {
 mod gateway_console_nested_mob_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod gateway_lost_job_cancel_request_tests {
     //! A lost callback job whose cancel was requested, at the SDK gateway.
@@ -27649,6 +27650,7 @@ mod gateway_lost_job_cancel_request_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod gateway_session_not_held_jobs_tests {
     //! Stored jobs of a session the gateway's session service no longer holds.
@@ -31798,6 +31800,7 @@ mod stdio_connection_entry_tests {
 }
 
 #[cfg(all(test, feature = "openai-live"))]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod strict_live_private_owner_tests {
     //! The SDK gateway's strict live binding authority decides with the

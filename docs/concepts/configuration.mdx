@@ -743,8 +743,8 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
 
 On macOS, unrestricted networking permits the system DNS resolver and
 system CA files. On main after 0.9.21, it also permits the native trust
-service used to verify TLS certificates. The macOS 15 acceptance checks
-apply to unrestricted IP; they do not establish HTTPS support under a
+service used to verify TLS certificates. The successful HTTPS check on
+macOS 15 used unrestricted IP; it does not establish HTTPS support under a
 narrower policy. These allowances add no keychain service or writable paths;
 filesystem exclusions still apply.
 

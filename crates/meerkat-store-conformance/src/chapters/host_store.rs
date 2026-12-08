@@ -26,7 +26,7 @@ use meerkat_core::host_store::{
     ScopeUpdate, ScopeVersion, VersionedHead,
 };
 
-use crate::factory::HostStoreFactory;
+use crate::factory::{AcquireDrop, HostStoreFactory};
 use crate::failure::{ConformanceFailure, Steps};
 
 const CHAPTER: &str = "host_store";
@@ -328,6 +328,34 @@ where
     None
 }
 
+/// Drive a call as far as `point` says, with the task's own context, so a
+/// real store makes progress. Answers the outcome if the call finished
+/// before its drop point, and leaves it unfinished otherwise.
+async fn poll_until<F>(pending: &mut Pin<Box<F>>, point: AcquireDrop) -> Option<F::Output>
+where
+    F: Future + ?Sized,
+{
+    match point {
+        AcquireDrop::FirstWait => poll_up_to(pending, 1).await,
+        AcquireDrop::AfterWakes(wakes) => {
+            // Each `Pending` answered here hands the task back until the
+            // call wakes it: the next poll comes after one wake.
+            let mut left = wakes;
+            std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
+                Poll::Ready(outcome) => Poll::Ready(Some(outcome)),
+                Poll::Pending if left == 0 => Poll::Ready(None),
+                Poll::Pending => {
+                    left -= 1;
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        AcquireDrop::After(time) => tokio::time::timeout(time, pending.as_mut()).await.ok(),
+    }
+}
+
 /// A new handle loads what an earlier one committed: heads, versions, commit
 /// ids and rows; an absent scope loads nothing.
 async fn reopen(chapter: &mut Chapter<'_>, writer: &Writer) -> Result<(), ConformanceFailure> {
@@ -592,10 +620,10 @@ async fn kill(chapter: &mut Chapter<'_>, mut writer: Writer) -> Result<Writer, C
 /// an exclusive acquire waits out a live holder's lease and no longer.
 ///
 /// The row's first renew is the current holder's, which may have sat idle
-/// past its lease during the rows before it. It must succeed: a store
-/// refuses only a superseded token or one it never issued. A holder that
-/// stopped re-acquires instead of resuming on a renew, and that rule is
-/// Core's, not the store's.
+/// past its lease during the rows before it. It must succeed: a lapsed
+/// lease is no ground to refuse a renew, and no acquire is unfinished here.
+/// A holder that stopped re-acquires instead of resuming on a renew, and
+/// that rule is Core's, not the store's.
 async fn stale_fence(chapter: &mut Chapter<'_>, a: Writer) -> Result<Writer, ConformanceFailure> {
     const STEP: &str = "stale_fence";
     let steps = chapter.steps;
@@ -2173,13 +2201,34 @@ async fn reacquire_lists_another_writers_commits(
 /// acquire in its handle, but the handle's next acquires answer from what
 /// the store shows in their own call, as a new handle's would.
 ///
+/// The row runs once for each drop point: first at the acquire's first
+/// wait, then at every further point the factory names
+/// ([`HostStoreFactory::further_acquire_drops`]). Core's timeout can drop an
+/// acquire at any of its waits, and a pass sees what a handle keeps only as
+/// far as the acquire got by its drop point: a pass is necessary, not proof.
+/// The row tells the factory each answer it took
+/// ([`HostStoreFactory::row_note`]).
+async fn an_acquire_dropped_part_way(
+    chapter: &mut Chapter<'_>,
+    writer: Writer,
+) -> Result<Writer, ConformanceFailure> {
+    let mut points = vec![AcquireDrop::FirstWait];
+    points.extend(chapter.factory.further_acquire_drops());
+    let mut writer = writer;
+    for (index, point) in points.into_iter().enumerate() {
+        writer = an_acquire_dropped_at(chapter, writer, index + 1, point).await?;
+    }
+    Ok(writer)
+}
+
+/// One pass of [`an_acquire_dropped_part_way`]: the holder's acquire is
+/// dropped at `point`.
+///
 /// Every lease lapses first, so the acquire is exclusive with no holder in
-/// its way, and it is polled once. The row drops it at its first wait, where
-/// Core's timeout can drop it at any: a pass is necessary, not proof. One
-/// that answers at that poll is an ordinary grant, and the row checks
-/// nothing more. Otherwise the call is dropped, and the store says what it
-/// left by how it answers the holder's own token, first a commit and then a
-/// renew:
+/// its way. One that answers before its drop point is an ordinary grant, and
+/// the pass checks nothing more. Otherwise the call is dropped, and the
+/// store says what it left by how it answers the holder's own token, first
+/// a commit and then a renew:
 ///
 /// - served (the commit lands, the renew succeeds): no higher token is
 ///   granted, and after the renew the holder's lease is live again;
@@ -2197,7 +2246,7 @@ async fn reacquire_lists_another_writers_commits(
 /// before it refused it, other processes count that lease, for no longer
 /// than one declared lease: the new process is then first held by the
 /// holder's own token, and acquires again once every lease lapsed again.
-/// From then on a lease is live to the end of the row. The handle's next
+/// From then on a lease is live to the end of the pass. The handle's next
 /// exclusive acquire answers `Held`, naming that holder or a later one (a
 /// store with visibility lag may still grant the dropped call on a read
 /// that missed the lease), never a grant: not the grant the dropped call
@@ -2210,39 +2259,103 @@ async fn reacquire_lists_another_writers_commits(
 ///
 /// The dropped acquire is exclusive, not a takeover: a store may complete a
 /// request its caller dropped, and a takeover completed after this row's own
-/// would supersede it.
-async fn an_acquire_dropped_part_way(
+/// would supersede it. A store may complete a dropped exclusive acquire too,
+/// once no lease is live: in a pass after the first, the leases the pass
+/// lets lapse may let through an acquire that an earlier pass dropped. The
+/// pass's own acquire then answers `Held` by that grant before its drop
+/// point; the holder takes the fence over and the pass checks nothing more.
+/// In the first pass no acquire was dropped before, and that answer fails.
+async fn an_acquire_dropped_at(
     chapter: &mut Chapter<'_>,
     writer: Writer,
+    pass: usize,
+    point: AcquireDrop,
 ) -> Result<Writer, ConformanceFailure> {
     const STEP: &str = "an_acquire_dropped_part_way";
     let steps = chapter.steps;
+    let factory = chapter.factory;
+    let note = |line: String| factory.row_note(STEP, &format!("pass {pass}: {line}"));
     let Writer { store, token: held } = writer;
     chapter.factory.lapse_fence_leases().await?;
 
     let mut pending = store.acquire_fence(AcquireMode::Exclusive);
-    let early = poll_up_to(&mut pending, 1).await;
+    let early = poll_until(&mut pending, point).await;
     // A call still in flight is dropped here, part way.
     drop(pending);
     if let Some(answered) = early {
-        // The acquire answered at its first poll: an ordinary grant.
-        let grant = steps.wrap(STEP, answered)?;
-        steps.ensure(
-            STEP,
-            grant.token > held && grant.superseded_lease.is_zero(),
-            format!(
-                "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got {grant:?}"
-            ),
-        )?;
-        return Ok(Writer {
-            store,
-            token: grant.token,
-        });
+        return match answered {
+            // The acquire answered before its drop point: an ordinary grant.
+            Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => {
+                note(format!(
+                    "the acquire answered before its drop {point}, with token {}",
+                    grant.token
+                ));
+                Ok(Writer {
+                    store,
+                    token: grant.token,
+                })
+            }
+            // The leases this pass let lapse let through an acquire that an
+            // earlier pass dropped: its grant holds the fence, and nobody
+            // holds its answer. The holder takes the fence over.
+            Err(HostStoreError::Held { holder, remaining })
+                if pass > 1 && holder > held && !remaining.is_zero() =>
+            {
+                let holder_renewed = store.renew_fence(holder).await;
+                steps.ensure(
+                    STEP,
+                    holder_renewed == Ok(()),
+                    format!(
+                        "token {holder}, which the store named as the holder after every lease lapsed, must renew as the current token does: Held names a token the store granted, got {holder_renewed:?}"
+                    ),
+                )?;
+                let grant = steps.wrap(STEP, store.acquire_fence(AcquireMode::Takeover).await)?;
+                steps.ensure(
+                    STEP,
+                    grant.token > holder && !grant.superseded_lease.is_zero(),
+                    format!(
+                        "a takeover of the live holder {holder} must answer a token above it and the holder's remaining lease, got {grant:?}"
+                    ),
+                )?;
+                let renewed_after = store.renew_fence(held).await;
+                steps.ensure(
+                    STEP,
+                    renewed_after
+                        == Err(HostStoreError::FencedOut {
+                            current: grant.token,
+                        }),
+                    format!(
+                        "renewing token {held} after the takeover must answer FencedOut with token {}, got {renewed_after:?}",
+                        grant.token
+                    ),
+                )?;
+                note(format!(
+                    "the acquire answered before its drop {point}, held by token {holder}: an acquire dropped in an earlier pass was granted; a takeover answered token {}",
+                    grant.token
+                ));
+                Ok(Writer {
+                    store,
+                    token: grant.token,
+                })
+            }
+            answered => Err(steps.fail(
+                STEP,
+                format!(
+                    "an exclusive acquire after every lease lapsed must answer a token above {held} and supersede no lease, got {answered:?}"
+                ),
+            )),
+        };
     }
+    note(format!("the acquire was dropped {point}"));
 
     // What the dropped call left, as the store answers the holder's own
     // token: a commit first, then a renew.
-    let probe = scope_ref(&steps, STEP, ScopeKind::Session, "dropped-acquire-probe")?;
+    let probe = scope_ref(
+        &steps,
+        STEP,
+        ScopeKind::Session,
+        &format!("dropped-acquire-probe-{pass}"),
+    )?;
     let probe_id = chapter.mint(STEP)?;
     let batch = steps.wrap(
         STEP,
@@ -2254,8 +2367,22 @@ async fn an_acquire_dropped_part_way(
     )?;
     let committed = store.commit(&batch).await;
     let refused_naming = match &committed {
-        Ok(()) | Err(HostStoreError::Unavailable(_)) => None,
-        Err(HostStoreError::FencedOut { current }) => Some(*current),
+        Ok(()) => {
+            note(format!("a commit of the holder's token {held} landed"));
+            None
+        }
+        Err(HostStoreError::Unavailable(_)) => {
+            note(format!(
+                "a commit of the holder's token {held} answered Unavailable"
+            ));
+            None
+        }
+        Err(HostStoreError::FencedOut { current }) => {
+            note(format!(
+                "a commit of the holder's token {held} answered FencedOut naming token {current}"
+            ));
+            Some(*current)
+        }
         Err(error) => {
             return Err(steps.fail(
                 STEP,
@@ -2276,10 +2403,18 @@ async fn an_acquire_dropped_part_way(
     // The holder whose lease the store's answers made live, if any.
     let live = match &renewed {
         // No token above the holder's is granted, and its lease is live.
-        Ok(()) => Some(held),
+        Ok(()) => {
+            note(format!("a renew of the holder's token {held} succeeded"));
+            Some(held)
+        }
         // No token above the holder's is granted, and the holder was given
         // no lease.
-        Err(HostStoreError::Unavailable(_)) => None,
+        Err(HostStoreError::Unavailable(_)) => {
+            note(format!(
+                "a renew of the holder's token {held} answered Unavailable"
+            ));
+            None
+        }
         // The store granted the dropped call. Its token is the current one:
         // its renew succeeds, and its lease is live.
         Err(HostStoreError::FencedOut { current }) => {
@@ -2299,6 +2434,9 @@ async fn an_acquire_dropped_part_way(
                     "token {current}, which the store named in FencedOut after the holder's acquire was dropped, must renew as the current token does: FencedOut names a token the store granted, got {current_renewed:?}"
                 ),
             )?;
+            note(format!(
+                "a renew of the holder's token {held} answered FencedOut naming token {current}"
+            ));
             Some(current)
         }
         Err(error) => {
@@ -2333,16 +2471,28 @@ async fn an_acquire_dropped_part_way(
                         "an exclusive acquire held by token {held} must name lease left, and no more than the declared lease, got {remaining:?}"
                     ),
                 )?;
+                note(format!(
+                    "a new process's exclusive acquire was held by the holder's own token {held} for {remaining:?}, and every lease lapsed again"
+                ));
                 chapter.factory.lapse_fence_leases().await?;
                 answer = other.acquire_fence(AcquireMode::Exclusive).await;
             }
             match answer {
-                Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => grant.token,
+                Ok(grant) if grant.token > held && grant.superseded_lease.is_zero() => {
+                    note(format!(
+                        "a new process's exclusive acquire was granted token {}",
+                        grant.token
+                    ));
+                    grant.token
+                }
                 // The store granted the dropped call meanwhile, and its
                 // token holds the fence.
                 Err(HostStoreError::Held { holder, remaining })
                     if holder > held && !remaining.is_zero() =>
                 {
+                    note(format!(
+                        "a new process's exclusive acquire was held by token {holder}"
+                    ));
                     holder
                 }
                 answer => {
@@ -2363,6 +2513,9 @@ async fn an_acquire_dropped_part_way(
         Err(HostStoreError::Held { holder, remaining })
             if holder >= current && !remaining.is_zero() =>
         {
+            note(format!(
+                "the handle's exclusive acquire was held by token {holder}"
+            ));
             holder
         }
         Ok(grant) if grant.token <= current => {
@@ -2409,6 +2562,10 @@ async fn an_acquire_dropped_part_way(
             "a takeover of the live holder {holder} must answer the holder's remaining lease as the store records it in that call, got none"
         ),
     )?;
+    note(format!(
+        "the handle's takeover answered token {}, superseding a lease of {:?}",
+        grant.token, grant.superseded_lease
+    ));
     let renewed_after = store.renew_fence(held).await;
     steps.ensure(
         STEP,
@@ -2425,24 +2582,30 @@ async fn an_acquire_dropped_part_way(
     let shown = steps.wrap(STEP, store.load_head(&probe).await)?;
     match (&committed, &renewed) {
         // Acknowledged while no higher token was granted: it stays visible.
-        (Ok(()), Ok(()) | Err(HostStoreError::Unavailable(_))) => steps.ensure(
-            STEP,
-            shown
-                .as_ref()
-                .is_some_and(|head| head.commit_id == probe_id),
-            format!(
-                "a commit of token {held} acknowledged while no higher token was granted must stay visible after the acquires that followed, {probe} shows {shown:?}"
-            ),
-        )?,
+        (Ok(()), Ok(()) | Err(HostStoreError::Unavailable(_))) => {
+            steps.ensure(
+                STEP,
+                shown
+                    .as_ref()
+                    .is_some_and(|head| head.commit_id == probe_id),
+                format!(
+                    "a commit of token {held} acknowledged while no higher token was granted must stay visible after the acquires that followed, {probe} shows {shown:?}"
+                ),
+            )?;
+            note("the probe commit is visible".to_string());
+        }
         // Acknowledged, and a higher token was granted by the renew after
         // it: the chapter's last row holds a store to refusing a superseded
         // token's commit.
-        (Ok(()), _) => {}
-        (Err(error), _) => steps.ensure(
-            STEP,
-            shown.is_none(),
-            format!("a commit answered {error} applies nothing, yet {probe} shows {shown:?}"),
-        )?,
+        (Ok(()), _) => note("the probe commit is not judged".to_string()),
+        (Err(error), _) => {
+            steps.ensure(
+                STEP,
+                shown.is_none(),
+                format!("a commit answered {error} applies nothing, yet {probe} shows {shown:?}"),
+            )?;
+            note("the probe commit shows nowhere".to_string());
+        }
     }
     Ok(Writer {
         store,

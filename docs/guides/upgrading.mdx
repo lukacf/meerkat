@@ -152,7 +152,7 @@ does not implement work orders:
   on an order.
 - Its `rkat storage doctor` reports the `workgraph-orders` domain under
   `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
-  know. The next release knows the name.
+  know. This release knows the name.
 
 To return to the state before those orders, restore a backup of the whole
 realm taken with writers stopped before the first order was committed.
@@ -202,16 +202,14 @@ declared MCP server without a tool list defers that check). Before you step
 back, take these names out of the restrictions you added them to; the
 refusal goes away with them.
 
-## Upgrading from 0.9.19 to main
-
-What is said here is on main and in no published release.
+## Upgrading to 0.9.20
 
 This section is for systems running 0.9.19. The full list of changes is in
-the CHANGELOG under `## [Unreleased]`.
+the CHANGELOG under `## [0.9.20]`.
 
 ### WorkGraph waits: what to know before you roll back
 
-Main adds the `workgraph_wait` tool
+0.9.20 adds the `workgraph_wait` tool
 ([WorkGraph guide](/guides/workgraph#wait-with-a-deadline)).
 
 - Opening the store does not create a wait table. Recording a wait provisions
@@ -219,7 +217,7 @@ Main adds the `workgraph_wait` tool
   change the `workgraph` domain or its tables.
 - Each wait arms one schedule, named `workgraph wait <wait id>`, on the host
   runnable `meerkat.workgraph.wait.v1`. It is a row of the schedule store
-  and the host's own schedule: the schedule tools of a host built from main
+  and the host's own schedule: the schedule tools of a 0.9.20 host
   do not list it.
 
 Before rolling back, check whether 0.9.19 can open the realm. Independently
@@ -239,7 +237,7 @@ rolling back to 0.9.19 while waits are open has these effects:
   domain was stamped by a newer binary and 0.9.19 cannot certify its
   version. 0.9.19 neither reads nor writes that domain's rows; the warning
   is expected and nothing needs repair.
-- **The wait records remain.** When a host built from main serves the store again,
+- **The wait records remain.** When a 0.9.20 host serves the store again,
   it observes every wait whose deadline has passed once at start: a wait on
   an item that closed meanwhile ends as satisfied and wakes its waiter, and
   a wait whose deadline passed with the item open times out and wakes its
@@ -252,7 +250,7 @@ rolling back to 0.9.19 while waits are open has these effects:
   otherwise as ended by the close of the item, `item_closed` for a wait for
   evidence.
 
-A host built from main does not list the timer schedules, one per open
+A 0.9.20 host does not list the timer schedules, one per open
 wait; a host of 0.9.19 over the same store lists them as ordinary schedules
 (read from its source, not from a run of a released binary). Do not delete
 them as unknown; deleting one does not cancel its wait, and the host then
@@ -330,11 +328,12 @@ unchanged.
 
 ### Rolling back to 0.9.19: members admitted after the upgrade
 
-From main, on an installed Connect host. This is by reading the released
-source of 0.9.19 and main's tool list. No step back and forward was run,
-and it is not a qualification of the two side by side. It covers the step
-back, and only members admitted after the upgrade; it says nothing about
-what a step back does to members admitted before it.
+From 0.9.20, on an installed Connect host. This is by reading the released
+source of 0.9.19 and the tool list on main before 0.9.20 was released. No
+step back and forward was run, and it is not a qualification of the two side
+by side. It covers the step back, and only members admitted after the
+upgrade; it says nothing about what a step back does to members admitted
+before it.
 
 A member the host admitted dynamically after the upgrade records
 `send_status` among its native tools. A 0.9.19 host builds no such tool and
@@ -343,7 +342,7 @@ refuses that member's registration at its wake
 member reads Broken there, with `registration_refusal` in its status. By
 this read the Broken mark was found only in the running host's state, and
 no store file was found to hold it; a 0.9.19 host that is started again
-refuses the member again. That a host built from main then takes the member
+refuses the member again. That a 0.9.20 host then takes the member
 at its next wake was not run.
 
 By this read a refusal that completes leaves the member in its mob, with

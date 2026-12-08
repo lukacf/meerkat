@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use meerkat::SchedulePhase;
 
 use super::*;
-use crate::private_owners::{EndedPrivateMember, MemberEndSeat};
+use crate::private_owners::{EndedPrivateMember, MemberEndSeat, OwedFirstReadInTests};
 
 /// Whether `met` comes to hold ([`eventually`]); `what` is printed when it
 /// never does.
@@ -97,21 +97,51 @@ async fn deleted_within(launch: &Launch, schedule: &str, seconds: u64) -> bool {
     false
 }
 
+/// The launch's record owes a first read until what is handed back is
+/// dropped. Meanwhile a fire addressed to a name is kept: it is neither
+/// delivered nor read as an ended member's, and it is asked again under its
+/// claim.
+///
+/// A row takes it before a private member's retirement where that member's
+/// schedule is to be still stored once a later member holds the name. The
+/// roster holds a retiring member until its retirement ends, and the record
+/// knows the member's end from the retirement's start: a fire that came due
+/// in between would be addressed to a name the roster holds and read
+/// against a record that knows the ended member, so it would end the
+/// schedule there and then, before any later member is seated. How often
+/// that happens is a matter of how long a retirement takes against the
+/// schedule's interval.
+///
+/// A Console request waits for a first read the record owes and counts it
+/// overdue once its own bound has passed, so a row asks nothing of the
+/// Console while it holds one.
+fn fires_kept(launch: &Launch) -> OwedFirstReadInTests {
+    launch.mob().private_owners().owe_a_first_read_in_tests()
+}
+
 /// Whether the schedule is still stored when a member takes its name, so
 /// that its fire addressed to that member is what ends it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredAtTheSeating {
     /// The schedule was deleted before: no fire of it comes.
     No,
     /// The schedule is stored: its next fire is addressed to the member.
     Yes,
+    /// The schedule is stored, and no fire of it has been read since before
+    /// the member it was made for began to end ([`fires_kept`], whose value
+    /// is held here). The record's read succeeds once the later member is
+    /// seated, so the first fire that is read is addressed to that member.
+    YesWithItsFiresKept(OwedFirstReadInTests),
 }
 
 /// A shared member is seated under `name`, the name of the ended member
 /// that `schedule` was made for: nothing of the schedule reaches the
 /// member. A schedule that is still stored is waited for until its fire
 /// addressed to the member has ended it, and what the member holds is read
-/// then; for a schedule deleted before, four intervals of it pass first.
+/// then; for a schedule deleted before, nine seconds pass first (four
+/// intervals of a schedule that fires every two seconds).
+/// Where the row kept the schedule's fires
+/// ([`StoredAtTheSeating::YesWithItsFiresKept`]), the schedule is still
+/// stored at the seating, and its fires are read from then on.
 async fn a_later_holder_is_sent_nothing(
     launch: &Launch,
     name: &str,
@@ -140,15 +170,34 @@ async fn a_later_holder_is_sent_nothing(
         "the member seated under the name is private to no one",
     );
     match stored {
-        StoredAtTheSeating::Yes => launch.expect(
-            launch.deleted(schedule).await,
-            format!(
-                "the ended member's schedule is deleted by its fire addressed to the later \
-                 holder (it is {:?})",
-                launch.phase(schedule).await
-            ),
-        ),
         StoredAtTheSeating::No => tokio::time::sleep(Duration::from_secs(9)).await,
+        still_stored => {
+            if let StoredAtTheSeating::YesWithItsFiresKept(kept) = still_stored {
+                let phase = launch.phase(schedule).await;
+                launch.expect(
+                    phase == Some(SchedulePhase::Active),
+                    format!(
+                        "the ended member's schedule is still stored when the later holder is \
+                         seated (it is {phase:?})"
+                    ),
+                );
+                // The record's read succeeds: a fire addressed to the name
+                // is read against the record again.
+                drop(kept);
+                launch.expect(
+                    !launch.mob().private_owners().first_read_pending(),
+                    "the record owes no first read once the row's own has succeeded",
+                );
+            }
+            launch.expect(
+                launch.deleted(schedule).await,
+                format!(
+                    "the ended member's schedule is deleted by its fire addressed to the later \
+                     holder (it is {:?})",
+                    launch.phase(schedule).await
+                ),
+            );
+        }
     }
     let occurrences = launch.occurrences(schedule).await;
     println!(
@@ -381,13 +430,17 @@ impl crate::schedule_wiring::EndedMemberSchedules for FirstDeletesFail {
     }
 }
 
-/// A private side chat has a schedule that fires into it. The launch's
-/// follower of its private members' ends is the gateway's own over a
-/// schedule store whose first six deletes fail: more than the three tries
-/// one hand-over of an end makes, and more than two hand-overs make. When
-/// the owner closes the side chat the schedule is still deleted once the
-/// store takes the write, and nothing of it reaches a member seated under
-/// the name afterwards.
+/// A private side chat has a schedule that fires into it once, when it is
+/// made, and next an hour later. After that first fire the row needs none,
+/// and none can come due while the side chat retires, where a fire would be
+/// read as an ended member's and would end the schedule before the deletes
+/// below were all asked ([`fires_kept`] says why). The launch's follower of
+/// its private members' ends is the gateway's own over a schedule store
+/// whose first six deletes fail: more than the three tries one hand-over of
+/// an end makes, and more than two hand-overs make. When the owner closes
+/// the side chat the schedule is still deleted once the store takes the
+/// write, and nothing of it reaches a member seated under the name
+/// afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_side_chats_schedule_whose_deletes_failed_at_its_end_is_deleted_later() {
     let launch = boot("failed-deletes").await;
@@ -408,7 +461,7 @@ async fn a_private_side_chats_schedule_whose_deletes_failed_at_its_end_is_delete
         ))
         .await;
     let before = launch.seen.all().len();
-    let schedule = launch.make_schedule(SIDE_NAME, 2).await;
+    let schedule = launch.make_schedule(SIDE_NAME, 3600).await;
     launch.expect(
         launch.fired(before).await,
         "the schedule fires into the private side chat while it lives",
@@ -450,15 +503,21 @@ async fn a_private_side_chats_schedule_whose_deletes_failed_at_its_end_is_delete
 
 /// A private side chat has a schedule that fires into it. The launch's
 /// follower of its private members' ends is the gateway's own over a
-/// schedule store that refuses every delete it asks, so the schedule is
-/// still stored when the side chat has ended and a shared member is seated
-/// under its name. Nothing of the schedule reaches that member, and the
-/// schedule does not stay: its fire addressed to the name is not delivered
-/// and ends it.
+/// schedule store that refuses every delete it asks, and no fire of the
+/// schedule is read from before the side chat's retirement until a shared
+/// member is seated under its name ([`fires_kept`]): the schedule is still
+/// stored at that seating, whenever its interval puts a fire. The host
+/// retires the side chat, since nothing can be asked of the Console
+/// meanwhile; a side chat's end by its owner's close on the Console is what
+/// other rows of this rig follow. Nothing of the schedule reaches the later
+/// member, and the schedule does not stay: its fire addressed to the name
+/// is not delivered and ends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_no_end_could_delete_fires_into_no_later_holder_of_its_members_name() {
     let launch = boot("never-deleted").await;
-    let (app, owner) = private_side_chat(&launch).await;
+    // The side chat is forked on the Console, and nothing is asked of the
+    // Console after that.
+    let (_app, _owner) = private_side_chat(&launch).await;
     let failing = Arc::new(FirstDeletesFail {
         service: launch.attached.service.clone(),
         left: AtomicU32::new(u32::MAX),
@@ -481,11 +540,19 @@ async fn a_schedule_no_end_could_delete_fires_into_no_later_holder_of_its_member
         "the schedule fires into the private side chat while it lives",
     );
 
-    close(&launch, &app, &owner, SIDE_NAME).await;
+    // No fire of the schedule is read from here until the later holder is
+    // seated: one that came due while the side chat retires would end the
+    // schedule here.
+    let kept = fires_kept(&launch);
+    let retired = launch.retire(SIDE_NAME).await;
+    launch.expect(
+        retired.is_ok() && launch.gone(SIDE_NAME).await,
+        format!("the private side chat is retired: {retired:?}"),
+    );
     journal_followed(&launch, "never-deleted-mark").await;
     let phase = launch.phase(&schedule).await;
     println!(
-        "ROW: the side chat is closed and the journal's rows up to its end were followed: \
+        "ROW: the side chat has ended and the journal's rows up to its end were followed: \
          deletes the follower asked: {}; the schedule is {phase:?}",
         failing.asked.load(Ordering::SeqCst)
     );
@@ -497,7 +564,13 @@ async fn a_schedule_no_end_could_delete_fires_into_no_later_holder_of_its_member
         ),
     );
 
-    a_later_holder_is_sent_nothing(&launch, SIDE_NAME, &schedule, StoredAtTheSeating::Yes).await;
+    a_later_holder_is_sent_nothing(
+        &launch,
+        SIDE_NAME,
+        &schedule,
+        StoredAtTheSeating::YesWithItsFiresKept(kept),
+    )
+    .await;
     launch.finish().await;
 }
 
@@ -523,8 +596,11 @@ async fn delivered_once(launch: &Launch, schedule: &str) -> bool {
 /// member private to a person is then seated under the name and changes
 /// the schedule with its own schedule tools (a pause and a resume), and
 /// ends. The launch's follower is the gateway's own over a schedule store
-/// that refuses every delete it asks, so the schedule is still stored when
-/// a shared member is seated under the name. The schedule was made before
+/// that refuses every delete it asks, and the launch's record owes a first
+/// read from before the private member's retirement until a shared member
+/// is seated under the name, so that no fire of the schedule is read
+/// meanwhile ([`fires_kept`]), whenever its interval puts one there: the
+/// schedule is still stored at that seating. The schedule was made before
 /// the private member held the name and last changed while it did: nothing
 /// of it reaches the later member, and its fire addressed to the name ends
 /// it.
@@ -607,6 +683,10 @@ async fn a_schedule_a_private_member_changes_under_a_name_reaches_no_later_holde
             && stored.phase == SchedulePhase::Active,
         "the row's order holds: the private member changed the schedule and it is active",
     );
+    // No fire of the schedule is read from here until the later holder is
+    // seated: one that came due while the private member retires would end
+    // the schedule here.
+    let kept = fires_kept(&launch);
     let retired = launch.retire(name).await;
     launch.expect(
         retired.is_ok() && launch.gone(name).await,
@@ -627,7 +707,13 @@ async fn a_schedule_a_private_member_changes_under_a_name_reaches_no_later_holde
         ),
     );
 
-    a_later_holder_is_sent_nothing(&launch, name, &schedule, StoredAtTheSeating::Yes).await;
+    a_later_holder_is_sent_nothing(
+        &launch,
+        name,
+        &schedule,
+        StoredAtTheSeating::YesWithItsFiresKept(kept),
+    )
+    .await;
     launch.finish().await;
 }
 

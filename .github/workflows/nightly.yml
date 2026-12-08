@@ -854,7 +854,7 @@ jobs:
     needs: nushell-rows
     if: ${{ !cancelled() && !inputs.graph_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -866,7 +866,8 @@ jobs:
       # with 9.22 GiB peak RSS. One JVM + 1.15 GiB driving xtask + a 1-GiB
       # OS/runner reserve leaves 4.23 GiB of the hosted runner's 15.6 GiB.
       TLC_WORKERS: "4"
-      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4
+      # Java ignores TMPDIR; keep TLC temporary files in this job's directory.
+      JAVA_TOOL_OPTIONS: -Xmx10g -Xmn512m -XX:ParallelGCThreads=4 -Djava.io.tmpdir=${{ runner.temp }}
       # Separate from canonical verification. Same-host 4-worker/8-GiB
       # companion runs summed to 2889.36 s; SessionDocument took 914.33 s
       # versus 519.49 s original (1.760x). Scaling the earlier hosted 846 s
@@ -874,9 +875,12 @@ jobs:
       # hosted timings. 1.5 * 2077 rounded up to 300 s gives this 3300 s cap.
       # With the final heap/counter selection, all 29 sum to 3650.16 s;
       # SessionDocument takes 709.41 s and the other 28 total 2940.75 s.
-      # The controls' first local test build took 769 s; reserve 1800 s for
-      # setup/controls. That + the other 28 + this cap is 134.01 minutes,
-      # rounded up to 150. A timeout is INCOMPLETE, never a pass.
+      # On nine canonical models with identical state counts, hosted runners
+      # took 1.51x and 2.13x the local wall time on Dec 7 and Dec 6. Applying
+      # those factors to the companion sum projects 92/130 minutes; adding
+      # a 30-minute setup/control reserve gives 122/160. Allow 180 minutes.
+      # This remains a projection until this companion job runs hosted.
+      # A job timeout is cancellation, never a pass; a TLC cap is INCOMPLETE.
       TLC_RUN_CAP_SECS: "3300"
       MEERKAT_EXCLUSIVITY_TLC: "1"
     steps:
@@ -918,6 +922,13 @@ jobs:
           # pull-request lanes' sccache objects every night.
           cache-targets: "false"
           cache-on-failure: true
+
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+        env:
+          HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Setup TLC
         uses: ./.github/actions/setup-tlc-ci

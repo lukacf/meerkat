@@ -77,11 +77,13 @@
 //! or declaration priorities changed in that pass. Its 384 remaining entries
 //! included all 21 invariant-attributed pairs, with none reclassified.
 //!
-//! The generated TLC companions now check every arm with
-//! `NoAmbiguousTransition` under the CI/deep profile bounds. That check found
-//! a duplicate-versus-discarded SessionDocument overlap; its guard fix removes
-//! one more entry, leaving 383. These bounded checks do not prove the remaining
-//! pairs exclusive in every runtime state. Helper substitution also renames
+//! The separate nightly lane checks the generated TLC companions with
+//! `NoAmbiguousTransition` under `exclusivity-ci.cfg`; deeper companion profiles
+//! are available for explicit local runs and are not selected by CI. The check
+//! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
+//! removes one more entry, leaving 383. Three later Mob refusal exclusions
+//! bring the integrated baseline to 380. These bounded checks do not prove
+//! the remaining pairs exclusive in every runtime state. Helper substitution also renames
 //! quantified binders to avoid capturing argument bindings.
 //!
 //! Follow-up (0.9.22): triage the remaining `unproven-1811` entries (a checker
@@ -1629,11 +1631,8 @@ MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCu
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMember ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMemberUnreadableName ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionStaleFenceToken ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811

@@ -1150,7 +1150,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let job = doc["jobs"]["machine-verify-exclusivity"]
         .as_object()
         .expect("dedicated transition-exclusivity job");
-    assert_eq!(job["timeout-minutes"].as_u64(), Some(150));
+    assert_eq!(job["timeout-minutes"].as_u64(), Some(180));
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),
@@ -1158,7 +1158,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ("MEERKAT_EXCLUSIVITY_TLC", "1"),
         (
             "JAVA_TOOL_OPTIONS",
-            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4",
+            "-Xmx10g -Xmn512m -XX:ParallelGCThreads=4 -Djava.io.tmpdir=${{ runner.temp }}",
         ),
     ] {
         assert_eq!(env[name].as_str(), Some(value), "companion setting {name}");
@@ -1170,6 +1170,13 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             .iter()
             .any(|step| { step["run"].as_str() == Some("make machine-verify-exclusivity") }),
         "the nightly invokes the Make target that executes the real TLC controls"
+    );
+    assert!(
+        job["steps"].as_array().expect("steps").iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-cargo-tool-ci")
+                && step["with"]["tool"].as_str() == Some("nextest")
+        }),
+        "the real controls use nextest to reject an empty test selection"
     );
 }
 

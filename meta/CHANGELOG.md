@@ -26,11 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   characters for a word, five for a word matched inside a longer one)
   count characters, which is what they counted for ASCII. Limits: case is
   matched by Unicode's lower-case mapping, so `ß` and `ss` stay different;
-  the stopword list is English; the scripts that write no spaces between
-  their words (Chinese, Japanese with katakana included, Thai and others)
-  are served neither better nor worse than before: their characters still
-  separate words, so they give no words of their own. No stored record
-  changes, and tags are stored as before. See
+  the stopword list is English; a word of another script with a hyphen or
+  ASCII digits attached is read as its parts (`Санкт-Петербург` as `санкт`
+  and `петербург`), because ASCII digits, `_` and `-` belong to Latin
+  words; the scripts that write no spaces between their words (Chinese,
+  Japanese with katakana included, Thai and others) are served neither
+  better nor worse than before: their characters still separate words, so
+  they give no words of their own. No stored record changes, and tags are
+  stored as before. See
   [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
 
 ### Security

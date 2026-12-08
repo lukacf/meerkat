@@ -231,12 +231,14 @@ digits of one script. A combining mark counts with the letter it follows,
 and ASCII letters, digits, `-` and `_` count as Latin. So `blåbär`,
 `Москва`, `follow-up`, `snake_case` and `höst-2024` are each one word, and
 `API를` reads as the word `api` and one Korean character too short to be a
-word, because a word ends where another script begins. Every other
-character separates words. That includes the characters of the scripts that
-write no spaces between their words (Chinese, Japanese with katakana
-included, Thai and others): they are served neither better nor worse than
-before, so a word in Latin letters or digits inside such text is still
-read, and a query wholly in such a script leaves no word.
+word, because a word ends where another script begins. For the same reason
+a word of another script with a hyphen or ASCII digits attached reads as its
+parts: `Санкт-Петербург` gives the two words `санкт` and `петербург`. Every
+other character separates words. That includes the characters of the
+scripts that write no spaces between their words (Chinese, Japanese with
+katakana included, Thai and others): they are served neither better nor
+worse than before, so a word in Latin letters or digits inside such text is
+still read, and a query wholly in such a script leaves no word.
 
 To enumerate an identity's memory, read its manifest.
 `meta/agent_memory/manifest` (`manifest_agent_memory`,

@@ -2771,6 +2771,36 @@
         ]
       }
     ],
+    "specs/machines/detached_job/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
+    "specs/machines/detached_job/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "detached_delivery_profile_preserves_every_other_config_line",
+          "detached_delivery_tlc_detects_overlap_that_parent_profile_misses"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/detached_delivery.rs"
+        ]
+      }
+    ],
     "specs/machines/meerkat_machine/": [
       {
         "package": "xtask",
@@ -2779,13 +2809,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2810,13 +2843,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2828,13 +2864,16 @@
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
-          "live_context_deferral_tlc_requires_every_phase"
+          "live_context_deferral_tlc_requires_every_phase",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/live_context_deferral.rs"
+          "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs"
         ]
       }
     ],
@@ -2858,14 +2897,68 @@
           "live_context_deferral_profile_preserves_model_and_invariants",
           "live_context_deferral_tlc_detects_missing_conversation_start",
           "live_context_deferral_tlc_requires_every_phase",
-          "output_paths_land_under_canonical_specs_dirs"
+          "output_paths_land_under_canonical_specs_dirs",
+          "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
+          "recovery_cancellation_tlc_controls"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
+          "crates/xtask/src/machines/recovery_cancellation.rs",
           "crates/xtask/src/machines_tests.rs"
         ],
         "features": [
           "machine-authority"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
         ]
       }
     ],
@@ -2879,6 +2972,21 @@
         ],
         "sources": [
           "crates/meerkat-machine-codegen/tests/runtime_schema_parity.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
         ]
       }
     ],

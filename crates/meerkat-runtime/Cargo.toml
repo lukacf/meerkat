@@ -60,6 +60,8 @@ tokio_with_wasm = { workspace = true }
 winapi-util = { version = "0.1.11", optional = true }
 
 [features]
+# Non-shipping diagnostics for this crate’s own machine-driving tests.
+transition-exclusivity-checks = ["meerkat-machine-schema/transition-exclusivity-checks"]
 default = []
 local-authorization = ["dep:meerkat-authorization"]
 live = [
@@ -97,7 +99,7 @@ rusqlite = { workspace = true }
 # execution authority with their unit tests: without them a package-scoped
 # test run compiles those away and passes over fewer tests.
 [package.metadata.meerkat.standalone-tests]
-features = ["test-support", "sqlite-store", "live", "local-authorization"]
+features = ["transition-exclusivity-checks", "test-support", "sqlite-store", "live", "local-authorization"]
 # The README's command sets this thread stack, the workspace's
 # (.cargo/config.toml [env]); the suite is not checked at Rust's 2 MiB default.
 min-stack = 8388608

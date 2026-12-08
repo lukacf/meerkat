@@ -387,6 +387,18 @@ pub(crate) const MEMORY_ROOT_SPELLINGS: &[&str] = &["agent-memory", "agent-memor
 /// Ledger domain the per-realm memory databases stamp.
 pub(crate) const MEMORY_LEDGER_DOMAIN: &str = "meta-memory";
 
+/// Ledger domain of the review-by times a per-realm memory database may
+/// hold beside its memory tables. The store makes it at the first time that
+/// is set, never at an open, so a realm file holds it or does not, and both
+/// are in order: the inventory names the domain either way, without a
+/// version where the file does not hold it.
+pub(crate) const MEMORY_REVIEW_BY_LEDGER_DOMAIN: &str = "meta-memory-review-by";
+
+/// The ledger domains of a per-realm memory database, in the order the
+/// inventory names them.
+pub(crate) const MEMORY_LEDGER_DOMAINS: &[&str] =
+    &[MEMORY_LEDGER_DOMAIN, MEMORY_REVIEW_BY_LEDGER_DOMAIN];
+
 /// The name, below a memory root, of the directory that holds the agent
 /// memory of the mobs a launch hosts beside its launch mob: one directory
 /// per mob directly below it, each a store of its own with the realm files
@@ -2388,7 +2400,7 @@ fn sweep_memory_root(
         for db_path in realm_databases_in(&store_dir) {
             entry
                 .databases
-                .push(inspect_database(&db_path, &[MEMORY_LEDGER_DOMAIN], out));
+                .push(inspect_database(&db_path, MEMORY_LEDGER_DOMAINS, out));
         }
     }
 }
@@ -3215,6 +3227,12 @@ fn read_mob_creations(
         },
     )
 }
+
+/// Rows for the ledger domain of the review-by times in a realm's memory
+/// database.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod review_by_domain_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]

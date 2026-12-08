@@ -68,6 +68,7 @@ pub(crate) enum MemoryParamsError {
     ExpectedContentHashRequired,
     RationaleMustBeString,
     RationaleTooLong,
+    ReviewByMsMustBeTime,
     Index(MemoryIndexError),
 }
 
@@ -186,6 +187,11 @@ impl MemoryParamsError {
                 "rationale must be at most {} bytes",
                 crate::memory::review::MAX_REVIEW_RATIONALE_BYTES
             ),
+            MemoryParamsError::ReviewByMsMustBeTime => {
+                "review_by_ms must be a time in milliseconds since the Unix epoch (a \
+                 non-negative integer), or null to clear the record's review-by time"
+                    .to_string()
+            }
             MemoryParamsError::Index(MemoryIndexError::EntityRequired) => {
                 "entity must be a non-empty string".to_string()
             }
@@ -208,11 +214,23 @@ impl MemoryParamsError {
     }
 }
 
+/// What a remember or an update asks of the record's review-by time, by
+/// its `review_by_ms` member: absent keeps the time as it is, `null`
+/// clears it, and a number sets or moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ReviewByParam {
+    #[default]
+    Keep,
+    Clear,
+    Set(u64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentMemoryRememberRpcRequest {
     pub(crate) identity: AgentIdentity,
     pub(crate) realm: String,
     pub(crate) memory: NewAgentMemory,
+    pub(crate) review_by: ReviewByParam,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +268,7 @@ pub(crate) struct AgentMemoryUpdateRpcRequest {
     pub(crate) realm: String,
     pub(crate) target: AgentMemoryTarget,
     pub(crate) memory: NewAgentMemory,
+    pub(crate) review_by: ReviewByParam,
 }
 
 /// `meta/agent_memory/manifest` — tiered metadata index.
@@ -323,7 +342,24 @@ pub(crate) fn parse_agent_memory_remember_params(
         identity,
         realm,
         memory: NewAgentMemory { title, body, tags },
+        review_by: parse_review_by_ms(object)?,
     })
+}
+
+/// What a request asks of the record's review-by time ([`ReviewByParam`]).
+/// A `review_by_ms` that is neither a time nor `null` is refused before
+/// anything is written.
+fn parse_review_by_ms(
+    object: &serde_json::Map<String, Value>,
+) -> Result<ReviewByParam, MemoryParamsError> {
+    match object.get("review_by_ms") {
+        None => Ok(ReviewByParam::Keep),
+        Some(Value::Null) => Ok(ReviewByParam::Clear),
+        Some(value) => value
+            .as_u64()
+            .map(ReviewByParam::Set)
+            .ok_or(MemoryParamsError::ReviewByMsMustBeTime),
+    }
 }
 
 pub(crate) fn parse_agent_memory_update_params(
@@ -342,6 +378,7 @@ pub(crate) fn parse_agent_memory_update_params(
         realm,
         target: memory_target,
         memory: remember.memory,
+        review_by: remember.review_by,
     })
 }
 
@@ -665,40 +702,126 @@ pub(crate) async fn agent_memory_remember_answer(
 }
 
 /// The answer of `meta/agent_memory/recall`: the records the request
-/// selects, or the one record its `record_id` names.
+/// selects, or the one record its `record_id` names. A record that holds a
+/// review-by time carries it as `review_by_ms`; one that holds none is the
+/// record it always was.
 pub(crate) async fn agent_memory_recall_answer(
     identity_runtime: &crate::identity_first::IdentityRuntime,
     recall: AgentMemoryRecallRpcRequest,
 ) -> Result<Value, crate::identity_first::AgentMemoryError> {
     let realm = recall.request.realm.clone();
+    let identity = recall.request.identity.clone();
     let records = match &recall.record_id {
         Some(record_id) => identity_runtime
-            .recall_agent_memory_record(&realm, &recall.request.identity, record_id)
+            .recall_agent_memory_record(&realm, &identity, record_id)
             .await?
             .into_iter()
             .collect(),
         None => identity_runtime.recall_agent_memory(recall.request).await?,
     };
+    let times = review_by_times(identity_runtime, &realm, &identity).await?;
     let answers = records
         .iter()
-        .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+        .map(|record| {
+            with_review_by_ms(
+                serde_json::to_value(record).unwrap_or(Value::Null),
+                times.get(&record.memory_id),
+            )
+        })
         .collect();
     let records = with_record_ids(identity_runtime, &realm, answers, "memory_id").await;
     Ok(serde_json::json!({ "records": records }))
 }
 
-/// The answer of `meta/agent_memory/manifest`: the metadata rows.
-pub(crate) async fn agent_memory_manifest_answer(
+/// The review-by times of the records of `identity`'s own memory that hold
+/// one, by the id of each record's active revision: the id a recalled
+/// record and a manifest row carry.
+async fn review_by_times(
     identity_runtime: &crate::identity_first::IdentityRuntime,
     realm: &str,
-    rows: &[crate::memory::records::RecordMeta],
-) -> Value {
+    identity: &AgentIdentity,
+) -> Result<std::collections::HashMap<String, u64>, crate::identity_first::AgentMemoryError> {
+    Ok(identity_runtime
+        .agent_memory_review_by(realm, identity)
+        .await?
+        .into_iter()
+        .map(|time| (time.revision_id, time.review_by_ms))
+        .collect())
+}
+
+/// `answer` with the member `review_by_ms`, when its record holds a time.
+fn with_review_by_ms(mut answer: Value, review_by_ms: Option<&u64>) -> Value {
+    if let (Some(review_by_ms), Some(members)) = (review_by_ms, answer.as_object_mut()) {
+        members.insert("review_by_ms".to_string(), serde_json::json!(review_by_ms));
+    }
+    answer
+}
+
+/// The answer of `meta/agent_memory/manifest`: the metadata rows of the
+/// tier the request names. A row of a record that holds a review-by time
+/// carries it as `review_by_ms`; a row of a record that holds none is the
+/// row it always was, so an identity whose records hold no times gets the
+/// answer it always got.
+pub(crate) async fn agent_memory_manifest_answer(
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    manifest: AgentMemoryManifestRpcRequest,
+) -> Result<Value, crate::identity_first::AgentMemoryError> {
+    let rows = identity_runtime
+        .manifest_agent_memory(&manifest.realm, &manifest.identity, manifest.tier)
+        .await?;
+    let times = review_by_times(identity_runtime, &manifest.realm, &manifest.identity).await?;
     let answers = rows
         .iter()
-        .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
+        .map(|row| {
+            with_review_by_ms(
+                serde_json::to_value(row).unwrap_or(Value::Null),
+                times.get(&row.id),
+            )
+        })
         .collect();
-    let records = with_record_ids(identity_runtime, realm, answers, "id").await;
-    serde_json::json!({ "records": records })
+    let records = with_record_ids(identity_runtime, &manifest.realm, answers, "id").await;
+    Ok(serde_json::json!({ "records": records }))
+}
+
+/// The second step of a remember or an update that names `review_by_ms`:
+/// set, move or clear the review-by time of the record `memory_id` names in
+/// `identity`'s memory, as `author`, and say in `answer` what became of it.
+/// A request that names no `review_by_ms` gets `answer` as it is.
+///
+/// The record write is done by then and stays done, and what became of its
+/// time is never passed over in silence. The answer carries `review_by_ms`,
+/// the time the record holds now (`null` once cleared), or, where the time
+/// could not be stored, `review_by_not_stored` with the reason.
+pub(crate) async fn with_review_by_applied(
+    identity_runtime: &crate::identity_first::IdentityRuntime,
+    realm: &str,
+    identity: &AgentIdentity,
+    memory_id: &str,
+    review_by: ReviewByParam,
+    author: crate::memory::records::MemoryAuthor,
+    mut answer: Value,
+) -> Value {
+    use crate::identity_first::ReviewByOutcome;
+
+    let review_by_ms = match review_by {
+        ReviewByParam::Keep => return answer,
+        ReviewByParam::Clear => None,
+        ReviewByParam::Set(at_ms) => Some(at_ms),
+    };
+    let outcome = identity_runtime
+        .set_agent_memory_review_by(realm, identity, memory_id, review_by_ms, author)
+        .await;
+    let (member, value) = match outcome {
+        Ok(ReviewByOutcome::Set { review_by_ms, .. }) => {
+            ("review_by_ms", serde_json::json!(review_by_ms))
+        }
+        Ok(ReviewByOutcome::Held { reason }) => ("review_by_not_stored", serde_json::json!(reason)),
+        Err(err) => ("review_by_not_stored", serde_json::json!(err.to_string())),
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert(member.to_string(), value);
+    }
+    answer
 }
 
 /// The answer of `meta/agent_memory/update`.

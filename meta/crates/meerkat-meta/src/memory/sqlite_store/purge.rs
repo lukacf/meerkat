@@ -22,7 +22,9 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::{SqliteAgentMemoryStore, load_record_of_scope, mint_token, now_ms, sql_err};
+use super::{
+    SqliteAgentMemoryStore, first_revision_id, load_record_of_scope, mint_token, now_ms, sql_err,
+};
 use crate::identity_first::agent_memory::{
     AgentMemoryError, AgentMemoryPurgeError, AgentMemoryPurgeResult,
 };
@@ -84,6 +86,10 @@ impl SqliteAgentMemoryStore {
                     status: head.status.kind_str(),
                 }));
             }
+            // A purged record holds no review-by time. A forget by this
+            // store dropped it already; one by a binary that knows no times
+            // left its row, which goes here, by the record's id.
+            super::review_by::drop_time_of_record(&tx, &first_revision_id(&tx, &head.id)?)?;
             let author = serde_json::to_value(author)
                 .map_err(|err| AgentMemoryError::Parse(err.to_string()))?;
             let token = mint_token("purge");

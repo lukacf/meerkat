@@ -4810,6 +4810,11 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
+A candidate launch (`mob_composition.authority = "candidate"`) refuses this
+method in every risk tier, before its params are read, with `-32047`
+`candidate_launch`: the record of an evaluation is the authoritative
+launch's to make, so a candidate gives none.
+
 ### `meta/gating/decide`
 
 Approve, reject, or escalate a pending gated action.
@@ -5040,6 +5045,11 @@ not a rejection.
 ### `meta/gating/pending`
 
 List all pending gated actions awaiting approval.
+
+On a candidate launch (`mob_composition.authority = "candidate"`) this list
+and `meta/gating/audit` show the stored gating state as it is. A candidate
+applies no deadline, so a request whose deadline has passed is still listed,
+with no timeout row in the audit, until the authoritative launch applies it.
 
 While the gateway still owes a first read of who its members are private to
 (the read of its mobs' journals, and the memory store's read of the private

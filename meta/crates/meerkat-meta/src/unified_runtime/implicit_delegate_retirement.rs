@@ -30,6 +30,18 @@ impl UnifiedRuntime {
             .default_mob()
             .mob_runtime
             .implicit_delegate_retirement_overrides();
+        // A candidate launch retires no member: the delegates it finds idle
+        // are the authoritative launch's, whose sweep retires them. It
+        // attaches no opt-in store either: the opt-ins it holds are its own
+        // process's, and none it records, releases or carries is written to
+        // the store the authoritative launch reads.
+        if !self.default_mob().mob_runtime.speaks_for_composition() {
+            tracing::info!(
+                "candidate launch: the implicit delegate idle-retire sweep is not started, and \
+                 the stored idle-retire opt-ins are left as they are"
+            );
+            return;
+        }
         // Re-arm the sweep for members restored across a restart: their
         // opt-ins live in the durable metadata store, not in the roster.
         if let Some(overrides) = overrides.as_ref() {
@@ -39,14 +51,6 @@ impl UnifiedRuntime {
             if restored > 0 {
                 tracing::info!(restored, "restored idle-retire opt-ins for spawned members");
             }
-        }
-        // A candidate launch retires no member: the delegates it finds idle
-        // are the authoritative launch's, whose sweep retires them.
-        if !self.default_mob().mob_runtime.speaks_for_composition() {
-            tracing::info!(
-                "candidate launch: the implicit delegate idle-retire sweep is not started"
-            );
-            return;
         }
         let task = tokio::spawn(run_implicit_delegate_retirement(
             self.default_mob().mob_runtime.clone(),

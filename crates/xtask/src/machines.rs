@@ -44,6 +44,8 @@ mod image_terminal;
 mod live_context_deferral;
 mod live_token;
 mod mob_member_removal;
+mod mob_placed_completion_custody;
+mod mob_remote_turn_custody;
 mod recovery_cancellation;
 mod routing_handoff;
 mod run_start_release;
@@ -890,6 +892,63 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("submit-rejection coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_remote_turn_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Remote-turn custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("remote-turn custody coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_placed_completion_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture
+                        .output
+                        .push_str("[Placed-completion custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness
+                        .result?
+                        .context("placed-completion custody coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -5632,7 +5691,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 117,
+        (VerifyProfile::Ci, "MeerkatMachine") => 114,
         (VerifyProfile::Ci, "MobMachine") => 63,
         _ => 0,
     };
@@ -5701,8 +5760,8 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 36,
-        "MobMachine" => 64,
+        "MeerkatMachine" => 21,
+        "MobMachine" => 44,
         _ => 0,
     };
     if census.neither > ceiling {

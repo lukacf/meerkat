@@ -151,6 +151,8 @@ pub mod storage_provider;
 #[cfg(test)]
 mod test_diagnostics;
 #[cfg(test)]
+mod test_store_dump;
+#[cfg(test)]
 mod test_wait;
 #[cfg(test)]
 mod tool_application_test_support;

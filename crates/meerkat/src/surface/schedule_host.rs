@@ -2205,11 +2205,16 @@ impl SharedScheduleTargetAdapter {
                 }
                 // The stored spec is judged where its session would be
                 // built, whoever wrote it and whenever: a member no writer
-                // may write, or a realm that is not the schedule's own (the
-                // realm this host's schedule service stands in), builds no
-                // session. The occurrence fails naming the member, and the
-                // schedule stays for its writer to change.
-                if let Some(refusal) = create.fire_refusal(self.schedule_service.realm().as_ref()) {
+                // may write, a label this host keeps for itself, or a realm
+                // that is not the schedule's own (the realm this host's
+                // schedule service stands in), builds no session. The
+                // occurrence fails naming the member, and the schedule
+                // stays for its writer to change.
+                let own_realm = self.schedule_service.realm();
+                if let Some(refusal) = create
+                    .fire_refusal(own_realm.as_ref())
+                    .or_else(|| self.schedule_service.reserved_session_label_in(create))
+                {
                     return Err(immediate_delivery_failure(
                         occurrence,
                         format!("no session is created for this schedule: {refusal}"),
@@ -2218,6 +2223,21 @@ impl SharedScheduleTargetAdapter {
                         None,
                     ));
                 }
+                // The session stands in the schedule's own realm. A spec
+                // that names none is handed to the session host naming that
+                // realm, so no host's own default decides where a
+                // schedule's session is built. Where the service states no
+                // realm the spec is handed on as it is.
+                let in_own_realm;
+                let create = match (&create.realm_id, own_realm) {
+                    (None, Some(own_realm)) => {
+                        let mut named = create.clone();
+                        named.realm_id = Some(own_realm.as_str().to_string());
+                        in_own_realm = named;
+                        &in_own_realm
+                    }
+                    (Some(_), _) | (None, None) => create,
+                };
                 match self
                     .session_host
                     .materialize_session(occurrence, create)
@@ -12273,6 +12293,74 @@ mod tests {
                 vec![handed.map(str::to_string)],
                 "{case}: the realm the session host is asked to build in"
             );
+        }
+    }
+
+    /// A LABEL THE HOST KEEPS BUILDS NO SESSION AT THE FIRE. A stored create
+    /// spec that carries a label the host's schedule service keeps for
+    /// itself, as a label or as a label of the peer metadata, in any letter
+    /// case, builds no session: the occurrence ends `DeliveryFailed` as
+    /// `target_materialization_failed`, its detail names the key as the
+    /// spec writes it, and the session host is not asked to build anything.
+    /// On a host that kept no label the same spec builds.
+    #[tokio::test]
+    async fn a_fire_builds_no_session_from_a_stored_spec_with_a_label_the_host_keeps() {
+        let cases: [(&str, &str, fn(&mut SessionMaterializationSpec)); 3] = [
+            ("the kept label", "desk.owner", |spec| {
+                spec.labels.insert("desk.owner".into(), "someone".into());
+            }),
+            (
+                "the kept label in another letter case",
+                "Desk.Owner",
+                |spec| {
+                    spec.labels.insert("Desk.Owner".into(), "someone".into());
+                },
+            ),
+            (
+                "the kept label among the peer metadata's labels",
+                "desk.owner",
+                |spec| {
+                    spec.peer_meta =
+                        Some(meerkat_core::PeerMeta::default().with_label("desk.owner", "someone"));
+                },
+            ),
+        ];
+        for (case, key, write) in cases {
+            for kept in [true, false] {
+                let store = Arc::new(meerkat_schedule::MemoryScheduleStore::new())
+                    as Arc<dyn ScheduleStore>;
+                let service = ScheduleService::new(store);
+                let planned = planned_commissioned_occurrence(&service).await;
+                if kept {
+                    service.reserve_session_label("desk.owner");
+                }
+                let occurrence = with_stored_create_spec(planned, write);
+
+                let (phase, reason, detail, materialized) =
+                    deliver_under_host_agent(service, None, &occurrence).await;
+
+                if kept {
+                    assert_eq!(
+                        (phase, reason, materialized),
+                        (
+                            OccurrencePhase::DeliveryFailed,
+                            Some(DeliveryFailureReason::TargetMaterializationFailed),
+                            0
+                        ),
+                        "{case}: {detail:?}"
+                    );
+                    assert!(
+                        detail.as_deref().is_some_and(|detail| detail.contains(key)),
+                        "{case}: the detail names the key: {detail:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        (phase, reason, materialized),
+                        (OccurrencePhase::Completed, None, 1),
+                        "{case}, on a host that kept no label: {detail:?}"
+                    );
+                }
+            }
         }
     }
 

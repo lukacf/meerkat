@@ -556,9 +556,11 @@ fn writer_is_unrestricted(context: &meerkat_core::ToolDispatchContext) -> bool {
 /// writer's tools states it
 /// ([`meerkat_core::ToolDispatchContext::session_realm_stated`]), and no
 /// label, peer-metadata label or app-context key the host reserves
-/// ([`crate::SessionMaterializationSpec::turn_refusal`]). The same calls
-/// are refused for it ([`schedule_session_spec_not_allowed`]), under the
-/// host's allowance too: the allowance admits the writer, not the members.
+/// ([`crate::SessionMaterializationSpec::turn_refusal`]), nor a label this
+/// host keeps for itself ([`ScheduleService::reserve_session_label`]). The
+/// same calls are refused for it ([`schedule_session_spec_not_allowed`]),
+/// under the host's allowance too: the allowance admits the writer, not the
+/// members.
 ///
 /// A SCHEDULE THAT CREATES A HELPER. A target that spawns or forks a
 /// helper has the host create a helper at the fire, from the role the
@@ -656,11 +658,13 @@ pub(crate) async fn refuse_write_out_of_reach(
         return Err(schedule_session_creation_not_allowed(name));
     }
     // A writer that may have the host create a session still does not name
-    // or place it: the spec is held to what a session's turn may write.
-    if let Some(refusal) = target
-        .session_creation_spec()
-        .and_then(|create| create.turn_refusal(context.session_realm_stated()))
-    {
+    // or place it: the spec is held to what a session's turn may write, and
+    // to the labels this host keeps for itself.
+    if let Some(refusal) = target.session_creation_spec().and_then(|create| {
+        create
+            .turn_refusal(context.session_realm_stated())
+            .or_else(|| service.reserved_session_label_in(create))
+    }) {
         return Err(schedule_session_spec_not_allowed(name, &refusal));
     }
     // A helper target is asked about after the writer's reach, so a target
@@ -9425,6 +9429,67 @@ mod tests {
             "another realm through tools that state the writer's: {refused:?}"
         );
         assert_eq!(service.list().await.unwrap().len(), 2);
+    }
+
+    /// A LABEL THE HOST KEEPS IS NO MEMBER OF A CREATE SPEC A TURN WRITES.
+    /// Over a service whose host kept a session label, a session's turn
+    /// writes no create spec that carries it, as a label or as a label of
+    /// the peer metadata, in any letter case: the call is refused as the
+    /// other members a turn may not write are, and nothing is stored.
+    /// Another label is taken.
+    #[tokio::test]
+    async fn a_sessions_create_spec_carries_no_label_the_host_keeps() {
+        let writer = SessionId::new();
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.reserve_session_label("desk.owner");
+        let tools = ScheduleToolDispatcher::new(service.clone());
+        let stated = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+        };
+
+        for (case, create) in [
+            (
+                "the kept label",
+                json!({ "model": "claude-sonnet-4-5", "labels": { "desk.owner": "someone" } }),
+            ),
+            (
+                "the kept label in another letter case",
+                json!({ "model": "claude-sonnet-4-5", "labels": { "Desk.Owner": "someone" } }),
+            ),
+            (
+                "the kept label among the peer metadata's labels",
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "peer_meta": { "labels": { "desk.owner": "someone" } },
+                }),
+            ),
+        ] {
+            let answer = judged_call(
+                &tools,
+                &stated(),
+                "meerkat_schedule_create",
+                session_creating_request_with(create),
+            )
+            .await;
+            assert!(is_session_spec_refusal(&answer), "{case}: {answer:?}");
+        }
+        assert!(
+            service.list().await.unwrap().is_empty(),
+            "nothing is stored"
+        );
+
+        let taken = judged_call(
+            &tools,
+            &stated(),
+            "meerkat_schedule_create",
+            session_creating_request_with(
+                json!({ "model": "claude-sonnet-4-5", "labels": { "team": "reports" } }),
+            ),
+        )
+        .await;
+        assert!(taken.is_ok(), "another label is taken: {taken:?}");
     }
 
     /// A host that allows it by name lets every session's turn write, update

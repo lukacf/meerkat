@@ -88,6 +88,10 @@ pub struct ScheduleService {
     /// The realm this service's schedules stand in
     /// ([`Self::stand_in_realm`]). Shared by every clone.
     realm: Arc<std::sync::Mutex<Option<meerkat_core::RealmId>>>,
+    /// The session label keys the host keeps for itself
+    /// ([`Self::reserve_session_label`]), in lower case. Shared by every
+    /// clone.
+    reserved_session_labels: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// The refusal of a caller's schedule on a host runnable the host keeps for
@@ -644,6 +648,7 @@ impl ScheduleService {
                     .collect(),
             )),
             realm: Arc::new(std::sync::Mutex::new(None)),
+            reserved_session_labels: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -668,6 +673,86 @@ impl ScheduleService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Keep the session label `key` for the host: a label the host itself
+    /// writes on a session and reads as a fact about it. From now on no
+    /// schedule of this service carries it in the create spec of a session
+    /// created on demand, as a label or as a label of the session's peer
+    /// metadata, in any letter case. A create and an update through this
+    /// service refuse such a target as an invalid schedule, the schedule
+    /// tools over it refuse it from a session's turn, and the fire of a
+    /// schedule that holds one builds no session
+    /// ([`Self::reserved_session_label_in`]). Every clone of this service
+    /// shares the list. It holds exactly the keys handed in, beside the
+    /// keys every host reserves
+    /// ([`crate::SessionMaterializationSpec::reserved_member`]).
+    pub fn reserve_session_label(&self, key: impl Into<String>) {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.into().to_ascii_lowercase());
+    }
+
+    /// The keys a host kept ([`Self::reserve_session_label`]), in lower
+    /// case and in order.
+    pub fn reserved_session_labels(&self) -> Vec<String> {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The refusal of `create` when it carries a label the host keeps for
+    /// itself ([`Self::reserve_session_label`]), among its labels or among
+    /// the labels of its peer metadata, in any letter case. It names the
+    /// key as the spec writes it.
+    pub fn reserved_session_label_in(
+        &self,
+        create: &crate::SessionMaterializationSpec,
+    ) -> Option<crate::SessionSpecRefusal> {
+        let kept = self
+            .reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.is_empty() {
+            return None;
+        }
+        let kept_key = |labels: &std::collections::BTreeMap<String, String>| {
+            labels
+                .keys()
+                .find(|key| kept.contains(&key.to_ascii_lowercase()))
+                .cloned()
+        };
+        if let Some(key) = kept_key(&create.labels) {
+            return Some(crate::SessionSpecRefusal::ReservedLabel { key });
+        }
+        create
+            .peer_meta
+            .as_ref()
+            .and_then(|peer_meta| kept_key(&peer_meta.labels))
+            .map(|key| crate::SessionSpecRefusal::ReservedPeerMetaLabel { key })
+    }
+
+    /// Refuse a target whose create spec this host builds no session from
+    /// for a reason of its own: a label the host keeps for itself
+    /// ([`Self::reserved_session_label_in`]). What every host refuses is
+    /// the request's own validation
+    /// ([`crate::TargetBinding::validate_public_api`]). A target that
+    /// creates no session, and an update that writes no target, pass.
+    fn refuse_create_spec_the_host_does_not_build(
+        &self,
+        target: Option<&TargetBinding>,
+    ) -> Result<(), ScheduleDomainError> {
+        match target
+            .and_then(TargetBinding::session_creation_spec)
+            .and_then(|create| self.reserved_session_label_in(create))
+        {
+            Some(refusal) => Err(ScheduleDomainError::InvalidSchedule(refusal.to_string())),
+            None => Ok(()),
+        }
     }
 
     /// Keep the host runnable `runnable` for the host: from now on a
@@ -1212,6 +1297,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(Some(&request.target))?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, None).await?;
@@ -1379,6 +1465,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, Some(schedule_id))
@@ -1476,6 +1563,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         if let Some(target) = &request.target {
             self.refuse_undeliverable_identity_target(target).await?;
         }
@@ -5234,6 +5322,107 @@ mod tests {
         };
 
         assert_eq!(spec.model, "claude-sonnet-4-6");
+    }
+
+    /// A target that creates a session from `write`'s create spec.
+    fn session_created_from(write: impl FnOnce(&mut SessionMaterializationSpec)) -> TargetBinding {
+        let mut target = materialize_on_demand_target("scheduled prompt");
+        if let TargetBinding::Session(binding) = &mut target
+            && let SessionTargetBinding::MaterializeOnDemandSession { create, .. } =
+                binding.as_mut()
+        {
+            write(create);
+        }
+        target
+    }
+
+    /// A LABEL THE HOST KEEPS IS NO MEMBER OF A CREATE SPEC. A service whose
+    /// host kept a session label takes no create and no update whose create
+    /// spec carries it, as a label or as a label of the peer metadata, in
+    /// any letter case: the write is refused as an invalid schedule that
+    /// names the key as the spec writes it, and nothing is stored or
+    /// changed. Another label is taken, and a service whose host kept none
+    /// takes the same spec.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_with_a_label_its_host_keeps() {
+        let with_target = |name: &str, target: TargetBinding| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = target;
+            request
+        };
+        let specs: [(&str, fn(&mut SessionMaterializationSpec)); 3] = [
+            ("desk.owner", |spec| {
+                spec.labels.insert("desk.owner".into(), "someone".into());
+            }),
+            ("Desk.Owner", |spec| {
+                spec.labels.insert("Desk.Owner".into(), "someone".into());
+            }),
+            ("desk.owner", |spec| {
+                spec.peer_meta =
+                    Some(meerkat_core::PeerMeta::default().with_label("desk.owner", "someone"));
+            }),
+        ];
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        service.reserve_session_label("Desk.Owner");
+        assert_eq!(
+            service.reserved_session_labels(),
+            vec!["desk.owner".to_string()]
+        );
+        let own = service
+            .create(with_target(
+                "another-label",
+                session_created_from(|spec| {
+                    spec.labels.insert("team".into(), "reports".into());
+                }),
+            ))
+            .await
+            .expect("another label is taken");
+
+        for (key, write) in specs {
+            let refused = service
+                .create(with_target("kept-label", session_created_from(write)))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "a create that carries {key} is refused naming it: {refused:?}"
+            );
+            let refused = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(session_created_from(write)),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "an update that carries {key} is refused naming it: {refused:?}"
+            );
+        }
+        assert_eq!(
+            service.list().await.expect("list"),
+            vec![own],
+            "nothing is stored and nothing is changed"
+        );
+
+        let keeps_none = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        for (index, (key, write)) in specs.into_iter().enumerate() {
+            keeps_none
+                .create(with_target(
+                    &format!("kept-by-no-host-{index}"),
+                    session_created_from(write),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("a host that kept no label takes {key}: {error:?}"));
+        }
     }
 
     /// A create-time identity judgement a test fixes.

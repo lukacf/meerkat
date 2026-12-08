@@ -2759,6 +2759,20 @@
           "crates/xtask/src/machines.rs",
           "crates/xtask/src/machines_test_support.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:machines_contracts",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "bundled_verification_outputs_match_committed_canonical_artifacts"
+        ],
+        "sources": [
+          "crates/xtask/tests/machines_contracts.rs"
+        ]
       }
     ],
     "specs/machines/README.md": [
@@ -2813,7 +2827,11 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2823,7 +2841,9 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ]
       }
     ],
@@ -2852,7 +2872,11 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2862,7 +2886,9 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ]
       }
     ],
@@ -2878,7 +2904,11 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
         ],
         "features": [
           "machine-authority"
@@ -2888,7 +2918,9 @@
           "crates/xtask/src/machines/image_terminal.rs",
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
-          "crates/xtask/src/machines/recovery_cancellation.rs"
+          "crates/xtask/src/machines/recovery_cancellation.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ]
       }
     ],
@@ -2916,7 +2948,11 @@
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
-          "recovery_cancellation_tlc_controls"
+          "recovery_cancellation_tlc_controls",
+          "image_admission_profile_preserves_model_and_requires_all_admissions",
+          "image_admission_tlc_controls",
+          "live_token_profile_preserves_model_and_requires_all_admissions",
+          "live_token_tlc_controls"
         ],
         "sources": [
           "crates/xtask/src/machines/live_context_deferral.rs",
@@ -2924,7 +2960,9 @@
           "crates/xtask/src/machines/run_start_release.rs",
           "crates/xtask/src/machines/routing_handoff.rs",
           "crates/xtask/src/machines/recovery_cancellation.rs",
-          "crates/xtask/src/machines_tests.rs"
+          "crates/xtask/src/machines_tests.rs",
+          "crates/xtask/src/machines/image_admission.rs",
+          "crates/xtask/src/machines/live_token.rs"
         ],
         "features": [
           "machine-authority"
@@ -2938,13 +2976,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -2955,13 +2996,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -2972,13 +3016,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3000,13 +3047,16 @@
         "scope": "target",
         "tests": [
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/submit_rejection.rs"
         ]
       }
     ],
@@ -3080,6 +3130,17 @@
         ],
         "sources": [
           "crates/meerkat-cli/tests/slim_feature_graph.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "cargo_backed_steps_pass_each_packages_test_features"
+        ],
+        "sources": [
+          "crates/xtask/src/machines_tests.rs"
         ]
       }
     ],

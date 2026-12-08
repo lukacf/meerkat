@@ -72,6 +72,12 @@ use crate::mob_handle_runtime::PreBuildHook;
 /// Events read per page while a mob's event log is read.
 const SEED_PAGE: usize = 512;
 
+/// How many pages of a mob's journal one read on for a name takes at most
+/// ([`PrivateOwners::read_on_up_to`]), [`SEED_PAGE`] rows each. A journal
+/// that holds more rows past the newest the record has noted under the
+/// name is read on at the next call.
+const READ_ON_PAGES: usize = 4;
+
 /// The longest wait between two tries of a durable read that failed.
 const SEED_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -349,10 +355,22 @@ pub(crate) enum HolderStep {
     /// one. `ephemeral` for a member that ends with its retirement (a side
     /// chat, a helper, a fork); a member seated as a durable identity is
     /// retired and seated again by rebuilds that keep its agent.
+    /// `generation` is the generation the row seats its member at, which
+    /// the mob's roster holds for that member too
+    /// ([`PrivateOwners::has_not_read_up_to`]); `None` for a step no row
+    /// of a journal was read for.
     Seated {
         owner: Option<String>,
         ephemeral: bool,
         seated_as: SeatedAs,
+        generation: Option<meerkat_mob::Generation>,
+    },
+    /// The member under the name was moved from one generation to another
+    /// where it sits, with no seating of its own: a row journals of earlier
+    /// releases hold. The same member holds the name on.
+    Moved {
+        from: meerkat_mob::Generation,
+        to: meerkat_mob::Generation,
     },
     /// The member under the name was retired, by a retirement that seats no
     /// next member under the name and records no cause: the end of an
@@ -412,8 +430,21 @@ impl MemberJournalStep {
                     role: String::new(),
                     labels: labels.clone(),
                 },
+                generation: None,
             },
         }
+    }
+
+    /// This seating, of a member seated at `generation`.
+    fn at_generation(mut self, generation: meerkat_mob::Generation) -> Self {
+        if let HolderStep::Seated {
+            generation: seated_at,
+            ..
+        } = &mut self.step
+        {
+            *seated_at = Some(generation);
+        }
+        self
     }
 
     /// [`Self::seated`], of a member of the role `role`.
@@ -435,28 +466,48 @@ impl MemberJournalStep {
     }
 
     /// What `event`, a row of a mob's journal, says of who holds a member's
-    /// name. A spawn seats a member. A retirement start that carries no
-    /// rotation and keeps no topology for a successor retires it: with no
-    /// cause recorded (the test [`PrivateOwners::observe_mob_event`] applies
-    /// to an end), or as the end of its identity entry (removed, unlisted).
-    /// Every other row says nothing of it.
+    /// name. A spawn seats a member, at the generation the row carries. A
+    /// retirement start that carries no rotation and keeps no topology for
+    /// a successor retires it: with no cause recorded (the test
+    /// [`PrivateOwners::observe_mob_event`] applies to an end), or as the
+    /// end of its identity entry (removed, unlisted). A reset of a member
+    /// where it sits moves it to another generation. Every other row says
+    /// nothing of it.
     pub(crate) fn of_event(event: &meerkat_mob::MobEvent) -> Option<Self> {
         let at_ms = u64::try_from(event.timestamp.timestamp_millis()).unwrap_or(0);
         match &event.kind {
-            meerkat_mob::MobEventKind::MemberSpawned(spawned) => Some(Self::seated_as(
-                event.mob_id.as_str(),
-                spawned.agent_identity.as_str(),
-                spawned.role.as_ref(),
-                &spawned.labels,
-                matches!(
-                    spawned.continuity_intent,
-                    meerkat_mob::SpawnContinuityIntent::Ephemeral
-                ) || spawned
-                    .labels
-                    .contains_key(crate::side_chat::SIDE_CHAT_OF_LABEL),
-                event.cursor,
+            meerkat_mob::MobEventKind::MemberSpawned(spawned) => Some(
+                Self::seated_as(
+                    event.mob_id.as_str(),
+                    spawned.agent_identity.as_str(),
+                    spawned.role.as_ref(),
+                    &spawned.labels,
+                    matches!(
+                        spawned.continuity_intent,
+                        meerkat_mob::SpawnContinuityIntent::Ephemeral
+                    ) || spawned
+                        .labels
+                        .contains_key(crate::side_chat::SIDE_CHAT_OF_LABEL),
+                    event.cursor,
+                    at_ms,
+                )
+                .at_generation(spawned.generation),
+            ),
+            meerkat_mob::MobEventKind::MemberReset {
+                agent_identity,
+                previous_generation,
+                new_generation,
+                ..
+            } => Some(Self {
+                mob_id: event.mob_id.to_string(),
+                member: agent_identity.to_string(),
+                cursor: event.cursor,
                 at_ms,
-            )),
+                step: HolderStep::Moved {
+                    from: *previous_generation,
+                    to: *new_generation,
+                },
+            }),
             meerkat_mob::MobEventKind::MemberRetirementStarted {
                 agent_identity,
                 rotation,
@@ -704,6 +755,20 @@ pub(crate) enum HoldersBetween {
     Said(HolderThen),
 }
 
+/// How a read of a mob's journal on for a name ended
+/// ([`PrivateOwners::read_on_up_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOn {
+    /// The record holds what the journal says of the name up to the member
+    /// the mob's roster holds under it, or the journal says no more of the
+    /// name.
+    Read,
+    /// The journal holds more rows past the newest the record has noted
+    /// under the name than one read takes ([`READ_ON_PAGES`]): the read is
+    /// taken up from where it stopped at the next call.
+    More,
+}
+
 /// Whether `at_ms` is the moment a member private to one person was seated
 /// after a member private to another person, among `seatings` (each with
 /// its time and the person its member is private to, oldest first).
@@ -879,9 +944,32 @@ impl NameHolders {
             .find(|noted| match noted.step {
                 HolderStep::Removed => true,
                 HolderStep::Retired => ephemeral,
-                HolderStep::Seated { .. } => false,
+                HolderStep::Seated { .. } | HolderStep::Moved { .. } => false,
             })
             .map(|noted| noted.at_ms)
+    }
+
+    /// The generation the newest seating noted under the name is at: the
+    /// one its row carried, moved on by each move noted after it that
+    /// starts from it. `None` where no seating is noted, and where the
+    /// newest one's row carried no generation.
+    fn newest_seating_generation(&self) -> Option<meerkat_mob::Generation> {
+        let newest = self
+            .0
+            .iter()
+            .rposition(|noted| matches!(noted.step, HolderStep::Seated { .. }))?;
+        let HolderStep::Seated { generation, .. } = &self.0.get(newest)?.step else {
+            return None;
+        };
+        let mut seated_at = (*generation)?;
+        for noted in self.0.iter().skip(newest + 1) {
+            if let HolderStep::Moved { from, to } = noted.step
+                && from == seated_at
+            {
+                seated_at = to;
+            }
+        }
+        Some(seated_at)
     }
 
     /// The index of the seating the journal's row `cursor` follows.
@@ -1354,6 +1442,12 @@ struct Inner {
     journal_times: RwLock<BTreeMap<String, JournalTimes>>,
     /// How many journal rows `holders` have noted: it changes with them.
     holders_noted: std::sync::atomic::AtomicU64,
+    /// How far each read of a mob's journal on for a name has come
+    /// ([`PrivateOwners::read_on_up_to`]): the journal's cursor it reached,
+    /// by the name's key. In memory only, as the record is. Dropped with
+    /// the journal of a mob created anew under its id
+    /// ([`PrivateOwners::forget_the_journal_of`]). Locked after `holders`.
+    read_on: RwLock<BTreeMap<MemberKey, u64>>,
     /// Set once the launch said that it composes the mobs its host
     /// creates ([`PrivateOwners::the_launch_composes_its_hosts_mobs`]).
     composes_hosts_mobs: std::sync::OnceLock<()>,
@@ -1389,6 +1483,10 @@ struct Inner {
     /// still fail ([`PrivateOwners::fail_member_history_reads_in_tests`]).
     #[cfg(test)]
     history_reads_to_fail: std::sync::atomic::AtomicU32,
+    /// Test builds only: how many reads of a mob's journal on for a name
+    /// still fail ([`PrivateOwners::fail_reads_on_in_tests`]).
+    #[cfg(test)]
+    reads_on_to_fail: std::sync::atomic::AtomicU32,
     /// Test builds only: where the seed stands still, once a test asked for
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
@@ -3128,6 +3226,17 @@ impl PrivateOwners {
     pub(crate) fn fail_member_history_reads_in_tests(&self, reads: u32) {
         self.inner
             .history_reads_to_fail
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: the next `reads` reads of a mob's journal on for a
+    /// name fail, as a journal that cannot be read answers
+    /// ([`Self::read_on_up_to`]); the reads after them are the journal's
+    /// own again.
+    #[cfg(test)]
+    pub(crate) fn fail_reads_on_in_tests(&self, reads: u32) {
+        self.inner
+            .reads_on_to_fail
             .store(reads, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -5150,6 +5259,13 @@ impl PrivateOwners {
         let had_rows = journals.remove(mob_id).is_some();
         let names = holders.len();
         holders.retain(|(mob, _), _| mob != mob_id);
+        // The cursors the reads on for its names reached are the earlier
+        // mob's journal's too.
+        self.inner
+            .read_on
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(mob, _), _| mob != mob_id);
         if had_rows || holders.len() != names {
             // What the record hands of who held a name changed.
             self.inner
@@ -5311,6 +5427,140 @@ impl PrivateOwners {
     /// ended private member held from any other.
     pub(crate) fn reads_who_held_names_in(&self, mob_id: &str) -> bool {
         !self.first_read_pending() && self.has_read_the_mob(mob_id)
+    }
+
+    /// Whether this record has not read the journal of the mob `mob_id` up
+    /// to the member its roster holds under `name` now, at the generation
+    /// `held_now`: the newest seating the record has noted under the name
+    /// is of an earlier generation. What the record says of the name is
+    /// then of an earlier time than the roster's, and a reader that
+    /// delivers to the member the roster holds must not decide by it: it
+    /// has the record read on first ([`Self::read_on_up_to`]).
+    ///
+    /// `false` where the record has noted no seating under the name, or one
+    /// whose row carried no generation: nothing then says that a row is
+    /// still to be read (a record nothing reads holds no seating at all).
+    pub(crate) fn has_not_read_up_to(
+        &self,
+        mob_id: &str,
+        name: &str,
+        held_now: meerkat_mob::Generation,
+    ) -> bool {
+        self.with_holders(mob_id, name, |holders| {
+            holders
+                .and_then(NameHolders::newest_seating_generation)
+                .is_some_and(|noted| noted < held_now)
+        })
+    }
+
+    /// Read the journal of the mob `mob_id` on for the name `name`, where
+    /// the record has not read it up to the member the mob's roster holds
+    /// under the name now, at the generation `held_now`
+    /// ([`Self::has_not_read_up_to`]). `log` is the mob's journal. The rows
+    /// past the newest the record has noted under the name are read in
+    /// pages, until the member's seating is among them or the journal
+    /// ends, and [`READ_ON_PAGES`] pages at one call at most
+    /// ([`ReadOn`]). What a row says of who holds `name` is noted as a
+    /// first read notes it ([`Self::note_a_journal_step_of`]), and nothing
+    /// is noted of any other name: every other name stays as the record's
+    /// reader has shown it. Where the record has read that far already,
+    /// nothing is read.
+    ///
+    /// The read only notes. It hands no end to a follower: the record's
+    /// reader does that when it reaches those rows, as before, and a row
+    /// that is shown again is noted once ([`NameHolders::note`]).
+    ///
+    /// A journal that ends without a seating at `held_now` (one an earlier
+    /// writer wrote) leaves the record as the journal has it. The cursor a
+    /// read reached is kept for the name, in memory, so the next read for
+    /// it starts there.
+    ///
+    /// # Errors
+    /// The journal could not be read.
+    pub(crate) async fn read_on_up_to(
+        &self,
+        log: &dyn MemberSpawnLog,
+        mob_id: &str,
+        name: &str,
+        held_now: meerkat_mob::Generation,
+    ) -> Result<ReadOn, String> {
+        if !self.has_not_read_up_to(mob_id, name, held_now) {
+            return Ok(ReadOn::Read);
+        }
+        #[cfg(test)]
+        if self
+            .inner
+            .reads_on_to_fail
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err("a read of the journal that a row set to fail".to_string());
+        }
+        let key: MemberKey = (
+            mob_id.to_string(),
+            crate::member_comms_id::logical_memory_identity(name),
+        );
+        // Before the journal is read: a mob created under the id from here
+        // on is not the mob whose rows this read holds.
+        let admitted_before = self.creates_admitted();
+        let noted = self.with_holders(mob_id, name, |holders| {
+            holders
+                .and_then(|holders| holders.0.last())
+                .map_or(0, |newest| newest.cursor)
+        });
+        let reached = self
+            .inner
+            .read_on
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        let mut cursor = noted.max(reached);
+        let mut ended = ReadOn::More;
+        for _ in 0..READ_ON_PAGES {
+            let Some((steps, next)) = log.spawns_after(cursor, SEED_PAGE).await? else {
+                ended = ReadOn::Read;
+                break;
+            };
+            cursor = next;
+            for step in steps {
+                if crate::member_comms_id::logical_memory_identity(&step.member) == key.1 {
+                    self.note_a_journal_step_of(&step, &admitted_before);
+                }
+            }
+            if !self.has_not_read_up_to(mob_id, name, held_now) {
+                ended = ReadOn::Read;
+                break;
+            }
+        }
+        self.keep_the_read_on(key, cursor, &admitted_before);
+        Ok(ended)
+    }
+
+    /// Keep the cursor a read on for the name `key` reached
+    /// ([`Self::read_on_up_to`]), unless a create under the mob's id was
+    /// admitted since `admitted_before`: the journal that was read is then
+    /// an earlier mob's, whose cursors the new mob's journal starts again
+    /// from.
+    fn keep_the_read_on(&self, key: MemberKey, cursor: u64, admitted_before: &CreatesAdmitted) {
+        let dates = self
+            .inner
+            .mob_dates
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if dates.admitted.get(&key.0) != admitted_before.get(&key.0) {
+            return;
+        }
+        self.inner
+            .read_on
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, cursor);
     }
 
     /// What the record says of the member that held `name` in the mob
@@ -5681,6 +5931,7 @@ mod tests {
             owner: owner.map(str::to_owned),
             ephemeral: true,
             seated_as: SeatedAs::default(),
+            generation: None,
         }
     }
 
@@ -7284,6 +7535,7 @@ mod tests {
             owner: owner.map(str::to_string),
             ephemeral,
             seated_as: SeatedAs::default(),
+            generation: None,
         }
     }
 

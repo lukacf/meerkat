@@ -2182,6 +2182,11 @@ pub(crate) struct EndedPrivateMemberSchedules {
     /// ([`Self::reading`]), held weakly: the record holds this follower.
     /// `None` for a follower that reads no record.
     owners: Option<crate::private_owners::WeakPrivateOwners>,
+    /// A read-only handle of the launch's own mob
+    /// ([`Self::reading_the_roster_of`]): where the follower reads the
+    /// member that mob's roster holds under a name now. It owns nothing of
+    /// the mob. `None` for a follower that reads no roster.
+    launch_mob: Option<meerkat_mob::MobReadHandle>,
 }
 
 /// The two calls [`EndedPrivateMemberSchedules`] makes on a launch's
@@ -2242,6 +2247,7 @@ impl EndedPrivateMemberSchedules {
             schedules,
             default_mob,
             owners: None,
+            launch_mob: None,
         }
     }
 
@@ -2251,6 +2257,59 @@ impl EndedPrivateMemberSchedules {
     pub(crate) fn reading(mut self, owners: &crate::private_owners::PrivateOwners) -> Self {
         self.owners = Some(owners.downgrade());
         self
+    }
+
+    /// This follower, reading through `launch_mob`, a read-only handle of
+    /// the launch's own mob, the member that mob's roster holds under a
+    /// name now ([`Self::record_behind_the_roster`]).
+    pub(crate) fn reading_the_roster_of(mut self, launch_mob: meerkat_mob::MobReadHandle) -> Self {
+        self.launch_mob = Some(launch_mob);
+        self
+    }
+
+    /// Whether the record has not read the journal of the ended member's
+    /// mob up to the member the mob's roster holds under its name now
+    /// ([`crate::private_owners::PrivateOwners::has_not_read_up_to`]): what
+    /// the record says of who held the name at a later moment is then of an
+    /// earlier time, and a schedule created after the retirement began may
+    /// be that later member's. `false` for a follower that reads no roster
+    /// or no record, and where the roster holds no member under the name.
+    /// A roster that cannot be read answers `true`: the record is not taken
+    /// to be current.
+    ///
+    /// The roster is read where it is loaded and nothing is loaded for it:
+    /// the launch's own mob through the handle the follower was given, and
+    /// a mob the host serves beside it through the record's own mob set. A
+    /// mob that is not loaded holds no member a fire could reach now.
+    async fn record_behind_the_roster(
+        &self,
+        ended: &crate::private_owners::EndedPrivateMember,
+    ) -> bool {
+        let (Some(launch_mob), Some(owners)) = (
+            self.launch_mob.as_ref(),
+            self.owners
+                .as_ref()
+                .and_then(crate::private_owners::WeakPrivateOwners::upgrade),
+        ) else {
+            return false;
+        };
+        let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(&ended.member);
+        let held = if launch_mob.mob_id().as_str() == ended.mob_id {
+            launch_mob.get_member(&roster_id).await
+        } else {
+            match owners.loaded_mob(&ended.mob_id).await {
+                Ok(Some(handle)) => handle.get_member(&roster_id).await,
+                Ok(None) => return false,
+                Err(_) => return true,
+            }
+        };
+        match held {
+            Ok(Some(entry)) => {
+                owners.has_not_read_up_to(&ended.mob_id, &ended.member, entry.generation)
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     /// Whether `schedule`, which names the ended member `ended` in the form
@@ -2267,15 +2326,23 @@ impl EndedPrivateMemberSchedules {
     /// was running can still make a schedule meanwhile. A schedule created
     /// once another member was seated under the name is that member's.
     /// Where no record says who held the name then, a schedule created
-    /// after the retirement began is left as it is.
+    /// after the retirement began is left as it is; so it is where the
+    /// record has not read the journal up to the member the roster holds
+    /// under the name now (`record_behind`,
+    /// [`Self::record_behind_the_roster`]): that member may have made it,
+    /// and its fire is read anew ([`EndedHolderFires`]).
     fn is_the_ended_members(
         &self,
         schedule: &Schedule,
         names_it_as: &str,
         ended: &crate::private_owners::EndedPrivateMember,
+        record_behind: bool,
     ) -> bool {
         if names_it_as == "session" || schedule.config.created_at_utc <= ended.ended_at {
             return true;
+        }
+        if record_behind {
+            return false;
         }
         let Some(owners) = self
             .owners
@@ -2369,12 +2436,13 @@ impl EndedPrivateMemberSchedules {
                  private to a person stays as it is"
             );
         }
+        let record_behind = self.record_behind_the_roster(ended).await;
         let mut first_failure = None;
         for schedule in schedules {
             let Some(names_it_as) = self.targets(&schedule.target, ended) else {
                 continue;
             };
-            if !self.is_the_ended_members(&schedule, names_it_as, ended) {
+            if !self.is_the_ended_members(&schedule, names_it_as, ended, record_behind) {
                 continue;
             }
             match self.schedules.delete(&schedule.schedule_id).await {
@@ -2459,10 +2527,11 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 ///   is deleted by its own lifecycle. A delete that fails is tried again at
 ///   the schedule's next fire.
 /// - The record cannot say who held the name then or what became of that
-///   member (it has not read the mob's journal yet, it is gone, the
-///   schedule's stored row cannot be read, or the name passed from a
-///   private member to another person's member with no end of the first
-///   in the journal): the fire is not delivered and nothing
+///   member (it has not read the mob's journal yet, it could not read that
+///   journal up to the member the roster holds under the name now, it is
+///   gone, the schedule's stored row cannot be read, or the name passed
+///   from a private member to another person's member with no end of the
+///   first in the journal): the fire is not delivered and nothing
 ///   is deleted. The schedule stays as it is. The fire is answered as a
 ///   deferred delivery, so the occurrence stays short of a terminal phase
 ///   and the schedule driver asks again under the same claim while the
@@ -2509,7 +2578,18 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 /// time of its last change, no earlier change. A schedule changed under a
 /// private member and changed again later by another holder of the name is
 /// read by its creation and by that later change. The guard reads the
-/// record as far as the journal has been shown to it. A composition that
+/// record as far as the journal has been shown to it, with one addition: a
+/// fire is delivered to the member the roster holds under the name now, so
+/// where the newest seating the record has noted under the name is older
+/// than that member, the guard first has the record read the mob's journal
+/// up to it ([`Self::held_now`],
+/// [`crate::private_owners::PrivateOwners::read_on_up_to`]), once for the
+/// ask, and answers from the record as it stands then. A fire is kept for
+/// this only where those rows cannot be read at that ask, or are more than
+/// one read takes; the read goes on at the next ask. A record that has
+/// noted no seating under the name is read as it stands, and a guard built
+/// without the resolver of the host's mobs reads no roster. A composition
+/// that
 /// spawns its schedule host without the guard
 /// ([`spawn_schedule_host_with_identity_runtime`]) has none; the gateways
 /// compose it.
@@ -2574,6 +2654,36 @@ impl EndedHolderFires {
                 .await;
         }
         FiresOfMob::Read
+    }
+
+    /// What the roster of the mob `mob_id` holds under the name `member`
+    /// now ([`HeldNow`]): the member a fire addressed to the name would be
+    /// delivered to, with the handle of its mob. The mob is asked through
+    /// the resolver of the host's mobs, as [`Self::fires_of`] asks for it,
+    /// and the name is read as the roster spells it, whichever form the
+    /// fire's target gives it in. A guard built without the resolver reads
+    /// no roster.
+    async fn held_now(&self, mob_id: &str, member: &str) -> HeldNow {
+        let Some(host_mobs) = self.host_mobs.as_ref() else {
+            return HeldNow::NoRoster;
+        };
+        let named = meerkat_mob::MobId::from(mob_id);
+        let Ok(resolved) = host_mobs.resolve(Some(&named)).await else {
+            return HeldNow::Unread;
+        };
+        let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(member);
+        let handle = resolved.mob_runtime().handle();
+        match handle.get_member(&roster_id).await {
+            Ok(Some(entry)) => HeldNow::Member(entry.generation, handle),
+            Ok(None) => HeldNow::NoMember,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "the member a mob's roster holds under a name could not be read"
+                );
+                HeldNow::Unread
+            }
+        }
     }
 
     /// The members a fire aimed at the mob target `binding` reaches by
@@ -2715,6 +2825,45 @@ impl EndedHolderFires {
         };
         if !owners.reads_who_held_names_in(mob_id) {
             return kept("the record of who held the name has not read the mob's journal yet");
+        }
+        // A fire is delivered to the member the roster holds under the name
+        // now. Where the newest seating the record has noted under the name
+        // is older than that member, the record has not read the mob's
+        // journal up to it, and what it says of the name is of an earlier
+        // time. It reads those rows of the journal now, once for this ask,
+        // and what it then says is answered as before. Where they cannot be
+        // read, or are more than one read takes, nothing is answered from
+        // the record, neither a delivery nor an end: the fire is kept, and
+        // the read goes on at the next ask.
+        match self.held_now(mob_id, member).await {
+            HeldNow::Member(generation, journal) => {
+                match owners
+                    .read_on_up_to(&journal, mob_id, member, generation)
+                    .await
+                {
+                    Ok(crate::private_owners::ReadOn::Read) => {}
+                    Ok(crate::private_owners::ReadOn::More) => {
+                        return kept(
+                            "the record of who held the name is still reading the mob's journal \
+                             up to the member that holds the name now",
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            "a mob's journal could not be read on for a fire addressed to a name"
+                        );
+                        return kept(
+                            "the record of who held the name could not read the mob's journal up \
+                             to the member that holds the name now",
+                        );
+                    }
+                }
+            }
+            HeldNow::Unread => {
+                return kept("the member that holds the name now could not be read");
+            }
+            HeldNow::NoMember | HeldNow::NoRoster => {}
         }
         // Ordinary fires can skip reading the schedule when no ended private
         // member is known. An expiry uses the journal's answer for its whole
@@ -2895,6 +3044,22 @@ enum FiresOfMob {
     /// record would say of its names cannot be read now, and the fire is
     /// kept.
     NotServedNow,
+}
+
+/// What a mob's roster holds under a name now, as [`EndedHolderFires`]
+/// reads it before it answers from the record
+/// ([`crate::private_owners::PrivateOwners::read_on_up_to`]).
+enum HeldNow {
+    /// A member, seated at this generation, with the handle of its mob,
+    /// whose journal the record reads on.
+    Member(meerkat_mob::Generation, meerkat_mob::MobHandle),
+    /// No member.
+    NoMember,
+    /// No roster is read: the reader was built without the resolver of the
+    /// host's mobs.
+    NoRoster,
+    /// The roster could not be read now.
+    Unread,
 }
 
 /// What becomes of a fire addressed to a member by its name

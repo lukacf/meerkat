@@ -16,6 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   accepted any 1.x release, so a build that resolves `serde_json` with a
   lock of its own could keep an earlier version.
 
+### Fixed
+
+- **A scheduled fire addressed to a member by name is read against the
+  member that holds the name now.** A launch reads such a fire against its
+  record of who held each member name and when, which follows the mob's
+  journal. Where that record has not yet read the journal up to the member
+  that holds the name now, it reads those rows first, and the fire is then
+  delivered or ended as before, instead of being decided from the earlier
+  state. Where the journal cannot be read at that moment, or holds more
+  rows than one read takes, the fire is kept and asked again, as where the
+  record has not read the journal at all; a Console caller's scheduled send
+  that comes due then is not sent for that occurrence. The follower of a
+  private member's end leaves a schedule created after the retirement began
+  as it is while the record has not read up to the member that holds the
+  name, and its fire is read anew.
+
 ## [0.9.21] - 2026-12-07
 
 ### Breaking

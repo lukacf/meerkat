@@ -722,3 +722,431 @@ async fn a_fire_is_read_as_before_while_the_record_is_current() {
     );
     launch.finish().await;
 }
+
+/// The occurrences of `schedule` the store holds now.
+async fn occurrences_of(launch: &Launch, schedule: &str) -> Vec<meerkat::Occurrence> {
+    let id = meerkat::ScheduleId::parse(schedule).expect("schedule id");
+    launch
+        .attached
+        .service
+        .list_occurrences(&id)
+        .await
+        .expect("list the occurrences")
+}
+
+/// An occurrence of `schedule` due after `after` that is dispatching, once
+/// there is one ([`eventually`]): its ordinal.
+async fn a_fire_dispatching(
+    launch: &Launch,
+    schedule: &str,
+    after: chrono::DateTime<chrono::Utc>,
+) -> Option<u64> {
+    eventually(move || async move {
+        occurrences_of(launch, schedule)
+            .await
+            .into_iter()
+            .find(|occurrence| {
+                occurrence.due_at_utc > after
+                    && occurrence.phase == meerkat::OccurrencePhase::Dispatching
+            })
+            .map(|occurrence| occurrence.occurrence_ordinal.0)
+    })
+    .await
+}
+
+/// The journal of the launch's mob cannot be read when a fire is addressed
+/// to a name whose holder the record has not read up to: the fire is kept,
+/// its schedule stays stored and nothing of it is delivered. Once the
+/// journal can be read, the kept fire is asked again and ends the schedule
+/// as the ended member's, with the launch's reader still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_is_kept_while_the_journal_cannot_be_read_and_answered_once_it_can() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    let launch = boot("journal-unread").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    let schedule = private_member_with_a_schedule(&launch, NAME, false).await;
+    let occurrence = an_occurrence_of(&launch, &schedule).await;
+    launch.expect(
+        seat_private(&launch, EARLIER).await && ends(&launch, EARLIER).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+
+    // From here on the mob's journal cannot be read on for a name.
+    let owners = launch.mob().private_owners().clone();
+    owners.fail_reads_on_in_tests(u32::MAX);
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    let since = launch.seen.all().len();
+    let taken_at = chrono::Utc::now();
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+
+    let read = guard_reads(&launch, &schedule, &occurrence, NAME).await;
+    let dispatching = a_fire_dispatching(&launch, &schedule, taken_at).await;
+    println!(
+        "ROW: while the journal cannot be read, the guard reads a fire addressed to the later \
+         member as {read:?}; an occurrence due since is dispatching: {dispatching:?}; the \
+         schedule is {:?}; its prompt reached a model request: {}",
+        launch.phase(&schedule).await,
+        launch.marker_since(since)
+    );
+    launch.expect(
+        read == "kept",
+        format!("a fire is kept while the journal cannot be read (it reads {read:?})"),
+    );
+    launch.expect(
+        dispatching.is_some(),
+        "a fire that came due is kept short of a terminal phase",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the kept schedule is stored as it was (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "nothing of the schedule is delivered while the journal cannot be read",
+    );
+
+    // The journal can be read again: the kept fire is asked again.
+    owners.fail_reads_on_in_tests(0);
+    launch.expect(
+        launch.deleted(&schedule).await,
+        format!(
+            "once the journal can be read the kept fire ends the ended member's schedule (it \
+             is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    println!(
+        "ROW: once the journal can be read the schedule is {:?}; its last occurrences: {:?}",
+        launch.phase(&schedule).await,
+        launch
+            .occurrences(&schedule)
+            .await
+            .iter()
+            .rev()
+            .take(5)
+            .rev()
+            .collect::<Vec<_>>()
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+    launch.expect(
+        !launch.marker_since(since),
+        "no model request made after the name was taken holds the ended member's schedule prompt",
+    );
+    reader.release(&launch, "journal-unread-mark").await;
+    launch.finish().await;
+}
+
+/// A journal a unit row reads a record from: its rows in the journal's
+/// order, `page` of them at a call at most, with the cursor each call was
+/// asked from.
+struct Rows {
+    rows: Vec<crate::private_owners::MemberJournalStep>,
+    page: usize,
+    asked_from: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Rows {
+    fn of(page: usize, rows: Vec<(&str, crate::private_owners::HolderStep)>) -> Self {
+        Self {
+            rows: rows
+                .into_iter()
+                .zip(1_u64..)
+                .map(
+                    |((member, step), cursor)| crate::private_owners::MemberJournalStep {
+                        mob_id: UNIT_MOB.to_owned(),
+                        member: member.to_owned(),
+                        cursor,
+                        at_ms: cursor * 100,
+                        step,
+                    },
+                )
+                .collect(),
+            page,
+            asked_from: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// This journal's first `rows` rows only.
+    fn first(&self, rows: usize) -> Self {
+        Self {
+            rows: self.rows.iter().take(rows).cloned().collect(),
+            page: self.page,
+            asked_from: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::private_owners::MemberSpawnLog for Rows {
+    async fn spawns_after(
+        &self,
+        cursor: u64,
+        _limit: usize,
+    ) -> Result<Option<crate::private_owners::MemberSpawnPage>, String> {
+        self.asked_from.lock().unwrap().push(cursor);
+        let steps: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|step| step.cursor > cursor)
+            .take(self.page)
+            .cloned()
+            .collect();
+        let next = steps.last().map(|step| step.cursor);
+        Ok(next.map(|next| (steps, next)))
+    }
+}
+
+/// The mob of the unit rows' journals.
+const UNIT_MOB: &str = "a-mob";
+
+/// A seating at `generation`, private to no one.
+fn seated_at(generation: Option<u64>) -> crate::private_owners::HolderStep {
+    crate::private_owners::HolderStep::Seated {
+        owner: None,
+        ephemeral: false,
+        seated_as: crate::private_owners::SeatedAs::default(),
+        generation: generation.map(meerkat_mob::Generation::new),
+    }
+}
+
+/// A record that has read `journal` as a first read does.
+async fn record_of(journal: &Rows) -> crate::private_owners::PrivateOwners {
+    let owners = crate::private_owners::PrivateOwners::default();
+    owners.seeded(journal).await;
+    owners
+}
+
+/// How far the record has read a name's seatings, against the generation a
+/// roster holds a member at. It has not read that far where the newest
+/// seating it noted is of an earlier generation, a move of the member where
+/// it sits counted. It has where it noted that generation or a later one,
+/// and nothing says it has not where it noted no seating under the name or
+/// the newest seating's row carried no generation.
+#[tokio::test]
+async fn the_record_tells_whether_it_has_read_up_to_the_member_a_roster_holds() {
+    use crate::private_owners::HolderStep;
+    use meerkat_mob::Generation;
+
+    const NAME: &str = "desk";
+    let moved = |from: u64, to: u64| HolderStep::Moved {
+        from: Generation::new(from),
+        to: Generation::new(to),
+    };
+    let not_read_up_to = |steps: Vec<HolderStep>, held_now: u64| async move {
+        let journal = Rows::of(512, steps.into_iter().map(|step| (NAME, step)).collect());
+        record_of(&journal)
+            .await
+            .has_not_read_up_to(UNIT_MOB, NAME, Generation::new(held_now))
+    };
+
+    assert!(
+        !not_read_up_to(vec![], 1).await,
+        "no seating is noted under the name: nothing says a row is still to be read"
+    );
+    assert!(
+        !not_read_up_to(vec![seated_at(Some(0))], 0).await,
+        "the seating of the member the roster holds is noted"
+    );
+    assert!(
+        not_read_up_to(vec![seated_at(Some(0))], 1).await,
+        "the newest seating noted is older than the member the roster holds"
+    );
+    assert!(
+        !not_read_up_to(vec![seated_at(Some(0)), seated_at(Some(1))], 1).await,
+        "a later seating under the name is noted"
+    );
+    assert!(
+        not_read_up_to(vec![seated_at(Some(0)), seated_at(Some(1))], 2).await,
+        "the newest of two seatings is older than the member the roster holds"
+    );
+    assert!(
+        !not_read_up_to(vec![seated_at(Some(0)), moved(0, 1)], 1).await,
+        "a move of the member where it sits is counted"
+    );
+    assert!(
+        not_read_up_to(vec![seated_at(Some(0)), moved(0, 1)], 2).await,
+        "a moved member is still older than a later one"
+    );
+    assert!(
+        not_read_up_to(vec![seated_at(Some(0)), moved(5, 6)], 1).await,
+        "a move that does not start from the seating's generation moves nothing"
+    );
+    assert!(
+        !not_read_up_to(vec![seated_at(None)], 7).await,
+        "a seating whose row carried no generation says nothing"
+    );
+    assert!(
+        !not_read_up_to(vec![seated_at(Some(3)), seated_at(None)], 7).await,
+        "the newest seating's row carried no generation: nothing is said"
+    );
+}
+
+/// A read of a journal on for a name: it starts at the newest row the
+/// record has noted under the name, notes the rows of that name alone,
+/// stops at the member the roster holds, takes a bounded number of pages at
+/// a call and goes on from where it stopped at the next, fails as the
+/// journal fails, and leaves the record as the journal has it where the
+/// journal holds no seating of that member.
+#[tokio::test]
+async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alone() {
+    use crate::private_owners::{HolderStep, ReadOn};
+    use meerkat_mob::Generation;
+
+    const NAME: &str = "desk";
+    const OTHER: &str = "mark";
+    let held_now = Generation::new(1);
+
+    // One page holds the whole journal: the name's rows are noted, the
+    // other name's are not.
+    let journal = Rows::of(
+        512,
+        vec![
+            (NAME, seated_at(Some(0))),
+            (OTHER, seated_at(Some(0))),
+            (NAME, HolderStep::Retired),
+            (OTHER, HolderStep::Retired),
+            (NAME, seated_at(Some(1))),
+            (OTHER, seated_at(Some(1))),
+        ],
+    );
+    let owners = record_of(&journal.first(1)).await;
+    assert!(owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
+    assert_eq!(
+        owners
+            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .await,
+        Ok(ReadOn::Read),
+        "the journal is read up to the member the roster holds"
+    );
+    assert!(
+        !owners.has_not_read_up_to(UNIT_MOB, NAME, held_now),
+        "the record has read up to that member"
+    );
+    assert!(
+        !owners.name_seatings().contains_key(OTHER),
+        "nothing is noted of another name"
+    );
+    assert_eq!(
+        *journal.asked_from.lock().unwrap(),
+        vec![1],
+        "the read starts at the newest row noted under the name, and stops at the member"
+    );
+    let noted = owners.name_seatings_noted();
+    assert_eq!(
+        owners
+            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .await,
+        Ok(ReadOn::Read),
+        "a record that has read that far reads nothing"
+    );
+    assert_eq!(
+        (
+            journal.asked_from.lock().unwrap().len(),
+            owners.name_seatings_noted()
+        ),
+        (1, noted),
+        "no further call of the journal, and nothing noted"
+    );
+
+    // One row to a page: a call takes four pages, the next goes on.
+    let long = Rows::of(
+        1,
+        vec![
+            (NAME, seated_at(Some(0))),
+            (OTHER, seated_at(Some(0))),
+            (OTHER, HolderStep::Retired),
+            (OTHER, seated_at(Some(1))),
+            (OTHER, HolderStep::Retired),
+            (OTHER, seated_at(Some(2))),
+            (NAME, seated_at(Some(1))),
+        ],
+    );
+    let owners = record_of(&long.first(1)).await;
+    assert_eq!(
+        owners.read_on_up_to(&long, UNIT_MOB, NAME, held_now).await,
+        Ok(ReadOn::More),
+        "more rows than one read takes: the read is not done"
+    );
+    assert!(owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
+    assert_eq!(
+        *long.asked_from.lock().unwrap(),
+        vec![1, 2, 3, 4],
+        "one call takes four pages"
+    );
+    assert_eq!(
+        owners.read_on_up_to(&long, UNIT_MOB, NAME, held_now).await,
+        Ok(ReadOn::Read),
+        "the next call goes on from where the first stopped"
+    );
+    assert!(!owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
+    assert_eq!(
+        *long.asked_from.lock().unwrap(),
+        vec![1, 2, 3, 4, 5, 6],
+        "the second call starts at the cursor the first reached"
+    );
+
+    // A journal that fails, then answers.
+    let owners = record_of(&journal.first(1)).await;
+    owners.fail_reads_on_in_tests(1);
+    assert!(
+        owners
+            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .await
+            .is_err(),
+        "a journal that cannot be read fails the read"
+    );
+    assert!(owners.has_not_read_up_to(UNIT_MOB, NAME, held_now));
+    assert_eq!(
+        owners
+            .read_on_up_to(&journal, UNIT_MOB, NAME, held_now)
+            .await,
+        Ok(ReadOn::Read),
+        "the read after the failed one is the journal's own"
+    );
+
+    // A journal that holds no seating of the member the roster holds.
+    let without = Rows::of(
+        512,
+        vec![(NAME, seated_at(Some(0))), (OTHER, seated_at(Some(0)))],
+    );
+    let owners = record_of(&without.first(1)).await;
+    assert_eq!(
+        owners
+            .read_on_up_to(&without, UNIT_MOB, NAME, held_now)
+            .await,
+        Ok(ReadOn::Read),
+        "the journal says no more of the name"
+    );
+    assert!(
+        owners.has_not_read_up_to(UNIT_MOB, NAME, held_now),
+        "the record is left as the journal has it"
+    );
+    assert_eq!(
+        owners
+            .read_on_up_to(&without, UNIT_MOB, NAME, held_now)
+            .await,
+        Ok(ReadOn::Read)
+    );
+    assert_eq!(
+        *without.asked_from.lock().unwrap(),
+        vec![1, 2, 2],
+        "the next read for the name starts at the cursor the last one reached"
+    );
+}

@@ -538,6 +538,8 @@ retiring or deleted identity, or gateway shutdown) rejects with the typed
 
 ## Token usage on completion events
 
+The typed `usage` fields below are on main, after Meta 0.9.21. The 0.9.21 SDK does not expose them on its typed completion events, even when the gateway sends `usage` on the wire.
+
 The `usage` of `run_completed` is the session's total to date, not this
 run's share, and the `usage` of `turn_completed` is one model call's
 counters. Both are typed, so a host reads token counts from the events of
@@ -546,7 +548,7 @@ have a type each, named as on the wire:
 
 | Event | `usage` | What it holds |
 |-------|---------|---------------|
-| `turn_completed` | a `TurnUsage`, or absent | The counters of one model call and, in `accounting`, the provider, the model and the input presented to the model. A run that calls tools has one `turn_completed` for every model call. |
+| `turn_completed` | a `TurnUsage`, or absent | The counters of one model call and, in `accounting`, the provider, the model and the input presented to the model. Tool-loop turns are included; calls such as compaction summaries publish no turn-completion event. |
 | `run_completed` | a `CumulativeUsage`, or absent | The session's total to date: every call recorded on the agent's session so far, earlier runs included. |
 
 ```typescript
@@ -557,7 +559,7 @@ for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
   if (isTurnCompleted(event)) {
     const call: TurnUsage | undefined = event.usage;
     if (call === undefined) {
-      console.log("this model call reported no usage");
+      console.log("no usable counters for this model call");
     } else {
       console.log("call:", call.inputTokens, call.outputTokens);
       console.log(call.accounting?.model, call.accounting?.presentedTokens);
@@ -636,7 +638,7 @@ for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
     presented = produced = unmeasured = 0;
   } else if (isTurnCompleted(event)) {
     if (event.usage === undefined) {
-      unmeasured += 1; // no usage reported: count the call, add no zero
+      unmeasured += 1; // no usable counters: count the call, add no zero
     } else {
       presented += event.usage.accounting?.presentedTokens ?? event.usage.inputTokens;
       produced += event.usage.outputTokens;
@@ -661,9 +663,9 @@ for await (const { event } of rt.mobHandle().subscribeAgent("assistant")) {
 
 **Missing is not zero.**
 
-- A `turn_completed` without `usage` means the provider reported no usage for
-  that call. It is not a call of zero tokens. The runtime names the provider
-  and the model of such a call in a `turn_usage_accounting_unmeasured` event,
+- A `turn_completed` without `usage` means the SDK has no usable counters for
+  that call: usage was missing, null, or rejected as malformed. It is not a call of zero tokens. When the provider reports no usage, the runtime names the provider
+  and the model of the call in a `turn_usage_accounting_unmeasured` event,
   which this SDK delivers as an unknown event.
 - An optional counter that is absent was not reported. A `0` was reported as
   zero.

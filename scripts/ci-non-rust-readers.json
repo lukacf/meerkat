@@ -2759,6 +2759,20 @@
           "crates/xtask/src/machines.rs",
           "crates/xtask/src/machines_test_support.rs"
         ]
+      },
+      {
+        "package": "xtask",
+        "target": "test:machines_contracts",
+        "scope": "target",
+        "features": [
+          "machine-authority"
+        ],
+        "tests": [
+          "bundled_verification_outputs_match_committed_canonical_artifacts"
+        ],
+        "sources": [
+          "crates/xtask/tests/machines_contracts.rs"
+        ]
       }
     ],
     "specs/machines/README.md": [

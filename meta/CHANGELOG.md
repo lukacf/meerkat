@@ -107,10 +107,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launch's own reader of the journal stays behind for the whole misfire
   window and more than about 12,000 rows are to be read, the fire ends as
   misfired, with a warning, and the read goes on at the schedule's next
-  fire. The follower of a private member's end leaves a schedule created
-  after the retirement began as it is while the record has not read up to
-  the member that holds the name, and its fire is read anew.
+  fire. Where two asks for one name overlap, the next read goes on from the
+  one that got further. The follower of a private member's end leaves a
+  schedule created after the retirement began as it is while the record has
+  not read up to the member that holds the name, and its fire is read anew.
 
+- Console: a gateway's processor use, and with it the time its members'
+  tool rounds take, grew with every message or notice delivered to a member
+  while it was running: a peer message, request or response sent with
+  handling mode `steer`, a lifecycle notice, an external event, a flow
+  step, the record of a job's end. It did so in every release since 0.9.0.
+  Each such delivery is recorded as a boundary append and asks for a pass
+  over the member's session history, and each pass asked the runtime store
+  again about every boundary append the session had ever taken, with up to
+  four store operations for each. A pass now asks only about the appends
+  whose outcome is not final: one that a pass read on an input in a
+  terminal phase with its completion finalized is not asked about again
+  while its runtime stays registered and its member holds the session. The
+  passes that events and sweeps ask for are held apart as well: one pass of
+  a session runs at a time, at most one more is owed, and the next starts
+  no sooner than four times the last one's duration after it, five seconds
+  at most; an event that arrives inside that time is shown by the next
+  pass, at most five seconds later. A pass that fails because the Console
+  log changed under it (`retry required` in the gateway's log) is run again
+  under the same rule, after a wait that doubles for each such pass in a
+  row, thirty seconds at most. Until now every sweep ran it again, which
+  kept an idle gateway busy beside a second writer of its Console log.
+  What stands: every pass still builds the whole list of a session's
+  settled appends and writes it into each notice snapshot; a session that
+  left the cache of 16 sessions is scanned again from its stored frames;
+  the first pass of a session after a gateway start asks about each
+  recorded append once; and a commit to the Console log by a connection
+  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
+  VACUUM or a write from outside) still makes every session's pass run
+  again, now no more often than the floor allows. One change in what the
+  Console shows: a notice whose append a pass read as final stays settled
+  until its runtime is registered again or the gateway restarts, where a
+  later read that could not answer (a degraded session, a failed store
+  read, a governed input whose result may no longer be disclosed) used to
+  turn it provisional again.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -220,6 +255,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
+- A candidate launch (`mob_composition.authority = "candidate"`) no longer
+  changes the gating state it shares with the authoritative launch.
+  - It kept that state like any launch: it wrote it as soon as it started,
+    after every change of its own gating owner and at its shutdown. So it
+    recorded in the store, in place of the launch that holds the request,
+    the timeout of every request whose deadline had passed; the
+    authoritative launch then found nothing left to time out, and told
+    nobody who waited on the request. A candidate now reads the stored
+    state and writes none of it.
+  - Its gating owner is frozen. `meta/gating/pending` and
+    `meta/gating/audit` show the stored state as it is: a request whose
+    deadline has passed is still pending there, with no timeout row, until
+    the authoritative launch applies it at its own start. One `candidate
+    launch census` warning counts the requests already past their
+    deadline as the candidate starts. The `retention` its audit reads
+    report is unchanged.
+  - It refuses `meta/gating/evaluate` in every risk tier with `-32047`
+    `candidate_launch`, before its params are read. It refused only an R3
+    action that named an approval route, and answered every other
+    evaluation: an R0 to R2 action got its answer and an audit row, and an
+    R3 action became a pending approval, both in the shared gating state,
+    where nothing on the candidate could decide it. A tool that evaluates
+    a gating action against a candidate now gets the typed refusal.
+  - An evaluation a host makes in the candidate's own process, through the
+    Rust API, answers `safe_draft` with the fallback reason
+    `candidate_launch` and is recorded nowhere.
+  - An authoritative launch behaves as before. See
+    [Pending approval](docs/concepts/gating.mdx#pending-approval).
+- A candidate launch (`mob_composition.authority = "candidate"`) no longer
+  moves the mob event cursor it shares with the authoritative launch, and
+  no longer writes idle-retire opt-ins to the metadata store.
+  - Its event pump wrote the cursor for every mob event it was shown, up
+    to the first end of a member private to a person. The authoritative
+    launch then resumed after those events and was never shown them. One
+    effect: the idle-retire opt-in of a member retired meanwhile was
+    released by the candidate, in the store, in the authoritative launch's
+    place.
+  - A candidate now writes the cursor for no event: every mob event it is
+    shown is shown again to the authoritative launch at its next start.
+    One `candidate launch census` warning names the first such event.
+  - A candidate attaches no idle-retire opt-in store: none it records,
+    releases or carries is written there, and its event pump releases
+    none.
+  - An authoritative launch behaves as before.
 
 ### Security
 
@@ -229,6 +308,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `meta-store-conformance`) now require `serde_json` 1.0.157; they
   accepted any 1.x release, so a build that resolves `serde_json` with a
   lock of its own could keep an earlier version.
+
+### Upgrade notes
+
+- Candidate launches. A gateway launched as a candidate
+  (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
+  in every risk tier with `-32047` (`candidate_launch`); it used to answer
+  every evaluation but an R3 action that named an approval route. A tool
+  that evaluates gating actions against a candidate gateway now gets that
+  refusal: send the evaluation to the authoritative launch.
 
 ## [0.9.21] - 2026-12-07
 

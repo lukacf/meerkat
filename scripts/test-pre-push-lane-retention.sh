@@ -276,7 +276,10 @@ assert_absent "${WORKTREES}/${LANE_B}" "second-oldest hook worktree survived"
 assert_present "${WORKTREES}/${LANE_C}" "newest peer hook worktree was pruned"
 assert_present "${WORKTREES}/${LANE_D}" "the caller's own hook worktree was pruned"
 assert_present "${WORKTREES}/${LANE_E}" "a live-locked hook worktree was pruned"
-if git -C "$SOURCE_REPO" worktree list --porcelain | grep -Fq "${WORKTREES}/${LANE_A}"; then
+# grep counts to the end of git's list: one that left at its first match
+# could end git while it still writes, and under pipefail a worktree that is
+# still registered would then read as gone.
+if git -C "$SOURCE_REPO" worktree list --porcelain | grep -Fc "${WORKTREES}/${LANE_A}" >/dev/null; then
   fail "pruned hook worktree is still registered with git"
 fi
 

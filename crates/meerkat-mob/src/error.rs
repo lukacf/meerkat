@@ -2177,19 +2177,30 @@ pub enum MobError {
     )]
     IdentityAdoptionRequiresPersistentRuntime { member_id: AgentIdentity },
 
-    /// Mob `mob_id`'s persisted store is quarantined: the restore of the
-    /// host's persisted mobs could not restore it, so the mob has no actor,
+    /// Mob `mob_id`'s persisted store is quarantined: the mob has no actor,
     /// its store is kept as found, and every other mob restores and serves.
+    /// A store is quarantined in one of two ways.
+    ///
+    /// The restore of the host's persisted mobs could not restore it.
     /// `class` says why ([`MobQuarantineClass`]): a store that could not
     /// serve a read now (`store_unavailable`, retryable: a verb that
     /// addresses the mob by id re-attempts its restore once, and the next
     /// start does too), a store or stored state that cannot be read
     /// (`store_unreadable`), or another typed refusal of its resume
     /// (`resume_refused`). `cause` is the failure the last restore attempt
-    /// met. An explicit retry re-attempts any class, for example after a
-    /// repair. Structured data: `kind` `mob_quarantined`, `class`,
-    /// `retryable`, `code`, `cause` and, when the cause has some,
-    /// `cause_data`.
+    /// met.
+    ///
+    /// Or a create failed after it wrote the mob's creation and could not
+    /// destroy that mob again. The create is answered this error with the
+    /// class `resume_refused`, and `cause` is why the destroy did not
+    /// complete; the create's own failure is logged with the mob's id.
+    ///
+    /// An explicit retry re-attempts any class, for example after a
+    /// repair. A quarantine is kept by the running process only: the next
+    /// start attempts the restore of every store again, a store that a
+    /// failed create kept among them. Structured data: `kind`
+    /// `mob_quarantined`, `class`, `retryable`, `code`, `cause` and, when
+    /// the cause has some, `cause_data`.
     #[error("mob '{mob_id}' is quarantined ({class}): {cause}")]
     MobQuarantined {
         mob_id: MobId,

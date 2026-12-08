@@ -2644,11 +2644,14 @@ if (section()) {
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
-  // caps sized from the cold runs (the comments beside each job).
+  // caps sized from the cold runs (the comments beside each job). The
+  // published floor compiles cold on the first push after a Core release,
+  // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
     ["integration", 30, 110],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
+    ["published-floor", 60, 180],
   ]) {
     const timeout = jobLines(workflow, job).find((line) => /^    timeout-minutes: /.test(line));
     assert.equal(
@@ -2658,12 +2661,13 @@ if (section()) {
     );
   }
   // The Clippy jobs' limit is a row's, not the job's. A row that names
-  // meerkat-meta and lints every target runs one build job (the swap step
-  // and the lint step's META_ROW select it), so its two long checks, the
-  // library and the library test target, run one after the other; that row
-  // gets 300 minutes on every event. Every other row keeps a pull request's
-  // 90 minutes and a push's or a dispatch's 120. The rows are the planner's
-  // own, and both waves carry the same line.
+  // meerkat-meta and lints every target (the swap step and the lint step's
+  // META_ROW select it) runs one build job on a runner with less than 48 GiB
+  // of memory, so its two long checks, the library and the library test
+  // target, run one after the other there; that row gets 300 minutes on
+  // every event. Every other row keeps a pull request's 90 minutes and a
+  // push's or a dispatch's 120. The rows are the planner's own, and both
+  // waves carry the same line.
   {
     const selects = "contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets')";
     const matrixRow = (args, name) => {
@@ -2706,7 +2710,83 @@ if (section()) {
       );
       assert.equal(perRow?.[1], selects, `${job}: the limit selects its row by the condition of the swap step and of the lint step`);
       assert.ok(lines.includes(`        if: \${{ ${selects} }}`), `${job}: the swap step runs for the rows the limit selects`);
-      assert.ok(lines.includes(`          META_ROW: \${{ ${selects} }}`), `${job}: the lint step runs one build job for the rows the limit selects`);
+      assert.ok(lines.includes(`          META_ROW: \${{ ${selects} }}`), `${job}: the lint step sets the build jobs of the rows the limit selects`);
+      // The lint step itself, run with a stub scripts/repo-cargo that prints
+      // its arguments and, before them, the build-job limit it was given. A
+      // row the limit selects gets its job count from the runner's memory,
+      // which the step reads from the file its MEMINFO names: one job below
+      // 48 GiB, so that meerkat-meta's library and its library test target
+      // are checked one after the other (a hosted runner has 15 GiB), and
+      // eight from 48 GiB on. A memory the step cannot read counts as small.
+      // Every other row keeps Cargo's own job count, and the lint command is
+      // the same on every runner.
+      {
+        const step = lines.indexOf("      - name: Clippy (changed packages, the shard's targets, all features)");
+        assert.ok(step >= 0, `${job}: the job has its lint step`);
+        const script = lines.indexOf("        run: |", step);
+        assert.ok(script > step, `${job}: the lint step runs a script`);
+        const body = [];
+        for (const line of lines.slice(script + 1)) {
+          if (!line.startsWith("          ")) break;
+          body.push(line.slice(10));
+        }
+        assert.ok(
+          lines.slice(step, script).includes("          MEMINFO: /proc/meminfo"),
+          `${job}: the lint step reads the runner's memory from /proc/meminfo`,
+        );
+        const scratch = mkdtempSync(join(tmpdir(), "clippy-lint-step-"));
+        try {
+          mkdirSync(join(scratch, "scripts"));
+          writeFileSync(
+            join(scratch, "scripts", "repo-cargo"),
+            '#!/usr/bin/env bash\necho "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"\n',
+            { mode: 0o755 },
+          );
+          const meminfo = (name, text) => {
+            const path = join(scratch, name);
+            writeFileSync(path, text);
+            return path;
+          };
+          const total = (kib) => `MemTotal:       ${kib} kB\nMemFree:          1234 kB\n`;
+          // The caller's own job count, if it has one, is not the step's.
+          const callerEnv = { ...process.env };
+          delete callerEnv.CARGO_BUILD_JOBS;
+          const command = (metaRow, memory) => {
+            const result = spawnSync("bash", ["-c", body.join("\n")], {
+              cwd: scratch,
+              encoding: "utf8",
+              env: { ...callerEnv, PACKAGES: "-p a -p b", TARGETS: "--all-targets", META_ROW: String(metaRow), MEMINFO: memory },
+            });
+            assert.equal(result.status, 0, `${job}: the lint step failed: ${result.stderr}`);
+            return result.stdout.trim().split("\n").at(-1);
+          };
+          const lint = "clippy -p a -p b --no-deps --all-targets --all-features -- -D warnings";
+          const gib = 1024 * 1024;
+          const hosted = meminfo("hosted", total(16379872));
+          const large = meminfo("large", total(123633908));
+          const memories = [
+            ["a hosted runner's 15.6 GiB", hosted, 1],
+            ["a runner of 117.9 GiB", large, 8],
+            ["exactly 48 GiB", meminfo("at", total(48 * gib)), 8],
+            ["one KiB under 48 GiB", meminfo("under", total(48 * gib - 1)), 1],
+            ["a file without a MemTotal line", meminfo("none", "MemFree:          1234 kB\n"), 1],
+            ["a MemTotal that is no number", meminfo("words", "MemTotal:       much kB\n"), 1],
+            ["a file that is not there", join(scratch, "absent"), 1],
+          ];
+          for (const [label, memory, jobs] of memories) {
+            assert.equal(
+              command(true, memory),
+              `CARGO_BUILD_JOBS=${jobs} ${lint}`,
+              `${job}: the row the limit selects, on ${label}, lints with ${jobs} build job${jobs === 1 ? "" : "s"}`,
+            );
+          }
+          for (const memory of [hosted, large]) {
+            assert.equal(command(false, memory), lint, `${job}: a row the limit does not select keeps Cargo's own job count`);
+          }
+        } finally {
+          rmSync(scratch, { recursive: true, force: true });
+        }
+      }
     }
   }
   // A pull request that leaves the web wasm to the push still runs the Web

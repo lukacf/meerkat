@@ -1283,9 +1283,12 @@ as the published-floor builds of the Meta and Connect release workflows do:
 the script tops swap up to 16 GiB, moves the build into a control group that
 may hold the machine's memory less 2 GiB, so that a build that outgrows the
 runner pages or fails with its log and does not take the runner with it, and
-prints a memory reading into the step's log every 60 seconds
-(`scripts/sample-build-memory`). A part the machine does not allow is left
-out with a warning, and the build's exit status is the step's.
+prints a memory reading into the step's log every 60 seconds and once more
+when the build has ended (`scripts/sample-build-memory`). A part the machine
+does not allow is left out with a warning, the limit too where the swap could
+not be topped up (the limit takes 2 GiB of the machine's memory from the
+build, and only the swap makes up for it), and the build's exit status is
+the step's.
 
 **Release semver readiness** (`.github/workflows/release-semver-readiness.yml`)
 is a separate workflow triggered by `Cargo.toml`/`CHANGELOG.md` changes on

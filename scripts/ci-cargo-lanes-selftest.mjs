@@ -4178,7 +4178,7 @@ for (const path of [
     "reader xtask:test:buildbuddy_static_lanes | -p xtask | --test buildbuddy_static_lanes -E test(/(^|::)(deprecated_backend_references_stay_rejected_only|generated_header_truthfulness_is_clean|retired_public_surface_tokens_stay_out_of_unowned_paths|retired_session_control_names_are_absent)$/)";
   const pullRequest = planFor(["docs/index.mdx"], ["--event", "pull_request"]);
   assert.deepEqual(rowsOf(pullRequest), [
-    "reader machine-schema:test:docs_machine_authority_alignment | -p meerkat-machine-schema | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
+    `reader machine-schema:test:docs_machine_authority_alignment | ${testRowFlags("-p meerkat-machine-schema")} | --test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)`,
     "reader xtask:package | -p xtask | --lib --bins",
     staticLanes,
   ]);
@@ -4189,7 +4189,7 @@ for (const path of [
   assert.deepEqual(JSON.parse(prLines.integration_matrix).include.map((row) => [row.name, row.packages, row.tests]), [
     [
       "reader machine-schema:test:docs_machine_authority_alignment",
-      "-p meerkat-machine-schema",
+      testRowFlags("-p meerkat-machine-schema"),
       "--test docs_machine_authority_alignment -E test(/(^|::)(doctrine_count_claims_match_canonical_registry)$/)",
     ],
     ["reader xtask:package", "-p xtask", "--lib --bins"],

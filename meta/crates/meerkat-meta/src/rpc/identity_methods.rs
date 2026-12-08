@@ -935,7 +935,8 @@ impl IdentityFamilySurface<'_> {
 /// requester that asked for the held change nor the host's operator.
 fn withdrawal_by_neither() -> IdentityRefusal {
     IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
-        "A held change is withdrawn by the signed-in person that asked for it, or by                  the host: this caller is neither, and nothing was withdrawn.",
+        "A held change is withdrawn by the signed-in person that asked for it, or by the host: \
+         this caller is neither, and nothing was withdrawn.",
     )
 }
 

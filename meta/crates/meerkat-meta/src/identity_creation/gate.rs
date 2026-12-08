@@ -4258,14 +4258,16 @@ impl crate::UnifiedRuntime {
                     Err(error) => {
                         tracing::warn!(
                             error = ?error,
-                            "approved changes of agents are not carried out: their driver did                              not start"
+                            "approved changes of agents are not carried out: their driver did \
+                             not start"
                         );
                         None
                     }
                 }
             } else {
                 tracing::warn!(
-                    "approved changes of agents are not carried out: the identity policy was                      attached outside an async runtime"
+                    "approved changes of agents are not carried out: the identity policy was \
+                     attached outside an async runtime"
                 );
                 None
             };

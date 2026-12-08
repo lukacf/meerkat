@@ -9,12 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- The refusal of a change of a long-term agent on a launch that gives no
-  enabled identity policy (`change_denied`, "This launch gives no identity
-  creation policy, ...") says its sentence with single spaces. The text
-  held a run of ten spaces between "changed at" and "run time", which a
-  caller that shows or logs the sentence showed as written. The refusal's
-  code, kind and members are unchanged.
+- Nine texts held a run of ten to thirty spaces between two words, where a
+  line of the source had been joined, and are now written with single
+  spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
+  launch that gives no enabled identity policy, "This launch gives no
+  identity creation policy, ...", and `decision_not_found` for a withdrawal
+  by a caller that is neither the person that asked for the held change nor
+  the host), the skip a memory dream records for a proposal it holds while
+  the operator scope is off, the storage provider's error for a durability
+  slot that is not declared exactly once, the error for a continuity blob
+  that reads neither as a current document nor as a released 0.8.10
+  envelope, and four warning lines of the log; a caller that shows or logs
+  one of them showed the gap as written, and no code, kind, member or other
+  word of them changes.
 
 ### Security
 

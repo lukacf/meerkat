@@ -3844,7 +3844,8 @@ impl StewardEngine {
                         && !self.operator_routing =>
                 {
                     run.skips.push(format!(
-                        "proposal '{}' targets operator scope while operator_scope is off;                          held for re-dream",
+                        "proposal '{}' targets operator scope while operator_scope is off; \
+                         held for re-dream",
                         proposal.proposal_id
                     ));
                     if self

@@ -4491,6 +4491,7 @@ mod tests {
 /// Rows of the gate's read of the mobs a session owns, for a mob its host
 /// kept past its owner session's archive.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod kept_mob_rows {
     use super::*;

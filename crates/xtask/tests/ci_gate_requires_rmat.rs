@@ -54,6 +54,77 @@ fn read_workflow(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("cannot parse {} as YAML: {e}", path.display()))
 }
 
+fn check_exclusivity_step_environments(job: &serde_json::Value) -> Result<(), String> {
+    let steps = job["steps"].as_array().ok_or("missing exclusivity steps")?;
+    let expected = serde_json::json!({
+        "JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"
+    });
+    let mut checked = 0;
+    for step in steps {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        // The Make sweep and standalone nextest controls inherit the same
+        // matrix group and TLC opt-in. Step env may only relocate Java tmpdir.
+        if run != "make machine-verify-exclusivity"
+            && !run.starts_with("./scripts/repo-cargo nextest run ")
+        {
+            continue;
+        }
+        checked += 1;
+        if step["env"] != expected {
+            return Err(format!(
+                "exclusivity step {:?} must inherit the job environment and only extend JAVA_TOOL_OPTIONS",
+                step["name"]
+            ));
+        }
+    }
+    if checked == 0 {
+        return Err("no exclusivity verification steps were checked".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn nightly_exclusivity_steps_preserve_the_job_environment() {
+    let workflow = read_workflow(&workflow_yml_path("nightly.yml"));
+    check_exclusivity_step_environments(&workflow["jobs"]["machine-verify-exclusivity"])
+        .expect("verification steps must inherit group selection and the TLC opt-in");
+}
+
+#[test]
+fn exclusivity_environment_contract_rejects_group_and_tlc_overrides() {
+    let fixture = serde_json::json!({
+        "steps": [
+            {
+                "name": "Companion sweep",
+                "run": "make machine-verify-exclusivity",
+                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+            },
+            {
+                "name": "Standalone witness controls",
+                "run": "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib witness_controls --no-tests=fail --test-threads=1",
+                "env": {"JAVA_TOOL_OPTIONS": "${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"}
+            }
+        ]
+    });
+    check_exclusivity_step_environments(&fixture).expect("ordinary verification steps");
+    for step in 0..2 {
+        for (variable, value) in [
+            ("MACHINE_EXCLUSIVITY_GROUP", "mob"),
+            ("MEERKAT_EXCLUSIVITY_TLC", "0"),
+        ] {
+            let mut mutated = fixture.clone();
+            mutated["steps"][step]["env"][variable] = value.into();
+            assert!(
+                check_exclusivity_step_environments(&mutated).is_err(),
+                "step {step} must not override {variable}"
+            );
+        }
+    }
+    assert!(check_exclusivity_step_environments(&serde_json::json!({"steps": []})).is_err());
+}
+
 /// Every step's `run` body and `uses:` reference, for content checks that do
 /// not depend on how a YAML emitter would render the job.
 fn job_step_text(job: &serde_json::Map<String, serde_json::Value>) -> String {
@@ -1159,11 +1230,11 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     assert_eq!(strategy["max-parallel"].as_u64(), Some(2));
     let groups = strategy["matrix"]["include"].as_array().expect("groups");
     let expected = [
-        ("meerkat", 40, 1, 19.85),
+        ("meerkat", 45, 1, 19.85 + 100.0),
         ("mob", 40, 1, 19.25),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
-        ("remaining", 135, 25, 2012.59),
+        ("remaining", 135, 25, 2012.59 + 10.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
@@ -1191,6 +1262,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     );
     assert!(gate.get("continue-on-error").is_none());
     assert!(job.get("continue-on-error").is_none());
+    assert!(
+        gate["steps"][0].get("if").is_none(),
+        "the aggregate gate step must always evaluate group results"
+    );
+    assert!(
+        gate["steps"][0].get("continue-on-error").is_none(),
+        "a failed aggregate gate step must fail its job"
+    );
     let env = job["env"].as_object().expect("companion environment");
     for (name, value) in [
         ("TLC_RUN_CAP_SECS", "3300"),
@@ -1218,6 +1297,14 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         .iter()
         .find(|step| step["run"].as_str() == Some("make machine-verify-exclusivity"))
         .expect("the real TLC step");
+    assert!(
+        run_step.get("if").is_none(),
+        "the group TLC step must run for every matrix row"
+    );
+    assert!(
+        run_step.get("continue-on-error").is_none(),
+        "a failed group TLC step must fail its job"
+    );
     assert_eq!(
         run_step["env"]["JAVA_TOOL_OPTIONS"].as_str(),
         Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}"),
@@ -1230,6 +1317,23 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         }),
         "the real controls use nextest to reject an empty test selection"
     );
+    let delivery_controls = job["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Detached delivery witness controls"))
+        .expect("delivery witness mutation controls");
+    assert_eq!(
+        delivery_controls["if"].as_str(),
+        Some("${{ matrix.group == 'remaining' }}")
+    );
+    assert_eq!(
+        delivery_controls["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib detached_delivery_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert!(delivery_controls.get("continue-on-error").is_none());
 }
 
 #[test]
@@ -1709,4 +1813,32 @@ fn ci_runs_the_typed_governance_gates_on_governance_changes() {
     ] {
         assert!(ci.contains(contract), "CI must carry `{contract}`");
     }
+}
+
+#[test]
+fn nightly_live_context_deferral_controls_run_only_in_meerkat_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Live context deferral witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(
+        control["if"].as_str(),
+        Some("${{ matrix.group == 'meerkat' }}")
+    );
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib live_context_deferral_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
 }

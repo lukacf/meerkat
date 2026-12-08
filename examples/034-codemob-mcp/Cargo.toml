@@ -32,6 +32,24 @@ async-trait = "0.1"
 futures = "0.3"
 meerkat-client = { path = "../../crates/meerkat-client" }
 
+# This example is a Cargo workspace of its own, so the root manifest's
+# profiles do not reach it. These are the root's [profile.dev] and
+# [profile.test] settings, and scripts/test_example_locks.py keeps them equal.
+# Without them `cargo test` here builds every Meerkat crate with Cargo's
+# defaults, full debug information and incremental compilation.
+[profile.dev]
+split-debuginfo = "off"
+
+[profile.test]
+codegen-units = 256
+debug = 0
+incremental = false
+split-debuginfo = "off"
+
+[profile.test.package.meerkat-machine-schema]
+codegen-units = 16
+strip = "symbols"
+
 # Exercise real multi-step provenance validation within the unchanged test deadlines.
 [profile.test.package.meerkat-mob]
 opt-level = 1

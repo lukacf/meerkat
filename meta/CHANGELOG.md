@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent memory: a contextual recall reads words with letters outside
+  ASCII as whole words, which changes the records it selects for such
+  text. Until now every character outside ASCII ended a word. A query made
+  only of words such as `blåbär`, `höst` or `Москва` left no word and
+  selected nothing; it now selects the records that hold those words, in
+  upper or lower case. The pieces of such a word matched as words of their
+  own (`stlig` of `höstlig`); they no longer do, so a record that was
+  selected only by such a piece is no longer selected by it. This holds
+  wherever records are selected by a query: for a turn, at an agent's
+  build, in the `memory` tool's `recall` and in
+  `meta/agent_memory/recall`. A letter typed as a base letter and a
+  combining mark matches the same letter typed as one character.
+  - Queries and records made only of ASCII are read exactly as before.
+    The least lengths (three characters for a word, five for a word
+    matched inside a longer one) count characters, which is what they
+    counted for ASCII.
+  - The rule: a word is a run of letters and digits of one script. ASCII
+    letters, digits, `_` and `-` are Latin, so an ASCII word ends where
+    another script begins (`API` in `API를`). Only the ASCII hyphen joins,
+    and only Latin: after a letter of another script a hyphen or a run of
+    ASCII digits opens the next word, the hyphen included.
+    `Санкт-Петербург` reads as `санкт` and `петербург`, and `Ту-154` as
+    `ту` and `-154`, so a query for the bare number does not find it.
+  - Two things change beside an ASCII word in text that is not plain
+    ASCII. A combining mark, a variation selector or a zero width joiner
+    directly after a word that ends in a letter now belongs to that word,
+    so the bare word no longer finds it. Full-width letters and digits
+    are read as letters and digits now: they form words where they used
+    to separate them.
+  - Other limits: case is matched by Unicode's lower-case mapping, so `ß`
+    and `ss` stay different; the stopword list is English; the characters
+    of the scripts that write no spaces between their words (Chinese,
+    Japanese with katakana included, Thai and others) separate words, so
+    a text in such a script gives no words of its own, and a word in Latin
+    letters or digits inside it is read.
+  - For an embedder: in the recalls Meta makes for a turn and at an
+    agent's build, a host's own memory provider receives query terms read
+    this way.
+  - No stored record changes, and tags are stored as before. See
+    [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+
 ### Security
 
 - `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 and

@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 40, 40, 85, 80 and 135 minutes respectively. These are projections: scale
+are 45, 40, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -996,11 +996,23 @@ owner sample or preventing exploration of `InProgress` leaves TLC green but
 must fail the action-coverage gate. These controls distinguish the absence of
 an invariant violation from evidence that the required guards were reached.
 
-The observed joined census is 71 pairs with at least one arm firing, including
-49 with both. The claim controls run only in the WorkGraph group (or an
-ungrouped local run), with `--no-tests=fail`. Its 100-minute budget includes
+The claim controls run only in the WorkGraph group (or an ungrouped local
+run), with `--no-tests=fail`. Its 100-minute budget includes
 300 additional local seconds for the witness and controls under the existing
 slow-runner projection and setup margin.
+
+DetachedJobMachine has a supplemental CI-profile run with `StringValues =
+{"terminal"}`. The existing `{"alpha"}` run remains: it reaches notification
+delivery, but cannot select the literal terminal delivery ID. The additional
+run keeps the entire model, companion, initialization, next relation, original
+invariants and `CiStateConstraint`. It requires all 20 apply/replay actions
+across Succeeded, Failed, Cancelled, WorkerLost and NeedsAttention to generate
+checked successors, including notification IDs that collide with the terminal
+ID. The combined evidence reaches both actions of all 20 invariant-attributed
+delivery pairs. These remain bounded checks; the baseline is unchanged.
+The remaining-machines group runs controls that reject the original domain's
+missing action coverage and a planted sequence-guard overlap which that domain
+does not expose.
 
 To run the generator's positive and deliberately overlapping controls with
 TLC installed on `PATH` (or selected by `MEERKAT_TLC_BIN`):
@@ -1013,6 +1025,73 @@ MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo test \
 
 The controls require the intended invariant violation for each defect; an
 unrelated parser error or failed process does not count as detecting it.
+
+MeerkatMachine also checks `live_provider_turn_requires_started_conversation`:
+recording a provider turn records the same channel's conversation start, and
+later actions only remove provider turns or add conversation-start facts.
+This separates context append deferred by a turn from append waiting for a
+conversation in Idle, Attached and Running. Those three baseline pairs name
+the invariant.
+
+A supplemental context-deferral witness starts at the original initialization,
+uses original lifecycle actions to construct an attached live channel, then
+branches into Idle, Attached and Running. In each phase it queues text-chat
+context, reaches conversation deferral, records a provider turn, and reaches
+turn deferral. It retains all generated invariants and Deep profile cardinality
+bounds, with a 24-step limit, unchanged CI parameter domains and explicit
+singleton payloads. The model and
+guards are unchanged; the supplemental next relation selects the witness
+paths. This checks these paths, not all live-channel states or input values.
+The original CI-profile run remains separate.
+The witness reaches conversation and turn deferral in each selected phase.
+The lane reports the action-firing census against the current structural
+baseline. Its nine required witness actions have their own fail-closed gate,
+independent of how many pairs remain unresolved.
+
+All nine phase-specific deferral/provider-start actions must generate checked
+successors. The controls demonstrate that removing the Running branch passes
+TLC's invariants but fails that reachability requirement, and omitting the
+conversation-start update fails the named invariant. The Meerkat group alone
+runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
+100 local seconds for the witness and controls under the existing slow-runner
+projection and setup margin.
+
+The non-default `transition-exclusivity-checks` Cargo feature also checks
+generated Rust dispatch when debug assertions are enabled. It is forwarded by
+`meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
+`meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL
+generator. The switch is build-wide per Cargo invocation: if one selected
+package enables it, every machine expanded by that emitter is checked.
+
+Core's metadata-driven unit, feature, integration and closure-test selections,
+and the nightly workspace tests, enable it for these packages. In particular,
+the runtime's own unit rows check `MeerkatMachine` and `AuthMachine`, the mob
+row checks `MobMachine`, and the authorization row checks `GrantAuthority`.
+Their `standalone-tests` metadata requests the feature explicitly, so coverage
+does not depend on another package sharing the invocation. Kernels' standalone
+test features also include `test-oracle`; its ordinary unit row runs those
+library tests, without a duplicate feature-suite row.
+
+Meta's and Connect's own lanes do not request the switch. Ordinary downstream
+builds leave it off, and every release build retains the original dispatch:
+builds with debug assertions disabled omit the checks even when the feature is
+enabled. An emitter change also selects two dedicated CI fixture rows: feature
+off, and feature on with debug assertions disabled in the consuming crate.
+Both require the lazy-guard no-op control to be present in the test binary and
+run it, independently of the ordinary feature-enabled fixture row.
+
+In this verification mode, dispatch evaluates each arm's guard against the
+same pre-state before selecting an arm. Multiple enabled arms panic with the
+machine, source phase, input or signal, and enabled transition names before any
+state update or effect emission. Strict map reads keep their definedness checks:
+an absent key makes that arm unavailable, and a valid sibling can still run.
+Without a matching arm, the existing absent-key or guard refusal is preserved.
+
+An unguarded arm is always enabled in the schema and TLC model. It therefore
+overlaps a guarded sibling whenever that sibling is enabled, even if ordinary
+Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
+complementary guard when the arms must be exclusive. This verification feature
+supplements bounded TLC exploration with checks of concrete Rust executions.
 
 ### What the models do not check
 

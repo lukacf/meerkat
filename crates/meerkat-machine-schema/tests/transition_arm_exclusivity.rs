@@ -71,6 +71,12 @@
 //! cursor (`refused_deliveries_are_committed_and_passed`), and settling needs
 //! a delivery above it.
 //!
+//! Context append deferred by a provider turn requires a turn bound to the
+//! channel; deferral by conversation requires that channel's conversation not
+//! to have started. `live_provider_turn_requires_started_conversation` makes
+//! those conditions disjoint in Idle, Attached and Running: recording a turn
+//! also records conversation start, and that fact is never removed.
+//!
 //! The Boolean-normalization work for 0.9.22 (on the 0.9.21 schema) refutes
 //! another 173 of the 557 baselined pairs at `db251010b4` by expanding negated
 //! helper conjunctions/disjunctions. The pass also normalizes comparison
@@ -112,6 +118,36 @@ use meerkat_machine_schema::{
 const UNPROVEN: &str = "unproven-1811";
 const INVARIANT_PREFIX: &str = "invariant:";
 const MAX_INLINE_DEPTH: usize = 8;
+
+/// A last unguarded Rust arm has no implicit "else" guard in the schema.
+/// Until the DSL has an explicit fallback form, canonical multi-arm groups
+/// must express their partition with guards, including phase guards.
+#[test]
+fn canonical_groups_do_not_use_unguarded_arms_as_implicit_fallbacks() {
+    for machine in canonical_machine_schemas() {
+        for unconditional in machine.transitions.iter().filter(|arm| {
+            arm.guards.is_empty() && arm.from.len() == machine.state.phase.variants.len()
+        }) {
+            let siblings: Vec<_> = machine
+                .transitions
+                .iter()
+                .filter(|arm| {
+                    arm.name != unconditional.name
+                        && arm.on.kind() == unconditional.on.kind()
+                        && arm.on.variant_str() == unconditional.on.variant_str()
+                })
+                .map(|arm| arm.name.as_str())
+                .collect();
+            assert!(
+                siblings.is_empty(),
+                "{} {}: unguarded arm {} overlaps siblings {siblings:?}; use explicit complementary guards",
+                machine.machine,
+                trigger_name(unconditional),
+                unconditional.name,
+            );
+        }
+    }
+}
 
 /// One same-trigger arm pair, with its arms in name order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1578,7 +1614,7 @@ MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteS
 MeerkatMachine Attached input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnAttached RestoreConsumedFiniteSwitchTurnAttached unproven-1811
 MeerkatMachine Attached input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentAttached ReplayLiveAssistantPlaybackSegmentAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
-MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached unproven-1811
+MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeferredByTurnAttached invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
@@ -1635,7 +1671,7 @@ MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitc
 MeerkatMachine Idle input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnIdle RestoreConsumedFiniteSwitchTurnIdle unproven-1811
 MeerkatMachine Idle input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentIdle ReplayLiveAssistantPlaybackSegmentIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
-MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle unproven-1811
+MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeferredByTurnIdle invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
@@ -1698,7 +1734,7 @@ MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSw
 MeerkatMachine Running input:AdmitModelRoutingAssistantTurn AdmitPendingFiniteSwitchTurnRunning RestoreConsumedFiniteSwitchTurnRunning unproven-1811
 MeerkatMachine Running input:AdvanceLiveAssistantPlaybackSegment AdvanceLiveAssistantPlaybackSegmentRunning ReplayLiveAssistantPlaybackSegmentRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByCloseRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
-MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning unproven-1811
+MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeferredByTurnRunning invariant:live_provider_turn_requires_started_conversation
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByConversationRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByRecoveryRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811

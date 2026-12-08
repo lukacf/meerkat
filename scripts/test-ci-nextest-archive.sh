@@ -387,7 +387,11 @@ assert_file_contains "$DENSE_WORKFLOW" '          run_ignored: all'
 # reusable workflow, PR CI does not.
 assert_file_contains "$NIGHTLY_WORKFLOW" '  dense-topology:'
 assert_file_contains "$NIGHTLY_WORKFLOW" '    uses: ./.github/workflows/mob-dense-topology.yml'
-if grep -F 'mob-dense-topology.yml' "$TOP_LEVEL_WORKFLOW" | grep -Fq 'uses:'; then
+# The greps that end a pipe below count (`-c`) and read to its end: one
+# that left at its first match (`-q`) could end the grep before it while
+# that grep still writes, and under pipefail the check would then read a
+# match as none.
+if grep -F 'mob-dense-topology.yml' "$TOP_LEVEL_WORKFLOW" | grep -Fc 'uses:' >/dev/null; then
   echo "PR CI must not run the dense Mob topology stress" >&2
   exit 1
 fi
@@ -398,12 +402,12 @@ assert_file_contains "$TOP_LEVEL_WORKFLOW" 'validation_backend: "github-hosted-c
 # must be able to replace it.
 archive_name='          name: nextest-${{ matrix.archive }}-${{ github.run_id }}'
 for step in 'Upload nextest archive' 'Download nextest archive'; do
-  if ! grep -F -A8 -- "- name: ${step}" "$TOP_LEVEL_WORKFLOW" | grep -qxF -- "${archive_name}"; then
+  if ! grep -F -A8 -- "- name: ${step}" "$TOP_LEVEL_WORKFLOW" | grep -cxF -- "${archive_name}" >/dev/null; then
     echo "${step} does not use the run-keyed archive name" >&2
     exit 1
   fi
 done
-if ! grep -F -A10 -- '- name: Upload nextest archive' "$TOP_LEVEL_WORKFLOW" | grep -qxF -- '          overwrite: true'; then
+if ! grep -F -A10 -- '- name: Upload nextest archive' "$TOP_LEVEL_WORKFLOW" | grep -cxF -- '          overwrite: true' >/dev/null; then
   echo "Upload nextest archive must overwrite so a full re-run can replace the archive" >&2
   exit 1
 fi
@@ -615,6 +619,29 @@ else_job="$(sed -n '/^  int-else:$/,/^  int-rest:$/p' "$WORKFLOW")"
   echo "int-else execution does not depend on int-archives" >&2
   exit 1
 }
+# The int-rest lane builds the library tests of every package it names
+# (`nextest run ... --tests`), and a library test build without a crate's
+# test features stops at the crate's canary. So the lane takes each group's
+# selection, those features included, from the derivation every test lane
+# uses, as the archive families above do, and writes no package selection of
+# its own.
+rest_job="$(sed -n '/^  int-rest:$/,/^  e2e-fast:$/p' "$WORKFLOW")"
+for contract in \
+  'package_selection="$(node scripts/core-workspace-args.mjs --tests "${selection[@]}")"' \
+  './scripts/repo-cargo nextest run "${package_args[@]}"'; do
+  [[ "$rest_job" == *"$contract"* ]] || {
+    echo "Cargo int-rest job is missing contract: ${contract}" >&2
+    exit 1
+  }
+done
+if grep -Eq -- 'nextest run .*\$\{\{' <<<"$rest_job"; then
+  echo "Cargo int-rest job passes a workflow expression straight to nextest: its packages' test features are not derived" >&2
+  exit 1
+fi
+if grep -Eq -- '(^|[[:space:]])-p[[:space:]]+[A-Za-z]' <<<"$rest_job"; then
+  echo "Cargo int-rest job writes a -p selection in the workflow: the selection is the derivation's to print" >&2
+  exit 1
+fi
 
 # The archived lanes run Core's tests only (every family over Core's whole
 # workspace excludes the other products' packages), so the scans below read

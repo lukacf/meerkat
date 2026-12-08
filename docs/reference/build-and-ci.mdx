@@ -484,7 +484,7 @@ not hold a merge. A release still needs the workflow's push run:
 `require_ci_green` accepts.
 For a pull request that changes neither file the change classification plans
 no lane (the planner's `--candidate-only`): only the jobs that run on every
-event run (the classification, the stagger wait, Format + governance, the two
+event run (the classification, the stagger wait, Format + governance, the three
 planner self-tests, the ratchets job, whose checks are all conditional, and
 the gate), and local validation carries the change. A candidate's pull request gets the
 pull-request plan. A manual dispatch is not filtered. A candidate's
@@ -532,7 +532,7 @@ the exact-tree attestation; nightly and the release tag carry the rest):
 | --- | --- | --- | --- | --- |
 | `changes`: classify the diff with `scripts/ci-cargo-lanes.mjs --event <event>`; a `Cargo.lock`-only global change is scoped to the members that resolve a changed lock entry; a push to `main` diffs against the last main commit whose run completed green with an attestation (`scripts/ci-push-base.mjs`, run by the payload base's own copy of `scripts/ci-push-plan-base.mjs` from HEAD's first parent only when that parent is the payload base, its answer accepted only as an ancestor of HEAD), or plans the whole workspace without one or for a push of several commits | yes | yes | - | - |
 | `fmt-governance`: fmt, docs, semver self-test, version parity, lock consistency, generated BUILD freshness (`node scripts/generate-bazel-rust-builds.mjs --check`), release config, ripgrep tombstone scans (legacy surface, session-control routes, deprecated backend) | yes | yes | - | - |
-| `ci-lanes-selftest` and `path-classifier-selftest`: the lane and path classifier self-tests (`make ci-lanes-selftest`, `make path-classifier-selftest`), each in a job of its own beside `fmt-governance`; each target runs its independent parts at once (see [The planner self-tests](#the-planner-self-tests)) | yes | yes | - | - |
+| `ci-lanes-selftest`, `path-classifier-selftest` and `tlc-lane-selftest`: the lane and path classifier self-tests and the TLC lane's rows over a stand-in tlc (`make ci-lanes-selftest`, `make path-classifier-selftest`, `make tlc-lane-selftest`), each in a job of its own beside `fmt-governance`; each target runs its independent parts at once (see [The planner self-tests](#the-planner-self-tests)) | yes | yes | - | - |
 | `ratchets`: schema/SDK/RPC/REST freshness when contract paths changed; machine and protocol drift when machine authority changed; machine poster coverage and freshness when machine authority or a poster input (`scripts/machine-posters-changed`) changed; the runtime authority bypass audit (`runtime-authority-bypass`, which reads every production Rust source of the workspace) when Rust, machine authority or a dogma document changed, and on the same changes the wrapper forwarding gate (`wrapper-forwarding-gate`: every production wrapper of a trait declared in `ci/trait-wrapper-forwarding.toml` forwards each method of the trait or lists it there with a reason) | yes | yes | - | - |
 | `governance-gates`: the typed governance gates (`rmat-audit`, whose three audits run concurrently, and `seam-inventory`), and beside it `governance-docs-gate` (`machine-authority-docs-gate`), when machine authority or a dogma document changed | yes | yes | - | - |
 | `tlc-audits`: the fifty-three hand-written TLC audit shards (`audits-a` through `audits-o`, `audits-q` through `audits-z`, `audits-aa` through `audits-aq`, `audits-as` through `audits-av`, `audits-ax` through `audits-az`, and `audits-ba` through `audits-bd`) on a machine-authority change | yes | yes | bounded TLC sweep (`make machine-verify`) | Bazel graph |
@@ -823,13 +823,16 @@ graph.
 
 ### The planner self-tests
 
-Two jobs run on every event beside `fmt-governance`, wait for no plan and
-are required by the `CI gate`: `ci-lanes-selftest` (`make ci-lanes-selftest`)
-and `path-classifier-selftest` (`make path-classifier-selftest`). Each counts
-against a pull request's lane execution budget like any lane. Run as one
-script after another on one CPU of the runner's four, they had grown to 15
-to 23 minutes each, and the gate failed pull requests whose every job had
-passed. What keeps them short:
+Three jobs run on every event beside `fmt-governance`, wait for no plan and
+are required by the `CI gate`: `ci-lanes-selftest` (`make ci-lanes-selftest`),
+`path-classifier-selftest` (`make path-classifier-selftest`) and
+`tlc-lane-selftest` (`make tlc-lane-selftest`). Each counts against a pull
+request's lane execution budget like any lane, so each has to stay well
+inside it. On their first hosted runs as three jobs they took about four to
+seven minutes each, by the runner: the TLC lane job 277 s on a runner from
+AWS and 421 s on one from Azure. Run as one script after another on one
+CPU, the first two had grown to 15 to 23 minutes each, and the gate failed
+pull requests whose every job had passed. What keeps them short:
 
 - Each Make target runs its independent groups of scripts at once, one
   sub-make job per group. A group that fails fails the target.
@@ -856,13 +859,11 @@ passed. What keeps them short:
   halves a scan's time and memory. Its contract test still runs the guard
   once for every control, two runs at a time.
 - `scripts/tests/xtask_scripts_dogma_gates.sh` runs the TLC lane over a
-  stand-in tlc five times over, two to three minutes of one CPU each. Its
-  independent runs start at once, and its lane rows are two groups
-  (`--lane-rows witness|parts`) that `make path-classifier-selftest` runs
-  as two runs of the script, at once (`make tlc-lane-selftest` is the
-  second). Every row outside the two groups runs in both, and one of those
-  rows fails when a group has no Make target or the path classifier target
-  does not run it.
+  stand-in tlc five times over. Its independent runs start at once, and its
+  lane rows are two groups (`--lane-rows witness|parts`): the path
+  classifier job runs the first, the TLC lane job the second, and `make ci`
+  both. Every row outside the two groups runs in both jobs, and one of those
+  rows fails when a group has no Make target or no CI job.
 
 ### Known limits
 
@@ -934,9 +935,12 @@ group automatically cancels the older in-progress attempt, even when nobody
 issues an explicit cancel command.
 
 Pushes to `main` share one group (`main-main-superseded`) with
-`cancel-in-progress: true`: a newer main commit supersedes the still-running
-first attempt of an older one, so only the newest main commit is fully tested
-while merges stream in, and its run covers every superseded change. The
+`cancel-in-progress: true`: a newer push that starts a run supersedes the
+still-running first attempt of an older one. Only a candidate's push starts a
+run, so the superseding push is a newer candidate: only the newest candidate
+is fully tested, and its run covers every superseded change, because a main
+push plans every change since the last main commit whose run completed green
+with an attestation. The
 account runs at most 40 hosted jobs at once and a main run starts 35-50 of
 them; in the 2026-10-01 02:27-03:50 UTC merge burst, 46% of the main-run
 job-minutes (806 of 1760) ran after a newer main commit had been pushed, while

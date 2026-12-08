@@ -42,10 +42,14 @@ mod exclusivity_groups;
 mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
+mod live_token;
 mod mob_member_removal;
+mod mob_placed_completion_custody;
+mod mob_remote_turn_custody;
 mod recovery_cancellation;
 mod routing_handoff;
 mod run_start_release;
+mod submit_rejection;
 
 #[derive(Debug, Clone, Args)]
 pub struct SelectionArgs {
@@ -722,6 +726,31 @@ fn run_tlc_lane(
                 && machine.schema.machine.as_str() == "MeerkatMachine"
                 && capture.result.is_ok()
             {
+                let witness = live_token::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // The original payload-domain census remains unchanged.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Live token witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("live-token coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MeerkatMachine"
+                && capture.result.is_ok()
+            {
                 let witness = run_start_release::run(
                     &machine_dir(root, &machine.slug),
                     &machine.schema,
@@ -837,6 +866,89 @@ fn run_tlc_lane(
                 }
                 capture.result = capture.result.and_then(|mut coverage| {
                     let witness_coverage = witness.result?.context("member-removal coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = submit_rejection::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Submit rejection witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness.result?.context("submit-rejection coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_remote_turn_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture.output.push_str("[Remote-turn custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage =
+                        witness.result?.context("remote-turn custody coverage")?;
+                    merge_tlc_coverage(
+                        coverage.get_or_insert_with(TlcCoverageSummary::default),
+                        Some(&witness_coverage),
+                    );
+                    Ok(coverage)
+                });
+            }
+            if exclusivity
+                && matches!(profile, VerifyProfile::Ci)
+                && machine.schema.machine.as_str() == "MobMachine"
+                && capture.result.is_ok()
+            {
+                let witness = mob_placed_completion_custody::run(
+                    &machine_dir(root, &machine.slug),
+                    &machine.schema,
+                    job_budget,
+                );
+                // Keep explicit-input reachability separate from the canonical
+                // domain census; merge only successful checked-action evidence.
+                for line in witness.output.lines() {
+                    capture
+                        .output
+                        .push_str("[Placed-completion custody witness] ");
+                    capture.output.push_str(line);
+                    capture.output.push('\n');
+                }
+                capture.result = capture.result.and_then(|mut coverage| {
+                    let witness_coverage = witness
+                        .result?
+                        .context("placed-completion custody coverage")?;
                     merge_tlc_coverage(
                         coverage.get_or_insert_with(TlcCoverageSummary::default),
                         Some(&witness_coverage),
@@ -5579,7 +5691,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 137,
+        (VerifyProfile::Ci, "MeerkatMachine") => 114,
         (VerifyProfile::Ci, "MobMachine") => 63,
         _ => 0,
     };
@@ -5648,8 +5760,8 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 56,
-        "MobMachine" => 76,
+        "MeerkatMachine" => 21,
+        "MobMachine" => 44,
         _ => 0,
     };
     if census.neither > ceiling {
@@ -5957,11 +6069,20 @@ pub fn parse_tlc_coverage_line(line: &str) -> Option<(String, TlcCoverageCounts)
     ))
 }
 
+/// The test features of `meerkat-machine-kernels` (the list of its
+/// `[package.metadata.meerkat.standalone-tests]`). No dev-dependency turns
+/// them on, and the crate's library tests stop on its test-feature canary
+/// without them. `cargo_backed_steps_pass_each_packages_test_features` holds
+/// this list to the manifest.
+const KERNEL_TEST_FEATURES: &[&str] = &["test-oracle", "transition-exclusivity-checks"];
+
 fn run_generated_kernel_tests(root: &Path) -> Result<()> {
     let mut cmd = repo_cargo_command(root);
     cmd.arg("test")
         .arg("-p")
         .arg("meerkat-machine-kernels")
+        .arg("--features")
+        .arg(KERNEL_TEST_FEATURES.join(","))
         .arg("--lib")
         .arg("--")
         .arg("--test-threads=1")
@@ -6020,7 +6141,7 @@ fn owner_test_specs_for_machine(slug: &str) -> &'static [OwnerTestSpec] {
     ];
     const MOB: &[OwnerTestSpec] = &[OwnerTestSpec {
         package: "meerkat-mob",
-        features: &["test-support"],
+        features: &["transition-exclusivity-checks", "test-support"],
         target: "lib",
         filter: "runtime::tests::test_cancel_fallback_uses_direct_pending_to_terminal_cas_attempts",
     }];

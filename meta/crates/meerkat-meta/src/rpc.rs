@@ -2201,7 +2201,10 @@ fn member_mob_id_not_taken(method: &str, params: &Value) -> Option<JsonRpcError>
 /// rewires members, which is the authoritative launch's to change; decides a
 /// pending gate, whose decision resumes the authoritative launch's work, or
 /// withdraws one, which settles a request the authoritative launch raised
-/// and still waits on;
+/// and still waits on; evaluates a gating action, in any risk tier (an
+/// evaluation is an answer the gating owner records, and may hold for a
+/// decision: the record is the authoritative launch's to make, and a
+/// candidate can decide nothing it holds);
 /// creates a session (a spawn, an ensure, a helper, a fork or an attach),
 /// which nothing holds and whose turns could reach a held member through
 /// peer comms; or admits input to a member or acts on its runs and session. A member input
@@ -2234,6 +2237,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/topology/apply",
     "meta/gating/decide",
     "meta/gating/withdraw",
+    "meta/gating/evaluate",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -2494,19 +2498,10 @@ fn resolved_host_path(path: &std::path::Path) -> std::path::PathBuf {
 /// The arms of methods a candidate otherwise serves that run something on
 /// the host or write outside it, other than the Flow Editor's changes
 /// ([`candidate_launch_refuses_mobpack_change`]):
-/// `meta/session_store/bigquery`'s row insert, and a `meta/gating/evaluate`
-/// of an R3 action that names an approval route (`approval_recipient` and
-/// `approval_channel`), which sends the approval request through the
-/// delivery module. Each is decided on the request as its handler parses
-/// it.
+/// `meta/session_store/bigquery`'s row insert. It is decided on the request
+/// as its handler parses it.
 fn candidate_launch_refuses_host_execution(method: &str, params: &Value) -> bool {
     match method {
-        "meta/gating/evaluate" => parse_gating_evaluate_params(params).is_ok_and(|request| {
-            let named = |field: Option<&str>| field.is_some_and(|value| !value.trim().is_empty());
-            request.risk_tier == GatingRiskTier::R3
-                && named(request.approval_recipient.as_deref())
-                && named(request.approval_channel.as_deref())
-        }),
         "meta/session_store/bigquery" => matches!(
             parse_bigquery_session_store_operation(params),
             Ok(BigQuerySessionStoreOperation::StreamInsert)
@@ -10174,40 +10169,6 @@ mod tests {
                 json!({ "operation": "stream_insert\t" }),
                 json!({ "operation": "stream_insert_rows_later" }),
             ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "r3",
-                    "approval_recipient": " lead@example.test ",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "  ",
-                }),
-            ),
-            (
-                "meta/gating/evaluate",
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R3",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-                json!({
-                    "action": "deploy",
-                    "actor_id": "ops",
-                    "risk_tier": "R2",
-                    "approval_recipient": "lead@example.test",
-                    "approval_channel": "email",
-                }),
-            ),
         ] {
             assert_eq!(
                 (
@@ -10217,6 +10178,33 @@ mod tests {
                 (candidate_launch.clone(), None),
                 "{method}: refused with {refused}, served with {served}"
             );
+        }
+        // A gating evaluation is refused in every tier, with an approval
+        // route or without one, and before its params are read: a candidate
+        // records no evaluation, so it gives none.
+        for risk_tier in ["r0", "R1", "r2", "R3"] {
+            let unrouted = json!({ "action": "deploy", "actor_id": "ops", "risk_tier": risk_tier });
+            let mut routed = unrouted.clone();
+            routed["approval_recipient"] = json!("lead@example.test");
+            routed["approval_channel"] = json!("email");
+            for params in [&unrouted, &routed, &no_params] {
+                assert_eq!(
+                    refused_kind("meta/gating/evaluate", params),
+                    candidate_launch,
+                    "a candidate refuses an evaluation with {params}"
+                );
+                assert!(
+                    super::candidate_launch_refusal(
+                        true,
+                        None,
+                        "meta/gating/evaluate",
+                        params,
+                        json!(7)
+                    )
+                    .is_none(),
+                    "an authoritative launch serves an evaluation with {params}"
+                );
+            }
         }
         for method in [
             "meta/status",

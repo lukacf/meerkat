@@ -57,7 +57,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::WorkGraphError;
 use crate::machine::WorkGraphMachine;
-use crate::order::{WorkOrder, WorkOrderEvent, WorkOrderId, WorkOrderParty, WorkOrderReceipt};
+use crate::order::{
+    WorkOrder, WorkOrderDesignation, WorkOrderEvent, WorkOrderId, WorkOrderParty, WorkOrderReceipt,
+};
 use crate::order_hold::{WorkOrderCommitHold, WorkOrderHeldStepOutcome};
 use crate::order_store::{
     WorkOrderEventQuery, WorkOrderItemCas, WorkOrderItemInsert, WorkOrderItemPart,
@@ -1109,11 +1111,15 @@ fn select_order(
 }
 
 /// [`crate::WorkGraphStore::list_orders`]: the scope, the subject item, the
-/// states and the position are pushed down to SQL as a first cut; which
-/// orders are selected is [`WorkOrderQuery::matches`] over every decoded
-/// row, and the order is [`WorkOrderQuery::newest_first`], which the
-/// `ORDER BY` states (the RFC 3339 text the writer stores sorts in time
-/// order, and an order id compares by its bytes in both places).
+/// states, the position and the parties are pushed down to SQL as a first
+/// cut; which orders are selected is [`WorkOrderQuery::matches`] over every
+/// decoded row of that cut, and the order is [`WorkOrderQuery::newest_first`],
+/// which the `ORDER BY` states (the RFC 3339 text the writer stores sorts in
+/// time order, and an order id compares by its bytes in both places).
+///
+/// The cut by party ([`party_cut`]) keeps a read by party to that party's
+/// records: a record of another party is neither decoded nor able to fail
+/// the read.
 fn list_sqlite_orders(
     conn: &Connection,
     query: &WorkOrderQuery,
@@ -1147,6 +1153,38 @@ fn list_sqlite_orders(
             "(created_at_utc < ?{created_at} OR (created_at_utc = ?{created_at} AND order_id < ?{id}))"
         ));
     }
+    // The parties the query names, each as a cut on the stored record. They
+    // come last: the conditions on the row's own columns are the cheaper.
+    let named = [
+        (
+            &[OrderSide::Offerer, OrderSide::Acceptor][..],
+            query.party.as_ref().map(WorkOrderParty::designation),
+        ),
+        (
+            &[OrderSide::Acceptor][..],
+            query
+                .acceptor_party
+                .as_ref()
+                .map(WorkOrderParty::designation),
+        ),
+        (
+            &[OrderSide::Offerer][..],
+            query
+                .offerer_party
+                .as_ref()
+                .map(WorkOrderParty::designation),
+        ),
+        (&[OrderSide::Acceptor][..], query.acceptor.clone()),
+        (&[OrderSide::Offerer][..], query.offerer.clone()),
+    ];
+    for (sides, designation) in named {
+        let Some(designation) = designation else {
+            continue;
+        };
+        if let Some(cut) = party_cut(sides, &designation, &mut params) {
+            clauses.push(cut);
+        }
+    }
     let sql = format!(
         "SELECT order_json FROM workgraph_orders WHERE {}
          ORDER BY created_at_utc DESC, order_id DESC",
@@ -1169,6 +1207,104 @@ fn list_sqlite_orders(
         }
     }
     Ok(orders)
+}
+
+/// One of the two parties of a stored order.
+#[derive(Clone, Copy)]
+enum OrderSide {
+    Offerer,
+    Acceptor,
+}
+
+impl OrderSide {
+    /// The member of the stored record that holds this party.
+    const fn member(self) -> &'static str {
+        match self {
+            Self::Offerer => "offerer",
+            Self::Acceptor => "acceptor",
+        }
+    }
+}
+
+/// A first cut for the orders one of whose `sides` is the party
+/// `designation` names: a condition on the stored record that holds for
+/// every record [`WorkOrderQuery::matches`] selects by that party. The cut
+/// is equal to that comparison or wider, and never narrower. `None` where
+/// no cut is made. The texts it compares are added to `params`.
+///
+/// What it reads of the record's `offerer` or `acceptor`:
+///
+/// - for an owner of this graph, `$.<side>.key.id`: the id of its owner
+///   key. The key's kind and the seat are not read.
+/// - for the counterpart of an exchange, `$.<side>.exchange` and
+///   `$.<side>.party_ref`. The generation is not read.
+///
+/// Why it is never narrower. A party is stored as its own serialization
+/// ([`WorkOrderParty`]), in which these members are required for their kind
+/// of party; the seat is the one member a stored party may lack. So a
+/// record that decodes to an order whose party equals the one asked for
+/// states exactly these texts, and the condition holds for it. What the cut
+/// does not read (the key's kind, the seat, the generation) is left to the
+/// comparison of the decoded parties, which stays the judge. SQLite decodes
+/// a stored text as this crate does where the text holds no control
+/// character, and the texts are compared byte for byte; an id that holds a
+/// control character, which no constructor of an owner key admits, gets no
+/// cut.
+///
+/// What the cut leaves out is a record that does not state those texts: an
+/// order of another party, and a record that this build could decode as an
+/// order of that party in no form. Such a record is not read, so it cannot
+/// fail the read of a party it does not name. A record whose text is not
+/// JSON passes the cut and fails the read, as it did before the cut.
+fn party_cut(
+    sides: &[OrderSide],
+    designation: &WorkOrderDesignation,
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) -> Option<String> {
+    let mut bind = |text: &str| {
+        params.push(Box::new(text.to_string()));
+        params.len()
+    };
+    let named: Vec<String> = match designation {
+        WorkOrderDesignation::Local { key } => {
+            if key.id.chars().any(char::is_control) {
+                return None;
+            }
+            let id = bind(&key.id);
+            sides
+                .iter()
+                .map(|side| {
+                    format!(
+                        "json_extract(order_json, '$.{}.key.id') = ?{id}",
+                        side.member()
+                    )
+                })
+                .collect()
+        }
+        WorkOrderDesignation::Counterpart {
+            exchange,
+            party_ref,
+        } => {
+            let exchange = bind(exchange.as_str());
+            let party_ref = bind(party_ref.as_str());
+            sides
+                .iter()
+                .map(|side| {
+                    let member = side.member();
+                    format!(
+                        "(json_extract(order_json, '$.{member}.exchange') = ?{exchange} \
+                         AND json_extract(order_json, '$.{member}.party_ref') = ?{party_ref})"
+                    )
+                })
+                .collect()
+        }
+    };
+    // `CASE` states the order of evaluation: the texts are extracted only
+    // from a record that is JSON.
+    Some(format!(
+        "CASE WHEN json_valid(order_json) THEN ({}) ELSE 1 END",
+        named.join(" OR ")
+    ))
 }
 
 /// [`crate::WorkGraphStore::list_order_events`]: the ledger in `seq` order,

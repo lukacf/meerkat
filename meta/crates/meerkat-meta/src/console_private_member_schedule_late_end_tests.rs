@@ -368,25 +368,33 @@ async fn a_private_side_chat_whose_history_could_not_be_read_at_its_end_loses_it
         "the row's fault holds: the three reads at the retirement's start failed",
     );
 
-    let deleted = deleted_within(&launch, &schedule, 45).await;
+    // The hand-over itself is waited for, not the delete: a fire of the
+    // schedule that comes due before it is addressed to the ended side
+    // chat's name, and ends the schedule first.
+    let handed_over = comes(
+        "the end whose history could not be read at first is handed over",
+        || ends.members().iter().any(|member| member == SIDE_NAME),
+    )
+    .await;
+    // The recorder is handed an end after the schedules' follower, whose
+    // pass is over by then ([`ends_followed`]).
+    let phase = launch.phase(&schedule).await;
     println!(
-        "ROW: forty-five seconds on at the latest: ends handed over: {:?}; the schedule is {:?}",
-        ends.members(),
-        launch.phase(&schedule).await
+        "ROW: the hand-over was waited for: ends handed over: {:?}; the schedule is {phase:?}",
+        ends.members()
     );
     launch.expect(
-        ends.members().iter().any(|member| member == SIDE_NAME),
+        handed_over,
         format!(
             "the end whose history could not be read at first is handed over later (handed: {:?})",
             ends.members()
         ),
     );
     launch.expect(
-        deleted,
+        phase == Some(SchedulePhase::Deleted),
         format!(
             "the schedule of the side chat whose history could not be read at its end is \
-             deleted (it is {:?})",
-            launch.phase(&schedule).await
+             deleted (it is {phase:?})"
         ),
     );
     a_later_holder_is_sent_nothing(&launch, SIDE_NAME, &schedule, StoredAtTheSeating::No).await;

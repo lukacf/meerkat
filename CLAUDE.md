@@ -721,7 +721,7 @@ trigger carry one `paths` filter with the two files. A pull request always start
 requires that check of a pull request any more, so it holds no merge); for one
 that changes neither file the planner plans no lane (`--candidate-only`), only
 the jobs that run on every event run (the change classification, the stagger
-wait, Format + governance, the two planner self-tests, the ratchets job,
+wait, Format + governance, the three planner self-tests, the ratchets job,
 whose checks are all conditional, and the gate), and local validation
 carries the change. A dispatch is not filtered.
 It is Cargo-only on
@@ -836,10 +836,16 @@ release's product does not depend on (`require_ci_green`):
   test file is left out in both the crate's `[package] exclude` and
   `ci/standalone-workspace-only.toml`, and a crate whose tests need features
   or a stack prints the exact `cargo test` command in its README).
-- `ci-lanes-selftest` (`make ci-lanes-selftest`) and
-  `path-classifier-selftest` (`make path-classifier-selftest`) (always): the
-  planner self-tests, each in a job of its own beside `fmt-governance`; like
-  it they wait for no plan, and the `CI gate` requires both.
+- `ci-lanes-selftest` (`make ci-lanes-selftest`), `path-classifier-selftest`
+  (`make path-classifier-selftest`) and `tlc-lane-selftest` (`make
+  tlc-lane-selftest`) (always): the planner self-tests, each in a job of its
+  own beside `fmt-governance`; like it they wait for no plan, and the `CI
+  gate` requires all three. `tlc-lane-selftest` runs
+  `scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts` (the rows
+  that run the TLC lane's parts over a stand-in tlc); `path-classifier-selftest`
+  runs it with `--lane-rows witness` (the rows that run the whole lane under a
+  caller's JVM options) and runs the path classifiers; the script's rows
+  outside the two groups run in both.
 - `ratchets`: generated-contract freshness when contract paths changed;
   `machine-check-drift`/`protocol-check-drift` when machine authority changed;
   `verify-machine-poster-coverage` when machine authority or a poster input
@@ -1301,7 +1307,8 @@ when the build has ended (`scripts/sample-build-memory`). A part the machine
 does not allow is left out with a warning, the limit too where the swap could
 not be topped up (the limit takes 2 GiB of the machine's memory from the
 build, and only the swap makes up for it), and the build's exit status is
-the step's.
+the step's. A build that ran without the limit is named in the step summary
+too, with the reason.
 
 **Release semver readiness** (`.github/workflows/release-semver-readiness.yml`)
 is a separate workflow triggered by `Cargo.toml`/`CHANGELOG.md` changes on

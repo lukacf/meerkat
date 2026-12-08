@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [50071a3ac714](https://github.com/lukacf/meerkat/commit/50071a3ac714456926e26344e1fa5f1ebe30e683) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [f4d9476889d4](https://github.com/lukacf/meerkat/commit/f4d9476889d4491832dd1e7ae1c3cd563b8f248d) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -7174,7 +7174,7 @@ stream) has no SDK wrapper either.
 
 ## Work order methods
 
-Not in a released version yet. A work order is an offer of work from one party to another,
+A work order is an offer of work from one party to another,
 kept as a record of its own beside the work item it is about: who offered,
 who is meant to take it, what it concerns, and each decision made on it.
 [Work orders](/meta/guides/work-orders) is the guide; this section is the
@@ -7292,7 +7292,7 @@ that reaches the store, in a schema domain of their own (`workgraph-orders`).
 Opening the file and reading orders create nothing, and the item tables'
 own domain is not changed, so an earlier release still opens the file: it
 sees the items and their claims as the orders left them, and no orders. See
-Core's [upgrading guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-the-next-release)
+Core's [upgrading guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-21)
 before stepping back. The exchange declaration is kept in the host's
 records, not in the WorkGraph store.
 

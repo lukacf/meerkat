@@ -1921,8 +1921,8 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 168,
-            "MobMachine" => 64,
+            "MeerkatMachine" => 143,
+            "MobMachine" => 63,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2198,6 +2198,120 @@ fn mob_kickoff_exclusivity_requires_both_checked_successors() {
     }
 }
 
+#[cfg(feature = "machine-authority")]
+#[test]
+fn work_declared_release_requires_both_checked_successors() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+    let wrappers = machine_exclusivity_transition_names(&schema).expect("wrappers");
+    for missing in ["ReleaseOwed", "ReleaseRows"] {
+        let mut coverage = TlcCoverageSummary::default();
+        for action in ["ReleaseOwed", "ReleaseRows"] {
+            coverage.counts_by_operator.insert(
+                wrappers[action].clone(),
+                TlcCoverageCounts {
+                    truth_hits: 99,
+                    evaluations: u64::from(action != missing),
+                },
+            );
+        }
+        let error = ensure_work_declared_release_coverage(&schema, &coverage)
+            .expect_err("each arm required");
+        assert!(format!("{error:#}").contains(missing));
+    }
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn work_declared_release_tlc_controls() {
+    use meerkat_machine_schema::Expr;
+
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_work_declared_rows_lifecycle_machine();
+    let companion = render_machine_exclusivity_model(&schema).expect("companion");
+    let model = render_machine_semantic_model(&schema).expect("model");
+    let config = render_machine_exclusivity_cfg(&schema, false).expect("config");
+    let budget = TlcRunBudget::resolve(Some(4), Some(120)).expect("budget");
+    for missing in [None, Some("ReleaseOwed"), Some("ReleaseRows")] {
+        let dir = tempfile::tempdir().expect("declared-rows control");
+        let mut changed = companion.clone();
+        if let Some(action) = missing {
+            let needle = format!("Checked_{action}(");
+            let selected = |line: &&str| line.starts_with("    \\/ ") && line.contains(&needle);
+            assert_eq!(companion.lines().filter(selected).count(), 1);
+            changed = companion
+                .lines()
+                .filter(|line| !selected(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            assert_ne!(changed, companion);
+        }
+        fs::write(dir.path().join("model.tla"), &model).expect("model");
+        fs::write(dir.path().join("exclusivity.tla"), changed).expect("companion");
+        fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
+        let checked = run_tlc_capture(
+            dir.path(),
+            "declared-rows-release-control",
+            "exclusivity-ci.cfg",
+            VerifyProfile::Ci,
+            budget,
+            true,
+        );
+        let coverage = checked
+            .result
+            .expect("invariants must pass even with a path removed")
+            .expect("counters");
+        let required = ensure_work_declared_release_coverage(&schema, &coverage);
+        if let Some(action) = missing {
+            assert!(
+                format!("{:#}", required.expect_err("missing action must fail")).contains(action)
+            );
+        } else {
+            required.expect("both actions generate successors");
+        }
+        eprintln!("declared-rows real TLC control missing={missing:?}: expected coverage verdict");
+    }
+    let mut mutant = schema;
+    let helper = mutant
+        .helpers
+        .iter_mut()
+        .find(|h| h.name == "released_with_mob")
+        .expect("release helper");
+    let Expr::And(guards) = &mut helper.body else {
+        panic!("release conjunction")
+    };
+    assert_eq!(guards.len(), 2);
+    let removed = guards.remove(1);
+    assert!(matches!(removed, Expr::Or(_)));
+    assert!(format!("{removed:?}").contains("Binding(\"mob_now\")"));
+    let changed_model = render_machine_semantic_model(&mutant).expect("mutant model");
+    let changed_companion = render_machine_exclusivity_model(&mutant).expect("mutant companion");
+    assert_ne!(changed_model, model);
+    let dir = tempfile::tempdir().expect("overlap control");
+    fs::write(dir.path().join("model.tla"), changed_model).expect("model");
+    fs::write(dir.path().join("exclusivity.tla"), changed_companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-ci.cfg"), config).expect("config");
+    let checked = run_tlc_capture(
+        dir.path(),
+        "declared-rows-release-overlap",
+        "exclusivity-ci.cfg",
+        VerifyProfile::Ci,
+        budget,
+        true,
+    );
+    assert!(checked.result.is_err());
+    assert!(
+        checked
+            .output
+            .contains("Invariant NoAmbiguousTransition is violated"),
+        "{}",
+        checked.output
+    );
+    eprintln!("declared-rows missing standing condition: NoAmbiguousTransition violated");
+}
+
 /// A completed TLC search with either payload sample removed must fail the
 /// domain ratchet. Kickoff uses identity alone, so only that mutation must also
 /// fail the named-action gate and action ratchet.
@@ -2257,8 +2371,8 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 64);
-            assert_eq!(census.neither, 77);
+            assert_eq!(domains.empty, 63);
+            assert_eq!(census.neither, 76);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
@@ -2280,7 +2394,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 77);
+                assert_eq!(census.neither, 76);
                 assert_eq!(census.both, 1);
                 check_exclusivity_action_ratchet(&schema, &census)
                     .expect("identity still reaches kickoff");

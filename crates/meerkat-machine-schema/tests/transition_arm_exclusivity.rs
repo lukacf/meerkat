@@ -78,17 +78,23 @@
 //! or declaration priorities changed in that pass. Its 384 remaining entries
 //! included all 21 invariant-attributed pairs, with none reclassified.
 //!
-//! The generated TLC companions now check every arm with
-//! `NoAmbiguousTransition` under the CI/deep profile bounds. That check found
-//! a duplicate-versus-discarded SessionDocument overlap; its guard fix removes
-//! one more entry, leaving 383. These bounded checks do not prove the remaining
-//! pairs exclusive in every runtime state. Helper substitution also renames
+//! The separate nightly lane checks the generated TLC companions with
+//! `NoAmbiguousTransition` under `exclusivity-ci.cfg`; deeper companion profiles
+//! are available for explicit local runs and are not selected by CI. The check
+//! found a duplicate-versus-discarded SessionDocument overlap; its guard fix
+//! removes one more entry, leaving 383. Three later Mob refusal exclusions
+//! bring the baseline to 380. Excluding exact retirement replays from fresh
+//! recovery and separating four agreeing router-removal pairs leaves 375.
+//! Nine Meerkat guard exclusions reduce that to 366. These bounded checks
+//! do not prove
+//! the remaining pairs exclusive in every runtime state. Helper substitution also renames
 //! quantified binders to avoid capturing argument bindings.
 //!
 //! Retaining conjunction context while splitting cases, expanding Boolean
 //! conditionals, joining equality classes, expanding arbitrary option-view
-//! comparisons, and intersecting literal bounds refute another 76 pairs,
-//! leaving 307. No guard, invariant attribution, or TLC input changes. Search
+//! comparisons, and intersecting literal bounds refute another 76 pairs.
+//! Together with landed guard fixes, 290 pairs remain. This checker change
+//! alters no guard, invariant attribution, or TLC input. Search
 //! limits return "unproven"; they never supply an exclusivity proof. These
 //! additional structural proofs are not additional reachable-state coverage.
 //!
@@ -1578,8 +1584,6 @@ MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextApp
 MeerkatMachine Attached input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnAttached AuthorizeLiveContextAppendDeliveredReplayAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalDeniedAttached BeginImageOperationScopedConflictAttached unproven-1811
 MeerkatMachine Attached input:BeginImageOperation BeginImageOperationApprovalUnavailableAttached BeginImageOperationScopedConflictAttached unproven-1811
-MeerkatMachine Attached input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationAttached CancelLiveDelegationResultRecoveryObligationAttached unproven-1811
-MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffAlreadyRealizedAttached unproven-1811
 MeerkatMachine Attached input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedAttached ClaimModelRoutingHandoffImportedAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalRefusedAttached unproven-1811
 MeerkatMachine Attached input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledAttached ClassifyImageOperationTerminalSafetyFilteredAttached unproven-1811
@@ -1637,15 +1641,12 @@ MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendD
 MeerkatMachine Idle input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnIdle AuthorizeLiveContextAppendDeliveredReplayIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalDeniedIdle BeginImageOperationScopedConflictIdle unproven-1811
 MeerkatMachine Idle input:BeginImageOperation BeginImageOperationApprovalUnavailableIdle BeginImageOperationScopedConflictIdle unproven-1811
-MeerkatMachine Idle input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationIdle CancelLiveDelegationResultRecoveryObligationIdle unproven-1811
-MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffAlreadyRealizedIdle unproven-1811
 MeerkatMachine Idle input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedIdle ClaimModelRoutingHandoffImportedIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalRefusedIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalSafetyFilteredIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalRefusedIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
 MeerkatMachine Idle input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalSafetyFilteredIdle ClassifyImageOperationTerminalTimeoutIdle unproven-1811
-MeerkatMachine Idle input:ClassifyRecoveredOperationRecord ClassifyRecoveredOperationRecordCapacitySlotDiscardIdle ClassifyRecoveredOperationRecordDiscardIdle unproven-1811
 MeerkatMachine Idle input:DenyModelRoutingHandoff DenyModelRoutingHandoffAlreadyDeniedIdle DenyModelRoutingHandoffPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNextPublishPendingIdle unproven-1811
 MeerkatMachine Idle input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedIdle ObserveSupervisorRotationNotFoundIdle unproven-1811
@@ -1675,7 +1676,6 @@ MeerkatMachine Idle input:SubmitSupervisorRotation SubmitSupervisorRotationExist
 MeerkatMachine Idle input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationIdle SupersedeLiveInteractionWithoutDelegationCancellationIdle unproven-1811
 MeerkatMachine Initializing input:ReleaseRunStarts ReleaseRunStartsLastInitializing ReleaseRunStartsStillHeldInitializing unproven-1811
 MeerkatMachine Retired input:ArchiveUnresolvedModelRoutingHandoff ArchiveUnresolvedModelRoutingHandoffAlreadyArchivedRetired ArchiveUnresolvedModelRoutingHandoffPendingRetired unproven-1811
-MeerkatMachine Retired input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRetired CancelLiveDelegationResultRecoveryObligationRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNextPublishPendingRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationNotFoundRetired unproven-1811
 MeerkatMachine Retired input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedRetired ObserveSupervisorRotationPreviousRevokePendingRetired unproven-1811
@@ -1704,8 +1704,6 @@ MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppe
 MeerkatMachine Running input:AuthorizeLiveContextAppend AuthorizeLiveContextAppendDeferredByTurnRunning AuthorizeLiveContextAppendDeliveredReplayRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalDeniedRunning BeginImageOperationScopedConflictRunning unproven-1811
 MeerkatMachine Running input:BeginImageOperation BeginImageOperationApprovalUnavailableRunning BeginImageOperationScopedConflictRunning unproven-1811
-MeerkatMachine Running input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationRunning CancelLiveDelegationResultRecoveryObligationRunning unproven-1811
-MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffAlreadyRealizedRunning unproven-1811
 MeerkatMachine Running input:ClaimModelRoutingHandoff ClaimModelRoutingHandoffAlreadyClaimedRunning ClaimModelRoutingHandoffImportedRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalRefusedRunning unproven-1811
 MeerkatMachine Running input:ClassifyImageOperationTerminal ClassifyImageOperationTerminalCancelledRunning ClassifyImageOperationTerminalSafetyFilteredRunning unproven-1811
@@ -1739,7 +1737,6 @@ MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingRunning SubmitSupervisorRotationExistingRejectedRunning unproven-1811
 MeerkatMachine Running input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedRunning SubmitSupervisorRotationUnavailableRunning unproven-1811
 MeerkatMachine Running input:SupersedeLiveInteraction SupersedeLiveInteractionWithDelegationCancellationRunning SupersedeLiveInteractionWithoutDelegationCancellationRunning unproven-1811
-MeerkatMachine Stopped input:CancelLiveRecoveryObligation CancelLiveContextRecoveryObligationStopped CancelLiveDelegationResultRecoveryObligationStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNextPublishPendingStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationNotFoundStopped unproven-1811
 MeerkatMachine Stopped input:ObserveSupervisorRotation ObserveSupervisorRotationCompletedStopped ObserveSupervisorRotationPreviousRevokePendingStopped unproven-1811
@@ -1758,7 +1755,6 @@ MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationEx
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingCompletedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingPendingStopped SubmitSupervisorRotationExistingRejectedStopped unproven-1811
 MeerkatMachine Stopped input:SubmitSupervisorRotation SubmitSupervisorRotationExistingRejectedStopped SubmitSupervisorRotationUnavailableStopped unproven-1811
-MobMachine Completed input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted AuthorizeMobEventRouterMemberRemovalUnboundCompleted unproven-1811
 MobMachine Completed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingCompleted CommitRemoteTurnOutcomeReplayCompleted unproven-1811
 MobMachine Completed input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayCompleted RecordPlacedCompletionObligationResolvedReplayCompleted unproven-1811
 MobMachine Completed input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationCompleted RejectPlacedKickoffBeforeAdmissionFreshCompleted unproven-1811
@@ -1776,10 +1772,8 @@ MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStart
 MobMachine Completed input:ResolvePlacedKickoffStarted ResolvePlacedKickoffStartedFreshCompleted ResolvePlacedKickoffStartedReplayCompleted unproven-1811
 MobMachine Completed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedCompleted ResolveRemoteTurnObligationReplayCompleted unproven-1811
 MobMachine Completed input:StartPlacedKickoff StartPlacedKickoffPendingReplayCompleted StartPlacedKickoffResolvedReplayCompleted unproven-1811
-MobMachine Destroyed input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed AuthorizeMobEventRouterMemberRemovalUnboundDestroyed unproven-1811
 MobMachine Destroyed input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingDestroyed CommitRemoteTurnOutcomeReplayDestroyed unproven-1811
 MobMachine Destroyed input:ResolveRemoteTurnObligation ResolveRemoteTurnObligationCommittedDestroyed ResolveRemoteTurnObligationReplayDestroyed unproven-1811
-MobMachine Running input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning AuthorizeMobEventRouterMemberRemovalUnboundRunning unproven-1811
 MobMachine Running input:BeginHostBind BeginHostBindFreshReplacement BeginHostBindFreshUnplaced unproven-1811
 MobMachine Running input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingRunning CommitRemoteTurnOutcomeReplayRunning unproven-1811
 MobMachine Running input:KickoffMarkStarting KickoffMarkStarting KickoffMarkStartingReplayRunning unproven-1811
@@ -1812,19 +1806,14 @@ MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionCu
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMember ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionIdentityMemberUnreadableName ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionPeerOnlyNotExternallyAddressable ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleFenceToken unproven-1811
-MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionRetiringAsMemberNotFound ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:ResolveSubmitWorkRejection ResolveSubmitWorkRejectionStaleFenceToken ResolveSubmitWorkRejectionStaleSessionBinding unproven-1811
 MobMachine Running input:Retire RetireRemoteConfirmedRevokedRunning RetireRemoteReleasingRunning unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffFinalReplayRunning StartPlacedKickoffFresh unproven-1811
 MobMachine Running input:StartPlacedKickoff StartPlacedKickoffPendingReplayRunning StartPlacedKickoffResolvedReplayRunning unproven-1811
 MobMachine Running signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedRunning AdmitDestroyMemberRetireRemoteRunning unproven-1811
-MobMachine Running signal:RecoverRosterMemberRetiring RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiringRunning unproven-1811
 MobMachine Running signal:RetireMember RetireMemberRemote RetireMemberRemoteConfirmedRevoked unproven-1811
-MobMachine Stopped input:AuthorizeMobEventRouterMemberRemoval AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped AuthorizeMobEventRouterMemberRemovalUnboundStopped unproven-1811
 MobMachine Stopped input:CommitRemoteTurnOutcome CommitRemoteTurnOutcomePendingStopped CommitRemoteTurnOutcomeReplayStopped unproven-1811
 MobMachine Stopped input:RecordPlacedCompletionObligation RecordPlacedCompletionObligationPendingReplayStopped RecordPlacedCompletionObligationResolvedReplayStopped unproven-1811
 MobMachine Stopped input:RejectPlacedKickoffBeforeAdmission RejectPlacedKickoffBeforeAdmissionAfterCancellationStopped RejectPlacedKickoffBeforeAdmissionFreshStopped unproven-1811
@@ -1846,6 +1835,9 @@ MobMachine Stopped input:StartPlacedKickoff StartPlacedKickoffPendingReplayStopp
 MobMachine Stopped signal:AdmitDestroyMemberRetire AdmitDestroyMemberRetireConfirmedRevokedStopped AdmitDestroyMemberRetireRemoteStopped unproven-1811
 RuntimeDeliveryMachine Active input:FinishDeliveryRecipients FinishSettledDeliveryRecipients ObserveFinishedDeliveryRecipients unproven-1811
 RuntimeDeliveryMachine Active input:SettleRefusedDelivery ObserveAlreadyRefusedDelivery SettleRefusedDeliveryAtCursor invariant:refused_deliveries_are_committed_and_passed
+# One declared-rows release pair remains. The structural rules do not yet refute
+# it and no separating invariant is named here. Its bounded TLC companion checks
+# do not establish exclusivity in every runtime state.
 WorkDeclaredRowsLifecycleMachine Read input:ReleaseWithMob ReleaseOwed ReleaseRows unproven-1811
 ";
 
@@ -2161,5 +2153,329 @@ mod extension_controls {
                 }
             }
         }
+    }
+}
+
+/// The refuter folds Boolean literals only for well-typed DSL guards. A bare
+/// lenient read can instead yield None for an absent key: `read != true` and
+/// `read != false` can then both hold. Pin the catalog boundary explicitly,
+/// including reads introduced by helper substitution, before trusting a proof.
+mod boolean_operand_contract {
+    use super::*;
+
+    fn helper_value(refuter: &Refuter<'_>, expr: &Expr, depth: usize) -> Expr {
+        if let Expr::Call { helper, args } = expr {
+            assert!(
+                depth < 64,
+                "catalog helper expansion exceeds the contract audit bound"
+            );
+            if let Some(body) = refuter.inline(helper, args) {
+                return helper_value(refuter, &body, depth + 1);
+            }
+        }
+        expr.clone()
+    }
+
+    fn has_bare_boolean_read(refuter: &Refuter<'_>, expr: &Expr, depth: usize) -> bool {
+        check_read_contract(refuter, expr, depth, &[], &[])
+    }
+
+    // Option<bool> payloads lower to MapGet(option, "value") too. That
+    // projection is total when the same conjunction establishes Some. A
+    // map merely unequal to None does not establish membership of any key.
+    fn present_option_payload(expr: &Expr, options: &[Expr], present: &[Expr]) -> bool {
+        matches!(expr, Expr::MapGet { map, key }
+            if **key == Expr::String("value".into())
+                && options.contains(map) && present.contains(map))
+    }
+
+    fn option_presence(expr: &Expr, options: &[Expr], present: &mut Vec<Expr>) {
+        match expr {
+            Expr::And(terms) => {
+                for term in terms {
+                    option_presence(term, options, present);
+                }
+            }
+            Expr::Neq(a, b) => {
+                for (value, none) in [(a, b), (b, a)] {
+                    if **none == Expr::None && options.contains(value) {
+                        present.push((**value).clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_read_contract(
+        refuter: &Refuter<'_>,
+        expr: &Expr,
+        depth: usize,
+        options: &[Expr],
+        present: &[Expr],
+    ) -> bool {
+        if let Expr::Eq(left, right) | Expr::Neq(left, right) = expr {
+            let left = helper_value(refuter, left, depth);
+            let right = helper_value(refuter, right, depth);
+            for (read, literal) in [(&left, &right), (&right, &left)] {
+                if matches!((read, literal), (Expr::MapGet { .. }, Expr::Bool(_)))
+                    && !present_option_payload(read, options, present)
+                {
+                    return true;
+                }
+            }
+        }
+        let check = |child: &Expr| check_read_contract(refuter, child, depth, options, present);
+        match expr {
+            Expr::Call { helper, args } => {
+                assert!(
+                    depth < 64,
+                    "catalog helper expansion exceeds the contract audit bound"
+                );
+                args.iter().any(check)
+                    || refuter.inline(helper, args).is_some_and(|body| {
+                        check_read_contract(refuter, &body, depth + 1, options, present)
+                    })
+            }
+            Expr::FieldAccess { base, .. }
+            | Expr::EnumVariantIs { value: base, .. }
+            | Expr::EnumStringSetPayload { value: base, .. }
+            | Expr::Not(base)
+            | Expr::Some(base)
+            | Expr::Len(base)
+            | Expr::Head(base)
+            | Expr::MapKeys(base)
+            | Expr::SeqElements(base) => check(base),
+            Expr::Eq(a, b)
+            | Expr::Neq(a, b)
+            | Expr::Lt(a, b)
+            | Expr::Lte(a, b)
+            | Expr::Gt(a, b)
+            | Expr::Gte(a, b)
+            | Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::MapGet { map: a, key: b }
+            | Expr::MapValue { map: a, key: b }
+            | Expr::MapContainsKey { map: a, key: b }
+            | Expr::Contains {
+                collection: a,
+                value: b,
+            }
+            | Expr::Count {
+                collection: a,
+                value: b,
+            }
+            | Expr::SeqStartsWith { seq: a, prefix: b } => check(a) || check(b),
+            Expr::And(terms) => {
+                let mut present = present.to_vec();
+                option_presence(expr, options, &mut present);
+                terms
+                    .iter()
+                    .any(|term| check_read_contract(refuter, term, depth, options, &present))
+            }
+            Expr::Or(terms) | Expr::SeqLiteral(terms) => terms.iter().any(check),
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => check(condition) || check(then_expr) || check(else_expr),
+            Expr::MapLiteral(entries) => entries
+                .iter()
+                .any(|(key, value)| check(key) || check(value)),
+            // Do not carry binding facts across a quantifier that could shadow
+            // them. New option projections here need explicit typed handling.
+            Expr::Quantified { over, body, .. } => {
+                check(over) || check_read_contract(refuter, body, depth, &[], &[])
+            }
+            Expr::Bool(_)
+            | Expr::U64(_)
+            | Expr::U64Max
+            | Expr::String(_)
+            | Expr::NamedVariant { .. }
+            | Expr::EmptySet
+            | Expr::EmptyMap
+            | Expr::CurrentPhase
+            | Expr::Phase(_)
+            | Expr::Field(_)
+            | Expr::Binding(_)
+            | Expr::Variant(_)
+            | Expr::None => false,
+        }
+    }
+
+    #[test]
+    fn catalog_guards_never_compare_bare_lenient_reads_to_boolean_literals() {
+        let mut checked = 0;
+        let mut violations = Vec::new();
+        for machine in canonical_machine_schemas() {
+            let refuter = Refuter {
+                helpers: &machine.helpers,
+            };
+            for arm in &machine.transitions {
+                let alphabet = match arm.on {
+                    TriggerMatch::Input { .. } => &machine.inputs,
+                    TriggerMatch::Signal { .. } => &machine.signals,
+                };
+                let variant = alphabet
+                    .variant_named(arm.on.variant_str())
+                    .expect("trigger");
+                let options: Vec<Expr> = variant
+                    .fields
+                    .iter()
+                    .filter(|field| arm.on.bindings().contains(&field.name))
+                    .filter(|field| {
+                        field.ty
+                            == meerkat_machine_schema::TypeRef::Option(Box::new(
+                                meerkat_machine_schema::TypeRef::Bool,
+                            ))
+                    })
+                    .map(|field| Expr::Binding(field.name.as_str().into()))
+                    .collect();
+                for guard in &arm.guards {
+                    checked += 1;
+                    if check_read_contract(&refuter, &guard.expr, 0, &options, &[]) {
+                        violations.push(format!(
+                            "{} {}: {:?}",
+                            machine.machine, arm.name, guard.expr
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "audit must visit actual catalog guards");
+        assert!(
+            violations.is_empty(),
+            "Boolean folding requires a total Boolean operand; new nullable read shapes need a proof-rule change before baselining:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn option_payload_exception_requires_typed_presence_in_the_conjunction() {
+        let refuter = Refuter { helpers: &[] };
+        let option = Expr::Binding("option".into());
+        let comparison = Expr::Eq(
+            Box::new(Expr::MapGet {
+                map: Box::new(option.clone()),
+                key: Box::new(Expr::String("value".into())),
+            }),
+            Box::new(Expr::Bool(true)),
+        );
+        let presence = Expr::Neq(Box::new(option.clone()), Box::new(Expr::None));
+        let options = [option];
+        let guarded = Expr::And(vec![presence.clone(), comparison.clone()]);
+        assert!(!check_read_contract(&refuter, &guarded, 0, &options, &[]));
+        // A map is not an Option merely because it is compared with None.
+        assert!(check_read_contract(&refuter, &guarded, 0, &[], &[]));
+        assert!(check_read_contract(&refuter, &comparison, 0, &options, &[]));
+        // Presence in an alternative cannot justify the other branch's read.
+        assert!(check_read_contract(
+            &refuter,
+            &Expr::Or(vec![presence, comparison.clone()]),
+            0,
+            &options,
+            &[]
+        ));
+        let unrelated = Expr::Neq(
+            Box::new(Expr::Binding("unrelated".into())),
+            Box::new(Expr::None),
+        );
+        assert!(check_read_contract(
+            &refuter,
+            &Expr::And(vec![unrelated, comparison]),
+            0,
+            &options,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn contract_detects_direct_and_helper_hidden_nullable_boolean_reads() {
+        use meerkat_machine_schema::{FieldDisclosure, FieldSchema, TypeRef};
+        let read = Expr::MapGet {
+            map: Box::new(Expr::Binding("m".into())),
+            key: Box::new(Expr::U64(0)),
+        };
+        let refuter = Refuter { helpers: &[] };
+        for value in [false, true] {
+            for reverse in [false, true] {
+                let (a, b) = if reverse {
+                    (Expr::Bool(value), read.clone())
+                } else {
+                    (read.clone(), Expr::Bool(value))
+                };
+                for comparison in [
+                    Expr::Eq(Box::new(a.clone()), Box::new(b.clone())),
+                    Expr::Neq(Box::new(a), Box::new(b)),
+                ] {
+                    assert!(has_bare_boolean_read(&refuter, &comparison, 0));
+                }
+            }
+        }
+        assert!(!has_bare_boolean_read(
+            &refuter,
+            &Expr::Eq(Box::new(read.clone()), Box::new(Expr::U64(1))),
+            0
+        ));
+        assert!(!has_bare_boolean_read(
+            &refuter,
+            &Expr::Eq(
+                Box::new(Expr::Some(Box::new(read.clone()))),
+                Box::new(Expr::Some(Box::new(Expr::Bool(true))))
+            ),
+            0
+        ));
+        let strict = Expr::MapValue {
+            map: Box::new(Expr::Binding("m".into())),
+            key: Box::new(Expr::U64(0)),
+        };
+        assert!(!has_bare_boolean_read(
+            &refuter,
+            &Expr::Eq(Box::new(strict), Box::new(Expr::Bool(true))),
+            0
+        ));
+        // These synthetic helpers forge the forbidden lowering; valid DSL
+        // cannot currently supply a nullable read where a Bool is required.
+        let helpers = [
+            HelperSchema {
+                name: "is_not_true".into(),
+                params: vec![FieldSchema {
+                    name: FieldId::parse("value").expect("parameter"),
+                    ty: TypeRef::Bool,
+                    disclosure: FieldDisclosure::Visible,
+                }],
+                returns: TypeRef::Bool,
+                body: Expr::Neq(
+                    Box::new(Expr::Binding("value".into())),
+                    Box::new(Expr::Bool(true)),
+                ),
+            },
+            HelperSchema {
+                name: "nullable_read".into(),
+                params: vec![],
+                returns: TypeRef::Bool,
+                body: read.clone(),
+            },
+        ];
+        let refuter = Refuter { helpers: &helpers };
+        assert!(has_bare_boolean_read(
+            &refuter,
+            &Expr::Call {
+                helper: "is_not_true".into(),
+                args: vec![read]
+            },
+            0
+        ));
+        assert!(has_bare_boolean_read(
+            &refuter,
+            &Expr::Neq(
+                Box::new(Expr::Call {
+                    helper: "nullable_read".into(),
+                    args: vec![]
+                }),
+                Box::new(Expr::Bool(false))
+            ),
+            0
+        ));
     }
 }

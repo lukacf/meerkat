@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [38f0441d53bd](https://github.com/lukacf/meerkat/commit/38f0441d53bd7f08aa5d9da9f5b38f9b7983ce9d) on 2026-12-05; Meta version 0.9.20 at that commit.*
+*Mirrored from Meerkat Meta main at [f4d9476889d4](https://github.com/lukacf/meerkat/commit/f4d9476889d4491832dd1e7ae1c3cd563b8f248d) on 2026-12-08; Meta version 0.9.21 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -252,6 +252,8 @@ The bundled console uses a small set of stable protocol surfaces:
 `/console/modules` returns IDs from `RuntimeDecisionState.modules`. It is a configuration inventory, not confirmation of successful startup, current liveness, or health.
 
 The console contract version is `0.6.0` in `console/src/lib/contract.ts` and `docs/rct/console-rest-sse-contract-v0.6.0.json`. The runtime JSON-RPC contract is separately versioned by `META_CONTRACT_VERSION`.
+
+Contract `0.6.0` also lists `meta/agent_memory/forget_in_scope` and `meta/agent_memory/purge`: a client detects them through the methods the gateway advertises in `meta/capabilities`, does not infer them from the version `0.6.0`, and does not probe by trying a destructive call.
 
 On a gateway that hosts more than one mob, a mob that is not loaded reads
 "Asleep". A mob that is asleep stays asleep while the Console shows it: the
@@ -1052,6 +1054,13 @@ by how it came to exist.
   where you changed them. An edit can change how an agent runs but cannot
   hand it back to the profile, so Edit lists "As its profile says" only
   for an agent whose record names no way.
+- New agent and Edit have a **Tools** section: the agent's tools, by
+  family (for a new agent, those of the chosen profile). Each family
+  reads what the profile gives, what is stored for this agent, what its
+  next build mounts and what the agent has now. Under a family are its
+  single tools, each by its name. See
+  [Tools of one agent](#tools-of-one-agent) for what a person can
+  change there.
 - **Edit**, **Archive** and **Remove** are on an agent, in its roster drawer
   and in the menu of its details. Edit changes the display name, the
   instructions, the context, the labels, the profile, the peers and the
@@ -1171,6 +1180,74 @@ Every change carries a `request_id`: the same request under the same id
 answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/meta/api/rpc#requests-operations-and-retries)).
+
+#### Tools of one agent
+
+A profile gives every agent of it the same tools. The Tools section of
+New agent and Edit lets one agent have more than that, one tool at a
+time.
+
+- **Add a tool.** A person can add a single tool to this one agent,
+  beyond what its profile gives. The tool is chosen from the tools the
+  host makes available, by its name. The profile is not changed,
+  and no other agent of it gets the tool.
+- **Hand a tool back.** A tool that was added for this agent can be
+  handed back. The agent then has what its profile gives again, as far as
+  that tool goes.
+- **Switch a whole family on.** Where the gateway offers a family's
+  switch, an administrator can switch that family on for this one agent.
+  Nobody else can, whatever rule they are given: a person who is no
+  administrator is offered no such switch, and the section says who can
+  switch a family on. A family is never switched off for one agent.
+- **Nothing is removed.** A tool the profile gives cannot be taken from
+  one agent. The section says that removal is not supported and offers no
+  control for it.
+- A change reaches the agent the next time it is built, not in the middle
+  of what it is doing now.
+- On a host that records the tools of its members (the host of an
+  installed application does), and for a member it holds a record for, a
+  change reaches the agent only for the tools the member's record names.
+  A tool the record does not name is left out when the agent is built.
+  The save is not refused and the choice stays stored as it was saved.
+  What the agent has now is shown for a family, not for each single
+  tool, so the section does not say whether a single added tool was left
+  out; the host's log does.
+
+Who may add a tool:
+
+- An administrator of the access configuration (a person listed under
+  `admins`) can add any tool the host makes available.
+- Anyone else needs two things from the access rules: a grant for that
+  tool by name, written as the action `agent.tools.assign:<tool name>`,
+  and `agent.tool_grants.manage` on the agent. The action without a tool
+  name gives no tool. The name is compared as written: a misspelt name
+  names no tool, and a name with space at either end is refused when the
+  access configuration is validated.
+- Handing a tool back needs `agent.tool_grants.manage` on the agent, and
+  no grant for the tool.
+
+A person who may see the agent but may not add a given tool is shown the
+tool all the same, with a sentence that says why it cannot be added and
+no control. A tool of a family the profile has switched on says that
+the profile gives it already. For now only the built-in tools
+can be added one by one, where the profile has that family switched off;
+the tools of the other families the profile has off are listed and say
+that they cannot be added singly yet. An administrator can switch such a
+family on whole.
+
+Where the host lists no administrator, nobody can add a tool or hand one
+back yet, and the section says so. It does not say that someone else can: no person can,
+whatever rules they are given. An operator changes that by listing an
+administrator in the access configuration (`admins`, see
+[Access control](/meta/concepts/access-control#configuration)). After that the
+administrator can add tools, and can give other people a grant for single
+tools.
+
+The section goes by the gateway's read of the agent's tools
+([`meta/identity/tools`](/meta/api/rpc#meta%2Fidentity%2Ftools)) and saves an
+agent's choice with the agent's create or update (see
+[Tool overrides](/meta/api/rpc#tool-overrides)). A save that is refused is said
+in a sentence, with the gateway's own words under Details.
 
 ### Local action feedback
 

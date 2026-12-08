@@ -899,7 +899,8 @@ class CandidateProtocolTests(unittest.TestCase):
         self.command("recover")
         os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
         self.command("verify-published")
-        # A failed CI run counts only through its attestation: none here.
+        # A failed CI run, and one that concluded cancelled, count only
+        # through the attempt's attestation: none here.
         self.state["api"][helper.repo_endpoint(
             f"actions/runs/{CI}/artifacts?name=meerkat-ci-attestation-{SHA}-1&per_page=100")] = [
             {"artifacts": [], "total_count": 0}]
@@ -907,7 +908,7 @@ class CandidateProtocolTests(unittest.TestCase):
             (f"actions/runs/{TRAILING_RUN}/attempts/{ATTEMPT}", {"conclusion": "failure"}, "not completed-success"),
             (f"actions/runs/{RUN}/attempts/{ATTEMPT}", {"conclusion": "cancelled"}, "not completed-success"),
             (f"actions/runs/{CI}/attempts/1", {"conclusion": "failure"}, "exact-tree attestation"),
-            (f"actions/runs/{CI}/attempts/1", {"conclusion": "cancelled"}, "not completed-success"),
+            (f"actions/runs/{CI}/attempts/1", {"conclusion": "cancelled"}, "exact-tree attestation"),
         ):
             with self.subTest(endpoint=endpoint, change=change):
                 original = dict(self.state["api"][helper.repo_endpoint(endpoint)])
@@ -1355,15 +1356,17 @@ class CandidateProtocolTests(unittest.TestCase):
                 self.assertFalse(any("/zip" in c["args"][1] for c in self.state["calls"] if c["args"][0] == "api"))
                 self.assertFalse((self.root / f"refused-{status}").exists())
 
-    def red_ci(self, failed, *, result="failure", **overrides):
-        """Main CI run CI attempt 1 failed, and left an exact-tree attestation
-        whose product evidence shows only the `failed` jobs (name: product)
-        red; `overrides` replace attestation fields."""
-        self.state["api"][attempt_endpoint(CI, 1)].update(conclusion="failure")
+    def red_ci(self, failed, *, result="failure", run_conclusion="failure", job_conclusion="failure", **overrides):
+        """Main CI run CI attempt 1 concluded `run_conclusion`, and left an
+        exact-tree attestation whose product evidence shows only the `failed`
+        jobs (name: product) unsuccessful, each with `job_conclusion`;
+        `overrides` replace attestation fields. A row that reaches its time
+        cap is a cancelled job in a run GitHub concludes cancelled."""
+        self.state["api"][attempt_endpoint(CI, 1)].update(conclusion=run_conclusion)
         jobs = [{"name": "Change classification", "conclusion": "success", "product": "core", "downstream": False},
                 {"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
                 {"name": "Main unit tests (meta)", "conclusion": "success", "product": "meta", "downstream": False},
-                *({"name": name, "conclusion": "failure", "product": product, "downstream": False}
+                *({"name": name, "conclusion": job_conclusion, "product": product, "downstream": False}
                   for name, product in failed.items())]
         record = {"schema_version": 4, "validation_backend": "github-hosted-cargo", "validation_result": result,
                   "repository": REPO, "commit_sha": SHA, "tree_sha": SOURCE_TREE, "workflow": "CI",
@@ -1400,6 +1403,36 @@ class CandidateProtocolTests(unittest.TestCase):
         os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
         stdout, _ = self.command("verify-published")
         self.assertIn("trailing tier not added yet", stdout)
+
+    def test_a_ci_run_that_concluded_cancelled_is_judged_by_its_attestation(self):
+        """A row that reaches its time cap is cancelled, and GitHub concludes
+        the run cancelled although the run was not: its gate ran and attested
+        every job. The candidate path judges such an attempt as it judges a
+        failed one, with the first parent's reader, at every stage that reads
+        the bound run again; a capped row Meta depends on refuses it."""
+        self.red_ci({"Main unit tests (connect[console])": "connect"},
+                    run_conclusion="cancelled", job_conclusion="cancelled")
+        core, manifest = self.promote_core()
+        self.assertEqual((manifest["ci"]["run_id"], manifest["ci"]["run_attempt"]), (CI, 1))
+        self.assertFalse(self.state["release"]["draft"])
+        reads = [c["args"][1] for c in self.state["calls"] if c["args"][0] == "api"]
+        self.assertTrue(any(f"actions/runs/{CI}/artifacts?name=meerkat-ci-attestation-{SHA}-1" in r for r in reads),
+                        "the CI run's attestation was read")
+        self.assertIn(("show", f"{PARENT_SHA}:scripts/ci-product-evidence.mjs"), self.git_calls)
+        os.environ.update(RELEASE_MODE="existing", ARTIFACT_SELECTION="")
+        stdout, _ = self.command("verify-published")
+        self.assertIn("trailing tier not added yet", stdout)
+
+    def test_a_cancelled_ci_run_with_a_capped_row_meta_depends_on_refuses_the_candidate(self):
+        for case, failed, reason in (
+                ("a Meta row at its cap", {"Main unit tests (meta)": "meta"},
+                 "meta depends on job Main unit tests (meta) (cancelled)"),
+                ("a Core row at its cap", {"Clippy (core)": "core"}, "meta depends on job Clippy (core) (cancelled)")):
+            with self.subTest(case=case):
+                self.red_ci(failed, run_conclusion="cancelled", job_conclusion="cancelled")
+                _, error = self.command("collect", "--output-dir", str(self.fresh("refused")),
+                                        "--ci-run-id", str(CI), "--ci-run-attempt", "1", success=False)
+                self.assertIn(reason, error)
 
     def test_a_red_ci_run_refuses_the_candidate_unless_the_parents_reader_accepts_it_for_meta(self):
         connect = {"Main unit tests (connect[console])": "connect"}

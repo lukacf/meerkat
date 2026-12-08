@@ -1420,13 +1420,17 @@ class _LookupScenario:
 
 
 # A failed push run's attestation with product evidence: every job but those
-# named in `failed` succeeded; `failed` maps a job to its product.
-def _scoped_attestation(failed: dict[str, str], *, evidence: bool = True, mode: str = "workspace") -> dict:
+# named in `failed` succeeded; `failed` maps a job to its product, and
+# `conclusion` is what those jobs concluded ("cancelled" for a row that
+# reached its time cap).
+def _scoped_attestation(
+    failed: dict[str, str], *, evidence: bool = True, mode: str = "workspace", conclusion: str = "failure"
+) -> dict:
     jobs = [
         {"name": "Change classification", "conclusion": "success", "product": "core", "downstream": False},
         {"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
         *(
-            {"name": name, "conclusion": "failure", "product": product, "downstream": False}
+            {"name": name, "conclusion": conclusion, "product": product, "downstream": False}
             for name, product in failed.items()
         ),
     ]
@@ -1643,11 +1647,39 @@ def _lookup_scenarios() -> list[_LookupScenario]:
                 (36, 2, _scoped_attestation(connect_red)),
             ),
         ),
+        # A row that reaches its time cap is cancelled, and GitHub concludes
+        # the run cancelled although the run was not: its gate ran and
+        # attested every job. Such a run is judged by its attestation, as a
+        # failed one is. A run cancelled before its gate (superseded by a
+        # newer push, or cancelled by hand) left no attestation.
         _LookupScenario(
-            "a cancelled push run on main whose attestation shows only a Connect row red",
+            "a push run on main that concluded cancelled, whose attestation shows only a Connect row cancelled "
+            "at its time cap",
             ((_ci_run(37, "main", conclusion="cancelled"),),),
+            ("37", "1"),
+            warns=True,
+            attestations=((37, 1, _scoped_attestation(connect_red, conclusion="cancelled")),),
+        ),
+        _LookupScenario(
+            "a push run on main that concluded cancelled, whose attestation shows only a Connect row red",
+            ((_ci_run(44, "main", conclusion="cancelled"),),),
+            ("44", "1"),
+            warns=True,
+            attestations=((44, 1, _scoped_attestation(connect_red)),),
+        ),
+        _LookupScenario(
+            "a push run on main that concluded cancelled, whose attestation shows a Core row cancelled at its "
+            "time cap",
+            ((_ci_run(45, "main", conclusion="cancelled"),),),
             None,
-            attestations=((37, 1, _scoped_attestation(connect_red)),),
+            attestations=(
+                (45, 1, _scoped_attestation({**connect_red, "Clippy (core)": "core"}, conclusion="cancelled")),
+            ),
+        ),
+        _LookupScenario(
+            "a push run on main that was cancelled before its gate and left no attestation",
+            ((_ci_run(46, "main", conclusion="cancelled"),),),
+            None,
         ),
         _LookupScenario(
             f"a failed push run on {release_branch} at another commit whose only failure is a Connect row",

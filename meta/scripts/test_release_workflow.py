@@ -2845,14 +2845,49 @@ class MetaCiGateTests(unittest.TestCase):
                 self.assertIsNotNone(self.gate([[]], bypass=bypass)["failed"])
 
     @staticmethod
-    def scoped(failed):
+    def scoped(failed, conclusion="failure"):
         """A failed run's attestation whose product evidence shows only the
-        `failed` jobs (name: product) red."""
+        `failed` jobs (name: product) unsuccessful, each with `conclusion`
+        ("cancelled" for a row that reached its time cap)."""
         jobs = [{"name": "Main unit tests (core)", "conclusion": "success", "product": "core", "downstream": False},
-                *({"name": name, "conclusion": "failure", "product": product, "downstream": False}
+                *({"name": name, "conclusion": conclusion, "product": product, "downstream": False}
                   for name, product in failed.items())]
         return {"schema_version": 4, "validation_result": "failure", "plan": {"mode": "workspace"},
                 "product_evidence": {"version": 1, "plan_errors": 0, "failed_lanes": ["Main unit tests"], "jobs": jobs}}
+
+    def test_a_run_that_concluded_cancelled_counts_through_its_attestation(self):
+        """A row that reaches its time cap is cancelled, and GitHub concludes
+        the run cancelled although the run was not: its gate ran and attested
+        every job. Such a run is judged by its attestation, as a red one is.
+        A run cancelled before its gate (superseded, or cancelled by hand)
+        left no attestation and keeps the gate waiting for a re-run."""
+        capped = {**self.CI, "conclusion": "cancelled"}
+        connect = {"Main unit tests (connect[console])": "connect"}
+        result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect, "cancelled")),), reader=True)
+        self.accepted(result)
+        self.assertEqual(result["sleeps"], 0)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("only in rows Meta does not depend on", result["warnings"][0])
+        self.assertIn("connect[console]", result["warnings"][0])
+        self.assertNotIn("gh run rerun", result["warnings"][0])
+        # The run-level word changes nothing the reader decides: a row that
+        # failed, in a run that concluded cancelled, is judged the same way.
+        result = self.gate([[capped]], attestations=((42, 1, self.scoped(connect)),), reader=True)
+        self.accepted(result)
+        for case, failed in (("a Meta row at its cap", {"Main unit tests (meta)": "meta"}),
+                             ("a Core row at its cap", {"Clippy (core)": "core"})):
+            with self.subTest(case=case):
+                result = self.gate([[capped]], attestations=((42, 1, self.scoped(failed, "cancelled")),), reader=True)
+                self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+                self.assertEqual(result["outputs"], {})
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertIn("gh run rerun 42 --repo lukacf/meerkat", result["warnings"][0])
+        # No attestation: the run itself was cancelled.
+        result = self.gate([[capped]], reader=True)
+        self.assertIn("has no green exact-main CI after 120 minutes", result["failed"])
+        self.assertEqual(result["outputs"], {})
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("gh run rerun 42 --repo lukacf/meerkat", result["warnings"][0])
 
     def test_a_red_run_counts_only_when_its_failures_are_rows_meta_does_not_depend_on(self):
         red = {**self.CI, "conclusion": "failure"}

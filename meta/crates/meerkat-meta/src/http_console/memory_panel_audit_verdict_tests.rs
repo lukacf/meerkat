@@ -10,8 +10,7 @@
 //! Two cases at the edge of that. A verdict on an earlier version of a
 //! forgotten record, one an update replaced, stays listed until a purge
 //! blanks that version too. And a verdict that a dream saves on a record
-//! after its purge is not listed, and keeps its words until the next purge
-//! in the realm.
+//! after its purge is stored without its words, and is not listed.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -341,61 +340,78 @@ async fn a_verdict_on_an_earlier_version_of_a_forgotten_record_stays_listed_unti
 
 /// A dream that was under way when a record was purged saves its verdict on
 /// the purged record afterwards, in words written from what it read before
-/// the purge. The list does not show that verdict. Its words stay in the
-/// realm file until the next purge of a forgotten record made in the realm,
-/// which blanks them.
+/// the purge. The verdict's row is stored without those words: the list
+/// does not show it, and no column of the realm file holds the words. A
+/// verdict of the same save on a record that was forgotten and not purged
+/// keeps its words in the file, as that record keeps its text, and one on a
+/// record that is still current is listed with its words.
 #[tokio::test]
-async fn a_verdict_a_dream_saves_on_a_purged_record_is_not_listed_and_the_next_purge_blanks_its_words()
--> RowResult {
+async fn a_verdict_a_dream_saves_on_a_purged_record_is_stored_without_its_words() -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let gone = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let purged = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let forgotten = remembered(&store, "Back gate", "The back gate sticks in winter.").await?;
+    let current = remembered(&store, "Bin day", "The bins go out on Thursday.").await?;
+    for record in [&purged, &forgotten] {
+        assert!(
+            store
+                .forget_authored(&porter(), record, by_the_porter())
+                .await?
+                .deleted
+        );
+    }
     assert!(
         store
-            .forget_authored(&porter(), &gone, by_the_porter())
-            .await?
-            .deleted
-    );
-    assert!(
-        store
-            .purge_authored(&porter(), &gone, MemoryAuthor::Application)
+            .purge_authored(&porter(), &purged, MemoryAuthor::Application)
             .await?
             .purged
     );
 
-    judged_dead_weight(&store, "dream-1", &gone, WORDS_ABOUT_THE_DOOR).await?;
-
-    let saved = (
-        listed(&store, None).await?,
-        store.columns_holding_in_tests(REALM, DOOR_CODE)?,
-    );
-    assert_eq!(
-        saved,
+    let judged = |record: &str, rationale: &str| {
         (
-            Vec::new(),
-            vec!["dream_audit_verdicts.rationale".to_string()]
-        ),
-        "the list does not show the verdict, and the realm file holds its words"
-    );
+            record.to_string(),
+            "dead_weight".to_string(),
+            rationale.to_string(),
+        )
+    };
+    store
+        .save_dream_audit_verdicts(
+            REALM,
+            "dream-1",
+            vec![
+                judged(&purged, WORDS_ABOUT_THE_DOOR),
+                judged(&forgotten, "Nobody asked about the gate since spring."),
+                judged(&current, "No reply leaned on the bin day."),
+            ],
+        )
+        .await?;
 
-    let bins = remembered(&store, "Bin day", "The bins go out on Thursday.").await?;
-    assert!(
-        store
-            .forget_authored(&porter(), &bins, by_the_porter())
-            .await?
-            .deleted
+    assert_eq!(
+        listed(&store, None).await?,
+        vec![(current, "No reply leaned on the bin day.".to_string())],
+        "the list holds the verdict on the record that is still current, with its words"
     );
-    assert!(
-        store
-            .purge_authored(&porter(), &bins, MemoryAuthor::Application)
-            .await?
-            .purged
+    let verdict_columns_holding = |text: &str| -> RowResult<Vec<String>> {
+        Ok(store
+            .columns_holding_in_tests(REALM, text)?
+            .into_iter()
+            .filter(|column| column.starts_with("dream_audit_verdicts."))
+            .collect())
+    };
+    assert_eq!(
+        verdict_columns_holding(&purged)?,
+        vec!["dream_audit_verdicts.record_id".to_string()],
+        "the verdict on the purged record is stored"
     );
-
     assert_eq!(
         store.columns_holding_in_tests(REALM, DOOR_CODE)?,
         Vec::<String>::new(),
-        "the next purge of a forgotten record in the realm blanks the words"
+        "no column of the realm file holds the words about the purged record"
+    );
+    assert_eq!(
+        verdict_columns_holding("since spring")?,
+        vec!["dream_audit_verdicts.rationale".to_string()],
+        "the words about the record that was forgotten and not purged are stored"
     );
     Ok(())
 }

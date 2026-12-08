@@ -364,6 +364,16 @@ struct AggregatorInner {
     // Retry intent is independent of the bounded projection cache. It grants
     // no absence authority; every retry rechecks fresh runtime observations.
     assistant_history_retries: std::sync::Mutex<BTreeSet<(uuid::Uuid, String, String, String)>>,
+    /// The notice attempts each session's passes read on a finalized input,
+    /// by runtime key and session ([`settled_notice_attempts_of`]). No later
+    /// read of such an attempt answers otherwise, so a pass asks its runtime
+    /// only about the session's other attempts: what a pass reads from the
+    /// runtime store follows the attempts still open, not every boundary
+    /// append the session ever took. Entries are dropped with their
+    /// runtime's registration, as the notice observations are: the runtime
+    /// registered next under the key may stand over another store.
+    finalized_notice_attempts:
+        std::sync::Mutex<BTreeMap<(String, String), BTreeSet<(String, String)>>>,
     /// Retry keys with an armed status-unknown re-drive (one waiter per key):
     /// an idle member whose status read did not answer emits no event of its
     /// own, so its next typed change re-drives the retained retry instead of
@@ -1550,6 +1560,7 @@ impl MetaConsoleAggregator {
                     MemberProvenanceSearchCache::new(MEMBER_PROVENANCE_CACHE_LIMIT),
                 ),
                 assistant_history_retries: std::sync::Mutex::new(BTreeSet::new()),
+                finalized_notice_attempts: std::sync::Mutex::new(BTreeMap::new()),
                 status_unknown_redrives: std::sync::Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 status_unknown_redrive_tasks: std::sync::Mutex::new(Vec::new()),
@@ -1682,6 +1693,7 @@ impl MetaConsoleAggregator {
                     MemberProvenanceSearchCache::new(MEMBER_PROVENANCE_CACHE_LIMIT),
                 ),
                 assistant_history_retries: std::sync::Mutex::new(BTreeSet::new()),
+                finalized_notice_attempts: std::sync::Mutex::new(BTreeMap::new()),
                 status_unknown_redrives: std::sync::Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 status_unknown_redrive_tasks: std::sync::Mutex::new(Vec::new()),
@@ -2007,6 +2019,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != &runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != &runtime_key);
         // Registration replaces any prior runtime under this key, possibly
         // over a different durable store: an authority recorded against the
         // old runtime could equal the new runtime's and wrongly suppress its
@@ -2556,6 +2573,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != runtime_key);
     }
 
     /// Unregister a runtime (issue #254 follow-up): removes the registry
@@ -2612,6 +2634,11 @@ impl MetaConsoleAggregator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(key, _, _), _| key != runtime_key);
+        self.inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _), _| key != runtime_key);
         if let Ok(mut shutdowns) = self.inner.live_projection_shutdowns.lock()
             && let Some(shutdown) = shutdowns.remove(runtime_key)
         {
@@ -8459,6 +8486,61 @@ fn apply_notice_snapshot(observation: &mut RuntimeNoticeObservation, frame: &Con
             * std::mem::size_of::<CanonicalHistoryFrame>();
 }
 
+/// The attempts of `observation` that are settled, as the session's runtime
+/// answers now.
+///
+/// The runtime reads every attempt it is asked about from its durable store
+/// ([`crate::mob_handle_runtime::SettledNoticeAttempts`]), so it is asked
+/// only about the attempts no earlier read of this registration found on a
+/// finalized input. Such an attempt reads settled for good, and is answered
+/// from what that read left here (`finalized_notice_attempts`): what a pass
+/// reads from the store follows the attempts still open, not every boundary
+/// append the session ever took. A read made for a registration that has
+/// ended leaves nothing here.
+async fn settled_notice_attempts_of(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    session_id: &str,
+    observation: &RuntimeNoticeObservation,
+) -> BTreeSet<(String, String)> {
+    let attempts = observation.attempt_strings();
+    let key = (entry.runtime_key.clone(), session_id.to_string());
+    let mut settled = {
+        let mut finalized = inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match finalized.get_mut(&key) {
+            Some(known) => {
+                // An attempt whose frame the log no longer holds is kept for
+                // no pass.
+                known.retain(|attempt| attempts.contains(attempt));
+                known.clone()
+            }
+            None => BTreeSet::new(),
+        }
+    };
+    let open: BTreeSet<(String, String)> = attempts.difference(&settled).cloned().collect();
+    if open.is_empty() {
+        return settled;
+    }
+    let read = entry
+        .runtime
+        .settled_notice_attempts(session_id, &open)
+        .await;
+    if !read.finalized.is_empty() && runtime_entry_is_current(inner, entry) {
+        inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .extend(read.finalized);
+    }
+    settled.extend(read.settled);
+    settled
+}
+
 async fn observe_runtime_notice_attempts(
     inner: &AggregatorInner,
     runtime_key: &str,
@@ -9937,10 +10019,8 @@ where
     if !runtime_entry_is_current(&inner, &entry) {
         return Ok(());
     }
-    let mut settled_attempts = entry
-        .runtime
-        .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-        .await;
+    let mut settled_attempts =
+        settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
     // Only a failure-free pass may admit the pre-read authority: recording it
     // on a failure would suppress retries until the next commit.
     let mut completed_cleanly = true;
@@ -10063,10 +10143,8 @@ where
                 false,
             )
             .await?;
-            settled_attempts = entry
-                .runtime
-                .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-                .await;
+            settled_attempts =
+                settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
         }
         // An unsettled refresh (the member is not idle yet, e.g. a staged or
@@ -10152,10 +10230,8 @@ where
                 false,
             )
             .await?;
-            settled_attempts = entry
-                .runtime
-                .settled_notice_attempts(&session_id, &notice_observation.attempt_strings())
-                .await;
+            settled_attempts =
+                settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
         }
         let mut mapped_history_cursors = BTreeSet::new();

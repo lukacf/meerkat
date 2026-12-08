@@ -50,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Console: the gateway's work for a long-lived member no longer grows with
+  every message or notice that reached the member while it was running.
+  After each such delivery, at the end of each run, and while a member
+  works through queued input, the Console brings the member's history up
+  to date, and each time it asked the runtime store about every earlier
+  delivery of the session again, with up to four store operations for
+  each. A delivery is now asked about until its input has ended and its
+  completion is recorded, and not after that, so these reads follow the
+  deliveries still open. The first pass after a gateway starts still asks
+  about each once. What the Console shows is unchanged.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

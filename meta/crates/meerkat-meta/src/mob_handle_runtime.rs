@@ -218,6 +218,19 @@ pub(crate) fn durable_inputs_owe_work(
     Some(owes)
 }
 
+/// What one read of a session's notice attempts found settled
+/// ([`MobRuntime::settled_notice_attempts`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SettledNoticeAttempts {
+    /// Every attempt the read found settled.
+    pub(crate) settled: BTreeSet<(String, String)>,
+    /// Those of `settled` whose input the read found in a terminal phase
+    /// with its completion finalized. An input never leaves that state, so
+    /// no later read of such an attempt answers otherwise: a caller that
+    /// keeps it need not ask about the attempt again.
+    pub(crate) finalized: BTreeSet<(String, String)>,
+}
+
 /// Test seam for [`MobRuntime::settled_notice_attempts`]: what the reads of
 /// a session's notice attempts answer in a row, in place of the durable
 /// runtime store, and how many attempts each read asked about. A session no
@@ -226,6 +239,8 @@ pub(crate) fn durable_inputs_owe_work(
 pub(crate) mod notice_attempt_reads {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::SettledNoticeAttempts;
 
     /// What every read of a scripted session's attempts answers.
     #[derive(Clone, Copy)]
@@ -276,7 +291,7 @@ pub(crate) mod notice_attempt_reads {
     pub(super) fn answer(
         session_id: &str,
         attempts: &BTreeSet<(String, String)>,
-    ) -> Option<BTreeSet<(String, String)>> {
+    ) -> Option<SettledNoticeAttempts> {
         let scripted = *SCRIPTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -287,8 +302,12 @@ pub(crate) mod notice_attempt_reads {
             .entry(session_id.to_string())
             .or_default()
             .push(attempts.len());
-        Some(match scripted {
-            Scripted::Finalized | Scripted::Requeued => attempts.clone(),
+        Some(SettledNoticeAttempts {
+            settled: attempts.clone(),
+            finalized: match scripted {
+                Scripted::Finalized => attempts.clone(),
+                Scripted::Requeued => BTreeSet::new(),
+            },
         })
     }
 }
@@ -15953,27 +15972,33 @@ impl MobRuntime {
 
     /// Observe whether an exact previous append attempt can still be applying.
     /// This projects existing runtime authority; it does not advance an input.
+    ///
+    /// Each attempt asked about is read from the durable runtime store: its
+    /// input's row and, for a terminal input, the rows of its completion.
+    /// The answer says which of the settled attempts stand on a finalized
+    /// input ([`SettledNoticeAttempts::finalized`]), so a caller that asks
+    /// again leaves those out.
     pub(crate) async fn settled_notice_attempts(
         &self,
         session_id_str: &str,
         attempts: &BTreeSet<(String, String)>,
-    ) -> BTreeSet<(String, String)> {
+    ) -> SettledNoticeAttempts {
         use meerkat_runtime::input_state::InputLifecycleState;
         use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
         #[cfg(test)]
         if let Some(scripted) = notice_attempt_reads::answer(session_id_str, attempts) {
             return scripted;
         }
-        let mut settled = BTreeSet::new();
+        let mut found = SettledNoticeAttempts::default();
         let Ok(session_id) = meerkat_core::types::SessionId::parse(session_id_str) else {
-            return settled;
+            return found;
         };
         // The hot driver may already reflect a transition whose persistence
         // failed. Only the composition's actual durable store grants negative
         // evidence here. Custom/ephemeral runtimes without it keep provisional
         // notices until an exact discard event or positive history arrives.
         let Some(store) = self.process.durable_runtime_store.as_ref() else {
-            return settled;
+            return found;
         };
         let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
         let adapter = self
@@ -16015,10 +16040,15 @@ impl MobRuntime {
                 false
             };
             if newer_attempt || queued || finalized {
-                settled.insert((run_id.clone(), input_id.clone()));
+                found.settled.insert((run_id.clone(), input_id.clone()));
+            }
+            // A terminal phase is never left and a finalized completion is
+            // never reopened: this attempt reads settled from now on.
+            if finalized {
+                found.finalized.insert((run_id.clone(), input_id.clone()));
             }
         }
-        settled
+        found
     }
 
     /// Whether the composition's durable runtime store holds an input of

@@ -35988,6 +35988,114 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// After a launch has made its last write of the gating state, at its
+    /// shutdown, nothing writes that state again. A rejection is decided
+    /// while the write of the gating state fails, with a host's own
+    /// observer registered, so the write is to be tried again. The launch
+    /// shuts down while the write still fails, and its last write fails
+    /// too. A write would go on now, and none is made: asked to store its
+    /// gating state, the runtime answers that it is not stored, a write
+    /// that was to be tried again is not tried, the stored gating state
+    /// still holds the gate as pending, as before the rejection, and the
+    /// observer is not told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_writes_the_gating_state_after_the_last_write_of_a_launch() {
+        use crate::gating_persistence::GatingStateStored;
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl GatingResolutionObserver for Told {
+            fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+                self.0
+                    .lock()
+                    .expect("the ends told")
+                    .push(notice.pending_id.clone());
+            }
+        }
+
+        let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
+        let told = Arc::new(Told::default());
+        launch
+            .runtime
+            .register_gating_resolution_observer(told.clone())
+            .await;
+        let (_, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        launch.gate_is_stored(&pending_id).await;
+        let stored_before = launch.state.gating_document().await;
+        let writer = launch
+            .runtime
+            .gating_state_writer_for_test()
+            .await
+            .expect("the launch keeps its gating state across restarts");
+        writer.fail_writes_for_test(true);
+        let rejected = launch.decide(&pending_id, OTHER, "reject").await;
+        assert!(rejected["error"].is_null(), "{rejected}");
+
+        let runtime = Arc::clone(&launch.runtime);
+        let state = launch.shut_down().await;
+        writer.fail_writes_for_test(false);
+        assert_eq!(
+            runtime.store_gating_state().await,
+            GatingStateStored::NotStored,
+            "the runtime writes nothing after its last write"
+        );
+        assert_eq!(
+            state.gating_document().await,
+            stored_before,
+            "the stored gating state is as it was before the rejection"
+        );
+        // Longer than a failed write is left before it is tried again.
+        tokio::time::sleep(A_MOMENT * 5).await;
+        assert_eq!(
+            state.gating_document().await,
+            stored_before,
+            "a write that was to be tried again is not tried after the last write"
+        );
+        assert!(
+            told.0.lock().expect("the ends told").is_empty(),
+            "nobody is told of an end that is not stored"
+        );
+    }
+
+    /// A candidate launch has no gating state of its own to write: the
+    /// stored state is the state of the launch that speaks for the mob. A
+    /// candidate starts over an open gate, and a host's own observer is
+    /// registered with it. Asked to store its gating state, the candidate
+    /// answers that it keeps none: the runtime has no writer to hand to an
+    /// observer, so no write is made before an observer is told and none is
+    /// tried again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_has_no_gating_state_to_write_for_an_observer() {
+        use crate::gating_persistence::GatingStateStored;
+        use crate::runtime::{GatingResolutionNotice, GatingResolutionObserver};
+
+        struct Unheard;
+        impl GatingResolutionObserver for Unheard {
+            fn on_gating_resolution(&self, _notice: &GatingResolutionNotice) {}
+        }
+
+        let launch = Launch::with_gate(json!({ "approval_timeout_ms": HALF_AN_HOUR_MS })).await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+
+        let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
+        assert!(!candidate.runtime.speaks_for_composition());
+        candidate
+            .runtime
+            .register_gating_resolution_observer(Arc::new(Unheard))
+            .await;
+        assert_eq!(
+            candidate.runtime.store_gating_state().await,
+            GatingStateStored::NotKept,
+            "a candidate keeps no gating state to write"
+        );
+        candidate.nothing_applied(&pending_id, &note).await;
+        let _ = candidate.shut_down().await;
+    }
+
     /// A launch that keeps its gating state across restarts writes it on
     /// request and says that the store holds it, for a caller that acts on
     /// the end of a gate only once its record is stored. While a write

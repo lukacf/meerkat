@@ -547,6 +547,50 @@ pub(crate) fn principal_may_perform_on_some_agent(
     !denied_on_every_agent && principal_may_perform(config, principal, action)
 }
 
+/// The names the allow rules that name `action` for `principal` list in
+/// `agents`, `"*"` left out, in rule order.
+///
+/// Where an agent is judged by its bare name (a spawn: the agent does not
+/// exist yet, so nothing but its name is known of it), these are the only
+/// names an allow can tell from a name no rule lists: a rule's roles and
+/// labels match no bare name, and its `agents` match a name it lists or
+/// `"*"`. A name that only a deny lists is given by the allows that give
+/// every name no rule lists, and by no other.
+pub(crate) fn agents_listed_by_allows<'c>(
+    config: &'c AccessControlConfig,
+    principal: &'c AccessPrincipal,
+    action: &'c str,
+) -> impl Iterator<Item = &'c str> {
+    config
+        .rules
+        .iter()
+        .filter(move |rule| {
+            matches!(rule.effect, AccessEffect::Allow)
+                && rule
+                    .actions
+                    .iter()
+                    .any(|pattern| action_matches(pattern, action))
+                && subject_matches(rule, principal)
+        })
+        .flat_map(|rule| rule.agents.iter().map(String::as_str))
+        .filter(|name| *name != "*")
+}
+
+/// A name no rule of `config` lists in `agents`: every rule reads it as it
+/// reads any name it does not list. It begins with a NUL, which no member's
+/// name does, so no record describes it either.
+pub(crate) fn name_no_rule_lists(config: &AccessControlConfig) -> String {
+    let mut name = String::from("\u{0}a-name-no-rule-lists");
+    while config
+        .rules
+        .iter()
+        .any(|rule| rule.agents.iter().any(|listed| *listed == name))
+    {
+        name.push('\u{0}');
+    }
+    name
+}
+
 /// Whether an allow rule that applies to the principal selects the mob
 /// `mob_id` as a mob other than the host's default mob: the rule lists that
 /// id in `mobs`, or lists `"*"`. An allow that lists no `mobs` is the
@@ -1807,6 +1851,145 @@ mod tests {
         assert!(
             given > 0 && over_listed > 0 && not_listed > 0,
             "given {given}, over-listed {over_listed}, not listed {not_listed}"
+        );
+    }
+
+    const SPAWN: &str = "agent.spawn";
+
+    /// The names an allow lists for a principal and an action are those of
+    /// the allow rules that give that principal that action, `"*"` left out:
+    /// not a deny's names, not another action's and not another principal's.
+    #[test]
+    fn the_names_an_allow_lists_are_those_of_the_principals_allows_of_the_action() {
+        let for_the_agents = |subject: &str, agents: &[&str], rule: AccessRule| AccessRule {
+            subjects: vec![subject.to_string()],
+            agents: agents.iter().map(ToString::to_string).collect(),
+            ..rule
+        };
+        let config = config_with_rules(vec![
+            for_the_agents(
+                "bob@example.test",
+                &["first", "*", "second"],
+                allow_of("spawns-two", SPAWN),
+            ),
+            for_the_agents(
+                "bob@example.test",
+                &["third"],
+                allow_of("every-agent-action", "agent.*"),
+            ),
+            for_the_agents(
+                "bob@example.test",
+                &["viewed"],
+                allow_of("views", "agent.view"),
+            ),
+            for_the_agents("bob@example.test", &["kept"], deny_of("is-kept", SPAWN)),
+            for_the_agents(
+                "carol@example.test",
+                &["hers"],
+                allow_of("carol-spawns", SPAWN),
+            ),
+            allow_of("everyone-spawns", SPAWN),
+        ]);
+        let bob = principal("bob@example.test", &[]);
+        assert_eq!(
+            agents_listed_by_allows(&config, &bob, SPAWN).collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        let dave = principal("dave@example.test", &[]);
+        assert_eq!(
+            agents_listed_by_allows(&config, &dave, SPAWN).count(),
+            0,
+            "the one allow that gives this principal the action lists no name"
+        );
+    }
+
+    /// A name no rule lists is listed by no rule, whatever names the rules
+    /// list, and begins with a NUL, which no member's name does.
+    #[test]
+    fn a_name_no_rule_lists_is_listed_by_no_rule() {
+        let free = name_no_rule_lists(&config_with_rules(vec![]));
+        assert!(free.starts_with('\u{0}'), "{free:?}");
+        let lists_it = config_with_rules(vec![
+            AccessRule {
+                agents: vec![free.clone(), "scout".to_string()],
+                ..allow_of("lists-it", SPAWN)
+            },
+            AccessRule {
+                agents: vec![format!("{free}\u{0}")],
+                ..deny_of("lists-the-next", SPAWN)
+            },
+        ]);
+        let other = name_no_rule_lists(&lists_it);
+        assert!(other.starts_with('\u{0}'), "{other:?}");
+        assert!(
+            lists_it
+                .rules
+                .iter()
+                .all(|rule| !rule.agents.contains(&other)),
+            "{other:?}"
+        );
+    }
+
+    /// Where an agent is judged by its bare name, the rules tell apart only
+    /// the names they list. Over an allow of every selector shape, alone and
+    /// under a deny of every selector shape: a name no rule lists is decided
+    /// as [`name_no_rule_lists`] is; a name no allow lists is given only
+    /// where that name is given too; and a name an allow lists is the one
+    /// kind of name that is given where that name is not.
+    #[test]
+    fn a_bare_name_no_allow_lists_is_given_only_where_a_name_no_rule_lists_is() {
+        let bob = principal("bob@example.test", &[]);
+        let shapes = |rule: &AccessRule| {
+            let mut shapes = vec![
+                rule.clone(),
+                AccessRule {
+                    agents: vec!["*".to_string()],
+                    ..rule.clone()
+                },
+                AccessRule {
+                    agents: vec!["scout".to_string(), "ledger".to_string()],
+                    ..rule.clone()
+                },
+            ];
+            shapes.extend(with_each_selector(rule));
+            shapes
+        };
+        let allows = shapes(&allow_of("allow", SPAWN));
+        let denies = shapes(&deny_of("deny", SPAWN));
+        let mut given_by_its_own_name = 0;
+        for allow in &allows {
+            for deny in std::iter::once(None).chain(denies.iter().map(Some)) {
+                let config = config_with_rules(
+                    std::iter::once(allow.clone())
+                        .chain(deny.cloned())
+                        .collect(),
+                );
+                let given = |name: &str| {
+                    evaluate_access(&config, &bob, SPAWN, &AccessResource::for_identity(name))
+                        .is_allow()
+                };
+                let unlisted = given(&name_no_rule_lists(&config));
+                let listed: Vec<&str> = agents_listed_by_allows(&config, &bob, SPAWN).collect();
+                assert_eq!(
+                    given("desk"),
+                    unlisted,
+                    "a name no rule lists, under {allow:?} and {deny:?}"
+                );
+                for name in ["scout", "ledger"] {
+                    if listed.contains(&name) {
+                        given_by_its_own_name += usize::from(given(name) && !unlisted);
+                    } else {
+                        assert!(
+                            !given(name) || unlisted,
+                            "{name}, which no allow lists, under {allow:?} and {deny:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            given_by_its_own_name > 0,
+            "an allow that lists a name gives it where a name no rule lists is given nothing"
         );
     }
 

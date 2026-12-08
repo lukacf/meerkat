@@ -323,6 +323,34 @@ async fn a_method_that_makes_a_member_is_listed_where_the_door_would_make_one() 
     Ok(())
 }
 
+/// The list judges as making a member exactly the five methods that make
+/// one: of every method the door lists an administrator, those whose
+/// request names, in a field the method records under, a member the door
+/// asks `agent.spawn` on. A method added to the door that makes a member is
+/// judged like them, or this row names it.
+#[tokio::test]
+async fn the_methods_that_make_the_member_they_name_are_the_five() -> TestResult {
+    let (_temp_dir, _runtime, app) = console_of_the_rows().await?;
+    let capabilities =
+        console_rpc_as(&app, Some(&signed_in(ROOT)), "meta/capabilities", json!({})).await;
+    let listed: BTreeSet<String> = capabilities["result"]["methods"]
+        .as_array()
+        .map(|methods| {
+            methods
+                .iter()
+                .filter_map(|method| method.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let making: BTreeSet<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|method| console_method_makes_the_member_it_names(method))
+        .collect();
+    assert_eq!(making, BTreeSet::from(MAKE_A_MEMBER), "{listed:?}");
+    Ok(())
+}
+
 /// A rule that lists a name gives the spawn of that name and of no other:
 /// the door forks a side chat under the name the rule lists, and refuses
 /// one under another name as a spawn. So that person is listed the methods

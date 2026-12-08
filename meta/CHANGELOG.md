@@ -55,12 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
   methods are the changes and reads of one long-term agent
   (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
-  `tools` and `plan`) and the methods that make a member under a name the
-  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
-  `meta/attach_existing_session`, `meta/fork_member` and
-  `meta/fork_helper`). They were listed to an administrator, and to any
-  other caller only by a rule with no selector, though the gateway served
-  the call of a caller whose rule selects the agent. The stock Console
+  `tools` and `plan`); the methods that make a member have the next entry.
+  They were listed to an administrator, and to any other caller only by a
+  rule with no selector, though the gateway served the call of a caller
+  whose rule selects the agent. The stock Console
   sends a command only when its method is listed, so for such a person a
   change of an agent the rule selects ended in the browser with nothing
   sent; a client that called the method without reading the list was
@@ -78,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allow selects, where an allow names an agent no record holds, and where
   an allow reaches another mob only (the Console has one list for all its
   mobs). The gateway refuses such a call as before: every call is judged
-  on the agent it names, and no method is taken from a list. A Console
+  on the agent it names, and none of these methods is taken from a list.
+  A Console
   whose access rules are not enforced, or that has no access
   configuration, lists what it listed. `meta/identity/list`, `directory`,
   `operation` and `withdraw` name no agent and are still listed, and
@@ -90,6 +89,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   since it reads the directory first, and neither does the list of
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
+
+- Console: what the Console tells a caller of making members now follows
+  what the gateway answers a spawn. A spawn names a member that does not
+  exist yet, so the gateway judges `agent.spawn` on the name alone: an
+  allow with no resource selector gives it, one whose `agents` lists the
+  name or `"*"`, and one whose `mobs` selects the Console's mob, unless a
+  `deny` reaches the name. An allow for a role or a label gives the spawn
+  of no new member, which has neither when the spawn is judged.
+  - `runtime_capabilities.can_spawn_members`, in `GET /console/experience`
+    and in `meta/capabilities`, now says in both places whether the caller
+    may make a member under a name of its own choosing, which a side chat
+    needs: the gateway's answer for a name no rule lists. The two used to
+    disagree, and neither followed the gateway. The experience said no to
+    a caller whose rule gives the spawn by `agents = ["*"]` or by `mobs`,
+    so the stock Console offered such a person no side chat though the
+    gateway would fork one, and it said yes under a `deny` that keeps the
+    caller from every name by `agents = ["*"]` or by `mobs`.
+    `meta/capabilities` said yes wherever an allow rule named the spawn
+    at all, whatever it selects and whatever a `deny` takes. A caller
+    whose rule gives the spawn only for an agent's own name, for a role or
+    for a label reads no in both: a side chat has a new name, so such a
+    rule forks none.
+  - `meta/capabilities` lists the methods that make a member
+    (`meta/ensure_member`, `meta/spawn_helper`,
+    `meta/attach_existing_session`, `meta/fork_member` and
+    `meta/fork_helper`) to a caller the gateway would make one for under
+    some name: a name no rule lists, or a name an allow rule lists for
+    the caller. They were listed only by a rule with no selector. So a
+    caller whose rule gives the spawn by `agents` or by `mobs` is now
+    listed them. A caller a `deny` keeps from every name by
+    `agents = ["*"]` or by `mobs` is no longer listed them, as a caller
+    kept by a `deny` with no selector never was: the gateway refuses that
+    caller every spawn.
+  - What the list does not tell: `meta/ensure_member` for an agent that
+    already exists is judged on that agent's record, so a rule by role or
+    label passes it though that rule does not list the method; and a rule
+    that lists a name a member already holds lists the forks, though that
+    name is taken. A Console whose access rules are not enforced, or that
+    has no access configuration, answers as before.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such

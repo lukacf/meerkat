@@ -553,6 +553,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `ResolveRealtimeAssistantDelta`(response_id_valid, response_discarded, delta_id_present, delta_id_seen, item_has_text, current_lane, requested_lane, response_completed, text_after_write_present)
 - Guards:
   - ``
+  - `not_a_duplicate`
 - Emits: `RealtimeTranscriptEventResolved`
 - To: `Ready`
 

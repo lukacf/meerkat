@@ -622,6 +622,66 @@ mod tests {
     }
 
     #[test]
+    fn discarded_delta_duplicate_is_persisted_and_verified_replayed() {
+        let session_id = SessionId::new();
+        let delta = RealtimeTranscriptEvent::AssistantTextDelta {
+            response_id: "discarded-response".into(),
+            delta_id: "same-delta".into(),
+            item_id: "discarded-item".into(),
+            previous_item_id: None,
+            content_index: 0,
+            delta: "discarded text".into(),
+        };
+        let mut producer = SessionRealtimeTranscriptProjection::empty(&session_id);
+        producer.apply_event(delta.clone()).expect("initial delta");
+        producer
+            .apply_event(RealtimeTranscriptEvent::AssistantTurnFailed {
+                response_id: "discarded-response".into(),
+            })
+            .expect("discard response");
+        let before = serde_json::to_value(producer.state()).expect("state before duplicate");
+
+        // Construct the exact three durable records before checking the live
+        // append path. Running this regression with the pre-fix authority
+        // fails at verified replay of the third record, demonstrating the
+        // rollback incompatibility (the row format itself is unchanged).
+        let mut events = producer.pending_events.clone();
+        assert_eq!(events.len(), 2);
+        events.push(
+            serialize_record(&RealtimeTranscriptSidecarRecord::EventV1 {
+                event: delta.clone(),
+            })
+            .expect("duplicate record"),
+        );
+        let prefix = producer
+            .acknowledged_prefix
+            .extend_serialized_events(&events)
+            .expect("durable prefix");
+        let sequence = verified_sequence(prefix, &events);
+        let replayed =
+            SessionRealtimeTranscriptProjection::from_verified_sequence(&session_id, &sequence)
+                .expect("same-version verified replay accepts the persisted discarded duplicate");
+        assert_eq!(
+            serde_json::to_value(replayed.state()).expect("replayed state"),
+            before
+        );
+        assert_eq!(replayed.acknowledged_prefix().event_count(), 3);
+
+        let (commit, persisted) = producer.apply_event(delta).expect("duplicate is a no-op");
+        assert!(persisted, "accepted duplicates are recorded by the sidecar");
+        assert!(commit.messages.is_empty());
+        assert_eq!(commit.outcome, Default::default());
+        assert_eq!(
+            producer.pending_events, events,
+            "the producer appends exactly the replayed record"
+        );
+        assert_eq!(
+            serde_json::to_value(producer.state()).expect("producer state"),
+            before
+        );
+    }
+
+    #[test]
     fn channel_origin_survives_verified_sidecar_replay_until_deferred_materialization() {
         let session_id = SessionId::new();
         let channel = crate::LiveChannelId::new("channel-for-pending-user");

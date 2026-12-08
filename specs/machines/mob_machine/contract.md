@@ -7325,6 +7325,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `expected_session_named`
   - `session_binding_differs`
   - `not_external_work_to_an_identity_member`
+  - `member_not_retiring`
+  - `external_addressability_not_rejected`
+  - `internal_route_not_rejected`
 - Emits: `SubmitWorkRejected`
 - To: `Running`
 

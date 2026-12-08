@@ -14573,7 +14573,9 @@ macro_rules! mob_catalog_machine_dsl {
         // entry, or to a name reserved unreadable, is refused as an identity
         // member whatever session it names: a stale session answer would
         // invite a retry that can only be refused again, so this arm never
-        // answers it.
+        // answers it. Retirement and missing external/internal delivery
+        // routes also keep their earlier refusal: a stale expected session
+        // must not enable a second classification beside those answers.
         transition ResolveSubmitWorkRejectionStaleSessionBinding {
             on input ResolveSubmitWorkRejection { agent_identity, agent_runtime_id, fence_token, expected_session_id, origin }
             guard { self.lifecycle_phase == Phase::Running }
@@ -14586,6 +14588,16 @@ macro_rules! mob_catalog_machine_dsl {
                 origin != WorkOrigin::External
                 || (self.identity_entry_origins.contains_key(agent_identity) == false
                     && self.identity_entry_unreadable.contains(agent_identity) == false)
+            }
+            guard "member_not_retiring" { self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring) }
+            guard "external_addressability_not_rejected" {
+                origin != WorkOrigin::External
+                || self.externally_addressable_runtime_ids.contains(agent_runtime_id)
+            }
+            guard "internal_route_not_rejected" {
+                origin != WorkOrigin::Internal
+                || self.member_session_bindings.get_cloned(agent_identity) != None
+                || self.member_peer_ids.contains_key(agent_identity)
             }
             update {}
             to Running

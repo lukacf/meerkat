@@ -179,7 +179,10 @@ for path in docs/guides/install.md docs/api/contract.mdx README.md .claude/skill
     exit 1
   fi
 done
-if ! git -C "$TEST_ROOT" show "$projection:docs/guides/install.md" | grep -q '^Since 1\.2\.3 the flag'; then
+# grep -c reads the page to its end. A `grep -q` leaves at the match, git may
+# then die of SIGPIPE, and under pipefail that reads as a page without the
+# mention.
+if ! git -C "$TEST_ROOT" show "$projection:docs/guides/install.md" | grep -c '^Since 1\.2\.3 the flag' >/dev/null; then
   echo "the docs stamper must leave historical mentions alone" >&2
   exit 1
 fi

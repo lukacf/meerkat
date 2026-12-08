@@ -147,6 +147,7 @@ pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
 mod lifecycle_projection;
 mod memory_purge;
+mod memory_verdicts;
 mod records;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]

@@ -552,31 +552,16 @@ def test_the_builder_sets_runtime_options_mob_announcements(call, sent):
 # needs a built rpc_gateway (``make test-python`` builds it) and makes no
 # model call: the member is turn driven and nothing is delivered to it.
 
-def _gateway_bin() -> str:
-    import os
-    import subprocess
-    from pathlib import Path
+def _gateway():
+    # The path META_GATEWAY_BIN names, as written, or else the gateway this
+    # tree built with either Cargo wrapper.
+    from .gateway_lookup import find_gateway_as_written, report
 
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root, check=True, capture_output=True, text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
+    return report(find_gateway_as_written())
 
 
-_GATEWAY_BIN = _gateway_bin()
+_GATEWAY = _gateway()
+_GATEWAY_BIN = _GATEWAY.path
 _ROUND_TRIP_MOB_ID = "announcement-sources-round-trip"
 _ROUND_TRIP_MOB = f"""\
 [mob]
@@ -604,7 +589,7 @@ def _gateway_present() -> bool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _gateway_present(), reason="no built rpc_gateway (make test-python builds it)")
+@pytest.mark.skipif(not _gateway_present(), reason=_GATEWAY.missing_reason())
 async def test_announcement_sources_round_trip(tmp_path):
     from meerkat_meta import (AnnouncementNotFoundError, AnnouncementRefusedError, RpcError,
                               SourceStaleRevisionError, SourceVersionConflictError)

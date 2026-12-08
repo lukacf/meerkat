@@ -24,7 +24,6 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
-
 - A review-by time on an agent's memory records: the time after which a
   record is due for a second look. `remember_agent_memory` takes
   `review_by_ms` (milliseconds since the Unix epoch).
@@ -42,6 +41,28 @@ All notable changes to the Python SDK are documented here.
   token of a newer gateway is kept as it is). A gateway that keeps no
   review-by times ignores the param, and its answer names none of these
   members.
+
+- `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
+  reads the records of an identity that an open usage-audit verdict of the
+  memory steward stands against (`meta/agent_memory/verdicts`). It returns
+  an `AgentMemoryVerdictsPage`: `records`, each an
+  `AgentMemoryRecordUnderVerdict` (the record whole, its
+  `AgentMemoryRecordUsage` and its open `AgentMemoryVerdict`s), and
+  `next_cursor`, to pass back as `cursor`. A verdict's `rationale` is
+  model-written text over transcripts that can hold untrusted content.
+- `handle.keep_agent_memory(identity, record_id, *, reason, resolver=None, realm=None)`
+  answers that a record is kept (`meta/agent_memory/keep`), recorded as the
+  application's or, with `resolver="member"`, as the identity's. It returns
+  an `AgentMemoryKeepResult`: `record_id`, `memory_id`, `kept`, `settled`
+  and `not_applied`.
+  - A keep recorded as the identity's is not applied while what that
+    identity writes is held for review: `kept` is `False`, nothing is
+    settled and `not_applied` is an `AgentMemoryKeepNotApplied` (`kind`,
+    `reason`). The application's keep is always applied.
+  - `kind` is `"writes_held"`. The kinds may grow: a `kind` this SDK does
+    not know is kept as it came, and its keep was not applied either.
+  - An answer that says both `kept` and `not_applied` is refused.
+  - The six types are exported.
 
 ## 0.9.21
 

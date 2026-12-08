@@ -916,7 +916,9 @@ async fn wait_opened_for_the_session(
 /// What the turn of a wait that ended at its deadline tells its waiter of
 /// the item `id`.
 fn told_the_deadline_passed(id: &str) -> String {
-    format!("Your wait on work item {id} ended: its deadline passed and the item is still open.")
+    format!(
+        "Your wait on work item {id} ended: its deadline passed and the item was still open then."
+    )
 }
 
 /// The schedule firing host ends a wait of any realm of its launch's store,
@@ -3548,5 +3550,642 @@ async fn a_served_mobs_lane_loads_no_mob_for_a_fire_it_hands_on() {
             delivered_by_the_lane: ("a dispatch", true, true, 1),
         },
         "a fire handed on to the wrapped host loaded the mob it names, or a plain prompt did not"
+    );
+}
+
+// ---- A holder its claim names by its name alone ----
+
+/// What a lane's mob host answers when it is asked which member of a mob a
+/// holder's name names.
+#[derive(Debug, PartialEq, Eq)]
+struct Namings {
+    /// For the name of the desk of the lane's own mob.
+    of_the_desk: meerkat::surface::MobMemberNamed,
+    /// For a name the lane's own mob holds nothing for.
+    of_nobody: meerkat::surface::MobMemberNamed,
+    /// For the desk while the mob holds it as private to a person, and once
+    /// it no longer does.
+    of_the_desk_private_to_a_person: meerkat::surface::MobMemberNamed,
+    of_the_desk_private_no_longer: meerkat::surface::MobMemberNamed,
+    /// For the desk while whether it is private to a person cannot be
+    /// read, and once it can.
+    of_the_desk_unread: meerkat::surface::MobMemberNamed,
+    of_the_desk_read_again: meerkat::surface::MobMemberNamed,
+    /// For the desk of a mob no record of the host names: the question is
+    /// the wrapped host's, which states no fact.
+    in_no_mob_of_the_host: meerkat::surface::MobMemberNamed,
+}
+
+/// Ask the launch's schedule mob host, through `lane`, which member a name
+/// names. A lane answers for its own mob from that mob's recorded
+/// membership, among the members that can hold work themselves: a member
+/// the mob holds as private to a person is named by no name, and where that
+/// fact cannot be read the lane says that it cannot say now, which ends no
+/// wake. A name in a mob the host does not serve is the wrapped host's.
+async fn namings_through(slug: &str, lane: Lane) -> (Namings, Namings) {
+    use crate::workgraph_admission::{
+        fail_the_read_of_a_member_in_tests, read_a_member_as_private_in_tests,
+    };
+    use meerkat::surface::MobMemberNamed;
+
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.clone();
+    let handle = set_of(&lanes.launch.host)
+        .handle_for(&own)
+        .await
+        .expect("the mob of the lane");
+    let named = |name: &'static str| lanes.mob_host.member_named(own.as_str(), name);
+
+    let of_the_desk = named("desk").await;
+    let of_nobody = named("nobody-of-that-name").await;
+    read_a_member_as_private_in_tests(&own, "desk", true);
+    let of_the_desk_private_to_a_person = named("desk").await;
+    read_a_member_as_private_in_tests(&own, "desk", false);
+    let of_the_desk_private_no_longer = named("desk").await;
+    fail_the_read_of_a_member_in_tests(&handle, "desk", true);
+    let of_the_desk_unread = named("desk").await;
+    fail_the_read_of_a_member_in_tests(&handle, "desk", false);
+    let of_the_desk_read_again = named("desk").await;
+    let in_no_mob_of_the_host = lanes.mob_host.member_named(&lanes.of_no_mob, "desk").await;
+    lanes.ended().await;
+
+    let the_desk = || MobMemberNamed::Member {
+        member_id: "desk".to_string(),
+    };
+    (
+        Namings {
+            of_the_desk,
+            of_nobody,
+            of_the_desk_private_to_a_person,
+            of_the_desk_private_no_longer,
+            of_the_desk_unread,
+            of_the_desk_read_again,
+            in_no_mob_of_the_host,
+        },
+        Namings {
+            of_the_desk: the_desk(),
+            of_nobody: MobMemberNamed::NoMember,
+            of_the_desk_private_to_a_person: MobMemberNamed::NoMember,
+            of_the_desk_private_no_longer: the_desk(),
+            of_the_desk_unread: MobMemberNamed::NotNow,
+            of_the_desk_read_again: the_desk(),
+            in_no_mob_of_the_host: MobMemberNamed::CannotSay,
+        },
+    )
+}
+
+/// The launch mob's lane names a member of the launch mob by its name, and
+/// no member that is private to a person; where that cannot be read it
+/// cannot say now. A name in a mob no record names is the wrapped host's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_names_a_member_of_its_own_that_can_hold_work() {
+    let (answered, wanted) = namings_through("lane-naming", Lane::OfTheLaunchMob).await;
+    assert_eq!(
+        answered, wanted,
+        "the launch mob's lane names a member that is private to a person, ends a wake on a \
+         read it could not make, or keeps another mob's name from the wrapped host"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_names_a_member_of_its_own_that_can_hold_work() {
+    let (answered, wanted) = namings_through("lanes-naming", Lane::OfAServedMob).await;
+    assert_eq!(
+        answered, wanted,
+        "a served mob's lane names a member that is private to a person, ends a wake on a read \
+         it could not make, or keeps another mob's name from the wrapped host"
+    );
+}
+
+/// The name of the member that holds the item in the row of a holder named
+/// by its name. It has a character no member id can spell, so its member is
+/// seated under the name's encoding.
+const HOLDERS_NAME: &str = "clerk:north";
+
+/// What the turn of a wait that ended at its deadline tells the holder of
+/// the item `id`.
+fn told_the_holder_the_deadline_passed(id: &str) -> String {
+    format!(
+        "A wait on work item {id}, which you held then, ended: its deadline passed and the \
+         item was still open then."
+    )
+}
+
+/// What a wait came to whose item a member claimed under its name.
+#[derive(Debug, PartialEq, Eq)]
+struct HoldersWake {
+    mob: &'static str,
+    /// The claim the holder made with its own tool is recorded under the
+    /// agent owner key that holds its name and no mob.
+    claimed_under_its_name: bool,
+    /// The wait the desk's call opened has the desk as its waiter, as a
+    /// member and not as a session.
+    waiter_is_the_member: bool,
+    /// The mob was known and not loaded while the wait still waited, in the
+    /// row that unloads it.
+    not_loaded_before_the_deadline: bool,
+    /// How many requests the members' model was sent for the wait's end.
+    turns_for_the_wakes: usize,
+    /// One of them tells the desk that its wait ended at the deadline.
+    tells_the_waiter: bool,
+    /// One of them tells the holder that a wait on the item it holds ended
+    /// at the deadline.
+    tells_the_holder: bool,
+    /// The holder holds its wake in the session it is in.
+    in_the_holders_session: bool,
+    /// The mob is loaded once the wakes were delivered.
+    loaded_after_the_wakes: bool,
+}
+
+impl HoldersWake {
+    /// What the wait comes to when its waiter and the item's holder are
+    /// each woken once, in a mob that stays loaded.
+    fn both_woken_once(mob: &'static str) -> Self {
+        Self {
+            mob,
+            claimed_under_its_name: true,
+            waiter_is_the_member: true,
+            not_loaded_before_the_deadline: false,
+            turns_for_the_wakes: 2,
+            tells_the_waiter: true,
+            tells_the_holder: true,
+            in_the_holders_session: true,
+            loaded_after_the_wakes: true,
+        }
+    }
+
+    /// The same in a mob that was not loaded when the deadline passed: the
+    /// wakes loaded it.
+    fn both_woken_once_in_a_mob_that_was_not_loaded(mob: &'static str) -> Self {
+        Self {
+            not_loaded_before_the_deadline: true,
+            ..Self::both_woken_once(mob)
+        }
+    }
+}
+
+/// How the mob of a holder's row stands when the wait's deadline passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtTheDeadline {
+    /// Loaded, as it was when its members took their turns.
+    Loaded,
+    /// Known and not loaded: the host's mob set unloaded it while the wait
+    /// still waited.
+    NotLoaded,
+}
+
+/// An item a member holds under its name and its mob's desk waits for.
+struct HeldUnderAName {
+    /// The id of the item.
+    id: String,
+    /// The session of the member that holds the item.
+    holder: meerkat_core::types::SessionId,
+    /// The claim the holder made with its own tool is recorded under the
+    /// agent owner key that holds its name and no mob.
+    claimed_under_its_name: bool,
+    /// The wait the desk's call opened has the desk as its waiter, as a
+    /// member and not as a session.
+    waiter_is_the_member: bool,
+    /// The deadline of the wait.
+    deadline: chrono::DateTime<chrono::Utc>,
+    /// How many requests the members' model had been sent before the desk's
+    /// turn that opened the wait.
+    mark: usize,
+}
+
+/// In the mob `mob_id` (called `mob` in the row): a member seated under the
+/// encoding of [`HOLDERS_NAME`] claims a new item of `service`'s realm with
+/// its own tool, as itself, under that name; the mob's desk waits on the
+/// item with its own tool, with a deadline `deadline_after` away; the item
+/// stays open.
+async fn a_member_holds_under_its_name_what_the_desk_waits_for(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    mob_id: &MobId,
+    mob: &'static str,
+    deadline_after: chrono::Duration,
+) -> HeldUnderAName {
+    let seated_as = meerkat_mob::ids::member_id_for_name(HOLDERS_NAME).into_owned();
+    seat(&launch.host, mob_id, "desk").await;
+    let holder = seat(&launch.host, mob_id, &seated_as).await;
+    let id = item(service, &format!("an item a member of the {mob} mob holds")).await;
+    let read = |id: String| async move {
+        service
+            .get(
+                None,
+                None,
+                serde_json::from_value(json!(id)).expect("an item id"),
+            )
+            .await
+            .expect("the item is read")
+    };
+
+    let claim_words = format!("claim the item of the {mob} mob as yourself");
+    model.on(
+        &claim_words,
+        &format!("claim-call-of-the-{mob}-mobs-holder"),
+        "workgraph_claim",
+        json!({
+            "id": id,
+            "expected_revision": read(id.clone()).await.revision,
+            "owner": { "key": { "kind": "agent", "id": HOLDERS_NAME } },
+        }),
+    );
+    told(&launch.host, mob_id, &seated_as, &claim_words).await;
+    let claimed_under_its_name = serde_json::to_value(read(id.clone()).await.owner)
+        .expect("the item's owner renders")
+        == json!({ "key": { "kind": "agent", "id": HOLDERS_NAME } });
+
+    let deadline = chrono::Utc::now() + deadline_after;
+    // The requests are counted from before the desk's own turn, so a wake
+    // that is sent while that turn still runs is counted too.
+    let mark = model.count();
+    model.on(
+        &wait_words(mob),
+        &wait_call(mob),
+        WAIT_TOOL,
+        json!({ "id": id, "until": "closed", "deadline_at": deadline.to_rfc3339() }),
+    );
+    told(&launch.host, mob_id, "desk", &wait_words(mob)).await;
+    let waiter_is_the_member = model
+        .first_showing(&wait_call(mob))
+        .await
+        .is_some_and(|sent| {
+            let answer: String = sent
+                .messages
+                .chars()
+                .filter(|shown| *shown != '\\' && !shown.is_whitespace())
+                .collect();
+            answer.contains(r#""kind":"owner""#) && !answer.contains(r#""kind":"session""#)
+        });
+    HeldUnderAName {
+        id,
+        holder,
+        claimed_under_its_name,
+        waiter_is_the_member,
+        deadline,
+        mark,
+    }
+}
+
+/// What the members' model was sent for the end of a wait at its deadline.
+struct WakesAtTheDeadline {
+    /// How many requests the members' model was sent for the wait's end.
+    turns_for_the_wakes: usize,
+    /// One of them tells the desk that its wait ended at the deadline.
+    tells_the_waiter: bool,
+    /// One of them tells the holder that a wait on the item it holds ended
+    /// at the deadline.
+    tells_the_holder: bool,
+    /// The holder holds its wake in the session it is in.
+    in_the_holders_session: bool,
+}
+
+/// What the members' model was sent, from its request `mark` on, for the end
+/// of the wait on `waited_for` in the mob called `mob`. Each wake is waited
+/// for by its words; the requests since the mark are then read once the
+/// model is sent nothing more.
+async fn wakes_at_the_deadline(
+    launch: &Launched,
+    model: &Scripted,
+    mob: &str,
+    waited_for: &HeldUnderAName,
+    mark: usize,
+) -> WakesAtTheDeadline {
+    let to_the_waiter = told_the_deadline_passed(&waited_for.id);
+    let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
+    let tells_the_waiter = model.first_showing(&to_the_waiter).await.is_some();
+    let tells_the_holder = model.first_showing(&to_the_holder).await.is_some();
+    let since_the_mark = model.sent_after(mark, STARTS_WITHIN).await;
+    // The desk's turn that opened the wait shows the wait's words and not
+    // its wake: every other request since the mark is a turn for a wake.
+    let opened_the_wait = wait_words(mob);
+    let turns_for_the_wakes = since_the_mark
+        .iter()
+        .filter(|sent| {
+            !sent.messages.contains(&opened_the_wait) || sent.messages.contains(&to_the_waiter)
+        })
+        .count();
+    WakesAtTheDeadline {
+        turns_for_the_wakes,
+        tells_the_waiter,
+        tells_the_holder,
+        in_the_holders_session: tells_the_holder
+            && transcript_showing(&launch.sessions, &waited_for.holder, &to_the_holder)
+                .await
+                .contains(&to_the_holder),
+    }
+}
+
+/// In the mob `mob_id` (called `mob` in the row): a member claims an item
+/// under its name and the mob's desk waits on it
+/// ([`a_member_holds_under_its_name_what_the_desk_waits_for`]), with a
+/// deadline some seconds away. With [`AtTheDeadline::NotLoaded`] the mob is
+/// then unloaded, before the deadline. Answers what the members' model was
+/// sent when the deadline passed.
+async fn holders_wake_at_the_deadline(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    mob_id: &MobId,
+    mob: &'static str,
+    at_the_deadline: AtTheDeadline,
+) -> HoldersWake {
+    // A mob that is unloaded first is given the time its unload takes.
+    let deadline_after = match at_the_deadline {
+        AtTheDeadline::Loaded => chrono::Duration::seconds(4),
+        AtTheDeadline::NotLoaded => chrono::Duration::seconds(25),
+    };
+    let waited_for = a_member_holds_under_its_name_what_the_desk_waits_for(
+        launch,
+        model,
+        service,
+        mob_id,
+        mob,
+        deadline_after,
+    )
+    .await;
+    let not_loaded_before_the_deadline = match at_the_deadline {
+        AtTheDeadline::Loaded => false,
+        AtTheDeadline::NotLoaded => {
+            put_to_sleep(&launch.host, mob_id).await;
+            let now = known(&launch.host).await;
+            now.not_loaded.contains(mob_id)
+                && !now.loaded.contains(mob_id)
+                && chrono::Utc::now() < waited_for.deadline
+        }
+    };
+    let wakes = wakes_at_the_deadline(launch, model, mob, &waited_for, waited_for.mark).await;
+    HoldersWake {
+        mob,
+        claimed_under_its_name: waited_for.claimed_under_its_name,
+        waiter_is_the_member: waited_for.waiter_is_the_member,
+        not_loaded_before_the_deadline,
+        turns_for_the_wakes: wakes.turns_for_the_wakes,
+        tells_the_waiter: wakes.tells_the_waiter,
+        tells_the_holder: wakes.tells_the_holder,
+        in_the_holders_session: wakes.in_the_holders_session,
+        loaded_after_the_wakes: known(&launch.host).await.loaded.contains(mob_id),
+    }
+}
+
+/// A member that claimed an item as itself, under its name, is woken when a
+/// wait on the item ends at its deadline. In the launch mob and in a second
+/// mob the host serves, a member whose name has a character no member id can
+/// spell claims an item of its mob's realm with its own tool, under the
+/// agent owner key that holds its name and no mob, and the mob's desk waits
+/// on the item with its own tool. The item stays open. When the deadline
+/// passes, the desk and the holder each take exactly one more turn: the desk
+/// is told that its wait ended, and the holder, in the session it is in,
+/// that a wait on the item it holds ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_claimed_under_its_name_is_woken_when_a_wait_on_its_item_times_out() {
+    let launch_definition = definition("holder-wake");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("holder-wake-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let mut wakes = Vec::new();
+    for (mob, mob_id, service) in [
+        ("launch", &launch_id, &launch.workgraph),
+        ("second", &second, &of_the_second),
+    ] {
+        wakes.push(
+            holders_wake_at_the_deadline(
+                &launch,
+                &model,
+                service,
+                mob_id,
+                mob,
+                AtTheDeadline::Loaded,
+            )
+            .await,
+        );
+    }
+    launch.ended(&[&second]).await;
+
+    assert_eq!(
+        wakes,
+        [
+            HoldersWake::both_woken_once("launch"),
+            HoldersWake::both_woken_once("second"),
+        ],
+        "the desk and the holder are each woken once when the wait's deadline passes"
+    );
+}
+
+/// A holder named by its name in a mob that is not loaded when the wait's
+/// deadline passes is woken all the same. In a second mob the host serves,
+/// a member claims an item under its name and the mob's desk waits on it;
+/// the host's mob set then unloads the mob, before the deadline. A mob the
+/// host holds stored and has not loaded is no statement that the name names
+/// nobody: when the deadline passes the mob is loaded, as a fire for one of
+/// its members loads it, the name is read in its membership, and the desk
+/// and the holder each take exactly one more turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_claimed_under_its_name_is_woken_in_a_mob_that_is_not_loaded() {
+    let launch_definition = definition("holder-wake-asleep");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("holder-wake-asleep-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+
+    let wake = holders_wake_at_the_deadline(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        AtTheDeadline::NotLoaded,
+    )
+    .await;
+    launch.ended(&[]).await;
+
+    assert_eq!(
+        wake,
+        HoldersWake::both_woken_once_in_a_mob_that_was_not_loaded("second"),
+        "the desk and the holder of a mob that was not loaded are each woken once"
+    );
+}
+
+/// How far ahead the deadline of a wait is that passes while no launch
+/// speaks for the composition: the launch that opened it ends before it.
+fn passes_between_launches() -> chrono::Duration {
+    chrono::Duration::seconds(10)
+}
+
+/// Wait until the deadline of the wait on `waited_for` passed two seconds
+/// ago.
+async fn until_past_the_deadline_of(waited_for: &HeldUnderAName) {
+    let left = waited_for.deadline + chrono::Duration::seconds(2) - chrono::Utc::now();
+    tokio::time::sleep(left.to_std().unwrap_or_default()).await;
+}
+
+/// How the waits on the item `id` of `service`'s realm stand, as the host
+/// reads them: for each wait that still waits or owes a wake, its state,
+/// how its two wakes stand and whether it has ended.
+async fn waits_on(service: &WorkGraphService, id: &str) -> Vec<serde_json::Value> {
+    service
+        .wait_status(serde_json::from_value(json!({ "item_id": id })).expect("a status request"))
+        .await
+        .expect("the waits are read")
+        .waits
+        .iter()
+        .map(|wait| {
+            let row = serde_json::to_value(wait).expect("a wait's row renders");
+            json!({
+                "state": row["state"],
+                "waiter_wake": row["waiter_wake"],
+                "owner_wake": row["owner_wake"],
+                "ended": row.get("ended_at").is_some(),
+            })
+        })
+        .collect()
+}
+
+/// A candidate launch runs no pass over the waits of its store, so it ends
+/// no wait and wakes nobody, also where an item's holder is named by its
+/// name alone. In a second mob the host serves, a member claims an item as
+/// itself, under its name, and the mob's desk waits on it with its own
+/// tool. The launch ends before the wait's deadline. A candidate launch over
+/// the same state directory runs past the deadline: it spawns no schedule
+/// firing host, the wait reads as waiting with no wake owed when the
+/// candidate starts and reads the same after the members' model was sent
+/// nothing for a while, and the model is sent no request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_candidate_launch_ends_no_wait_on_an_item_held_under_a_name() {
+    let launch_definition = definition("holder-wake-candidate");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("holder-wake-candidate-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let waited_for = a_member_holds_under_its_name_what_the_desk_waits_for(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        passes_between_launches(),
+    )
+    .await;
+    launch.ended(&[]).await;
+    let ended_before_the_deadline = chrono::Utc::now() < waited_for.deadline;
+    until_past_the_deadline_of(&waited_for).await;
+
+    let mark = model.count();
+    let candidate = launched(&stored, &launch_id, &model, Speaks::AsACandidate).await;
+    let candidate_has_a_host = candidate.schedule_host.is_some();
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&candidate.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the candidate launch's store has a WorkGraph");
+    let when_the_candidate_started = waits_on(&of_the_second, &waited_for.id).await;
+    let sent_on_the_candidate = model.sent_after(mark, QUIET_FOR).await.len();
+    let after_a_while = waits_on(&of_the_second, &waited_for.id).await;
+    candidate.ended(&[]).await;
+
+    assert!(
+        waited_for.claimed_under_its_name && waited_for.waiter_is_the_member,
+        "the item is held under a name alone and the desk waits on it as a member"
+    );
+    assert!(
+        ended_before_the_deadline,
+        "the launch that opened the wait ended before the wait's deadline"
+    );
+    assert!(
+        !candidate_has_a_host,
+        "a candidate launch spawns no schedule firing host"
+    );
+    let still_waiting = [json!({
+        "state": "waiting",
+        "waiter_wake": "not_owed",
+        "owner_wake": "not_owed",
+        "ended": false,
+    })];
+    assert_eq!(
+        (
+            when_the_candidate_started.as_slice(),
+            after_a_while.as_slice(),
+            sent_on_the_candidate
+        ),
+        (still_waiting.as_slice(), still_waiting.as_slice(), 0),
+        "past its deadline the wait still waits on the candidate launch, when it starts and \
+         after a while, and the members' model is sent no request"
+    );
+}
+
+/// A wait whose deadline passes while no launch runs wakes the item's
+/// holder named by its name at the next launch, once. In a second mob the
+/// host serves, a member claims an item as itself, under its name, and the
+/// mob's desk waits on it with its own tool. The launch ends before the
+/// wait's deadline. The next launch over the same state directory starts
+/// after it: the desk and the holder each take exactly one turn, the desk
+/// told that its wait ended at the deadline and the holder, in the session
+/// it is in, that a wait on the item it holds ended; their mob is loaded for
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_named_by_its_name_is_woken_by_the_launch_after_the_deadline_passed() {
+    let launch_definition = definition("holder-wake-relaunch");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let second = second_mob(&launch.host, definition("holder-wake-relaunch-second")).await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let waited_for = a_member_holds_under_its_name_what_the_desk_waits_for(
+        &launch,
+        &model,
+        &of_the_second,
+        &second,
+        "second",
+        passes_between_launches(),
+    )
+    .await;
+    launch.ended(&[]).await;
+    let ended_before_the_deadline = chrono::Utc::now() < waited_for.deadline;
+    until_past_the_deadline_of(&waited_for).await;
+
+    let mark = model.count();
+    let next = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
+    let wakes = wakes_at_the_deadline(&next, &model, "second", &waited_for, mark).await;
+    let loaded_after_the_wakes = known(&next.host).await.loaded.contains(&second);
+    next.ended(&[]).await;
+
+    assert!(
+        waited_for.claimed_under_its_name && waited_for.waiter_is_the_member,
+        "the item is held under a name alone and the desk waits on it as a member"
+    );
+    assert!(
+        ended_before_the_deadline,
+        "the launch that opened the wait ended before the wait's deadline"
+    );
+    assert_eq!(
+        (
+            wakes.turns_for_the_wakes,
+            wakes.tells_the_waiter,
+            wakes.tells_the_holder,
+            wakes.in_the_holders_session,
+            loaded_after_the_wakes,
+        ),
+        (2, true, true, true, true),
+        "the next launch ends the wait: the turns for its wakes, whether one tells the desk and \
+         one the holder, whether the holder holds its wake in its session, and whether their \
+         mob is loaded"
     );
 }

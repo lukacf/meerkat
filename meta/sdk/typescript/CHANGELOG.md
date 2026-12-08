@@ -21,7 +21,6 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
-
 - A review-by time on an agent's memory records: the time after which a
   record is due for a second look. `rememberAgentMemory` takes
   `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
@@ -37,6 +36,29 @@
   `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
   token of a newer gateway is kept as it is). A gateway that keeps no
   review-by times ignores the member, and its answer names none of them.
+
+- `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
+  reads the records of an identity that an open usage-audit verdict of the
+  memory steward stands against (`meta/agent_memory/verdicts`). It resolves
+  an `AgentMemoryVerdictsPage`: `records`, each an
+  `AgentMemoryRecordUnderVerdict` (the record whole, its
+  `AgentMemoryRecordUsage` and its open `AgentMemoryVerdict`s), and
+  `nextCursor`, to pass back as `cursor`. A verdict's `rationale` is
+  model-written text over transcripts that can hold untrusted content.
+- `handle.keepAgentMemory(identity, recordId, { reason, resolver?, realm? })`
+  answers that a record is kept (`meta/agent_memory/keep`), recorded as the
+  application's or, with `resolver: "member"`, as the identity's. It
+  resolves an `AgentMemoryKeepResult`: `recordId`, `memoryId`, `kept`,
+  `settled` and `notApplied`.
+  - A keep recorded as the identity's is not applied while what that
+    identity writes is held for review: `kept` is `false`, nothing is
+    settled and `notApplied` is an `AgentMemoryKeepNotApplied` (`kind`,
+    `reason`). The application's keep is always applied.
+  - `kind` is `"writes_held"`. The kinds may grow: a `kind` this SDK does
+    not know is kept as it came, and its keep was not applied either.
+  - An answer that says both `kept` and `notApplied` is refused.
+  - The six types are exported, with `ListAgentMemoryVerdictsOptions` and
+    `KeepAgentMemoryOptions`.
 
 ## 0.9.21
 

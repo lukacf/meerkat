@@ -6,8 +6,9 @@
 //! timestamps, so `supersedes`, `derived_from`, audit and ledger references
 //! stay valid. Their title, description, body, tags and the free text of
 //! the verification claim are blanked, the content digest column is set to
-//! a fixed value, and the free text in their own audit rows (the op
-//! rationale and a reviewer's rationale) is blanked. No status is added: a
+//! a fixed value, the free text in their own audit rows (the op rationale
+//! and a reviewer's rationale) is blanked, and so is the reason of each keep
+//! that settled a usage-audit verdict on one of them. No status is added: a
 //! purged record is a tombstoned (or superseded) record with empty text,
 //! which a binary that knows nothing of purges reads as such.
 //!
@@ -114,6 +115,9 @@ impl SqliteAgentMemoryStore {
                 )
                 .map_err(sql_err)?;
                 blank_audit_text(&tx, &record.id)?;
+                // The reason of a keep that settled a usage-audit verdict on
+                // this revision is its keeper's text about the record.
+                super::audit_verdicts::blank_keep_reasons(&tx, &record.id)?;
                 let detail = serde_json::json!({
                     "op": "purge",
                     "author": author,

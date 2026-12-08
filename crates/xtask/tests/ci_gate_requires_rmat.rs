@@ -197,6 +197,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
             "sdk-host",
             "stagger",
             "tlc-audits",
+            "tlc-lane-selftest",
             "unit",
             "wasm-check",
             "wasm-timers",
@@ -335,6 +336,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         "fmt-governance",
         "ci-lanes-selftest",
         "path-classifier-selftest",
+        "tlc-lane-selftest",
         "ratchets",
         "governance-gates",
         "tlc-audits",
@@ -403,6 +405,7 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         "make verify-lock-consistency",
         "make ci-lanes-selftest",
         "make path-classifier-selftest",
+        "make tlc-lane-selftest",
         "make verify-schema-freshness",
         "make verify-sdk-codegen-freshness",
         "make machine-check-drift",
@@ -592,8 +595,8 @@ fn main_pushes_diff_against_the_last_green_attested_main_commit() {
 /// main and on release/**, and the gate still writes the exact-tree
 /// attestation there. Dropping a path, the main branch, the planner's flag
 /// or an attestation condition fails here; so does a paths filter on
-/// ci.yml's pull request, which would leave the required check without a
-/// report.
+/// ci.yml's pull request, which would leave the `CI gate` check without a
+/// report (it is not the required check: that is `Builder check`).
 #[test]
 fn only_a_release_candidate_starts_ci_and_meta_ci() {
     let candidate_paths = ["artifacts/schemas/version.json", "ci/release-candidate"];
@@ -649,7 +652,7 @@ fn only_a_release_candidate_starts_ci_and_meta_ci() {
         assert_eq!(
             triggers.get("pull_request"),
             Some(&pull_request),
-            "{name}: every pull request starts ci.yml (the required check must report), \
+            "{name}: every pull request starts ci.yml (its `CI gate` must report), \
              and only one that changes the version stamp or the candidate declaration \
              starts meta-ci.yml"
         );
@@ -1232,11 +1235,30 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
     let expected = [
         (
             "meerkat",
-            90,
+            110,
             1,
-            19.85 + 100.0 + 400.0 + 100.0 + 175.0 + 75.0 + 100.0 + 75.0,
+            // Include the existing playback reserve as well as close custody;
+            // this sum matches the workflow's accumulated 1,494.85 seconds.
+            19.85
+                + 100.0
+                + 400.0
+                + 100.0
+                + 175.0
+                + 75.0
+                + 100.0
+                + 75.0
+                + 75.0
+                + 100.0
+                + 100.0
+                + 75.0
+                + 100.0,
         ),
-        ("mob", 50, 1, 19.25 + 100.0 + 100.0),
+        (
+            "mob",
+            65,
+            1,
+            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0,
+        ),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
@@ -1420,10 +1442,12 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
     let mut removal_calls = 0;
+    let mut submit_rejection_calls = 0;
     let mut rotation_calls = 0;
     let mut recovery_calls = 0;
     let mut image_calls = 0;
     let mut admission_calls = 0;
+    let mut live_token_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
     let mut declared_calls = 0;
@@ -1468,6 +1492,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
             .count();
         assert_eq!(removals, usize::from(name == "mob"));
         removal_calls += removals;
+        let submissions = calls.matches("--lib submit_rejection_tlc_controls").count();
+        assert_eq!(submissions, usize::from(name == "mob"));
+        submit_rejection_calls += submissions;
         let rotations = calls
             .matches("--lib meerkat_rotation_witness_tlc_controls")
             .count();
@@ -1484,6 +1511,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let admissions = calls.matches("--lib image_admission_tlc_controls").count();
         assert_eq!(admissions, usize::from(name == "meerkat"));
         admission_calls += admissions;
+        let live_tokens = calls.matches("--lib live_token_tlc_controls").count();
+        assert_eq!(live_tokens, usize::from(name == "meerkat"));
+        live_token_calls += live_tokens;
         let run_starts = calls
             .matches("--lib run_start_release_tlc_controls")
             .count();
@@ -1520,18 +1550,22 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         ),
         (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
     );
+    assert_eq!(live_token_calls, 1);
+    assert_eq!(submit_rejection_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 12);
+    assert_eq!(all.matches("nextest run").count(), 14);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
     run("meerkat", "image_admission_tlc_controls", false);
+    run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
     assert!(!run("meerkat", "", true).contains("nextest run"));
     run("mob", "mob_kickoff_exclusivity_tlc_controls", false);
     run("mob", "mob_member_removal_tlc_controls", false);
+    run("mob", "submit_rejection_tlc_controls", false);
     assert!(!run("mob", "", true).contains("nextest run"));
     run("workgraph", "workgraph_claim_witness_tlc_controls", false);
     assert!(!run("workgraph", "", true).contains("nextest run"));
@@ -1916,6 +1950,81 @@ fn nightly_live_context_deferral_controls_run_only_in_meerkat_group() {
         control["run"].as_str(),
         Some(
             "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib live_context_deferral_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_remote_turn_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Remote-turn custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_remote_turn_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_placed_completion_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Placed-completion custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_placed_completion_custody_ --no-tests=fail --test-threads=1"
+        )
+    );
+    assert_eq!(
+        control["env"]["JAVA_TOOL_OPTIONS"].as_str(),
+        Some("${{ env.JAVA_TOOL_OPTIONS }} -Djava.io.tmpdir=${{ runner.temp }}")
+    );
+}
+
+#[test]
+fn nightly_placed_kickoff_custody_controls_run_only_in_mob_group() {
+    let doc = read_workflow(&workflow_yml_path("nightly.yml"));
+    let job = &doc["jobs"]["machine-verify-exclusivity"];
+    let steps = job["steps"].as_array().expect("steps");
+    let controls: Vec<_> = steps
+        .iter()
+        .filter(|step| step["name"].as_str() == Some("Placed-kickoff custody witness controls"))
+        .collect();
+    assert_eq!(controls.len(), 1);
+    let control = controls[0];
+    assert_eq!(control["if"].as_str(), Some("${{ matrix.group == 'mob' }}"));
+    assert!(control.get("continue-on-error").is_none());
+    assert_eq!(
+        control["run"].as_str(),
+        Some(
+            "./scripts/repo-cargo nextest run -p xtask --features machine-authority --lib mob_placed_kickoff_custody_ --no-tests=fail --test-threads=1"
         )
     );
     assert_eq!(

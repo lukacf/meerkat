@@ -725,6 +725,11 @@ impl tracing::Subscriber for WarnLines {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut line = WarnLine::default();
         event.record(&mut line);
+        // The thread that wrote the line.
+        line.0.insert(
+            WRITTEN_ON_THREAD.to_string(),
+            format!("{:?}", std::thread::current().id()),
+        );
         self.0.lock().expect("the lines").push(line);
     }
 
@@ -732,6 +737,9 @@ impl tracing::Subscriber for WarnLines {
 
     fn exit(&self, _span: &tracing::span::Id) {}
 }
+
+/// What the rows' subscriber adds to a line: the thread that wrote it.
+const WRITTEN_ON_THREAD: &str = "written on thread";
 
 /// A store call that took longer than the threshold says so in the host's
 /// log once it has ended, with the time of each of its parts: the wait for
@@ -772,6 +780,7 @@ fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
         std::thread::sleep(slow + Duration::from_millis(300));
         held.release();
     });
+    let callers_thread = format!("{:?}", std::thread::current().id());
     runtime
         .block_on(service.create(titled("the write that waited")))
         .expect("the write is made once the lock is free");
@@ -780,6 +789,13 @@ fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
     let said = said(&lines);
     assert_eq!(said.len(), 1, "one line for the one slow call: {said:?}");
     let line = &said[0];
+    // The line is written by the thread the call was handed to, to the
+    // caller's subscriber.
+    assert_ne!(
+        line.text(WRITTEN_ON_THREAD),
+        Some(callers_thread.as_str()),
+        "{line:?}"
+    );
     let slow_ms = u64::try_from(slow.as_millis()).expect("milliseconds");
     assert_eq!(line.text("call"), Some("write"), "{line:?}");
     assert_eq!(line.text("ended_in"), Some("body"), "{line:?}");

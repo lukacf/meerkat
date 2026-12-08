@@ -1493,4 +1493,31 @@ mod rows {
         let driven = std::panic::catch_unwind(|| super::answered(std::future::pending::<()>()));
         assert!(driven.is_err(), "the operation waited and its row went on");
     }
+
+    /// A panic inside an operation is the caller's panic: it is carried
+    /// from the blocking thread and raised again where the call was made,
+    /// as it was raised there while the operation ran on the caller's
+    /// thread. It is not answered as an error of the store.
+    #[tokio::test]
+    #[allow(clippy::expect_used, clippy::panic)]
+    async fn a_panic_inside_an_operation_is_raised_in_the_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = super::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+            .expect("the store opens");
+        let caller = tokio::spawn(async move {
+            super::hand_over(&store, |_view| -> Result<(), super::WorkGraphError> {
+                panic!("inside an operation")
+            })
+            .await
+        });
+        let ended = caller
+            .await
+            .expect_err("the caller is answered nothing: it ends by the panic");
+        assert!(ended.is_panic(), "{ended:?}");
+        assert_eq!(
+            ended.into_panic().downcast_ref::<&str>(),
+            Some(&"inside an operation"),
+            "the operation's own panic"
+        );
+    }
 }

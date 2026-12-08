@@ -474,7 +474,7 @@ async fn the_workgraph_calls_of_one_response_are_made_in_its_order() {
         .await
         .expect("the build");
     let result = tokio::time::timeout(
-        Duration::from_secs(120),
+        Duration::from_mins(2),
         agent.run("make the calls".to_string().into()),
     )
     .await

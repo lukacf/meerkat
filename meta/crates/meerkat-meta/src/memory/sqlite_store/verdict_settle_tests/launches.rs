@@ -56,9 +56,13 @@ async fn left_with_a_verdict_on_a_forgotten_record(
     Ok((forgotten, active))
 }
 
+/// The tables of a realm's database file by name, each with its rows as
+/// text, sorted.
+type Tables = Vec<(String, Vec<String>)>;
+
 /// Every row of every table of the realm's database file, table by table,
 /// read through a read-only connection of its own.
-fn every_table(dir: &Path) -> Result<Vec<(String, Vec<String>)>, Box<dyn Error>> {
+fn every_table(dir: &Path) -> Result<Tables, Box<dyn Error>> {
     let conn = Connection::open_with_flags(
         dir.join(format!("{REALM}.sqlite3")),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

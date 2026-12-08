@@ -78,6 +78,207 @@ impl Fixture {
     }
 }
 
+/// Real macOS launches. The dedicated acceptance lane supplies network access;
+/// missing tools, a failed host prerequisite or a backend refusal fail the run.
+#[cfg(target_os = "macos")]
+mod macos_compatibility {
+    use super::*;
+    use std::future::Future;
+    use std::process::{Output, Stdio};
+    use std::time::Duration;
+    use tokio::process::Command;
+
+    async fn output(future: impl Future<Output = std::io::Result<Output>>) -> Output {
+        tokio::time::timeout(Duration::from_secs(30), future)
+            .await
+            .expect("compatibility process ends within 30 seconds")
+            .expect("launch compatibility process")
+    }
+
+    fn network(fixture: &Fixture) -> ConfinementSpec {
+        let mut spec = fixture.spec();
+        spec.network = IpNetworkAccess::Unrestricted;
+        spec
+    }
+
+    async fn curl(fixture: &Fixture, arguments: &[OsString]) -> Output {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            fixture.shell(
+                network(fixture),
+                r#"exec /usr/bin/curl --noproxy '*' --silent --show-error --fail --output /dev/null --connect-timeout 5 --max-time 15 "$@""#,
+                arguments,
+            ),
+        )
+        .await
+        .expect("confined curl ends within 30 seconds")
+    }
+
+    #[tokio::test]
+    #[ignore = "macOS network acceptance; run make test-macos-confinement"]
+    async fn ip_access_resolves_names_and_denied_access_does_not() {
+        // Prove the runner can resolve this name before attributing a failure
+        // to confinement. Use the same probe in the parent and both children.
+        let host = output(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "confinement_probe_process",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("MEERKAT_CONFINEMENT_PROBE", "dns-allowed")
+                .env("MEERKAT_PROBE_ARGUMENT", "example.com:443")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        assert_probe(host);
+        let fixture = Fixture::new();
+        assert_probe(
+            output(
+                fixture
+                    .probe(network(&fixture), "dns-allowed", "example.com:443")
+                    .output(),
+            )
+            .await,
+        );
+        assert_probe(
+            output(
+                fixture
+                    .probe(fixture.spec(), "dns-denied", "example.com:443")
+                    .output(),
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "macOS network acceptance; run make test-macos-confinement"]
+    async fn shell_uses_system_certificate_verification() {
+        let arguments = [
+            "--noproxy",
+            "*",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--head",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "15",
+            "https://example.com",
+        ];
+        let host = output(
+            Command::new("/usr/bin/curl")
+                .args(arguments)
+                .env_clear()
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        assert!(host.status.success(), "runner TLS prerequisite: {host:?}");
+        let fixture = Fixture::new();
+        let checked = curl(&fixture, &["https://example.com".into()]).await;
+        assert!(
+            checked.status.success(),
+            "confined system TLS verification: {checked:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "macOS TLS acceptance; run make test-macos-confinement"]
+    async fn shell_refuses_an_untrusted_local_certificate() {
+        let fixture = Fixture::new();
+        // A private test CA and server, with an IP SAN, separate trust failure
+        // from DNS, certificate expiry, hostname mismatch and Internet failure.
+        std::fs::write(fixture.work.join("tls.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\nCN=localhost\n[v3]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n").unwrap();
+        let generated = output(
+            Command::new("/usr/bin/openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    "key.pem",
+                    "-out",
+                    "cert.pem",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-config",
+                    "tls.cnf",
+                ])
+                .current_dir(&fixture.work)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        assert!(
+            generated.status.success(),
+            "generate fixture certificate: {generated:?}"
+        );
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = reservation.local_addr().unwrap();
+        drop(reservation);
+        let mut server = Command::new("/usr/bin/openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &endpoint.to_string(),
+                "-cert",
+                "cert.pem",
+                "-key",
+                "key.pem",
+                "-www",
+                "-quiet",
+            ])
+            .current_dir(&fixture.work)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start fixture TLS server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    server.try_wait().unwrap().is_none(),
+                    "fixture TLS server exited"
+                );
+                if tokio::net::TcpStream::connect(endpoint).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fixture TLS server listens");
+        let url = OsString::from(format!("https://{endpoint}"));
+        let trusted = curl(
+            &fixture,
+            &["--cacert".into(), "cert.pem".into(), url.clone()],
+        )
+        .await;
+        assert!(
+            trusted.status.success(),
+            "explicit fixture CA verifies: {trusted:?}"
+        );
+        let untrusted = curl(&fixture, &[url]).await;
+        assert_eq!(
+            untrusted.status.code(),
+            Some(60),
+            "untrusted certificate must fail verification: {untrusted:?}"
+        );
+        server.kill().await.unwrap();
+        server.wait().await.unwrap();
+    }
+}
+
 #[tokio::test]
 #[cfg_attr(
     target_os = "linux",
@@ -254,6 +455,24 @@ fn confinement_probe_process() {
     let mode = std::env::var("MEERKAT_CONFINEMENT_PROBE").expect("probe mode");
     let argument = std::env::var("MEERKAT_PROBE_ARGUMENT").unwrap_or_default();
     match mode.as_str() {
+        #[cfg(target_os = "macos")]
+        "dns-allowed" | "dns-denied" => {
+            use std::net::ToSocketAddrs;
+            let addresses = argument.to_socket_addrs();
+            if mode == "dns-allowed" {
+                assert!(
+                    addresses
+                        .expect("system resolver must work")
+                        .next()
+                        .is_some()
+                );
+            } else {
+                assert!(
+                    addresses.is_err(),
+                    "network-denied launch resolved an external name"
+                );
+            }
+        }
         "tcp-denied" => {
             // A blocking connect, so only the IP policy can refuse it:
             // connect_timeout's nonblocking setup is a separate operation.

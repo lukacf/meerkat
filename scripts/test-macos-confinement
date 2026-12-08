@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Actual Seatbelt launches, including permitted work and refused operations.
+set -euo pipefail
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo 'macOS confinement acceptance requires a real macOS host' >&2
+  exit 1
+fi
+export MEERKAT_NODE_BIN="${MEERKAT_NODE_BIN:-$(command -v node)}"
+test -x "${MEERKAT_NODE_BIN}"
+cargo_runner="${CARGO:-./scripts/repo-cargo}"
+package_args() {
+  node scripts/core-workspace-args.mjs --tests -p "$1"
+}
+sandbox_text="$(package_args meerkat-sandbox)"
+mcp_text="$(package_args meerkat-mcp)"
+test -n "${sandbox_text}" && test -n "${mcp_text}"
+sandbox_args=()
+while IFS= read -r arg; do sandbox_args+=("${arg}"); done <<<"${sandbox_text}"
+mcp_args=()
+while IFS= read -r arg; do mcp_args+=("${arg}"); done <<<"${mcp_text}"
+
+# Listing is compiled by the same Cargo command as the run. The dedicated
+# ignored suites must contain exactly three network/TLS cases and one Node
+# case; ordinary native suites must be nonempty. No missing case becomes green.
+suite() {
+  local expected="$1" ignored="$2" listing count
+  shift 2
+  listing="$(mktemp "${TMPDIR:-/tmp}/meerkat-macos-tests.XXXXXX")" || return 1
+  local listing_args=(--list) running_args=(--test-threads=1 --nocapture)
+  if [[ "${ignored}" == yes ]]; then
+    listing_args+=(--ignored)
+    running_args+=(--ignored)
+  fi
+  if ! "${cargo_runner}" test --locked "$@" -- "${listing_args[@]}" >"${listing}"; then
+    rm -f "${listing}"
+    return 1
+  fi
+  cat "${listing}" || { rm -f "${listing}"; return 1; }
+  count="$(awk '/: test$/ { n++ } END { print n+0 }' "${listing}")" || { rm -f "${listing}"; return 1; }
+  rm -f "${listing}" || return 1
+  if [[ "${count}" -eq 0 || ( "${expected}" != positive && "${count}" -ne "${expected}" ) ]]; then
+    echo "macOS confinement: selected ${count} tests, expected ${expected}" >&2
+    return 1
+  fi
+  "${cargo_runner}" test --locked "$@" -- "${running_args[@]}"
+}
+status=0
+suite positive no "${sandbox_args[@]}" --test process_confinement --test compiled_confinement --test bootstrap_integrity || status=1
+suite 3 yes "${sandbox_args[@]}" --test process_confinement macos_compatibility:: || status=1
+suite 1 yes "${mcp_args[@]}" --test macos_confined_node || status=1
+exit "${status}"

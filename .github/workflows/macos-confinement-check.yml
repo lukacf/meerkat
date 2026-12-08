@@ -1,0 +1,66 @@
+name: macOS confinement acceptance
+
+# Initial real-host qualification of roadmap 0.9.22 row 11. The draft's own
+# branch runs it while the acceptance cases and any measured fixes settle.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: macos-confinement-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'gcp2/v0922-macos-confined-runtime'
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUST_LANE_ID: macos-confinement
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cargo cache location
+        shell: bash
+        run: echo "CARGO_HOME=${HOME}/.cargo" >> "${GITHUB_ENV}"
+      - uses: ./.github/actions/setup-rust-ci
+      - name: Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Cache compiled acceptance dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: macos-confinement
+          cache-bin: "false"
+          cache-on-failure: true
+      - name: Actual confined launches
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MEERKAT_NODE_BIN="$(command -v node)"
+          make test-macos-confinement 2>&1 | tee "${RUNNER_TEMP}/macos-confinement.log"
+      - name: Lint the macOS test code
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/repo-cargo clippy $(node scripts/core-workspace-args.mjs --tests -p meerkat-sandbox) --test process_confinement -- -D warnings
+          ./scripts/repo-cargo clippy $(node scripts/core-workspace-args.mjs --tests -p meerkat-mcp) --test macos_confined_node -- -D warnings
+      - name: Keep acceptance output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-confinement-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-confinement.log
+          if-no-files-found: warn

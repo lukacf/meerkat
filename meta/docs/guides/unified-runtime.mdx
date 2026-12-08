@@ -417,6 +417,21 @@ writes about twice its size, and a long tool-heavy run writes bytes that grow
 with the square of its rounds. Bound the document size with the builder's
 `compaction()` policy.
 
+Your store can declare segmented session documents instead
+(`HostStore::session_document_layout` answering
+`SessionDocumentLayout::Segmented`; see "Session Documents" in Core's host
+store reference). A round commit then writes what the round changed, in one
+batch, however long the session is. A release without that layout cannot
+read a session saved this way, and no turn saves an archived session, or the
+session of a retired or destroyed member, again. So before you go back to
+such a release: withdraw the declaration, restart, and call
+`provider.save_session_documents_whole()` (also on the provider's
+`HostStoreRealm`). It saves every document the realm still holds as segments
+whole and names the sessions it saved and the ones it could not save; go
+back once its answer's `is_clear()` is true.
+`provider.sessions_holding_segments()` lists the sessions that still hold
+segments, without writing anything.
+
 **Limits on a host store realm.** The storage census (`meta/status`,
 `meta/capabilities`) lists the process-bound and per-host slots:
 

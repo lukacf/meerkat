@@ -48,6 +48,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+- Host store realms: a host whose store declared segmented session documents
+  (Core's `HostStore::session_document_layout`) can save them whole again
+  before it goes back to a release that cannot read them.
+  `HostStoreMetaStorageProvider::save_session_documents_whole` and
+  `HostStoreMetaStorageProvider::sessions_holding_segments`, also on
+  `HostStoreRealm`, call Core's runtime store of the realm; the module
+  re-exports their answers (`WholeDocumentsReport`, `SegmentedSessions`,
+  `SessionDocumentsRefusal`). The save is refused while the store declares
+  the segmented layout, it is never called at an open, and it works with or
+  without a runtime built over the realm. Without it an archived session, or
+  the session of a retired or destroyed member, keeps its segments for good,
+  and a release without the segmented layout fails to open the realm or, at
+  its first read of such a session, refuses the session and the realm's
+  session listing, delivery authority listing and controller custody until
+  it restarts. The steps are in "Going Back To A Release Without Segments"
+  of Core's host store reference (`docs/reference/host-store-spi.mdx`).
+
 ### Fixed
 
 - Console: `meta/capabilities` on `/console/rpc` now lists a method that

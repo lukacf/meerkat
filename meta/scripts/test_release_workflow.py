@@ -19,6 +19,7 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3784,6 +3785,57 @@ class ReproducibleArchiveTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("exists", result.stderr)
             self.assertEqual(kept.read_bytes(), before)
+
+    def test_an_archive_that_appears_while_the_packer_works_is_not_replaced(self):
+        """The packer looks for the archive before it packs, and packing and
+        reading back take time. An archive that was given that name in
+        between is found whole afterwards: the packer gives its own the name
+        only by a call that fails when the name is taken."""
+        for ending in (".tar.gz", ".zip"):
+            with self.subTest(ending=ending), fixture_directory() as tmp:
+                spec = importlib.util.spec_from_file_location("package_release_archive", ARCHIVE_PACKER)
+                packer = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(packer)
+                source = tmp / "meta_repair"
+                source.write_bytes(binary_bytes(1000))
+                output = tmp / f"meta-repair{ending}"
+
+                def while_another_packing_ends(read):
+                    def reading(partial, member):
+                        answer = read(partial, member)
+                        output.write_bytes(b"the archive of another packing")
+                        return answer
+                    return reading
+
+                packer.KINDS = tuple((kind, write, while_another_packing_ends(read)) for kind, write, read in packer.KINDS)
+                with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": str(COMMIT_TIME)}):
+                    with self.assertRaises(packer.Refused) as refusal:
+                        packer.pack(str(source), "meta_repair", str(output))
+                self.assertIn("exists", str(refusal.exception))
+                self.assertEqual(output.read_bytes(), b"the archive of another packing")
+                self.assertEqual(sorted(path.name for path in tmp.iterdir()), ["meta-repair" + ending, "meta_repair"])
+
+    def test_a_file_at_the_partial_name_is_refused_and_left_as_it_was(self):
+        """The packer writes ARCHIVE.partial first. A file that is there
+        already is not its own: it refuses, and it removes only what it
+        created."""
+        for ending in (".tar.gz", ".zip"):
+            with self.subTest(ending=ending), fixture_directory() as tmp:
+                source = tmp / "meta_repair"
+                source.write_bytes(binary_bytes(1000))
+                output = tmp / f"meta-repair{ending}"
+                partial = tmp / f"meta-repair{ending}.partial"
+                partial.write_bytes(b"another packing, under way")
+                result = pack_archive(source, "meta_repair", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(".partial", result.stderr)
+                self.assertFalse(output.exists())
+                self.assertTrue(partial.exists(), "the packer removed a file it did not create")
+                self.assertEqual(partial.read_bytes(), b"another packing, under way")
+                # Once that file is gone the packer packs, and leaves none of its own.
+                partial.unlink()
+                self.assertEqual(pack_archive(source, "meta_repair", output).returncode, 0)
+                self.assertEqual(sorted(path.name for path in tmp.iterdir()), ["meta-repair" + ending, "meta_repair"])
 
     def package_step(self, tmp, target, extension, runner_os, when):
         """Run the Package step's own shell on scratch binaries that carry

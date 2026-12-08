@@ -16,9 +16,13 @@ import pytest
 from meerkat_meta.builder import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec, IdentityBootstrapMode
 
+from .gateway_lookup import find_gateway_as_written, report
 from .test_wire_cross_mob_real_gateways import _LOCAL_MODEL_FIELDS
 
-_GATEWAY_BIN = os.environ.get("META_GATEWAY_BIN", "").strip()
+# The path META_GATEWAY_BIN names, as written, or else the gateway this tree
+# built with either Cargo wrapper.
+_GATEWAY = report(find_gateway_as_written())
+_GATEWAY_BIN = _GATEWAY.path
 _MOB = "customizer-tools-restart"
 _IDENTITY = "domain:research"
 _TOOL = "lookup_workspace"
@@ -86,7 +90,7 @@ def _live_scope_serves_the_tool(runtime) -> bool:
 
 @pytest.mark.skipif(
     not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+    reason=_GATEWAY.missing_reason(),
 )
 @pytest.mark.asyncio
 async def test_customizer_tools_are_still_advertised_after_a_restart(tmp_path, keyless_member_gateway):
@@ -170,7 +174,7 @@ class _RecordingTopology:
 
 @pytest.mark.skipif(
     not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+    reason=_GATEWAY.missing_reason(),
 )
 @pytest.mark.asyncio
 async def test_the_member_callbacks_of_a_gateway_name_its_launch_mob(tmp_path):

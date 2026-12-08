@@ -288,9 +288,7 @@ impl MobMcpState {
         mob_id: &MobId,
         identity: &AgentIdentity,
     ) -> Result<MemberDeliveryStanding, MobError> {
-        use MemberDeliveryStanding::{
-            Archived, Begin, IdentityEnded, NoRecord, NotNow, NotThisHosts,
-        };
+        use MemberDeliveryStanding::{IdentityEnded, NotNow, NotThisHosts};
         self.ensure_restored().await?;
         {
             let hosted = self.hosted.read().await;
@@ -322,86 +320,7 @@ impl MobMcpState {
                 detail: format!("mob {mob_id} is {state:?}"),
             });
         }
-        if handle.get_member(identity).await?.is_some() {
-            // The roster holds the member: the send decides, unless the
-            // member is ending or broken.
-            return Ok(match handle.member_lifecycle_status(identity)? {
-                status @ (meerkat_mob::MobMemberStatus::Retiring
-                | meerkat_mob::MobMemberStatus::Broken) => NotNow {
-                    detail: format!("member {identity} of mob {mob_id} is {status:?}"),
-                },
-                _ => Begin,
-            });
-        }
-        // The roster holds no member of the name: the mob's typed read of
-        // the name answers before its member lifecycle does.
-        match handle.identity_entry(identity)? {
-            // An archived identity entry: an operator's record that it takes
-            // nothing until it is unarchived.
-            meerkat_mob::IdentityEntryRead::Entry(entry)
-                if entry.standing
-                    == meerkat_mob::EntryStanding::Unseated(
-                        meerkat_mob::UnseatedEntryCause::Archived,
-                    ) =>
-            {
-                return Ok(Archived {
-                    detail: format!("mob member not found: {identity}"),
-                });
-            }
-            // An identity entry outlives a retirement of its member: while
-            // the mob holds the entry the identity stands, with no member.
-            meerkat_mob::IdentityEntryRead::Entry(entry) => {
-                return Ok(NotNow {
-                    detail: format!(
-                        "identity entry {identity} of mob {mob_id} has no member: {:?}",
-                        entry.standing
-                    ),
-                });
-            }
-            // The mob holds the name for an entry this build cannot read:
-            // this build cannot say how it stands, so it stands.
-            meerkat_mob::IdentityEntryRead::Unreadable { .. } => {
-                return Ok(NotNow {
-                    detail: format!(
-                        "mob {mob_id} holds the name {identity} for an entry this build cannot read"
-                    ),
-                });
-            }
-            // A removed identity's tombstone: the name is never an entry or
-            // a member again.
-            meerkat_mob::IdentityEntryRead::Removed => {
-                return Ok(IdentityEnded {
-                    detail: format!("identity {identity} of mob {mob_id} was removed"),
-                });
-            }
-            // No entry: a worker's name, or a name the mob never held. Its
-            // member lifecycle answers below.
-            meerkat_mob::IdentityEntryRead::NotAnEntry { .. } => {}
-            // An answer this build does not know states no fact it can
-            // class: the name stands.
-            _ => {
-                return Ok(NotNow {
-                    detail: format!(
-                        "mob {mob_id} answers for the name {identity} in a form this build does not know"
-                    ),
-                });
-            }
-        }
-        if handle.member_life_ended(identity)? {
-            return Ok(IdentityEnded {
-                detail: format!("the retirement of member {identity} of mob {mob_id} is recorded"),
-            });
-        }
-        Ok(match handle.member_lifecycle_status(identity)? {
-            meerkat_mob::MobMemberStatus::Unknown => NoRecord {
-                detail: format!("mob member not found: {identity}"),
-            },
-            status => NotNow {
-                detail: format!(
-                    "the roster of mob {mob_id} does not hold member {identity}, whose lifecycle reads {status:?} and whose life did not end"
-                ),
-            },
-        })
+        name_standing(&handle, mob_id, identity).await
     }
 
     /// [`Self::member_standing`] for a delivery, before anything is begun: a
@@ -418,6 +337,200 @@ impl MobMcpState {
                 detail: format!("member {identity} of mob {mob_id} could not be read: {error}"),
             },
         }
+    }
+
+    /// Which member of the mob `mob_id` the name `name` names, by the
+    /// mob's recorded membership ([`member_named_in`]).
+    ///
+    /// The mob is looked up as [`Self::member_standing`] looks it up for a
+    /// delivery to one of its members: a mob that is known and not loaded
+    /// is loaded as a send to its member loads it, and a mob that is not
+    /// loaded and stopped is not loaded. A mob this host destroyed has no
+    /// member. A mob no record of this host names is not this host's to
+    /// speak of: whether it holds the mob is asked of it separately. A mob
+    /// it holds and cannot read now is no statement about the name.
+    pub(crate) async fn member_named(
+        &self,
+        mob_id: &MobId,
+        name: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        use meerkat::surface::MobMemberNamed::{CannotSay, NoMember, NotNow};
+        if self.ensure_restored().await.is_err() {
+            return NotNow;
+        }
+        {
+            let hosted = self.hosted.read().await;
+            if !hosted.knows(mob_id) {
+                return if hosted.destroyed_here(mob_id) {
+                    NoMember
+                } else {
+                    CannotSay
+                };
+            }
+        }
+        match self.handle_for_work(mob_id).await {
+            Ok(handle) => member_named_in(&handle, name).await,
+            // A stopped mob that is not loaded, and a mob that could not be
+            // looked up: its membership cannot be read now.
+            Err(_) => NotNow,
+        }
+    }
+}
+
+/// Where the name `identity` stands in the running mob behind `handle`, read
+/// from MobMachine's own member facts: the part of
+/// [`MobMcpState::member_standing`] that follows once the mob is known to
+/// run. `mob_id` is the mob's id, for the details.
+async fn name_standing(
+    handle: &meerkat_mob::MobHandle,
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+) -> Result<MemberDeliveryStanding, MobError> {
+    use MemberDeliveryStanding::{Archived, Begin, IdentityEnded, NoRecord, NotNow};
+    if handle.get_member(identity).await?.is_some() {
+        // The roster holds the member: the send decides, unless the
+        // member is ending or broken.
+        return Ok(match handle.member_lifecycle_status(identity)? {
+            status @ (meerkat_mob::MobMemberStatus::Retiring
+            | meerkat_mob::MobMemberStatus::Broken) => NotNow {
+                detail: format!("member {identity} of mob {mob_id} is {status:?}"),
+            },
+            _ => Begin,
+        });
+    }
+    // The roster holds no member of the name: the mob's typed read of
+    // the name answers before its member lifecycle does.
+    match handle.identity_entry(identity)? {
+        // An archived identity entry: an operator's record that it takes
+        // nothing until it is unarchived.
+        meerkat_mob::IdentityEntryRead::Entry(entry)
+            if entry.standing
+                == meerkat_mob::EntryStanding::Unseated(
+                    meerkat_mob::UnseatedEntryCause::Archived,
+                ) =>
+        {
+            return Ok(Archived {
+                detail: format!("mob member not found: {identity}"),
+            });
+        }
+        // An identity entry outlives a retirement of its member: while
+        // the mob holds the entry the identity stands, with no member.
+        meerkat_mob::IdentityEntryRead::Entry(entry) => {
+            return Ok(NotNow {
+                detail: format!(
+                    "identity entry {identity} of mob {mob_id} has no member: {:?}",
+                    entry.standing
+                ),
+            });
+        }
+        // The mob holds the name for an entry this build cannot read:
+        // this build cannot say how it stands, so it stands.
+        meerkat_mob::IdentityEntryRead::Unreadable { .. } => {
+            return Ok(NotNow {
+                detail: format!(
+                    "mob {mob_id} holds the name {identity} for an entry this build cannot read"
+                ),
+            });
+        }
+        // A removed identity's tombstone: the name is never an entry or
+        // a member again.
+        meerkat_mob::IdentityEntryRead::Removed => {
+            return Ok(IdentityEnded {
+                detail: format!("identity {identity} of mob {mob_id} was removed"),
+            });
+        }
+        // No entry: a worker's name, or a name the mob never held. Its
+        // member lifecycle answers below.
+        meerkat_mob::IdentityEntryRead::NotAnEntry { .. } => {}
+        // An answer this build does not know states no fact it can
+        // class: the name stands.
+        _ => {
+            return Ok(NotNow {
+                detail: format!(
+                    "mob {mob_id} answers for the name {identity} in a form this build does not know"
+                ),
+            });
+        }
+    }
+    if handle.member_life_ended(identity)? {
+        return Ok(IdentityEnded {
+            detail: format!("the retirement of member {identity} of mob {mob_id} is recorded"),
+        });
+    }
+    Ok(match handle.member_lifecycle_status(identity)? {
+        meerkat_mob::MobMemberStatus::Unknown => NoRecord {
+            detail: format!("mob member not found: {identity}"),
+        },
+        status => NotNow {
+            detail: format!(
+                "the roster of mob {mob_id} does not hold member {identity}, whose lifecycle reads {status:?} and whose life did not end"
+            ),
+        },
+    })
+}
+
+/// Which member of the mob behind `handle` the name `name` names, by the
+/// mob's recorded membership.
+///
+/// A name names the member whose id it is, and the member whose id is the
+/// name in the one encoding of a name into a member id
+/// ([`meerkat_mob::ids::member_id_for_name`]): the rule a mob reads a name
+/// by. A member is one the mob holds something for under the id: a roster
+/// entry, an identity entry (with or without a member, archived or not), or
+/// a member between its retirement and the spawn of its successor. A name
+/// the mob holds nothing for, and a member whose life ended, is no member.
+/// Where the two readings of the name are two members, the name names none.
+///
+/// A mob that does not run now, and a read that fails, is no statement
+/// about the name ([`meerkat::surface::MobMemberNamed::NotNow`]).
+///
+/// The name is what an agent wrote in an owner key. The answer names a
+/// member of this one mob for the delivery of a wake to the holder of a
+/// work item, and nothing else rests on it: a delivery to the member it
+/// names decides as for a member named by its id. Nothing is written to a
+/// log.
+pub async fn member_named_in(
+    handle: &meerkat_mob::MobHandle,
+    name: &str,
+) -> meerkat::surface::MobMemberNamed {
+    use meerkat::surface::MobMemberNamed::{Member, NoMember, NotNow};
+    if handle.status_observation_snapshot() != meerkat_mob::MobState::Running {
+        return NotNow;
+    }
+    let mob_id = handle.mob_id();
+    let as_written = AgentIdentity::from(name);
+    let encoded = AgentIdentity::from(&*meerkat_mob::ids::member_id_for_name(name));
+    let readings = if encoded == as_written {
+        vec![as_written]
+    } else {
+        vec![as_written, encoded]
+    };
+    let mut named: Option<AgentIdentity> = None;
+    for reading in readings {
+        match name_standing(handle, mob_id, &reading).await {
+            Ok(
+                MemberDeliveryStanding::Begin
+                | MemberDeliveryStanding::NotNow { .. }
+                | MemberDeliveryStanding::Archived { .. },
+            ) => {
+                if named.is_some() {
+                    return NoMember;
+                }
+                named = Some(reading);
+            }
+            Ok(
+                MemberDeliveryStanding::IdentityEnded { .. }
+                | MemberDeliveryStanding::NoRecord { .. }
+                | MemberDeliveryStanding::NotThisHosts,
+            ) => {}
+            Err(_) => return NotNow,
+        }
+    }
+    match named {
+        Some(member) => Member {
+            member_id: member.to_string(),
+        },
+        None => NoMember,
     }
 }
 
@@ -632,6 +745,12 @@ pub(crate) trait ScheduleMobRuntime: Send + Sync {
     /// states no fact.
     async fn mob_holding(&self, _mob_id: &MobId) -> meerkat::surface::MobIdentityHolding {
         meerkat::surface::MobIdentityHolding::CannotSay
+    }
+
+    /// Which member of the mob `mob_id` the name `name` names, by the mob's
+    /// recorded membership. The default states no fact.
+    async fn member_named(&self, _mob_id: &MobId, _name: &str) -> meerkat::surface::MobMemberNamed {
+        meerkat::surface::MobMemberNamed::CannotSay
     }
 }
 
@@ -868,6 +987,10 @@ impl ScheduleMobRuntime for MobMcpState {
 
     async fn mob_holding(&self, mob_id: &MobId) -> meerkat::surface::MobIdentityHolding {
         MobMcpState::mob_holding(self, mob_id).await
+    }
+
+    async fn member_named(&self, mob_id: &MobId, name: &str) -> meerkat::surface::MobMemberNamed {
+        MobMcpState::member_named(self, mob_id, name).await
     }
 }
 
@@ -1968,6 +2091,16 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         self.runtime
             .mob_holding(&MobId::from(identity.mob_id.as_str()))
             .await
+    }
+
+    /// Which member of the mob `mob_id` the name `name` names, by that
+    /// mob's recorded membership: the member whose id the name is, or whose
+    /// id is the name in the encoding of a name into a member id. The mob
+    /// is looked up as for a delivery to one of its members, so a mob that
+    /// is known and not loaded is loaded. A mob this host does not hold is
+    /// not this host's to speak of. Nothing is written to a log.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        self.runtime.member_named(&MobId::from(mob_id), name).await
     }
 }
 

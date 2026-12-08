@@ -71,7 +71,9 @@ expect_red() {
   "$@" >"$log" 2>&1 || rc=$?
   [[ "$rc" -eq 1 ]] || { cat "$log" >&2; fail "${label}: guard exited ${rc}, expected 1"; }
   grep -qF -- "$needle" "$log" || { cat "$log" >&2; fail "${label}: output does not name ${needle}"; }
-  printf 'RED   %s: %s\n' "$label" "$(grep -F -- "$needle" "$log" | head -1)"
+  # grep -m 1 stops at the first line itself: with `| head -1` after it, a
+  # grep that had more to write would die of SIGPIPE.
+  printf 'RED   %s: %s\n' "$label" "$(grep -m 1 -F -- "$needle" "$log")"
 }
 
 # guard_run <name> <guard arguments...>: one run of the guard on this
@@ -224,7 +226,7 @@ expect_red "unresolvable include! refused" "${TEST_ROOT}/unresolved.log" \
   node "$SCRATCH_GUARD"
 NEEDLE="unresolved include: ${HOOKS}:$((UNRESOLVED_LINE + 1)) include_str!(env!(\"H1_DATA_PATH\")) (meerkat-core test:hooks_contracts)"
 grep -qF -- "$NEEDLE" "${TEST_ROOT}/unresolved.log" || { cat "${TEST_ROOT}/unresolved.log" >&2; fail "unresolvable include_str! is not refused: ${NEEDLE}"; }
-printf 'RED   unresolvable include_str! refused: %s\n' "$(grep -F -- "$NEEDLE" "${TEST_ROOT}/unresolved.log" | head -1)"
+printf 'RED   unresolvable include_str! refused: %s\n' "$(grep -m 1 -F -- "$NEEDLE" "${TEST_ROOT}/unresolved.log")"
 }
 
 # The inventories of the controls on this checkout.
@@ -395,7 +397,7 @@ expect_red "named test of another part of a split library" "${TEST_ROOT}/other-p
   recorded other-part
 grep -qF 'gets a row of part 2 (--features unit-split,unit-part-2)' "${TEST_ROOT}/other-part.log" \
   || { cat "${TEST_ROOT}/other-part.log" >&2; fail "named test of another part: the guard does not say that the part 2 row would select no test"; }
-printf 'RED   a part row that would select no test: %s\n' "$(grep -F 'gets a row of part 2' "${TEST_ROOT}/other-part.log" | head -1)"
+printf 'RED   a part row that would select no test: %s\n' "$(grep -m 1 -F 'gets a row of part 2' "${TEST_ROOT}/other-part.log")"
 
 expect_red "stated part that compiles the row's own test out, masked by another module's test of the same name" "${TEST_ROOT}/stated-wrong-part.log" \
   'names test embedded_prompt_matches_calibration_bundle, which none of its part rows compiles (part 2: --features unit-split,unit-part-2): cfg(any(not(feature = "unit-split"), feature = "unit-part-3")); the row states those parts' \

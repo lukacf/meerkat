@@ -418,12 +418,15 @@ impl InMemoryHostStore {
         Ok(())
     }
 
-    /// What remains now of the current holder's lease, zero when none is
-    /// live: what an acquire reads before it decides, read without
-    /// acquiring.
-    pub(crate) fn live_lease(&self) -> Duration {
+    /// The highest token acquired and what remains now of its holder's
+    /// lease, zero when none is live: what an acquire reads before it
+    /// decides, read without acquiring.
+    pub(crate) fn fence(&self) -> (FenceToken, Duration) {
         let realm = self.realm();
-        realm.live_lease(self.now(&realm))
+        (
+            FenceToken::new(realm.fence),
+            realm.live_lease(self.now(&realm)),
+        )
     }
 }
 

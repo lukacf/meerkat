@@ -1670,11 +1670,12 @@ mod tests {
 
         // The deny is the principal's own: by subject, by `*` for every
         // signed-in person, or one that names nobody.
+        let nobody: &[&str] = &[];
         for (subjects, groups, binds_bob) in [
-            (vec!["alice@example.test"], vec![], false),
-            (vec![], vec!["ops"], false),
-            (vec!["bob@example.test"], vec![], true),
-            (vec!["*"], vec![], true),
+            (&["alice@example.test"][..], nobody, false),
+            (nobody, &["ops"][..], false),
+            (&["bob@example.test"][..], nobody, true),
+            (&["*"][..], nobody, true),
         ] {
             let deny = AccessRule {
                 subjects: subjects.iter().map(ToString::to_string).collect(),
@@ -1682,7 +1683,7 @@ mod tests {
                 ..deny_of("no-manage-for-some", MANAGE)
             };
             assert_eq!(
-                on_some_agent(deny.clone()),
+                on_some_agent(deny),
                 !binds_bob,
                 "a deny for {subjects:?} and {groups:?}"
             );

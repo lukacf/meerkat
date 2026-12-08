@@ -3672,11 +3672,24 @@ struct AnthropicContentBlock {
     extra: Value,
 }
 
+/// The arguments of a streamed tool call as the JSON value handed to the
+/// stream adapter.
+///
+/// The adapter refuses arguments in which an object uses a key the JSON
+/// layer reserves for itself (`meerkat_core::ToolArgumentsRefusal`): such a
+/// key stays a key of this value, and the call is then answered with a tool
+/// error and not run. The layer's own token as the first key of an object
+/// never reaches this value: read as a value, the layer would put the JSON
+/// that key's string holds in the object's place, so the text is also read
+/// as text to carry, which the layer refuses for such an object, and those
+/// arguments fail the response as arguments that are not JSON.
 fn parse_streamed_tool_args(args: &str, tool_id: &str) -> Result<Value, LlmError> {
     let args = if args.is_empty() { "{}" } else { args };
-    let value: Value = serde_json::from_str(args).map_err(|error| LlmError::StreamParseError {
+    let invalid = |error: serde_json::Error| LlmError::StreamParseError {
         message: format!("invalid Anthropic tool call arguments JSON for {tool_id}: {error}"),
-    })?;
+    };
+    let value: Value = serde_json::from_str(args).map_err(invalid)?;
+    serde_json::from_str::<&serde_json::value::RawValue>(args).map_err(invalid)?;
     if value.is_object() {
         Ok(value)
     } else {

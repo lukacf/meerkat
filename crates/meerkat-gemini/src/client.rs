@@ -2395,11 +2395,18 @@ impl GeminiClient {
                                                     })),
                                                     None => meta,
                                                 };
+                                                let args = match fc.args {
+                                                    Some(arguments) => serde_json::from_str::<Value>(arguments.get())
+                                                        .map_err(|error| LlmError::StreamParseError {
+                                                            message: format!("invalid Gemini function call arguments JSON: {error}"),
+                                                        })?,
+                                                    None => json!({}),
+                                                };
                                                 chunk_yielded.set(true);
                                                 yield LlmEvent::ToolCallComplete {
                                                     id,
                                                     name: fc.name,
-                                                    args: fc.args.unwrap_or(json!({})),
+                                                    args,
                                                     meta,
                                                 };
                                             }
@@ -2742,7 +2749,18 @@ struct GeminiFileResource {
 struct FunctionCall {
     id: Option<String>,
     name: String,
-    args: Option<Value>,
+    /// The call's arguments, kept as the JSON text the response holds.
+    ///
+    /// The text is read as a value where the call is handed on, and that
+    /// value goes to the stream adapter, which refuses arguments in which an
+    /// object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value with the response, the layer
+    /// would put the JSON that key's string holds in the object's place;
+    /// kept as text, the layer refuses such an object, and the response
+    /// fails as one that is not JSON.
+    args: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5358,7 +5376,10 @@ mod tests {
             .ok_or("missing parts")?;
         let fc = parts[0].function_call.as_ref().ok_or("missing fc")?;
         assert_eq!(fc.name, "get_weather");
-        assert_eq!(fc.args.as_ref().ok_or("missing args")?["city"], "Tokyo");
+        assert_eq!(
+            fc.args.as_ref().ok_or("missing args")?.get(),
+            r#"{"city":"Tokyo"}"#
+        );
         Ok(())
     }
 

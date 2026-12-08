@@ -5086,6 +5086,16 @@ fn empty_tool_args_raw_value() -> Box<RawValue> {
     RawValue::from_string("{}".to_string()).expect("static JSON is valid")
 }
 
+/// The arguments of a function call in the two forms they are handed on:
+/// the text a final block carries, and the JSON value of a streamed call.
+///
+/// Arguments in which an object uses a key the JSON layer reserves for
+/// itself are refused where each form enters
+/// (`meerkat_core::ToolArgumentsRefusal`): the value by the stream adapter,
+/// the text of a final block by the agent loop. The call is then answered
+/// with a tool error and not run. The layer's own token as the first key of
+/// an object reaches neither form: the layer refuses to carry such text, so
+/// those arguments fail the response here, as arguments that are not JSON.
 pub(crate) fn parse_tool_call_arguments(
     arguments: &str,
     call_id: &str,

@@ -1297,6 +1297,16 @@ fn openai_realtime_tools(visible_tools: &[ToolDef]) -> Result<Vec<Tool>, LlmErro
 /// (`client::parse_tool_call_arguments`): empty args normalize to an empty
 /// object; anything that is not a JSON object surfaces a typed
 /// `LlmError::StreamParseError`.
+///
+/// The value goes on to a check for keys the JSON layer reserves for itself
+/// (`meerkat_core::ToolArgumentsRefusal`): in the text adapter to the stream
+/// adapter, in a realtime session to the session's tool dispatch, which
+/// answers such a call with a tool error and does not run it. Such a key
+/// stays a key of the value. The layer's own token as the first key of an
+/// object never reaches the value: read as a value, the layer would put the
+/// JSON that key's string holds in the object's place, so the text is also
+/// read as text to carry, which the layer refuses for such an object, and
+/// those arguments are a `StreamParseError` like any that are not JSON.
 pub(crate) fn parse_tool_call_args(
     arguments: &str,
     call_id: &str,
@@ -1305,10 +1315,11 @@ pub(crate) fn parse_tool_call_args(
     if trimmed.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|error| LlmError::StreamParseError {
-            message: format!("invalid OpenAI tool call arguments JSON for {call_id}: {error}"),
-        })?;
+    let invalid = |error: serde_json::Error| LlmError::StreamParseError {
+        message: format!("invalid OpenAI tool call arguments JSON for {call_id}: {error}"),
+    };
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(invalid)?;
+    serde_json::from_str::<&serde_json::value::RawValue>(trimmed).map_err(invalid)?;
     if value.is_object() {
         Ok(value)
     } else {

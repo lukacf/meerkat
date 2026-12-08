@@ -212,6 +212,13 @@ impl BlockAssembler {
     /// # Errors
     /// - `UnknownToolFinalize` if no buffer exists for this ID (protocol error)
     /// - `InvalidArgsJson` if the buffered JSON is malformed
+    ///
+    /// The text is carried as it was buffered. Arguments in which an object
+    /// uses a key the JSON layer reserves for itself are refused by the
+    /// agent loop where the block enters the session
+    /// (`meerkat_core::ToolArgumentsRefusal`). Text in which the first key
+    /// of an object is the layer's own token is `InvalidArgsJson` here: the
+    /// layer refuses to carry it.
     pub fn finalize_tool_args(&self, id: &str) -> Result<Box<RawValue>, StreamAssemblyError> {
         let buf = self
             .tool_buffers

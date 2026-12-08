@@ -10,13 +10,13 @@
 //! call starts, and a start that finds such a record answers the call as
 //! interrupted, with an uncertain outcome, in place of running it again.
 //!
-//! The row launches one `rpc_gateway --persistent` process with a mob of one
+//! Each row launches `rpc_gateway --persistent` processes with a mob of one
 //! roster member that has the shell tools. The model is a loopback
 //! chat-completions server run by this test, which records every request:
 //! no provider is called. The member is told to run a command that appends
 //! one line to a file and then sleeps. Once the line is there the gateway is
-//! killed with SIGKILL, and a second gateway is launched over the same state
-//! directory. The row then counts the lines (each is one execution of the
+//! killed with SIGKILL, and another gateway is launched over the same state
+//! directory. A row then counts the lines (each is one execution of the
 //! command) and reads from the model's request log what the member's model
 //! was told about the call.
 
@@ -27,7 +27,8 @@
     clippy::uninlined_format_args
 )]
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,9 +57,13 @@ const MARKER: &str = "INTERRUPTED-CALL";
 /// to land in the middle of it, short enough for a second execution to end
 /// within the row's wait.
 const COMMAND_SLEEP_SECS: u32 = 20;
+/// How long a command sleeps that a row needs alive across a whole launch.
+const LONG_COMMAND_SLEEP_SECS: u32 = 300;
 /// How long the row watches for a second line after the model was told of
 /// the call.
 const WATCH: Duration = Duration::from_secs(3);
+/// The directory of the process records under a state directory.
+const CUSTODY_DIR: &str = "tool_process_custody";
 
 /// A mob with one turn-driven member on the loopback model that has the
 /// shell tools.
@@ -90,12 +95,59 @@ fn a_command_that_leaves_a_line_and_sleeps(file: &Path) -> String {
     )
 }
 
+/// A command that appends its own process id to `file` and then sleeps for
+/// a long time.
+fn a_command_that_leaves_its_pid_and_sleeps(file: &Path) -> String {
+    format!(
+        "sh -c 'echo $$ >> \"{}\"; sleep {LONG_COMMAND_SLEEP_SECS}'",
+        file.display()
+    )
+}
+
 /// How many times the command ran: the lines of `file`; none while the file
 /// is not there.
 fn executions(file: &Path) -> usize {
     std::fs::read_to_string(file)
         .map(|text| text.lines().count())
         .unwrap_or(0)
+}
+
+/// Whether the process `pid` is alive: the null signal reaches it.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Every file and directory below the process custody directory of the
+/// state directory `state`, by its path below it; nothing when the state
+/// directory holds no such directory.
+fn custody_tree(state: &Path) -> BTreeSet<String> {
+    fn walk(root: &Path, directory: &Path, found: &mut BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let below = path
+                .strip_prefix(root)
+                .expect("an entry below the custody directory")
+                .display()
+                .to_string();
+            if path.is_dir() {
+                found.insert(format!("{below}/"));
+                walk(root, &path, found);
+            } else {
+                found.insert(below);
+            }
+        }
+    }
+    let root = state.join(CUSTODY_DIR);
+    let mut found = BTreeSet::new();
+    walk(&root, &root, &mut found);
+    found
 }
 
 /// The tool answers the model was given for the marked message: the text of
@@ -109,48 +161,77 @@ fn tool_answers(log: &ModelLog) -> Vec<String> {
     .collect()
 }
 
+/// What the launches of one row share: the state directory, the host
+/// configuration that names the loopback model, the model's log, and a
+/// directory for the command's file.
+struct Row {
+    state: tempfile::TempDir,
+    xdg_state: tempfile::TempDir,
+    work: tempfile::TempDir,
+    host_config: PathBuf,
+    log: ModelLog,
+    _config_dir: tempfile::TempDir,
+}
+
+impl Row {
+    fn new() -> Self {
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let log: ModelLog = Arc::new(Mutex::new(Vec::new()));
+        let base_url = start_model(Arc::clone(&log));
+        let host_config = config_dir.path().join("config.toml");
+        std::fs::write(&host_config, host_config_text(&base_url, MOB, MODEL))
+            .expect("write host config");
+        Self {
+            state: tempfile::tempdir().expect("state dir"),
+            xdg_state: tempfile::tempdir().expect("XDG state dir"),
+            work: tempfile::tempdir().expect("work dir"),
+            host_config,
+            log,
+            _config_dir: config_dir,
+        }
+    }
+
+    /// One gateway over the row's state directory: the production launch,
+    /// or a candidate launch.
+    fn launch(&self, label: &'static str, candidate: bool) -> Gateway {
+        Gateway::boot(Launch {
+            label,
+            state: self.state.path(),
+            host_config: &self.host_config,
+            xdg_state: self.xdg_state.path(),
+            mob_config: mob_config(),
+            roster: vec![roster_spec(MEMBER, "worker")],
+            auth_config: None,
+            candidate,
+        })
+    }
+
+    /// Tell the member to run `command` in the foreground.
+    fn send_command(&self, gateway: &mut Gateway, command: String) {
+        let arguments = json!({ "command": command, "timeout_secs": 600 });
+        gateway.call(
+            "meta/send",
+            json!({
+                "identity": MEMBER,
+                "content": format!("{MARKER} {CALL_TOOL}shell {arguments}"),
+            }),
+        );
+    }
+}
+
 /// A member's foreground shell command that was in flight when the gateway
 /// was killed is not run a second time by the next start: the command's file
 /// holds one line, and the member's model is told that the call was
 /// interrupted and that its outcome is uncertain.
 #[test]
 fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
-    let state = tempfile::tempdir().expect("state dir");
-    let config_dir = tempfile::tempdir().expect("config dir");
-    let xdg_state = tempfile::tempdir().expect("XDG state dir");
-    let work = tempfile::tempdir().expect("work dir");
-    let file = work.path().join("executions");
-    let log: ModelLog = Arc::new(Mutex::new(Vec::new()));
-    let base_url = start_model(Arc::clone(&log));
-    let host_config = config_dir.path().join("config.toml");
-    std::fs::write(&host_config, host_config_text(&base_url, MOB, MODEL))
-        .expect("write host config");
-    let launch = |label: &'static str| {
-        Gateway::boot(Launch {
-            label,
-            state: state.path(),
-            host_config: &host_config,
-            xdg_state: xdg_state.path(),
-            mob_config: mob_config(),
-            roster: vec![roster_spec(MEMBER, "worker")],
-            auth_config: None,
-        })
-    };
+    let row = Row::new();
+    let file = row.work.path().join("executions");
 
     // The first gateway: the member is told to run the command, and the
     // command leaves its line.
-    let mut first = launch("first");
-    let arguments = json!({
-        "command": a_command_that_leaves_a_line_and_sleeps(&file),
-        "timeout_secs": 300,
-    });
-    first.call(
-        "meta/send",
-        json!({
-            "identity": MEMBER,
-            "content": format!("{MARKER} {CALL_TOOL}shell {arguments}"),
-        }),
-    );
+    let mut first = row.launch("first", false);
+    row.send_command(&mut first, a_command_that_leaves_a_line_and_sleeps(&file));
     let started = first.eventually(SETTLE_TIMEOUT, || executions(&file) == 1);
     assert!(
         started,
@@ -159,7 +240,7 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
         first.stderr_tail()
     );
     assert!(
-        tool_answers(&log).is_empty(),
+        tool_answers(&row.log).is_empty(),
         "the command is still in flight: the model has no answer for it yet"
     );
 
@@ -169,10 +250,10 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
 
     // The second gateway, over the same state directory. The member's run
     // is open; its round asked for the command.
-    let mut second = launch("second");
-    let log_seen = Arc::clone(&log);
+    let mut second = row.launch("second", false);
+    let log_seen = Arc::clone(&row.log);
     let told = second.eventually(SETTLE_TIMEOUT, || !tool_answers(&log_seen).is_empty());
-    let answers = tool_answers(&log);
+    let answers = tool_answers(&row.log);
     let ran_when_told = executions(&file);
     // A second execution would leave its line at its start: a short watch
     // after the model was told is enough to see one.
@@ -196,6 +277,87 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
     assert_eq!(answers.len(), 1, "one answer for the one call: {answers:?}");
     assert!(
         answers[0].to_lowercase().contains("uncertain"),
+        "the model is told that the call's outcome is uncertain: {answers:?}"
+    );
+    second.shutdown_and_reap();
+}
+
+/// A candidate launch acts nowhere. Over a state directory whose gateway
+/// was killed in the middle of a member's shell command it keeps no process
+/// records of its own and settles none: the command the killed gateway left
+/// is still running when the candidate has become ready and has been shut
+/// down, the records are what they were, and no model was asked anything.
+/// The production launch after it then settles the call: it stops the
+/// command, does not run it again, and tells the model that the call's
+/// outcome is uncertain.
+#[test]
+fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_were() {
+    let row = Row::new();
+    let file = row.work.path().join("pids");
+
+    let mut first = row.launch("first", false);
+    row.send_command(&mut first, a_command_that_leaves_its_pid_and_sleeps(&file));
+    let started = first.eventually(SETTLE_TIMEOUT, || executions(&file) == 1);
+    assert!(
+        started,
+        "the member's shell command runs and leaves its process id\n{}",
+        first.stderr_tail()
+    );
+    let pid = std::fs::read_to_string(&file)
+        .expect("the command's file")
+        .trim()
+        .to_string();
+    drop(first);
+    assert!(
+        alive(&pid),
+        "the command the killed gateway started is still running (process {pid})"
+    );
+    let records = custody_tree(row.state.path());
+    assert!(
+        records.iter().any(|path| path.ends_with(".json")),
+        "the killed gateway left a record of the command's process under its state directory: \
+         {records:?}"
+    );
+
+    let mut candidate = row.launch("candidate", true);
+    candidate.shutdown_and_reap();
+    assert!(
+        alive(&pid),
+        "a candidate launch stops no process: the command is still running (process {pid})"
+    );
+    assert_eq!(
+        custody_tree(row.state.path()),
+        records,
+        "a candidate launch leaves the process records as it found them"
+    );
+    assert!(
+        tool_answers(&row.log).is_empty(),
+        "a candidate launch asks no model about the interrupted call"
+    );
+
+    let mut second = row.launch("second", false);
+    let log_seen = Arc::clone(&row.log);
+    let told = second.eventually(SETTLE_TIMEOUT, || !tool_answers(&log_seen).is_empty());
+    let stopped = second.eventually(SETTLE_TIMEOUT, || !alive(&pid));
+    let answers = tool_answers(&row.log);
+    assert!(
+        told,
+        "the production launch gives the member's model an answer for the interrupted call\n{}",
+        second.stderr_tail()
+    );
+    assert!(
+        stopped,
+        "the production launch stops the command the killed gateway left (process {pid})"
+    );
+    assert_eq!(
+        executions(&file),
+        1,
+        "the command is not run a second time; the model was told: {answers:?}"
+    );
+    assert!(
+        answers
+            .iter()
+            .all(|answer| answer.to_lowercase().contains("uncertain")),
         "the model is told that the call's outcome is uncertain: {answers:?}"
     );
     second.shutdown_and_reap();

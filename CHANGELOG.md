@@ -105,7 +105,9 @@ them.
   the mob keeps running. A bind leaves its window `requested`: the same bind
   can be repeated, the host can be bound at its right address, and
   `revoke_host` clears the window. A revoke leaves the host bound and goes
-  through once the host answers at its address.
+  through once the host answers at its address. A retry of a bind that an
+  earlier attempt left uncertain is refused the same way when it reaches
+  nobody, and leaves that attempt's record as it was.
 
   What does not change: a bind or a revoke that the host's address took and
   that got no usable answer still has an uncertain outcome, and the mob's

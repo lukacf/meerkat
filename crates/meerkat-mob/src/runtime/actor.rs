@@ -62076,6 +62076,16 @@ impl MobActor {
                         .rollback_supervisor_recipient_trust(&peer, install, send_error)
                         .await);
                 }
+                // An earlier attempt of this bind left its outcome uncertain:
+                // its Started anchor, the recipient trust and the pending
+                // obligation stay for the exact replay. This attempt made no
+                // connection to the host, so it adds nothing to what is
+                // uncertain and settles none of it. It is refused, everything
+                // is left as it was, and the actor goes on: the open anchor
+                // still refuses a revoke and a destroy.
+                if matches!(send_error, MobError::HostUnreachable { .. }) {
+                    return Err(send_error);
+                }
                 return Err(self.quarantine_uncertain_host_bind(&peer, send_error));
             }
             Err(super::supervisor_bridge::BridgeRequestFailure::AfterSend(send_error)) => {

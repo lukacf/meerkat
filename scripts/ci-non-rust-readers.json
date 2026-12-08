@@ -2911,6 +2911,57 @@
         ]
       }
     ],
+    "specs/machines/mob_machine/": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity-ci.cfg": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
+        ]
+      }
+    ],
+    "specs/machines/mob_machine/exclusivity.tla": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
+        ]
+      }
+    ],
     "specs/machines/mob_machine/model.tla": [
       {
         "package": "meerkat-machine-codegen",
@@ -2921,6 +2972,21 @@
         ],
         "sources": [
           "crates/meerkat-machine-codegen/tests/runtime_schema_parity.rs"
+        ]
+      },
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "target",
+        "tests": [
+          "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
+          "mob_member_removal_tlc_controls"
+        ],
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/machines/mob_member_removal.rs"
         ]
       }
     ],

@@ -904,7 +904,7 @@ those controls; set `MACHINE_EXCLUSIVITY_GROUP=mob` to run a single group.
 
 At most two groups run concurrently. Each runner uses one TLC process
 with four workers, a 10 GiB heap and a 512 MiB young generation. Group limits
-are 70, 45, 100, 80 and 135 minutes respectively. These are projections: scale
+are 70, 50, 100, 80 and 135 minutes respectively. These are projections: scale
 the measured group and control time by the slow hosted factor 2.13, add 30
 minutes for setup, then allow at least 1.3 times that whole figure. Every later
 coverage addition must recalculate its group's budget. The coverage
@@ -971,6 +971,30 @@ ratchet must reject the missing coverage. Removing the identity sample also
 fails the named-action requirement and action ratchet. Kickoff takes only an
 identity, so removing the runtime sample preserves its checked successors;
 the runtime sample expands other payload domains without claiming reachability.
+
+Mob also runs a supplemental event-router member-removal profile from the
+original initializer, using original checked actions with selected inputs and
+the unchanged Deep state constraint. It requires 13 removal scenario markers:
+missing identities in all four phases, and unbound/live, unbound/gone and
+bound/gone members in Running, Stopped and Completed. Destruction clears the
+identity map, so the two mapped Destroyed variants receive no reachability
+credit. Three additional checked subscription markers establish that bound/live
+members are reached; an added invariant requires every removal guard to be false
+there. A passing invariant search alone is insufficient for either requirement.
+
+The original model, guards, invariants and canonical domain census remain
+unchanged. Missing-binding, missing-runtime-end and missing-completion controls
+must lose the corresponding markers despite successful invariant checking.
+Restoring the old session-bound guard omission must violate
+`NoAmbiguousTransition` in each of the three reachable phases. A control that
+authorizes removal of a bound/live member must fail the refusal invariant.
+These requirements remain independent of the static baseline. The witness
+retains deadlock checking, the caller's worker and heap budget, and a
+three-minute cap further bounded by the caller's cap. Its controls run once in
+the Mob group, or an ungrouped local Make run, with `--no-tests=fail`. That group
+reserves another 100 local seconds for the witness and eight TLC cases within
+its 50-minute budget. This is coverage of selected states and inputs, not every
+possible member or payload.
 
 WorkGraph's CI companion also runs a supplemental claim profile. The ordinary
 CI owner domain is empty, so it cannot reach `InProgress` through `ClaimOpen`.

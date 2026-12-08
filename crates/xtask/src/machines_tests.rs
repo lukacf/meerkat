@@ -2569,11 +2569,9 @@ fn meerkat_rotation_witness_tlc_controls() {
         .expect("counters");
     credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
+    // Pin this witness's coverage, not the unrelated baseline pairs that
+    // shrink as other guards are proved exclusive. Report those below.
     assert_eq!(census.both, 78);
-    assert_eq!(
-        census.neither, 103,
-        "canonical sweep supplies two additional pairs"
-    );
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =

@@ -11107,6 +11107,11 @@ mod tests {
     async fn abort_after_fan_in_prefix_preserves_fifo_tail_for_replacement_drain() {
         const FAN_IN: usize = 69;
         const PREFIX: usize = 24;
+        // A hang guard only. Both waits under it end on an event (the first
+        // drain reaching the seam, the replacement drain's own end); how long
+        // a busy host takes to admit the prefix or the tail is not something
+        // this row asserts.
+        const HANG_GUARD: Duration = Duration::from_mins(1);
 
         let adapter = Arc::new(MeerkatMachine::ephemeral());
         let session_id = SessionId::new();
@@ -11133,7 +11138,7 @@ mod tests {
             Duration::from_mins(1),
         )
         .await;
-        tokio::time::timeout(Duration::from_secs(2), paused_rx)
+        tokio::time::timeout(HANG_GUARD, paused_rx)
             .await
             .expect("first drain must reach the deterministic replacement seam")
             .expect("pause sender must remain live");
@@ -11165,7 +11170,7 @@ mod tests {
             runtime_dyn,
             Some(Duration::from_millis(10)),
         );
-        tokio::time::timeout(Duration::from_secs(2), replacement)
+        tokio::time::timeout(HANG_GUARD, replacement)
             .await
             .expect("replacement drain must consume the retained tail")
             .expect("replacement drain must not panic");

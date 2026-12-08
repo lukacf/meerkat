@@ -13,8 +13,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, `StewardStore::kept_revisions` and `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store or panel store compiles unchanged and offers none of it.
 - Hosts read and answer the same verdicts for an identity they name: `meta/agent_memory/verdicts` lists its records under an open usage-audit verdict in pages, each whole with its usage figures and each verdict's rationale, and `meta/agent_memory/keep` answers that a record is kept, recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows the rule of that identity's own memory writes: while they are held for review it is not applied, and the answer says so (`kept: false`, `settled: 0`, and `not_applied` with `kind: "writes_held"` and the reason). The application's keep is always applied. The stdio gateway serves both and the Console neither; they are advertised in `meta/capabilities` when the provider keeps such verdicts, and a candidate launch refuses the keep. TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`; Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`. A rationale is model-written text over transcripts that can include untrusted content: treat it as untrusted where it is shown to an agent. See [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
 - The Console's list of usage-audit verdicts, `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the open ones: `kept` lists the verdicts a keep settled on records that are still active, the newest keep first, each with who kept it (`kept_by`), when (`kept_at_ms`), the keeper's `reason` and the steward's rationale, under the same per-record read rule as `verdicts`. A verdict that a rewrite or a forget of its record settled is in neither list. The Console's memory panel does not show the second list yet.
+- Python and TypeScript SDKs: token usage is typed on the two completion
+  events. `usage` on `run_completed` is the session's total to date, not
+  this run's share, and `usage` on `turn_completed` is one model call's
+  counters. A host reads both from the agent stream and the mob stream
+  (`subscribe_agent` and `subscribe_mob`, `subscribeAgent` and
+  `subscribeMob`) without the raw event; until now the typed events
+  dropped the member. Both SDKs export `TurnUsage`, `CumulativeUsage` and
+  `ProviderTokenAccounting`.
+  - The two values have a type each, named as on the wire.
+    `TurnCompleted.usage` is a `TurnUsage`: that call's counters and, in
+    `accounting`, the provider, the model and the input presented to the
+    model. A run that calls tools has one `turn_completed` for every model
+    call. `RunCompleted.usage` is a `CumulativeUsage`: the same counters
+    for the session, and no `accounting`.
+  - A session's first run: the total equals the run. Later runs: the total
+    also holds the session's earlier runs, and a member's runs share its
+    session. Take the latest value and never add two. The SDKs do not
+    make a run's share for you, because the runtime publishes none: add
+    `accounting.presented_tokens` and `output_tokens` over the run's turn
+    events. The SDK pages have a worked example.
+  - Missing is not zero. A turn whose provider reported no usage has no
+    `usage` (`None` in Python, absent in TypeScript), and an optional
+    counter that was not reported stays unreported; a reported `0` stays
+    `0`. The gateway always sends the session's total on `run_completed`,
+    so on a session with no measured call that total reads zero: missing
+    and zero are told apart on the turn events, not on the total.
+  - The SDKs compute nothing. A supplied usage that does not fit (a counter
+    that is not a non-negative integer, a required counter missing, an
+    incomplete accounting on a call, and in TypeScript a counter above
+    `Number.MAX_SAFE_INTEGER`) is left out: the event is delivered with
+    its other fields, the stream goes on, and the SDK warns once for that
+    event (the `meerkat_meta` logger in Python, `console.warn` in
+    TypeScript). Members a newer gateway adds are ignored.
+  - Nothing changes on the wire or in the gateway. In Python `usage` is
+    the last field of `RunCompleted` and `TurnCompleted`, so positional
+    construction and positional patterns keep their meaning. See
+    [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
+    and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
 ### Fixed
+
+- Console: `meta/capabilities` on `/console/rpc` now lists a method that
+  acts on one agent to a caller whose access rule gives its action through
+  a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
+  methods are the changes and reads of one long-term agent
+  (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
+  `tools` and `plan`) and the methods that make a member under a name the
+  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
+  `meta/attach_existing_session`, `meta/fork_member` and
+  `meta/fork_helper`). They were listed to an administrator, and to any
+  other caller only by a rule with no selector, though the gateway served
+  the call of a caller whose rule selects the agent. The stock Console
+  sends a command only when its method is listed, so for such a person a
+  change of an agent the rule selects ended in the browser with nothing
+  sent; a client that called the method without reading the list was
+  served. A mob other than the default one was affected for every person
+  who is no administrator: a rule reaches such a mob only by listing it in
+  `mobs`, which is a selector, so the list followed only what a rule with
+  no selector gave that person in the default mob. Such a method is now
+  listed to a caller an allow rule gives its action, whatever the rule
+  selects, and `meta/identity/plan` also to a caller who is listed a create
+  or a change it could plan. A caller a `deny` rule with no selector takes
+  the action from is not listed the method, since that rule refuses the
+  action on every agent. The list can still name a method to a caller who
+  is given it on no agent of the mob a call names: where a `deny` rule
+  with a selector (which the list does not read) refuses every agent an
+  allow selects, where an allow names an agent no record holds, and where
+  an allow reaches another mob only (the Console has one list for all its
+  mobs). The gateway refuses such a call as before: every call is judged
+  on the agent it names, and no method is taken from a list. A Console
+  whose access rules are not enforced, or that has no access
+  configuration, lists what it listed. `meta/identity/list`, `directory`,
+  `operation` and `withdraw` name no agent and are still listed, and
+  served, only to an administrator and to a caller who views agents by a
+  rule with no selector. So in the stock Console a person whose rule gives
+  `agent.view` and the change's action on the agents it selects can now
+  archive and remove such an agent (those dialogs read the agent and the
+  plan of the change). The edit form still does not work for that person,
+  since it reads the directory first, and neither does the list of
+  archived agents (and with it the unarchive), nor the read and the
+  withdrawal of a change that waits for a decision.
 
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
@@ -61,6 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
+- A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
+- When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.
@@ -114,9 +196,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
-- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
-- A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
-- When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
 
 ### Security
 

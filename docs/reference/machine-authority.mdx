@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 153 unresolved MeerkatMachine pairs and 64
+The CI profile currently leaves 137 unresolved MeerkatMachine pairs and 63
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1011,12 +1011,15 @@ The structural checker proves another 76 pairs exclusive, followed by the
 WorkDeclaredRows release pair through a positive existential condition, leaving
 289 unresolved pairs. Those checker improvements add no reachable-state
 coverage. The image terminal guard repair removes fifteen real overlaps,
-leaving 274 pairs, and adds a separate witness described below. The measured
-action-firing ratchet now allows 77 unresolved pairs with neither action firing
-for MeerkatMachine and 77 for MobMachine, and zero for every other machine: 154
-of 274 in total. This differs from the 217 pairs blocked by empty domains in
-the ordinary CI profiles. The nightly lane does not claim that all 274 pairs
-have been exercised, or that one representative owner covers every claim.
+leaving 274 pairs, and adds a separate witness described below. Quantified
+complements then remove eight checker gaps, leaving 266. Record-field
+congruence removes ten more, leaving 256. Image admission removes six real
+overlaps, leaving 250. The measured action-firing ratchet now allows 56
+unresolved pairs with neither action firing for MeerkatMachine and 76 for
+MobMachine, and zero for every other machine: 132 of 250 in total.
+This differs from the 200 pairs blocked by empty domains in the ordinary CI
+profiles. The nightly lane does not claim that all 250 pairs have been
+exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive
@@ -1032,6 +1035,63 @@ control that drops the separating standing condition must instead violate
 `NoAmbiguousTransition`. The four real TLC cases run once in the remaining
 group, or an ungrouped local run, with `--no-tests=fail`; another 15 local
 seconds fit within that group's existing 135-minute budget.
+
+The quantifier rule compares a universal and an existential over the exact
+same domain. Their bodies must conflict for the existential's witness, after
+capture-avoiding renaming. It never equates independent existential witnesses,
+assumes a universal's domain is nonempty, or exports tolerant body reads into
+strict guard context. This proves the seven phase-specific `ReleaseRunStarts`
+pairs and Mob's fresh replacement/unplaced host-bind pair without changing
+runtime guards. The unresolved baseline falls from 274 to 266.
+
+A separate run-start release witness begins with the original initializer and
+uses original initialization, registration, binding, preparation, retirement,
+executor exit and bound-runtime destruction actions. It retains all canonical
+invariants, the four hold-reason values, Deep cardinality bounds and eight-step
+limit. Both release arms must generate checked successors in all seven phases,
+independently of the static baseline. Empty and mixed held sets are included.
+Removing the Running still-held action must fail the coverage requirement even
+when TLC invariants pass; changing either quantifier must fail
+`NoAmbiguousTransition`. The ordinary CI sweep is retained. The host-bind
+structural proof adds no claim about reachable host-placement states.
+
+The positive release witness explored 6,678 generated states and 566 distinct
+states in 11 seconds locally. The profile contract and four real TLC controls
+took 59 seconds; another 75 local seconds are reserved for the supplement and
+controls in the 80-minute Meerkat budget used for that addition. That is a projected
+hosted allowance, not a measured hosted run.
+
+Record equality also propagates to matching field projections, including
+nested projections, until the finite equality classes stop changing. Equal
+fields do not imply equal records; different fields and unrelated records
+remain independent. An independent record interpreter checks the rule against
+64 environments and 4,883 jointly satisfiable pairs. This closes ten handoff
+pairs: claim, realization and denial versus their replays in Idle, Attached and
+Running, plus unresolved archival versus its replay in Retired. Removing the
+stored-record identity guard prevents each proof. Runtime guards remain
+unchanged.
+
+A separate handoff TLC witness retains the original initializer, checked
+actions and invariants. It reaches the three live phases and unresolved
+retirement through original lifecycle actions, supplies five valid record
+shapes for one request, and retains Deep cardinality bounds and eight steps.
+All 31 selected import, decision and replay actions must generate checked
+successors, independently of the static baseline. The canonical sweep and its
+empty payload-domain census stay separate. This covers the selected request
+and lifecycle paths, not arbitrary request identities or concurrent handoffs.
+
+Removing the Running realization replay must fail the action-coverage
+requirement even when invariants pass. Four controls remove the stored-record
+identity guard from the claim, realization, denial and archival replay actions
+and their corresponding guard predicates; each must violate
+`NoAmbiguousTransition`. These six real TLC runs execute once in the Meerkat
+group, or an ungrouped local Make run, with `--no-tests=fail`.
+
+The positive handoff witness explored 186 generated and 67 distinct states in
+11 seconds locally. Its profile contract and six real TLC controls took 82
+seconds. Reserving another 100 local seconds increases the Meerkat group from
+80 to 85 minutes under the existing slow-runner projection, setup allowance
+and margin. This is a projected hosted allowance, not a hosted measurement.
 
 Baseline reasons can name a conjunction as `invariant:first+second`; every
 name must identify a distinct invariant declared by that machine. This records
@@ -1170,6 +1230,33 @@ conversation-start update fails the named invariant. The Meerkat group alone
 runs the controls with `--no-tests=fail`; its 45-minute budget reserves another
 100 local seconds for the witness and controls under the existing slow-runner
 projection and setup margin.
+
+Image admission has a separate supplemental witness for the four
+`BeginImageOperation` families in Idle, Attached and Running. Initialization,
+session registration, a model-routing baseline, an accepted outer image and
+activation of its scoped override reach the nested-operation cases. Binding
+and run preparation reach the other phases. The profile keeps the original
+model, invariants and Deep cardinality bounds, with an eight-step limit and
+three explicit string payloads; the ordinary CI sweep still runs.
+
+All twelve admission actions must generate checked successors. A missing
+Running approval-denial action must fail that coverage gate even when the
+remaining paths pass TLC. Two further controls restore the pre-fix approval
+guards in the original actions and companion predicates; each must violate
+`NoAmbiguousTransition`. The Make target runs these controls only in the
+Meerkat group, or when all groups are requested.
+
+Scoped-override conflict retains the released 0.9.21 dispatch priority over
+approval-unavailable and approval-denied outcomes. The two approval arms now
+require no active operation override. The change removes six real overlaps;
+it adds no refusal reason and changes no input or effect alphabet. A native
+and generic-oracle matrix of 1,152 cases covers baseline availability, active overrides,
+approval dispositions and reasons, scoped-override requests and realtime
+flags across all three phases. The local witness took 11 seconds and the
+four TLC cases plus profile contract took 54.65 seconds with four workers
+and a 10 GiB heap. The group reserves 75 additional local seconds and raises
+its projected timeout from 85 to 90 minutes, retaining the existing
+slow-runner factor, setup allowance and margin.
 
 Image terminal classification has its own supplemental witness. Original
 initialization, session registration, binding, run preparation and image-plan

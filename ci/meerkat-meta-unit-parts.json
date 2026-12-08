@@ -162,6 +162,7 @@
       "unified_runtime::mob_workgraph_tests",
       "unified_runtime::retired_member_hook_tests",
       "unified_runtime::second_mob_member_guards_tests",
+      "unified_runtime::tests",
       "unified_runtime::work_order_console_door_tests",
       "unified_runtime::work_order_door_tests"
     ],

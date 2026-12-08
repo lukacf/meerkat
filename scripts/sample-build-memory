@@ -3,7 +3,7 @@
 # is lost, not failed, and a lost runner leaves no log, so what the build
 # held has to be on record while it runs.
 #
-#   sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS]
+#   sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]]
 #       Until terminated: every INTERVAL seconds (60 when not given) prints
 #       one line to standard output and appends the same reading to
 #       SAMPLES_FILE. The line states the memory available, the swap in use,
@@ -11,7 +11,11 @@
 #       the OOM kills since the sampler started, the disk space free under
 #       the working directory, and the three processes with the most
 #       resident memory (a rustc process with its crate and crate type, a
-#       child of one, such as the linker, with that crate).
+#       child of one, such as the linker, with that crate). With CGROUP_DIR,
+#       the control group the caller runs the build in, it adds what that
+#       group's processes hold in memory and in swap, the share of the last
+#       minute they stalled, and how many of them the kernel killed. The
+#       group may be created after the sampler starts.
 #       Each of nine pressure levels is reported once, as a warning
 #       annotation titled "LABEL memory" with the sample that reached it:
 #       4, 6, 8 and 10 GiB of swap in use; 10, 25 and 50 percent of a minute
@@ -19,11 +23,11 @@
 #       swap. A build that stays clear of them raises none.
 #   sample-build-memory summary LABEL SAMPLES_FILE
 #       Prints, as Markdown, the samples with the least memory available,
-#       the most swap in use and the longest stall, the OOM kills and the
-#       least disk space free.
+#       the most swap in use, the longest stall and the most held by the
+#       build's group, the OOM kills and the least disk space free.
 #
-# It reads /proc and calls ps and df. It changes nothing and cannot fail its
-# caller: a reading it cannot take prints as 0 or as "?".
+# It reads /proc and /sys/fs/cgroup and calls ps and df. It changes nothing
+# and cannot fail its caller: a reading it cannot take prints as 0 or "?".
 set -u
 
 kib_as_gib() {
@@ -71,6 +75,20 @@ largest_processes() {
   printf '%s' "${out:-none read}"
 }
 
+# "ANON_KIB SWAP_KIB STALLED KILLS" of a control group: the memory of its
+# processes (without the file cache charged to it), their swap, the avg60 of
+# its own "full" pressure line and its OOM kills. Nothing when DIR is not a
+# memory control group.
+group_reading() {
+  local group="$1" anon swap full kills
+  [[ -n "${group}" && -r "${group}/memory.stat" ]] || return 0
+  anon="$(awk '$1 == "anon" { printf "%d", $2 / 1024 }' "${group}/memory.stat" 2>/dev/null)"
+  swap="$(awk '{ printf "%d", $1 / 1024 }' "${group}/memory.swap.current" 2>/dev/null)"
+  full="$(awk '$1 == "full" { for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) { sub(/^avg60=/, "", $i); print $i } }' "${group}/memory.pressure" 2>/dev/null)"
+  kills="$(awk '$1 == "oom_kill" { print $2 }' "${group}/memory.events" 2>/dev/null)"
+  echo "${anon:-0} ${swap:-0} ${full:-0} ${kills:-0}"
+}
+
 # One warning annotation. A workflow command is one line, and its percent
 # signs are written as %25.
 warn() {
@@ -80,7 +98,7 @@ warn() {
 }
 
 run_sampler() {
-  local label="$1" samples="$2" interval="${3:-60}"
+  local label="$1" samples="$2" interval="${3:-60}" group="${4:-}"
   local swap_rungs=(4 6 8 10) stall_rungs=(10 25 50) headroom_rungs=(2 1)
   local next_swap=0 next_stall=0 next_headroom=0
   local oom_start sleeper=""
@@ -91,6 +109,7 @@ run_sampler() {
   while true; do
     local now clock total available swap_total swap_free swap_used
     local some full oom disk largest line reason
+    local group_anon="" group_swap="" group_full="" group_kills=""
     now="$(date -u +%s)"
     clock="$(date -u +%H:%M:%SZ)"
     read -r total available swap_total swap_free < <(awk '
@@ -122,11 +141,29 @@ run_sampler() {
     line="memory ${clock}: $(kib_as_gib "${available}") of $(kib_as_gib "${total}") GiB available,"
     line+=" $(kib_as_gib "${swap_used}") of $(kib_as_gib "${swap_total}") GiB of swap in use,"
     line+=" stalled ${full}% of the last minute (${some}% for some task),"
-    line+=" ${oom} OOM kills, $(kib_as_gib "${disk}") GiB of disk free; largest: ${largest}"
+    line+=" ${oom} OOM kills, $(kib_as_gib "${disk}") GiB of disk free;"
+    read -r group_anon group_swap group_full group_kills < <(group_reading "${group}")
+    if [[ -n "${group_anon}" ]]; then
+      line+=" the build holds $(kib_as_gib "${group_anon}") GiB and $(kib_as_gib "${group_swap}") in swap,"
+      line+=" stalled ${group_full}%, ${group_kills} of its processes killed;"
+    fi
+    line+=" largest: ${largest}"
     echo "${line}"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    # PROBE ONLY: the same reading, shortened to 140 characters, as a commit
+    # status, so that the samples before a lost runner stay readable.
+    if [[ -n "${SAMPLE_STATUS_CONTEXT:-}" ]]; then
+      local short="${clock} av$(kib_as_gib "${available}") sw$(kib_as_gib "${swap_used}")/$(kib_as_gib "${swap_total}") st${full}%"
+      if [[ -n "${group_anon}" ]]; then
+        short+=" b$(kib_as_gib "${group_anon}")+$(kib_as_gib "${group_swap}") bst${group_full}% k${group_kills}"
+      fi
+      short+=" | $(printf '%s' "${largest}" | sed -e 's/rustc //g' -e 's/meerkat_//g' -e 's/ GiB//g' -e 's/ and \([0-9.]*\) in swap/+\1/g' -e 's/ for />/g')"
+      timeout 20 gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+        -f state=success -f context="${SAMPLE_STATUS_CONTEXT}" -f description="${short:0:140}" >/dev/null 2>&1 &
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${now}" "${clock}" "${total}" "${available}" "${swap_total}" "${swap_used}" \
-      "${some}" "${full}" "${oom}" "${disk}" "${largest}" >>"${samples}" 2>/dev/null || true
+      "${some}" "${full}" "${oom}" "${disk}" "${largest}" \
+      "${group_anon}" "${group_swap}" "${group_full}" "${group_kills}" >>"${samples}" 2>/dev/null || true
 
     reason=""
     while ((next_swap < ${#swap_rungs[@]})) && ((swap_used >= swap_rungs[next_swap] * 1048576)); do
@@ -175,12 +212,21 @@ print_summary() {
       if (count == 1 || $8 + 0 > stall) { stall = $8 + 0; stall_at = $2; stall_with = $11 }
       if ($9 + 0 > oom) oom = $9 + 0
       if (count == 1 || $10 + 0 < disk) disk = $10 + 0
+      if ($12 != "") {
+        grouped += 1
+        if (grouped == 1 || $12 + $13 > held) { held = $12 + $13; held_memory = $12 + 0; held_swap = $13 + 0; held_at = $2; held_with = $11 }
+        if ($14 + 0 > group_stall) group_stall = $14 + 0
+        if ($15 + 0 > group_kills) group_kills = $15 + 0
+      }
     }
     END {
       printf "%d samples from %s to %s on a machine of %s GiB of memory and %s GiB of swap.\n\n", count, first, last, gib(total), gib(swap_total)
       printf "- Least memory available: %s GiB at %s. Largest then: %s\n", gib(least), least_at, least_with
       printf "- Most swap in use: %s GiB at %s. Largest then: %s\n", gib(swap), swap_at, swap_with
       printf "- Longest stall on memory: %s percent of a minute at %s. Largest then: %s\n", stall, stall_at, stall_with
+      if (grouped > 0) {
+        printf "- Most held by the build: %s GiB in memory and %s GiB in swap at %s (its longest stall %s percent of a minute, %d of its processes killed). Largest then: %s\n", gib(held_memory), gib(held_swap), held_at, group_stall + 0, group_kills, held_with
+      }
       printf "- OOM kills: %d\n", oom
       printf "- Least disk space free: %s GiB\n", gib(disk)
     }
@@ -188,14 +234,14 @@ print_summary() {
 }
 
 usage() {
-  echo "usage: sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS] | summary LABEL SAMPLES_FILE" >&2
+  echo "usage: sample-build-memory run LABEL SAMPLES_FILE [INTERVAL_SECONDS [CGROUP_DIR]] | summary LABEL SAMPLES_FILE" >&2
   exit 2
 }
 
 case "${1:-}" in
   run)
     [[ -n "${2:-}" && -n "${3:-}" ]] || usage
-    run_sampler "$2" "$3" "${4:-60}"
+    run_sampler "$2" "$3" "${4:-60}" "${5:-}"
     ;;
   summary)
     [[ -n "${2:-}" && -n "${3:-}" ]] || usage

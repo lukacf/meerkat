@@ -1,9 +1,10 @@
 name: Validate Windows cross-build
 
-# PROBE BRANCH ONLY, never merged: the Windows cross-build at several Cargo
-# job counts and for single binaries, each on its own hosted runner, with a
-# memory reading every minute and Cargo's timing report. It publishes
-# nothing and attests nothing.
+# PROBE BRANCH ONLY, never merged: the Windows cross-build under several
+# settings, each on its own hosted runner, with a memory reading every
+# minute that is also posted as a commit status of this probe commit (so the
+# readings before a lost runner stay readable), and Cargo's timing report.
+# It publishes nothing and attests nothing.
 on:
   workflow_dispatch:
   push:
@@ -12,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 jobs:
   build_windows_cross:
@@ -22,26 +24,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: all four binaries at 4 jobs
-            slug: all-4
+          - name: plain build at 4 jobs, no limit
+            slug: plain-4-open
             jobs: "4"
-            bin: ""
-          - name: all four binaries at 2 jobs
-            slug: all-2
+            confine: "false"
+            staged: "false"
+          - name: plain build at 2 jobs, no limit
+            slug: plain-2-open
             jobs: "2"
-            bin: ""
-          - name: all four binaries at 1 job
-            slug: all-1
-            jobs: "1"
-            bin: ""
-          - name: rkat alone at 2 jobs
-            slug: rkat-2
+            confine: "false"
+            staged: "false"
+          - name: plain build at 8 jobs, no limit
+            slug: plain-8-open
+            jobs: "8"
+            confine: "false"
+            staged: "false"
+          - name: plain build at 8 jobs, in a control group
+            slug: plain-8-group
+            jobs: "8"
+            confine: "true"
+            staged: "false"
+          - name: plain build at 4 jobs, in a control group
+            slug: plain-4-group
+            jobs: "4"
+            confine: "true"
+            staged: "false"
+          - name: staged build at 2 jobs, in a control group
+            slug: staged-2-group
             jobs: "2"
-            bin: rkat
-          - name: rkat-rest alone at 2 jobs
-            slug: rest-2
-            jobs: "2"
-            bin: rkat-rest
+            confine: "true"
+            staged: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -63,14 +75,16 @@ jobs:
           version: ${{ steps.version.outputs.version }}
           save-sdk-cache: ${{ github.event_name != 'workflow_dispatch' }}
           probe-jobs: ${{ matrix.jobs }}
-          probe-bin: ${{ matrix.bin }}
+          probe-confine: ${{ matrix.confine }}
+          probe-staged: ${{ matrix.staged }}
+          probe-status-context: probe/${{ matrix.slug }}
 
-      - name: Upload the timing report and the memory samples
+      - name: Upload the timing reports and the memory samples
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: probe-${{ matrix.slug }}
           path: |
-            target/cargo-timings/cargo-timing.html
+            target/cargo-timings/
             ${{ runner.temp }}/windows-cross-memory.tsv
           if-no-files-found: warn

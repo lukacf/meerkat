@@ -29,8 +29,16 @@ inputs:
     description: Probe only. Overrides the Cargo job count.
     required: false
     default: ""
-  probe-bin:
-    description: Probe only. Builds this one binary (features of all four packages) and packages nothing.
+  probe-confine:
+    description: Probe only. 'false' leaves the build outside a control group.
+    required: false
+    default: "true"
+  probe-staged:
+    description: Probe only. 'false' runs the plain single build command.
+    required: false
+    default: "true"
+  probe-status-context:
+    description: Probe only. Commit status context the sampler posts each reading to.
     required: false
     default: ""
 
@@ -125,27 +133,19 @@ runs:
         MEMORY_SAMPLER: ${{ github.action_path }}/../../../scripts/sample-build-memory
         MEMORY_SAMPLES: ${{ runner.temp }}/windows-cross-memory.tsv
         PROBE_JOBS: ${{ inputs.probe-jobs }}
-        PROBE_BIN: ${{ inputs.probe-bin }}
+        PROBE_CONFINE: ${{ inputs.probe-confine }}
+        PROBE_STAGED: ${{ inputs.probe-staged }}
+        SAMPLE_STATUS_CONTEXT: ${{ inputs.probe-status-context }}
+        PROBE_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
+        # PROBE ONLY: the job token goes to the sampler alone, not to the build.
+        probe_token="${PROBE_TOKEN}"
+        unset PROBE_TOKEN
         # One Cargo job per 7 GiB of the machine's memory, at most one per
         # CPU and at least one: two on the 4-vCPU, 16 GB hosted runner
         # (15.6 GiB reported), where Cargo's default is four. A machine with
         # 7 GiB or more per CPU keeps one job per CPU.
-        #
-        # What four jobs did on that runner: builds of 72 to 91 minutes, and
-        # on 2026-12-07 two lost runners. The first was lost 41 minutes into
-        # this step with meerkat-runtime, the meerkat facade, meerkat-mob and
-        # meerkat-machine-kernels in flight (job 146872294213). The second
-        # was lost 65 minutes in (job 146978824681); its log could not be
-        # read while its run was in progress. In the last green build at four
-        # jobs (v0.9.20, job 145800866937) that minute falls where
-        # meerkat-rpc, meerkat-rest and meerkat-mcp-server compile together,
-        # 61 to 79 minutes in, and nothing else is runnable. So the second
-        # loss is read as three heavy crates in flight, which three jobs
-        # would not change and two do. That is an inference from the
-        # timeline. Nothing is measured at two jobs yet, neither memory nor
-        # duration; the callers' job caps allow 240 minutes.
         mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
         cpus="$(nproc)"
         jobs=$(( mem_kib / (7 * 1024 * 1024) ))
@@ -158,32 +158,95 @@ runs:
         if [[ -n "${PROBE_JOBS}" ]]; then
           jobs="${PROBE_JOBS}"
         fi
-        bin_args=()
-        if [[ -n "${PROBE_BIN}" ]]; then
-          bin_args=(--bin "${PROBE_BIN}")
-        fi
         echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
-        echo "::notice title=Probe::written at the start of the build step: --jobs ${jobs}, binary '${PROBE_BIN:-all four}'"
+        echo "PROBE: jobs ${jobs}, confine ${PROBE_CONFINE}, staged ${PROBE_STAGED}, status context '${SAMPLE_STATUS_CONTEXT}'"
         df -h / || true
         swapon --show || true
+        cat /sys/fs/cgroup/cgroup.subtree_control || true
+        cat /proc/self/cgroup || true
+        build_group=/sys/fs/cgroup/windows-cross-build
         # A memory reading every 60 seconds in this step's log for as long as
         # the build runs (scripts/sample-build-memory), and its extremes in
         # the step summary when the step ends, also when the build failed.
-        bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" &
+        # The sampler starts before the build moves into its control group,
+        # so it stays outside of it.
+        GH_TOKEN="${probe_token}" bash "${MEMORY_SAMPLER}" run "Windows cross-build" "${MEMORY_SAMPLES}" 60 "${build_group}" &
         sampler_pid=$!
         stop_memory_sampler() {
           kill "${sampler_pid}" 2>/dev/null || true
           wait "${sampler_pid}" 2>/dev/null || true
+          if [[ -r "${build_group}/memory.events" ]]; then
+            echo "Windows cross-build: control group events: $(tr '\n' ' ' <"${build_group}/memory.events")"
+            echo "Windows cross-build: control group peaks in bytes: memory $(cat "${build_group}/memory.peak" 2>/dev/null || echo "?"), swap $(cat "${build_group}/memory.swap.peak" 2>/dev/null || echo "?")"
+          fi
           bash "${MEMORY_SAMPLER}" summary "Windows cross-build" "${MEMORY_SAMPLES}" | tee -a "${GITHUB_STEP_SUMMARY}" || true
         }
         trap stop_memory_sampler EXIT
+        # The build runs in a control group of its own that may hold all of
+        # the machine's memory but 2 GiB, and is slowed down from 3 GiB
+        # under it. What it needs beyond that goes to swap, and if swap runs
+        # out one of its processes is killed and the step fails with its
+        # log. Without the limit the build takes the machine's last memory
+        # with it, the runner's own process stops answering, and GitHub ends
+        # the job as lost, with no log at all.
+        confine_build() {
+          local high max
+          [[ -f /sys/fs/cgroup/cgroup.controllers ]] || return 1
+          grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || return 1
+          sudo -n true 2>/dev/null || return 1
+          high=$(( (mem_kib - 3 * 1024 * 1024) * 1024 ))
+          max=$(( (mem_kib - 2 * 1024 * 1024) * 1024 ))
+          (( high >= 4 * 1024 * 1024 * 1024 )) || return 1
+          sudo mkdir -p "${build_group}" || return 1
+          echo "${high}" | sudo tee "${build_group}/memory.high" >/dev/null || return 1
+          echo "${max}" | sudo tee "${build_group}/memory.max" >/dev/null || return 1
+          echo "$$" | sudo tee "${build_group}/cgroup.procs" >/dev/null || return 1
+          echo "Windows cross-build: runs in ${build_group} (memory.high ${high}, memory.max ${max} bytes)"
+        }
+        if [[ "${PROBE_CONFINE}" != "true" ]]; then
+          echo "PROBE: the build stays outside a control group"
+        elif ! confine_build; then
+          echo "::warning title=Windows cross-build memory::the build could not be moved into a control group of its own and runs without a memory limit"
+        fi
+        cat /proc/self/cgroup || true
         # Package names (for cargo build -p); binary names differ via [[bin]].
-        cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
-          --timings \
-          --jobs "${jobs}" \
-          -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server "${bin_args[@]}"
-        du -sh target || true
-        df -h / || true
+        # Every stage names the same four packages, so Cargo resolves the
+        # same features and builds the same units in each.
+        build() {
+          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
+            --timings \
+            --jobs "${jobs}" \
+            -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server "$@"
+        }
+        if [[ "${PROBE_STAGED}" != "true" ]]; then
+          echo "PROBE: the plain single build command"
+          build
+          du -sh target || true
+          df -h / || true
+          exit 0
+        fi
+        # The libraries, then each binary on its own: a binary is one rustc
+        # process and its linker over the whole dependency graph, and the
+        # plain command starts as many of them side by side, and beside the
+        # last libraries, as it has jobs.
+        echo "::group::Libraries"
+        build --lib
+        echo "::endgroup::"
+        for bin in rkat-rpc rkat-rest rkat-mcp rkat; do
+          echo "::group::Binary ${bin}"
+          build --bin "${bin}"
+          echo "::endgroup::"
+        done
+        # The plain command, as a release build always ran it: it must find
+        # every unit built. A package it still compiles has a target the
+        # stages above do not name.
+        echo "::group::All targets of the four packages"
+        build 2>&1 | tee "${RUNNER_TEMP}/windows-cross-plain-build.log"
+        echo "::endgroup::"
+        # Cargo colours its status words here, so the escape sequences go first.
+        if sed -e 's/\x1b\[[0-9;]*m//g' "${RUNNER_TEMP}/windows-cross-plain-build.log" | grep -E '^[[:space:]]*Compiling '; then
+          echo "::warning title=Windows cross-build stages::the plain build still compiled the packages above: name their targets in the staged build of .github/actions/build-windows-cross"
+        fi
 
     - name: Save Windows SDK cache
       if: ${{ inputs.save-sdk-cache == 'true' && !startsWith(github.ref, 'refs/tags/') && steps.sdk-cache.outputs.cache-hit != 'true' }}
@@ -194,7 +257,6 @@ runs:
 
     - name: Package Windows archives
       id: package
-      if: ${{ inputs.probe-bin == '' }}
       shell: bash
       env:
         VERSION: ${{ inputs.version }}

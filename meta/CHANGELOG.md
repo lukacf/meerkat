@@ -112,30 +112,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   commands, and a run is one command from its start to its terminal. A warm
   of a member that was inside a run (one a delivery started, or one a start
   continued after a stop or a crash) therefore answered only when the whole
-  run had ended, however many rounds that took, and it had no deadline.
-  - A warm of a member that is inside a run now answers at once with the
-    identity's tool record as it was last written, in the same result shape
+  run had ended, however many rounds that took, and it had no deadline. What
+  a caller meets now:
+  - **An answer within about 10 seconds, whatever the member is doing.** A
+    member inside a run answers at once with the identity's tool record as
+    it was last written, when a record of the member's session is written,
+    in the same result shape
     (`{identity, session_id, tools, record_revision, published_at_ms}`). It
     builds nothing and writes nothing; the first warm that finds the member
-    idle writes the record again.
-  - The read of a member's live tools is given 10 seconds, for a member that
-    is not in a run and for a member in a run that has no tool record of its
-    session yet (a build's record is written once the member's session has
-    answered, which a run that starts at once can delay to its end). A run
-    that opens while the read waits answers the record at the end of those
-    10 seconds. A session that does not answer in that time is no longer
-    waited for when no record answers: the runtime reports no open run of
-    the member (it is settling a run that just ended, for one), or the
-    member is in a run and has no record of its session. The warm is then
-    refused `-32052` with `data.kind` `identity_wake_retryable`, nothing is
-    built or recorded, and a retry asks again.
-  - A warm no longer holds a graceful shutdown. A warm that waited behind a
-    run was an open identity operation: a shutdown drain was cut
+    idle writes the record again. For any other member the read of its live
+    tools is given 10 seconds. An idle or an unmaterialized member answers
+    and is recorded as before.
+  - **A retryable refusal where the call used to wait.** A warm of a live
+    member whose session did not answer within those 10 seconds, and for
+    which no record answers, is refused `-32052` with `data.kind`
+    `identity_wake_retryable` and `data.retryable` true. Nothing is built or
+    recorded. There are two cases, and the refusal's text says which one was
+    met. The member is inside a run that lasts longer and has no tool record
+    of its session yet: a build's record is written once the member's
+    session has answered, and a run that starts right at the build (a
+    kickoff, or the input of the delivery that woke the member) can delay
+    it to the end of that run. Such a warm used to wait for the whole run
+    and then answer. Or the runtime reports no open run and the session is
+    busy, settling a run that just ended, for one. In both cases retry the
+    warm: it answers once the run has ended or the record is written. Both
+    SDKs raise the refusal as `IdentityHistoryUnavailableError`, whose
+    `retryable` is true; neither treats it as final.
+  - A run that opens while a warm is reading costs that warm the 10 seconds
+    once; the record then answers.
+  - **A warm no longer holds a graceful shutdown.** A warm that waited
+    behind a run was an open identity operation for as long as the run
+    lasted: a shutdown drain that met it was cut
     (`identity_foreground_busy`), and the shutdown that followed waited for
     it too. A warm that is waiting for a member's session now ends at once
     when a drain or a shutdown begins.
-  - A member whose warm answered before is answered as before: nothing
-    changes for an idle or an unmaterialized member.
   - `meta/identity/resolved_tools` is unchanged: for a member inside a run
     it still gives up after its read budget with `-32017`. The reference now
     says that the read queues behind the member's whole run, not behind the

@@ -5990,7 +5990,7 @@ two of its commands, and a run is one command. A member that is inside a
 run therefore does not answer until that run has ended: the read is given up
 after the read budget with `-32017` (see the error table above) and can be
 asked again. `meta/identity/warm` does not wait for such a member: it
-answers the member's tool record at once.
+answers the member's tool record, as described under that method.
 
 ### `meta/identity/warm`
 
@@ -6015,7 +6015,8 @@ reconciled, bounded.
 A warm never waits for a run of the member. A member that is inside a run
 (one a delivery started, or one a start continued after a stop or a crash)
 takes no read until that run has ended, so the call answers at once with the
-identity's tool record as it was last written, in the same result shape. It
+identity's tool record as it was last written, when a record of the member's
+session is written, in the same result shape. It
 builds nothing and writes nothing: `record_revision` and `published_at_ms`
 are those of the last write, and the first warm that finds the member idle
 writes the record again. The record of a member a start restores is written
@@ -6041,7 +6042,9 @@ one. A live member whose session did not answer the read within its 10
 seconds is refused `-32052` too (`data.kind` `identity_wake_retryable`),
 with nothing built or recorded: the runtime reports no open run of it (it
 is settling a run that just ended, for one), or it is inside a run and no
-tool record of its session is written yet. A candidate
+tool record of its session is written yet. The refusal's text says which;
+retry the warm, which answers once the run has ended or the record is
+written. A candidate
 launch refuses the method. The Console serves it on
 `POST /console/rpc` with the same result and codes, for a caller its
 visibility policy shows the identity to, under the `agent.respawn` action.

@@ -1120,7 +1120,11 @@ release's product does not depend on (`require_ci_green`):
   version bump, which recompiles every workspace crate.
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
-  shards), `sdk-host`, and the push-only lanes above.
+  shards; meerkat-mob's own lanes, its feature suites' included, are no rows
+  of it: `main-unit-archive-build` compiles each one's library test binary
+  once into a nextest archive and `main-unit-archive-run` runs it in two
+  partitions, `ARCHIVED_UNIT_LANES`), `sdk-host`, and the push-only lanes
+  above.
 - Long rows first: `clippy`, `main-unit`, `closure-tests` and
   `feature-check` run in two waves (`<lane>` and `<lane>-rest`, a copy the
   lanes self-test checks); rows measured at 15 minutes or more

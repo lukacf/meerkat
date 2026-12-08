@@ -37,6 +37,29 @@ them.
 
 ### Added
 
+- The exclusivity checker proves fifteen supervisor epoch pairs using known
+  optional payloads and strict-order irreflexivity. The baseline drops to 200
+  with no runtime guard or invariant change; premise-removal controls and an
+  independent finite oracle guard against assuming an absent option is present.
+- Machine verification exercises 88 placed-kickoff actions, including late
+  host outcomes after cancellation, with seven real TLC control runs. Native
+  checks attribute 25 replay pairs to existing custody and retained-binding
+  invariants while keeping undeclared phase exclusions explicit as unproven.
+
+- Machine verification exercises 43 placed-completion custody and replay
+  actions through the original lifecycle and recovery paths. One positive TLC run checks those paths. Six negative
+  controls detect missing replay/recovery coverage, broken partition or
+  sequence updates, and overlapping replay guards. Eleven remaining guard
+  pairs receive conditional proofs from the existing invariants, with native
+  assumption-removal controls and an independent finite oracle.
+
+- Remote-turn TLC coverage now requires 29 original actions across Running,
+  Stopped and Completed, with separate committed/resolved replay paths and
+  controls for missing coverage, broken custody partitions and guard overlap.
+  Eleven guard pairs are justified conditionally by the existing custody
+  partition invariant; they remain in the structural baseline. No runtime
+  guard, generated model or public API changes.
+
 - TLC now checks live-channel close custody and lost-response replay through
   the original pending and activated channel paths in Idle, Attached and
   Running. All 39 actions in the expanded context witness must execute;
@@ -140,6 +163,17 @@ them.
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
 
+- The SQLite WorkGraph store says in the host's log when one of its calls
+  was slow. A call that took one second or longer writes one WARN line once
+  it has ended, `workgraph store call was slow`, with `call` (`read` or
+  `write`), `total_ms` and the time of its parts: `open_ms`,
+  `schema_check_ms` and `body_ms` (the transaction, with its wait for the
+  file's write lock), and `ended_in`, the part that was running when the
+  call ended. Before, such a wait was silent: the storage engine waits for
+  the write lock by itself, for up to a minute. One store writes at most one
+  such line in ten seconds, and `slow_calls_not_reported_before` says how
+  many it left out since the last one.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go
@@ -217,6 +251,16 @@ them.
   successors from all nine Running refusal classifications and exercises
   missing-action and reachable-overlap controls.
 
+- The Clippy row over every target of `meerkat-meta` takes its build-job
+  count from its runner's memory. It ran one build job on every runner, a
+  rule written for hosted runners with 15 GiB, on which the crate's library
+  and its library test target must not be checked side by side. On a push
+  runner with 30 processors and 117.9 GiB that made the crate's 258 units
+  run one after another: 187 minutes, with 16 GiB in use at the most. From
+  48 GiB of memory on the row now runs eight build jobs; below, one, as
+  before. The lint command is unchanged, and so are its targets, features
+  and lints. CI only.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -236,6 +280,61 @@ them.
   `TLC lane selftest` (`make tlc-lane-selftest`), which the `CI gate`
   requires like the other two. `make ci` and `make ci-smoke` run the new
   target as well. CI only.
+- **A call on the SQLite WorkGraph store no longer runs on the runtime
+  thread that makes it.** Each call (a WorkGraph tool, a service method, a
+  host's own read) opens the file and runs one transaction; that work is now
+  handed to a blocking thread and awaited, as the session, runtime and mob
+  stores do with theirs. A call that waits for the file's write lock, or
+  reads a large realm, no longer holds a worker thread of the runtime, so
+  the host's other tasks and other sessions go on, and it no longer holds
+  the tools beside it in its tool batch: the time recorded for such a tool
+  (`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+  store work beside it. The WorkGraph tool calls of one session keep the
+  order of the response they came in, as before: each is made once the one
+  before it has its answer, reads included, so a write that names the
+  revision an earlier write of the same response leaves is admitted and a
+  read sees the writes before it. The session's adapter around its
+  WorkGraph tools keeps that order, and the time recorded for a WorkGraph
+  call, and its deadline, now run from the response's dispatch: they
+  include the call's wait for the WorkGraph calls before it. A call cut by
+  its deadline lets the next one start while its write may still complete
+  behind it. A host that hands the bare tool surface to an agent, with no
+  such adapter, gets no order: the store work of a response's calls then
+  runs at the same time. What changes for a caller: a deadline or an abort
+  can now end the caller while its transaction is still running; before,
+  such a call could not be cut and overran its deadline instead. The
+  transaction is not interrupted. It runs to its end and is one commit, so
+  the store holds the write whole or nothing of it, and the caller that was
+  cut holds no answer: a claim is held and an order step is recorded
+  although nobody read the answer, as after a crash right after a commit. A
+  tool call past its deadline is answered to the model as a timeout,
+  whether or not its write was made by then. A repeat meets what the first
+  write recorded, as it did before: a write that names the revision it read
+  (an update, a claim, a release, a close, added evidence) is refused as
+  stale, an order step repeated under its input key writes nothing and
+  answers the receipt recorded first, a create repeated under its key
+  writes nothing and answers the item the key admitted, and a create with
+  no key makes a second item. A host that drops such tasks can wait for
+  their store work with a store work owner
+  (`meerkat_core::store_work::with_store_work_owner`), which now counts
+  WorkGraph calls too, before it removes, restores or reopens the file.
+  When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads; a call whose work no
+  blocking thread had begun is not run, and a caller still there is
+  answered `WorkGraphError::BackingStoreUnavailable`. Three kinds of tool
+  call still run their store work on the caller's thread, the wait for the
+  file's write lock included, and can still hold a runtime worker and the
+  other calls of their batch for that long. First, a work order input that
+  stands on an answer of the host, because its commit runs inside the
+  host's hold: on a host of mob members (the mob crate's work order host, a
+  Meerkat Meta gateway) that is every offer, accept, decline, withdrawal,
+  closure and sever between members or exchange counterparts. Second, the
+  responsibility register's tools (`workgraph_register_*`), whose store is
+  not handed over. Third, the short read by which `workgraph_wait` on a
+  checklist and `workgraph_wait_status` ask whether the store keeps named
+  audiences. A keyed create under a host's admission fence runs on the
+  caller's thread as before, and so does a call made with no tokio runtime;
+  the attention ledger is not handed over. Nothing stored changes.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it
@@ -261,6 +360,14 @@ them.
   approval refusals, so no caller is answered differently. The fix removes
   six overlapping transition pairs across Idle, Attached and Running.
 
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which
@@ -273,6 +380,40 @@ them.
   still marks the member retiring and advances the epoch once. This corrects
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
+
+- A durable host could stop making progress when many operations ended at
+  once. An operation's end waited for its durable write on a runtime worker
+  while it held the operations registry for writing, and every end and
+  reader behind it waited on a worker of its own; a mob also held its
+  binding table across such a wait. With enough of them at once, a burst of
+  member retirements larger than the worker count included, no worker was
+  left, and the host did not recover without a restart. Now the registry
+  stays readable while an end waits for its write, a mob's binding table is
+  not held while a registry is changed, and a worker that has to wait for a
+  durable write is handed back to the runtime for as long as it waits. An
+  operation's end is still shown to no reader before it is durable. The
+  hand-back happens on the runtimes Meerkat starts: the host binaries and
+  Meta's gateways. A host that builds its own tokio runtime calls
+  `meerkat_runtime::host_stack::mark_runtime_thread` from its thread-start
+  hook to get the same; without it such waits still keep their workers, and
+  Meerkat logs one warning the first time that happens. See
+  [Worker Threads](docs/guides/deploying.mdx#worker-threads). Earlier
+  releases are affected; until you upgrade, keep bursts of retirements
+  below the worker count (`RKAT_WORKER_THREADS` raises it) and restart a
+  host whose saves stop completing.
+
+- With the same change, an explicit-resume repoint no longer keeps the
+  mob's binding table for its whole length. It reserves the successor
+  session before it registers anything for it, and lets it go when it has
+  bound the session or given up. Two things a caller can meet that it
+  could not before: a call that binds that session while the repoint is in
+  progress is refused at once with an error that names the repoint ("is
+  the successor of an explicit-resume repoint in flight"), where it used
+  to wait for the repoint and then find the session bound; and a repoint
+  whose superseded binding another call changed before the repoint had
+  done anything fails with "changed during explicit-resume repoint" and
+  has changed nothing, where the other call used to wait behind the
+  repoint.
 
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
@@ -323,7 +464,7 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
-- A compaction no longer keeps a session idle after its run. With a memory
+- Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
   built the session's whole semantic memory index again from the database,
@@ -375,6 +516,89 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- A wait's deadline now wakes the holder of the item when the holder's claim
+  names it by its name alone. A member that claims an item as itself writes
+  an agent owner key that holds its name and no mob
+  (`{"kind": "agent", "id": "<its name>"}`), and the wake a timed-out wait
+  owes such a holder stayed owed with no end: nobody was woken, a restart
+  changed nothing, and the waiter was not told. The guide said so ("A bare
+  agent name does not tell the host which member to wake"); that sentence is
+  replaced, and a deployment now sees wakes for holders named by a name that
+  it did not get before. This applies without configuration.
+  - **Who is woken.** The members of a mob write to the WorkGraph realm of
+    their mob and to no other, so the host resolves such a key in the mob
+    whose realm the wait is in. That mob's host says which member the name
+    names: the member whose id it is, or whose id is the name written as a
+    member id, so a member named `team:alice`, seated as `mk--team_calice`,
+    is named by either spelling. Where exactly one member is named it is
+    woken once, inside the fired occurrence that carries the wake, exactly
+    as a member named by its member owner key
+    (`mob/<mob_id>/agent/<agent_identity>`) is. The member the claim names
+    is woken, not the member that made the call. A namesake in another mob
+    is not woken.
+  - **Where a holder is woken.** In a mob's realm a holder is woken only
+    when its key names a member of that mob: by its member owner key, or by
+    a name alone that is the member's roster id or its name. A holder named
+    by a member owner key is not woken in any other realm: the wait is told,
+    and the wake ends as undeliverable seven days after the deadline. A
+    holder that is a session is woken in every realm, as before.
+  - **Until when.** A holder named by a name alone is woken only if the host
+    can name it within seven days after the wait's deadline. A member of a
+    mob that is stopped, or cannot be read, keeps its wake owed and gets it
+    when the mob runs again within that time; after it the wake ends as
+    undeliverable and nobody is woken. A member named by its member owner
+    key has no such limit.
+  - **What the wake says.** The name decides who is woken and nothing of
+    what the wake says. On a store that keeps named audiences, the wake of
+    a member a name names is judged for the key the claim wrote, as every
+    wake is, and once more for that member under its member owner key, as
+    its own tool calls are bound: the member is told why the wait ended
+    only where the host gives the item to both, and otherwise only that a
+    wait on the item ended.
+  - **Wakes that are already owed.** A host that starts treats the wakes it
+    already owes to holders named by a name alone by the same rule, in its
+    first pass: where the wait's deadline is no more than seven days past,
+    the member the name names is woken once; an older wake ends as
+    undeliverable and wakes nobody. So an upgrade can deliver wakes for the
+    deadlines of the last seven days, and for no older ones. The end of such
+    an old wake is a write a host makes when it starts; it ends no other
+    wake then.
+  - **A name that wakes nobody has an end.** A name that names no member of
+    the realm's mob, or two; a name alone in a realm that is no mob's; a
+    name alone once the seven days have passed: the wait is told, and the
+    wake ends as undeliverable at the wait's deadline plus seven days.
+    `workgraph_wait_status` and `workgraph/waits` read it as `owed` until
+    then and as `undeliverable` from then on. A waiter that a raw call names
+    by a name alone is resolved, woken and ended as a holder is. An owner
+    of kind `principal`, `label` or `mob` is not woken, as before, and its
+    wake stays owed and listed.
+  - **For a host.** `SurfaceScheduleMobHost` has a new provided method,
+    `member_named`, answered with the new `MobMemberNamed`. A mob host that
+    wraps another forwards it; one that does not leaves a holder named by a
+    name owed until the seven days have passed, when its wake ends as
+    undeliverable. `meerkat-mob-mcp` exports `member_named_in`, the stock
+    answer over one mob's handle, for a host that serves a mob through a
+    lane of its own, and `meerkat-core` exports `mob_id_of_realm`, the
+    inverse of `mob_realm_id`. `WorkWaitHost` in `meerkat-workgraph` gains
+    `owed_wake_as_also_given_to`, which judges what an owed wake says for a
+    second reader and only ever withholds more. The description of the
+    `workgraph_wait` tool, the `workgraph-workflow` skill and the WorkGraph
+    guide and reference say which holders are woken.
+- The words of a wait's deadline wake say how the item stood when the
+  deadline passed. A wake is delivered after its deadline, sometimes long
+  after (a member of a stopped mob gets it when the mob runs again), and
+  nothing reads the item again then, so words in the present tense could be
+  untrue when they were read. A deadline wake now ends `its deadline passed
+  and the item was still open then` (it read `and the item is still open`),
+  and the holder's wake begins `A wait on work item <id>, which you held
+  then, ended:` (it read `which you hold`). The endings of a wait for
+  evidence and of a wait on a checklist follow: `the item had no new
+  evidence then`, `the checklist was not complete then`, `no entry had
+  gained evidence then`. The other endings, the wake's typed facts and what
+  ends a wait are unchanged. A host, a prompt or a test that matches the
+  earlier words needs the new ones; the reference says that a wake reports
+  the state at the deadline and that its reader reads the item before it
+  acts.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

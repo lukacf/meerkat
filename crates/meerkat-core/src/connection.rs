@@ -411,6 +411,23 @@ pub fn mob_realm_id(mob_id: &str) -> Result<RealmId, IdentityError> {
     RealmId::parse(format!("mob.{mob_id}"))
 }
 
+/// The mob whose members bind to the realm `realm_id`, where the realm is a
+/// mob's: the inverse of [`mob_realm_id`], beside the one owner of the
+/// `mob.{mob_id}` realm form.
+///
+/// The id is answered only where the realm is exactly the realm
+/// [`mob_realm_id`] gives the mob it names: a realm that merely resembles
+/// one names no mob, and neither does one that names a mob with no id.
+pub fn mob_id_of_realm(realm_id: &str) -> Option<&str> {
+    let mob_id = realm_id
+        .strip_prefix("mob.")
+        .filter(|mob_id| !mob_id.is_empty())?;
+    mob_realm_id(mob_id)
+        .ok()
+        .filter(|realm| realm.as_str() == realm_id)
+        .map(|_| mob_id)
+}
+
 /// Error returned when a [`MemberCommsName`] fails to parse.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MemberCommsNameError {
@@ -3343,6 +3360,31 @@ auth_profile = "openai_oauth"
         let name = MemberCommsName::new("team", "reviewer", "alice").unwrap();
         assert!(mob_realm_id(name.mob_id()).is_ok());
         assert_eq!(mob_realm_id("team").unwrap().as_str(), "mob.team");
+    }
+
+    /// Only the realm a mob's members bind to names the mob: the inverse
+    /// answers the id for exactly the realm the forward form gives it, and
+    /// for no realm that only resembles one.
+    #[test]
+    fn only_the_realm_of_a_mob_names_the_mob() {
+        for mob in ["crew", "holder-wake", "a_b-c"] {
+            let realm = mob_realm_id(mob).map(|realm| realm.as_str().to_string());
+            assert_eq!(
+                realm.as_deref().ok().and_then(mob_id_of_realm),
+                Some(mob),
+                "the realm of the mob {mob}: {realm:?}"
+            );
+        }
+        for realm in [
+            "realm-a",
+            "default",
+            "mob",
+            "mob.",
+            "mobs.crew",
+            "amob.crew",
+        ] {
+            assert_eq!(mob_id_of_realm(realm), None, "the realm {realm}");
+        }
     }
 
     #[test]

@@ -73,7 +73,7 @@ impl HostFact {
 /// fixture's store, whose session host binds `bound`, if given, onto its
 /// scheduled sessions, and whose passes observe the waits at the time
 /// `clock` holds.
-fn governed_adapter_observing_at(
+pub(super) fn governed_adapter_observing_at(
     fx: &Fixture,
     schedules: &ScheduleService,
     bound: Option<&meerkat_core::PrincipalRef>,
@@ -116,7 +116,10 @@ async fn wake_of(fx: &Fixture, wait_id: &str) -> WorkWaitWakeState {
 /// Redefine the timer `timer` through the schedule service of another agent
 /// than the one a bound host fires for: the timer then records that agent's
 /// mandate.
-async fn redefined_under_another_mandate(fx: &Fixture, timer: &meerkat_schedule::ScheduleId) {
+pub(super) async fn redefined_under_another_mandate(
+    fx: &Fixture,
+    timer: &meerkat_schedule::ScheduleId,
+) {
     let another = mandate_agent("agent-b");
     fx.commissioning_for(&another)
         .update(
@@ -497,5 +500,108 @@ async fn a_members_wake_of_another_agents_wait_is_not_delivered_inside_an_occurr
         "the first occurrence's pass: the wakes delivered, the refused wake's reason, the \
          refused wake reported; the pass after it: the same; the members woken; what the mob \
          host was asked, in order"
+    );
+}
+
+/// The gate comes before a host's own statement that it wakes no member for
+/// a recipient. Two waiters named by a name alone wait, in a realm that is
+/// no mob's, under a host that binds the agent its service commissions for.
+/// The timer of the first wait is then redefined under another agent's
+/// mandate, so the host's gate refuses that wait's wake; the second wait's
+/// timer stands, so the gate passes its wake.
+///
+/// The refused wake stays owed with the mandate's reason: no carrier is
+/// armed for it, and past the wait's deadline plus the age it is still owed,
+/// so the wait was told nothing. The passed wake is left owed as one this
+/// host wakes no member for, its wait's carrier is armed for the age, and it
+/// ends as undeliverable at the age. No pass asks for a redrive.
+#[tokio::test]
+async fn a_wake_the_mandate_gate_refuses_is_not_aged_by_a_host_that_wakes_no_member_for_its_recipient()
+ {
+    let fx = fixture();
+    let agent = mandate_agent("agent-a");
+    let schedules = fx.commissioning_for(&agent);
+    let clock = SetClock::at(Utc::now());
+    let bound = governed_adapter_observing_at(&fx, &schedules, Some(&agent), &clock);
+    let host = spawn_schedule_host(schedules.clone(), Arc::clone(&bound), "wait-host-tests");
+    let far = Utc::now() + chrono::Duration::hours(1);
+    let mut waits = Vec::new();
+    for (title, name) in [
+        ("report whose timer another agent redefined", "first-name"),
+        ("report whose timer stands", "second-name"),
+    ] {
+        let item = fx.open_item(title).await;
+        let tools = fx.tools_of_owner(
+            serde_json::from_value(json!({ "kind": "agent", "id": name })).expect("an agent key"),
+        );
+        let receipt = open_wait(&tools, &item, far).await;
+        let timer = meerkat_schedule::ScheduleId::parse(&timer_of(&receipt)).expect("timer id");
+        waits.push((wait_id_of(&receipt), timer));
+    }
+    host.shutdown().await;
+    let [(refused_wait, refused_timer), (passed_wait, _)] = &waits[..] else {
+        panic!("two waits");
+    };
+    let refused = format!("workgraph-wait:{refused_wait}:waiter");
+    let passed = format!("workgraph-wait:{passed_wait}:waiter");
+    redefined_under_another_mandate(&fx, refused_timer).await;
+    let ends_at = fx.stored(refused_wait).await.deadline_at
+        + owner_not_found_age()
+        + chrono::Duration::milliseconds(1);
+
+    // An hour before the time a wake that ages may end at, both waits have
+    // timed out and owe their waiter the wake.
+    let early = ends_at - chrono::Duration::hours(1);
+    clock.set(early);
+    let first = bound
+        .observe_and_deliver_workgraph_wakes(early)
+        .await
+        .expect("the adapter serves waits");
+    let before_the_age = (
+        owed_reason(&first, &refused),
+        owed_reason(&first, &passed),
+        first.carriers_armed.len(),
+        fx.carriers().await.len(),
+        first.owes_a_redrive(),
+    );
+
+    // A second past that time.
+    let late = ends_at + chrono::Duration::seconds(1);
+    clock.set(late);
+    let second = bound
+        .observe_and_deliver_workgraph_wakes(late)
+        .await
+        .expect("the adapter serves waits");
+    let past_the_age = (
+        ended(&second),
+        owed_reason(&second, &refused),
+        wake_of(&fx, refused_wait).await,
+        wake_of(&fx, passed_wait).await,
+        second.owes_a_redrive(),
+    );
+
+    let mandate = Some(WorkWaitWakeOwedReason::ScheduleMandateRefused);
+    assert_eq!(
+        (before_the_age, past_the_age),
+        (
+            (
+                mandate,
+                Some(WorkWaitWakeOwedReason::NoMemberWokenHere),
+                1,
+                1,
+                false,
+            ),
+            (
+                (vec![passed], Vec::new()),
+                mandate,
+                WorkWaitWakeState::Owed,
+                WorkWaitWakeState::Undeliverable,
+                false,
+            ),
+        ),
+        "before the age: the refused wake's reason, the passed wake's reason, carriers \
+         armed, live carriers, a redrive asked; past the age: what ended (as undeliverable, \
+         as owner not found), the refused wake's reason, the refused wake, the passed wake, \
+         a redrive asked"
     );
 }

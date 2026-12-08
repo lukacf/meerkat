@@ -247,7 +247,8 @@ them.
   the database in the call. So is the session's index, loaded or not, for
   as long as the store holds a row that a release too old to write the
   session column wrote and that the store has not repaired yet (it repairs
-  such rows when it opens and when it builds an index).
+  such rows when it opens and when it builds an index), and a loaded index
+  that such a repair by this process has passed since it was built.
 
   The first memory search of a session after a process start still builds
   that session's index from the database, once, inside that search: about
@@ -256,7 +257,11 @@ them.
   Where a finalization builds no index it no longer reads the session's
   earlier rows, so a corrupt text row among them is reported by the search
   that would return it and by the next build of the index, not by the next
-  compaction. Search results and the stored format are unchanged.
+  compaction. One limit is known: where a row left a loaded session's
+  memory without the session being dropped, such an old release then wrote
+  a row under that row's ID, and another process repaired it, this process
+  answers one stale hit for that row until the session's index is next
+  built. Search results otherwise, and the stored format, are unchanged.
 
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents

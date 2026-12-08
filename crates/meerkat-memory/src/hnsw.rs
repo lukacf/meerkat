@@ -476,6 +476,85 @@ fn open_connection(path: &Path) -> Result<MemoryConn, MemoryStoreError> {
     })
 }
 
+/// The heals of this process in one database file: a count that moves when
+/// [`backfill_null_session_ids`] gives a row of an old binary its projection
+/// cell, shared by every store this process has open on the file.
+///
+/// A live index records the count it was built at, and a publisher takes the
+/// index as current only while the count stands there. A row an old binary
+/// wrote can stand under an ID that a row of the index's scope held before
+/// it left; once healed, such a row gives the scope the count and the
+/// highest ID the index holds ([`ScopeRowStamp`]) and leaves no NULL cell
+/// for a publisher to find ([`store_holds_legacy_row`]). The heal is the one
+/// moment at which such a row can be told from any other, so the heal is
+/// what the index is judged by.
+///
+/// Nothing is stored: the count lives in this process, so it knows the
+/// heals of this process only. It is read and moved without any lock of a
+/// store; the registry's own lock is held for one lookup at a store's open.
+#[derive(Clone)]
+struct HealGeneration(Arc<std::sync::atomic::AtomicU64>);
+
+/// The live [`HealGeneration`] of each database file a store of this process
+/// has open, by the file's canonical path. An entry whose stores are all
+/// gone is dropped at the next open.
+static HEAL_GENERATIONS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<std::sync::atomic::AtomicU64>>>,
+> = std::sync::OnceLock::new();
+
+impl HealGeneration {
+    /// The generation of the database file at `db_path`, which exists.
+    fn of(db_path: &Path) -> Self {
+        let file = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let mut live = HEAL_GENERATIONS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|_, generation| generation.strong_count() > 0);
+        if let Some(generation) = live.get(&file).and_then(std::sync::Weak::upgrade) {
+            return Self(generation);
+        }
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        live.insert(file, Arc::downgrade(&generation));
+        Self(generation)
+    }
+
+    fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn advance(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Moves a [`HealGeneration`] around the writes of one heal: before the
+/// first, and once more when the heal ends, however it ends, if it wrote
+/// and its writes were committed one by one. A judgment that falls between
+/// a heal's write and its end still finds the generation moved, and a heal
+/// that fails part way has moved it for the rows it healed.
+struct HealedRows<'a> {
+    generation: &'a HealGeneration,
+    commits_each_write: bool,
+    healed: usize,
+}
+
+impl HealedRows<'_> {
+    fn before_a_write(&self) {
+        if self.healed == 0 {
+            self.generation.advance();
+        }
+    }
+}
+
+impl Drop for HealedRows<'_> {
+    fn drop(&mut self) {
+        if self.healed > 0 && self.commits_each_write {
+            self.generation.advance();
+        }
+    }
+}
+
 /// Idempotent NULL `session_id` backfill from the typed durable metadata.
 ///
 /// Old-binary writers INSERT with the original column list and leave the
@@ -493,7 +572,16 @@ fn open_connection(path: &Path) -> Result<MemoryConn, MemoryStoreError> {
 /// it, and skipping or quarantining it would silently serve a store known to
 /// hold undecodable durable rows — the same fail-closed posture as
 /// [`MemoryStoreError::TextCorruption`].
-fn backfill_null_session_ids(conn: &Connection) -> Result<(), MemoryStoreError> {
+///
+/// Every row healed moves `generation` ([`HealGeneration`]), also when a
+/// later row fails the heal: what is healed stays healed. Answers the rows
+/// it healed. A caller that heals inside a transaction of its own moves the
+/// generation again once that transaction is committed, if any row was
+/// healed: until then no other connection sees the heal.
+fn backfill_null_session_ids(
+    conn: &Connection,
+    generation: &HealGeneration,
+) -> Result<usize, MemoryStoreError> {
     let mut null_rows = Vec::new();
     {
         let mut stmt = conn
@@ -508,16 +596,23 @@ fn backfill_null_session_ids(conn: &Connection) -> Result<(), MemoryStoreError> 
             null_rows.push(row.map_err(|e| MemoryStoreError::Storage(e.to_string()))?);
         }
     }
+    let mut healed = HealedRows {
+        generation,
+        commits_each_write: conn.is_autocommit(),
+        healed: 0,
+    };
     for (point_id, metadata_json) in null_rows {
         let metadata: MemoryMetadata = serde_json::from_slice(&metadata_json)
             .map_err(|e| MemoryStoreError::Embedding(e.to_string()))?;
+        healed.before_a_write();
         conn.execute(
             "UPDATE memory_metadata SET session_id = ?1 WHERE point_id = ?2",
             params![metadata.session_id.to_string(), point_id],
         )
         .map_err(|e| MemoryStoreError::Storage(e.to_string()))?;
+        healed.healed += 1;
     }
-    Ok(())
+    Ok(healed.healed)
 }
 
 /// Allocate `count` monotonically increasing point IDs from the durable
@@ -584,14 +679,18 @@ type MemoryHnswIndex = Hnsw<'static, f32, DistCosine>;
 /// The stamp counts by the projection cell, and the rule binds the writers
 /// that take their IDs from the allocator. An old binary does neither: its
 /// row has a NULL cell until something heals it, and an ID of its own
-/// counting. So a publisher judges by the stamp only in a store that holds
-/// no such unhealed row ([`store_holds_legacy_row`]); where one is held it
-/// does what it did before the stamp existed. Once healed, such a row is
-/// counted like any other and moves the count. One sequence the stamp cannot
-/// tell from an index that is current: a row leaves a loaded scope without
-/// the scope's tombstone, an old binary writes a row at or below the scope's
-/// highest ID, and another read heals that row before the scope's next
-/// publication.
+/// counting, which can be the ID of a row that left. So a publisher judges
+/// by the stamp only in a store that holds no such unhealed row
+/// ([`store_holds_legacy_row`]), and only an index that no heal of this
+/// process has passed ([`HealGeneration`]); otherwise it does what it did
+/// before the stamp existed.
+///
+/// What is left is a row that another process healed. It takes an old
+/// binary that writes a row under the ID of a row that left a loaded scope
+/// without the scope's tombstone, a second process of a current binary that
+/// heals that row, and this process holding the scope loaded, all on one
+/// store. The stamp is then equal, this process knows of no heal, and its
+/// index answers one stale hit for that ID until the scope is next built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScopeRowStamp {
     rows: i64,
@@ -696,13 +795,23 @@ fn new_hnsw_index(max_elements_hint: usize, params: HnswParams) -> MemoryHnswInd
 /// connection commits between two separate reads would be in one and not in
 /// the other, and an index that claims a row it does not hold would never be
 /// built again.
+///
+/// It also records the heals of this process that had passed before its rows
+/// were read ([`HealGeneration`]): after this build's own heal, and before
+/// the snapshot is opened. Taken any later (after the read, the embedding or
+/// the publication of the index), the record would cover a heal that landed
+/// after the rows were read, and an index built from the older rows would
+/// pass for one that has seen it.
 fn rebuild_scoped_index_from_db(
     conn: &Connection,
     session_id: &SessionId,
     embedding_model: &dyn EmbeddingModel,
     params: HnswParams,
+    heal_generation: &HealGeneration,
 ) -> Result<ScopedHnswIndex, MemoryStoreError> {
-    backfill_null_session_ids(conn)?;
+    backfill_null_session_ids(conn, heal_generation)?;
+    // Before the read below, not after it: see above.
+    let heals_seen = heal_generation.current();
     // A caller already inside a transaction reads under its snapshot.
     let snapshot = if conn.is_autocommit() {
         Some(
@@ -740,7 +849,7 @@ fn rebuild_scoped_index_from_db(
             .map_err(|e| MemoryStoreError::Storage(e.to_string()))?;
     }
 
-    let index = ScopedHnswIndex::new(scoped.len(), params, stamp);
+    let index = ScopedHnswIndex::new(scoped.len(), params, stamp, heals_seen);
     for (point_id, text) in scoped {
         let text = decode_memory_text(point_id, text)?;
         let point_id =
@@ -793,16 +902,25 @@ struct ScopedHnswIndex {
     /// The scope's durable rows this index holds. A publisher that adds
     /// points to the index moves it with them.
     rows: ScopeRowStamp,
+    /// The store's [`HealGeneration`] before this index's rows were read: a
+    /// publisher takes the index as current only while it stands there.
+    heals_seen: u64,
     #[cfg(test)]
     max_elements_hint: usize,
 }
 
 impl ScopedHnswIndex {
-    fn new(max_elements_hint: usize, params: HnswParams, rows: ScopeRowStamp) -> Self {
+    fn new(
+        max_elements_hint: usize,
+        params: HnswParams,
+        rows: ScopeRowStamp,
+        heals_seen: u64,
+    ) -> Self {
         let max_elements_hint = bounded_index_elements_hint(max_elements_hint);
         Self {
             index: new_hnsw_index(max_elements_hint, params),
             rows,
+            heals_seen,
             #[cfg(test)]
             max_elements_hint,
         }
@@ -830,6 +948,9 @@ pub struct HnswMemoryStore {
     indices: Arc<std::sync::RwLock<HashMap<SessionId, ScopedIndexState>>>,
     db_path: PathBuf,
     insert_lock: Arc<Mutex<()>>,
+    /// The heals of this process in this store's database file, shared with
+    /// every other store this process has open on it.
+    heal_generation: HealGeneration,
     path: PathBuf,
     /// Injected typed ranking policy: the authority for embedding generation
     /// and HNSW index parameters (not store-local constants).
@@ -881,14 +1002,16 @@ impl HnswMemoryStore {
         let db_path = dir.join("memory.sqlite3");
         // `open_connection` brings the schema domain up to date.
         let conn = open_connection(&db_path)?;
+        let heal_generation = HealGeneration::of(&db_path);
         // Heal on every open: rows an old binary wrote since the last heal
         // must never stay invisible to scoped SQL.
-        backfill_null_session_ids(&conn)?;
+        backfill_null_session_ids(&conn, &heal_generation)?;
 
         Ok(Self {
             indices: Arc::new(std::sync::RwLock::new(HashMap::new())),
             db_path,
             insert_lock: Arc::new(Mutex::new(())),
+            heal_generation,
             path: dir.to_path_buf(),
             policy,
             #[cfg(test)]
@@ -973,20 +1096,28 @@ impl HnswMemoryStore {
 enum LiveScope {
     /// No index: the scope's first use builds one from the database.
     Unloaded,
-    /// An index that holds these rows of the scope.
+    /// An index that holds these rows of the scope, and that no heal of this
+    /// process has passed.
     Loaded(ScopeRowStamp),
+    /// An index whose rows were read before a heal of this process: it can
+    /// hold a point for a row that left, under an ID an old binary issued
+    /// again ([`HealGeneration`]). It is not judged by its stamp.
+    PassedByAHeal,
     /// The fail-closed marker; see [`ScopedIndexState::Poisoned`].
     Poisoned,
 }
 
 impl LiveScope {
-    /// The live index of `session_id`'s scope in `indices`. A publisher reads
-    /// it under the publication lock, so no other publisher and no lazy load
-    /// changes it before the publisher does; only a search that meets the
-    /// scope's tombstone can still remove it.
+    /// The live index of `session_id`'s scope in `indices`, judged against
+    /// `heals_now`: the store's [`HealGeneration`] as the publisher read it
+    /// before it reads the scope's stamp. A publisher reads the index under
+    /// the publication lock, so no other publisher and no lazy load changes
+    /// it before the publisher does; only a search that meets the scope's
+    /// tombstone can still remove it.
     fn of(
         indices: &std::sync::RwLock<HashMap<SessionId, ScopedIndexState>>,
         session_id: &SessionId,
+        heals_now: u64,
     ) -> Result<Self, MemoryStoreError> {
         Ok(
             match indices
@@ -996,14 +1127,17 @@ impl LiveScope {
             {
                 None => Self::Unloaded,
                 Some(ScopedIndexState::Poisoned) => Self::Poisoned,
-                Some(ScopedIndexState::Live(index)) => Self::Loaded(index.rows),
+                Some(ScopedIndexState::Live(index)) if index.heals_seen == heals_now => {
+                    Self::Loaded(index.rows)
+                }
+                Some(ScopedIndexState::Live(_)) => Self::PassedByAHeal,
             },
         )
     }
 
     /// The scope's rows in the database before the publisher's transaction
     /// `tx` writes any: what a loaded index that is current holds. Read in
-    /// that transaction, and only for a loaded scope.
+    /// that transaction, and only for a loaded index a stamp can judge.
     fn rows_before_publication(
         &self,
         tx: &Transaction<'_>,
@@ -1011,7 +1145,7 @@ impl LiveScope {
     ) -> Result<Option<ScopeRowStamp>, MemoryStoreError> {
         match self {
             Self::Loaded(_) => read_scope_row_stamp(tx, session_id).map(Some),
-            Self::Unloaded | Self::Poisoned => Ok(None),
+            Self::Unloaded | Self::PassedByAHeal | Self::Poisoned => Ok(None),
         }
     }
 }
@@ -1030,9 +1164,10 @@ enum LiveIndexUpdate {
         points: Vec<(usize, Vec<f32>)>,
         rows: ScopeRowStamp,
     },
-    /// The loaded index did not hold the scope's rows, the scope is
-    /// poisoned, or the store holds an unhealed row of an old binary: this
-    /// index, built from the database, replaces what was there.
+    /// The loaded index did not hold the scope's rows, a heal of this process
+    /// has passed it, the scope is poisoned, or the store holds an unhealed
+    /// row of an old binary: this index, built from the database, replaces
+    /// what was there.
     Rebuild(ScopedHnswIndex),
 }
 
@@ -1045,11 +1180,12 @@ impl HnswMemoryStore {
     /// - a scope this store has not loaded gets no index work: its first use
     ///   builds the index from the database, these rows included;
     /// - a loaded index that held exactly the scope's rows before this call
-    ///   (see [`ScopeRowStamp`]) gains the stage's entries;
-    /// - a loaded index that did not (another store over the same files
-    ///   wrote to the scope, or an earlier publication stopped between its
-    ///   commit and its index update) is built from the database again, and
-    ///   so is a poisoned scope.
+    ///   (see [`ScopeRowStamp`]), and that no heal of this process has passed
+    ///   (see [`HealGeneration`]), gains the stage's entries;
+    /// - a loaded index that did not hold them (another store over the same
+    ///   files wrote to the scope, or an earlier publication stopped between
+    ///   its commit and its index update), or that a heal has passed, is
+    ///   built from the database again, and so is a poisoned scope.
     ///
     /// None of this is judged while the store holds a row of an old binary
     /// that nothing has healed ([`store_holds_legacy_row`]): the scope's
@@ -1068,6 +1204,7 @@ impl HnswMemoryStore {
     ) -> Result<(usize, Vec<MemoryRecord>), MemoryStoreError> {
         let db_path = self.db_path.clone();
         let indices = Arc::clone(&self.indices);
+        let heal_generation = self.heal_generation.clone();
         let projection = projection.clone();
         let embedding_model = Arc::clone(self.policy.embedding_model());
         let hnsw_params = self.policy.hnsw_params();
@@ -1091,7 +1228,7 @@ impl HnswMemoryStore {
                     // publication so that authority can acknowledge/clear the
                     // outbox, while defensively purging any stale rows left by
                     // an interleaving or older writer.
-                    backfill_null_session_ids(&tx)?;
+                    let healed = backfill_null_session_ids(&tx, &heal_generation)?;
                     let session_param = projection.session_id().to_string();
                     tx.execute(
                         "DELETE FROM memory_text WHERE point_id IN \
@@ -1111,6 +1248,10 @@ impl HnswMemoryStore {
                     .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
                     tx.commit()
                         .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+                    if healed > 0 {
+                        // The heal is visible to other connections from here.
+                        heal_generation.advance();
+                    }
                     indices
                         .write()
                         .map_err(|_| MemoryStoreError::LockPoisoned)?
@@ -1121,9 +1262,15 @@ impl HnswMemoryStore {
                 // in the store: this call then judges nothing and does what
                 // a finalization did before it could extend a live index.
                 let legacy_row = store_holds_legacy_row(&tx)?;
-                // Otherwise: what this store's live index of the scope holds,
-                // and the scope's rows before this call moves any.
-                let live_scope = LiveScope::of(&indices, projection.session_id())?;
+                // The heals of this process, read inside the transaction and
+                // before the scope's stamp. The transaction's snapshot is
+                // fixed, and a heal moves the generation before its first
+                // write: a heal whose write this judgment can see has moved
+                // it already.
+                let heals_now = heal_generation.current();
+                // What this store's live index of the scope holds, and the
+                // scope's rows before this call moves any.
+                let live_scope = LiveScope::of(&indices, projection.session_id(), heals_now)?;
                 let rows_before = if legacy_row {
                     None
                 } else {
@@ -1231,6 +1378,7 @@ impl HnswMemoryStore {
                         projection.session_id(),
                         embedding_model.as_ref(),
                         hnsw_params,
+                        &heal_generation,
                     )
                     .map(LiveIndexUpdate::Rebuild)
                 };
@@ -1261,7 +1409,10 @@ impl HnswMemoryStore {
                                     rows: held.with_appended(&moved_point_ids),
                                 })
                         }
-                        (LiveScope::Loaded(_) | LiveScope::Poisoned, _) => build(),
+                        (
+                            LiveScope::Loaded(_) | LiveScope::PassedByAHeal | LiveScope::Poisoned,
+                            _,
+                        ) => build(),
                     }
                 };
                 #[cfg(test)]
@@ -1518,6 +1669,7 @@ impl MemoryStore for HnswMemoryStore {
             })
             .collect::<std::collections::HashSet<_>>();
         let db_path = self.db_path.clone();
+        let heal_generation = self.heal_generation.clone();
         let session_id = owner.session_id().clone();
         let publication_guard = Arc::clone(&self.insert_lock).lock_owned().await;
         tokio::task::spawn_blocking(
@@ -1533,7 +1685,7 @@ impl MemoryStore for HnswMemoryStore {
                     // Finalize will likewise acknowledge each exact pending
                     // projection with a zero publication, allowing the outbox
                     // owner to clear it without resurrecting memory.
-                    backfill_null_session_ids(&tx)?;
+                    let healed = backfill_null_session_ids(&tx, &heal_generation)?;
                     let session_param = session_id.to_string();
                     tx.execute(
                         "DELETE FROM memory_text WHERE point_id IN \
@@ -1553,6 +1705,10 @@ impl MemoryStore for HnswMemoryStore {
                     .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
                     tx.commit()
                         .map_err(|error| MemoryStoreError::Storage(error.to_string()))?;
+                    if healed > 0 {
+                        // The heal is visible to other connections from here.
+                        heal_generation.advance();
+                    }
                     return Ok(CompactionStageReconcileReceipt::default());
                 }
                 let mut staged = Vec::new();
@@ -1646,6 +1802,7 @@ impl MemoryStore for HnswMemoryStore {
 
         let db_path = self.db_path.clone();
         let indices = Arc::clone(&self.indices);
+        let heal_generation = self.heal_generation.clone();
         let session_id = receipt_scope.session_id().clone();
         let hnsw_params = self.policy.hnsw_params();
         let embedding_model = Arc::clone(self.policy.embedding_model());
@@ -1675,13 +1832,18 @@ impl MemoryStore for HnswMemoryStore {
             // the store: this batch then judges nothing and adds to the live
             // index it finds, as a batch did before an index was judged.
             let legacy_row = store_holds_legacy_row(&tx)?;
+            // The heals of this process, read inside the transaction and
+            // before the scope's stamp, as a finalization reads them.
+            let heals_now = heal_generation.current();
             // Otherwise: the scope's rows before this batch writes any, when
-            // this store holds a live index of the scope. The index is
-            // extended below only if these are the rows it holds.
+            // this store holds a live index of the scope that no heal has
+            // passed. The index is extended below only if these are the rows
+            // it holds.
             let rows_before = if legacy_row {
                 None
             } else {
-                LiveScope::of(&indices, &session_id)?.rows_before_publication(&tx, &session_id)?
+                LiveScope::of(&indices, &session_id, heals_now)?
+                    .rows_before_publication(&tx, &session_id)?
             };
             // Transactional point-ID allocation: IDs come from the durable
             // allocator inside the same transaction as the row writes, so
@@ -1721,6 +1883,7 @@ impl MemoryStore for HnswMemoryStore {
                         &session_id,
                         embedding_model.as_ref(),
                         hnsw_params,
+                        &heal_generation,
                     )?;
                     indices.insert(session_id.clone(), ScopedIndexState::Live(rebuilt));
                     return Ok(());
@@ -1738,6 +1901,7 @@ impl MemoryStore for HnswMemoryStore {
                             &session_id,
                             embedding_model.as_ref(),
                             hnsw_params,
+                            &heal_generation,
                         )?;
                         entry.insert(ScopedIndexState::Live(rebuilt));
                         return Ok(());
@@ -1749,14 +1913,16 @@ impl MemoryStore for HnswMemoryStore {
                 };
                 // A live index that does not hold the scope's rows as they
                 // stood before this batch (another store over the same files
-                // wrote to the scope) is not extended: it is built again from
-                // the committed rows, which now include this batch.
+                // wrote to the scope), or that a heal of this process has
+                // passed, is not extended: it is built again from the
+                // committed rows, which now include this batch.
                 if !legacy_row && rows_before != Some(index.rows) {
                     *index = rebuild_scoped_index_from_db(
                         &conn,
                         &session_id,
                         embedding_model.as_ref(),
                         hnsw_params,
+                        &heal_generation,
                     )?;
                     return Ok(());
                 }
@@ -1823,6 +1989,7 @@ impl MemoryStore for HnswMemoryStore {
                         &session_id,
                         embedding_model.as_ref(),
                         hnsw_params,
+                        &heal_generation,
                     )
                 })();
 
@@ -1929,6 +2096,7 @@ impl HnswMemoryStore {
         let scope = scope.clone();
         let db_path = self.db_path.clone();
         let indices = Arc::clone(&self.indices);
+        let heal_generation = self.heal_generation.clone();
         let embedding_model = Arc::clone(self.policy.embedding_model());
         let hnsw_params = self.policy.hnsw_params();
         let ef_search = hnsw_params.ef_search;
@@ -1994,6 +2162,7 @@ impl HnswMemoryStore {
                         scope.session_id(),
                         embedding_model.as_ref(),
                         hnsw_params,
+                        &heal_generation,
                     )?;
                     let mut indices = indices
                         .write()
@@ -2074,6 +2243,7 @@ impl HnswMemoryStore {
         let owner = owner.clone();
         let db_path = self.db_path.clone();
         let indices = Arc::clone(&self.indices);
+        let heal_generation = self.heal_generation.clone();
 
         // Serialize with in-process inserts so a concurrent batch cannot
         // publish live points for rows this drop is deleting.
@@ -2091,7 +2261,7 @@ impl HnswMemoryStore {
                 // the scoped DELETE would leave its rows invisible to (and
                 // surviving) the drop. The backfill is statement-at-a-time by
                 // design so it composes with this caller transaction.
-                backfill_null_session_ids(&tx)?;
+                let healed = backfill_null_session_ids(&tx, &heal_generation)?;
                 let session_param = owner.session_id().to_string();
                 tx.execute(
                     "INSERT INTO memory_scope_tombstone (session_id, drop_generation) \
@@ -2129,6 +2299,10 @@ impl HnswMemoryStore {
                 .map_err(|e| MemoryStoreError::Storage(e.to_string()))?;
                 tx.commit()
                     .map_err(|e| MemoryStoreError::Storage(e.to_string()))?;
+                if healed > 0 {
+                    // The heal is visible to other connections from here.
+                    heal_generation.advance();
+                }
 
                 // Drop the in-memory scope entry (loaded, poisoned, or absent);
                 // the next use lazily rebuilds from the now-empty durable rows.
@@ -2161,6 +2335,7 @@ impl HnswMemoryStore {
         }
         let scope = scope.clone();
         let db_path = self.db_path.clone();
+        let heal_generation = self.heal_generation.clone();
 
         tokio::task::spawn_blocking(move || -> Result<MemoryEnumerationPage, MemoryStoreError> {
             let conn = open_connection(&db_path)?;
@@ -2172,7 +2347,7 @@ impl HnswMemoryStore {
             }
             // Heal first: old-binary rows with a NULL projection cell must be
             // visible to the scoped page SELECT below.
-            backfill_null_session_ids(&conn)?;
+            backfill_null_session_ids(&conn, &heal_generation)?;
 
             // Page over RAW scope rows in durable-id order. One extra row is
             // fetched purely to learn whether more raw rows remain; it is

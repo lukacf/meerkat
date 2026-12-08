@@ -283,6 +283,7 @@
                   "meta/guides/module-system",
                   "meta/guides/console",
                   "meta/guides/long-term-agents",
+                  "meta/guides/work-orders",
                   "meta/guides/flow-editor",
                   "meta/guides/authentication",
                   "meta/guides/deployment",

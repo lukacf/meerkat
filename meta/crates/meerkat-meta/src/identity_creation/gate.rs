@@ -4486,6 +4486,25 @@ mod tests {
             );
         }
     }
+
+    /// The refusal of a change on a launch without an enabled identity
+    /// policy says its sentence with single spaces between the words: a
+    /// caller shows the sentence as it is given.
+    #[test]
+    fn the_refusal_of_a_launch_without_a_policy_says_its_sentence_with_single_spaces() {
+        for kind in [
+            IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Create,
+            },
+            IdentityRefusalKind::ToolsChangeDenied,
+        ] {
+            assert_eq!(
+                no_policy(kind).detail(),
+                "This launch gives no identity creation policy, so no agent is created or changed \
+                 at run time: nothing was changed. Its agents are still read."
+            );
+        }
+    }
 }
 
 /// Rows of the gate's read of the mobs a session owns, for a mob its host
